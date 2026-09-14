@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net8.0</TargetFramework>
+		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+		<AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+		<AssemblyName>Kean.Application.Utilities</AssemblyName>
+		<RootNamespace>Kean.Application.Utilities</RootNamespace>
+		<DefaultItemExcludes>Implements\*.cs;Interfaces\*.cs</DefaultItemExcludes>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="AutoMapper" Version="13.0.1" />
+		<PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" />
+		<PackageReference Include="Pluralize.NET" Version="1.0.2" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\RCS.Infrastructure.Database\RCS.Infrastructure.Database.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<Folder Include="ViewModels\" />
+		<None Include="DependencyInjection.cs" Visible="False" />
+	</ItemGroup>
+
+	<Target Name="IncludeSourceCodes" BeforeTargets="CoreCompile">
+		<ItemGroup>
+			<Compile Include="Implements\*.cs;Interfaces\*.cs" />
+		</ItemGroup>
+	</Target>
+
+</Project>

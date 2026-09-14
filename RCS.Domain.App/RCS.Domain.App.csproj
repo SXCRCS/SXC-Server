@@ -1,0 +1,21 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net8.0</TargetFramework>
+		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+		<AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+		<AssemblyName>Kean.Domain.App</AssemblyName>
+		<RootNamespace>Kean.Domain.App</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\RCS.Domain.Seedwork\RCS.Domain.Seedwork.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Shared\RCS.Domain.Shared.csproj" />
+		<ProjectReference Include="..\RCS.Infrastructure.Utilities\RCS.Infrastructure.Utilities.csproj" />
+	</ItemGroup>
+
+</Project>

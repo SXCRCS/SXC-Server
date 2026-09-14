@@ -1,0 +1,25 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net8.0</TargetFramework>
+		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+		<AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+		<AssemblyName>Kean.Infrastructure.Interface</AssemblyName>
+		<RootNamespace>Kean.Infrastructure.Interface</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\RCS.Domain.App\RCS.Domain.App.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Basic\RCS.Domain.Basic.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Identity\RCS.Domain.Identity.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Interface\RCS.Domain.Interface.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Message\RCS.Domain.Message.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Seedwork\RCS.Domain.Seedwork.csproj" />
+		<ProjectReference Include="..\RCS.Infrastructure.Database\RCS.Infrastructure.Database.csproj" />
+		<ProjectReference Include="..\RCS.Infrastructure.Network\RCS.Infrastructure.Network.csproj" />
+		<ProjectReference Include="..\RCS.Infrastructure.NoSql\RCS.Infrastructure.NoSql.csproj" />
+		<ProjectReference Include="..\RCS.Infrastructure.Soap\RCS.Infrastructure.Soap.csproj" />
+		<ProjectReference Include="..\RCS.Infrastructure.Utilities\RCS.Infrastructure.Utilities.csproj" />
+	</ItemGroup>
+
+</Project>

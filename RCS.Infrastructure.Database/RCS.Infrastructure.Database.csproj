@@ -1,0 +1,77 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net8.0</TargetFramework>
+		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+		<AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+		<AssemblyName>Kean.Infrastructure.Database</AssemblyName>
+		<RootNamespace>Kean.Infrastructure.Database</RootNamespace>
+		<DefaultItemExcludes>Seedwork\*.cs</DefaultItemExcludes>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\P_INIT%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_DEVICE_ERROR%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_DEVICE_MAIN%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_DEVICE_ROUTE%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_DEVICE_TASK%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_INF_HIS%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_INF_INPUT%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_INF_OUTPUT%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_SYS_LOG%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_SYS_MENU%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_SYS_PARAM%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_SYS_ROLE%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_SYS_ROLE_MENU%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_SYS_SECURITY%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_SYS_SECURITY_LOG%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_SYS_USER%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_SYS_USER_MESSAGE%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\Oracle\T_SYS_USER_ROLE%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\P_INIT%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_DEVICE_ERROR%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_DEVICE_MAIN%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_DEVICE_ROUTE%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_DEVICE_TASK%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_INF_HIS%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_INF_INPUT%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_INF_OUTPUT%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_LOG%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_MENU%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_PARAM%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_ROLE%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_ROLE_MENU%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_SECURITY%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_SECURITY_LOG%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_USER%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_USER_MESSAGE%40000.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_USER_ROLE%40000.sql" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Dapper" Version="2.1.35" />
+		<PackageReference Include="FluentMigrator.Runner" Version="6.2.0" />
+		<PackageReference Include="Microsoft.Data.SqlClient" Version="5.2.2" />
+		<PackageReference Include="Microsoft.Extensions.Configuration" Version="8.0.0" />
+		<PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="8.0.1" />
+		<PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" />
+		<PackageReference Include="MySql.Data" Version="9.1.0" />
+		<PackageReference Include="Npgsql" Version="9.0.1" />
+		<PackageReference Include="Oracle.ManagedDataAccess.Core" Version="23.6.1" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\RCS.Infrastructure.Utilities\RCS.Infrastructure.Utilities.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<None Include="Repository\AbstractDatabase.cs;Repository\DatabaseCollection.cs;Repository\IDatabase.cs;Repository\IDatabaseCollection.cs" Visible="False" />
+	</ItemGroup>
+
+	<Target Name="IncludeSourceCodes" BeforeTargets="CoreCompile">
+		<ItemGroup>
+			<Compile Include="Seedwork\*.cs" />
+		</ItemGroup>
+	</Target>
+
+</Project>

@@ -1,0 +1,55 @@
+﻿using Kean.Domain.Device.CommandHandlers;
+using Kean.Domain.Device.Enums;
+using Kean.Domain.Device.Events;
+using Kean.Domain.Device.Models;
+using Kean.Domain.Device.Repositories;
+using Kean.Domain.Device.States;
+using Kean.Domain.Shared;
+using Kean.Infrastructure.Utilities;
+using Microsoft.Extensions.Logging;
+using Newtonsoft.Json.Linq;
+using Org.BouncyCastle.Asn1.Crmf;
+using System;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using static System.Net.Mime.MediaTypeNames;
+
+namespace Kean.Domain.Device.EventHandlers
+{
+    /// <summary>
+    /// 接收数据命令处理成功时，更新指令状态
+    /// 老咕噜棒子  大大的黑
+    /// </summary>
+    public sealed class AutoReceiveSuccessEventHandler_InstructionRuning(
+        IInstructionRepository instructionRepository,   // 指令仓库
+        ILogger<AutoReceiveSuccessEventHandler_Instruction> logger
+    ) : EventHandler<AutoReceiveSuccessEvent>
+    {
+        /// <summary>
+        /// 处理程序
+        /// Update KUn 4.0 当前任务执行时候更新当前位置 
+        /// </summary>
+        public override async Task Handle(AutoReceiveSuccessEvent @event, CancellationToken cancellationToken)
+        {
+            if (@event.Instruction > 0 && @event.State == DeviceState.Running)
+            {
+                var instruction = await instructionRepository.GetInstruction((nameof(Instruction.Number), @event.Instruction.Value));
+                if (instruction != null)
+                {
+                    switch (@event.State)
+                    {
+                        case DeviceState.Running:
+                            if (instruction.Task > 0 && instruction.currentLocation != @event.Device.Id)
+                            {
+                               await instructionRepository.UpdateCurrentLocation(@event.Instruction.Value, @event.Device.Id);
+                               logger.LogInformation(1,$"输送机当前运行位置*****{@event.Device.Id}****taskNumber****{@event.Instruction.Value}");
+                            }
+                            break;
+                    }
+                }
+            }
+        }
+    }
+}

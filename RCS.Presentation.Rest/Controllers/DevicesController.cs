@@ -1,0 +1,119 @@
+﻿using Kean.Application.Command.ViewModels;
+using Microsoft.AspNetCore.Mvc;
+using System;
+using System.Linq;
+using System.Threading.Tasks;
+
+namespace Kean.Presentation.Rest.Controllers
+{
+    /// <summary>
+    /// 设备服务
+    /// </summary>
+    [ApiController, Route("api/devices")]
+    public class DevicesController(
+        Application.Command.Interfaces.IDeviceService deviceCommandService, // 设备命令服务
+        Application.Query.Interfaces.IDeviceService deviceQueryService      // 设备查询服务
+    ) : ControllerBase
+    {
+        /// <summary>
+        /// 获取设备列表
+        /// </summary>
+        /// <response code="200">成功</response>
+        [HttpGet]
+        [ProducesResponseType(200)]
+        public async Task<IActionResult> GetList(
+            [FromQuery] string id,
+            [FromQuery] string type,
+            [FromQuery] string state,
+            [FromQuery] string sort,
+            [FromQuery] int? offset,
+            [FromQuery] int? limit)
+        {
+            var items = await deviceQueryService.GetDeviceList(id, type, state, sort, offset, limit);
+            if (offset.HasValue || limit.HasValue)
+            {
+                var total = await deviceQueryService.GetDeviceCount(id, type, state);
+                return StatusCode(200, new { items, total });
+            }
+            else
+            {
+                return StatusCode(200, new { items, total = items.Count() });
+            }
+        }
+
+        /// <summary>
+        /// 创建命令 Update KUn 2.0 复位 按钮这些
+        /// </summary>
+        /// <response code="201">成功</response>
+        /// <response code="405">非法操作</response>
+        /// <response code="422">请求内容错误</response>
+        [HttpPost("{id}/command")]
+        [ProducesResponseType(201)]
+        [ProducesResponseType(405)]
+        [ProducesResponseType(422)]
+        [Log("人工设备操作", Data = ["command"])]
+        public async Task<IActionResult> ManualCreate(
+            [FromRoute] string id,
+            [FromMember] string command)
+        {
+            Failure failure;
+            switch (command)
+            {
+                case "enable":
+                    failure = await deviceCommandService.EnableDevice(id, true);
+                    break;
+                case "disable":
+                    failure = await deviceCommandService.EnableDevice(id, false);
+                    break;
+                case "acknowledge":
+                    failure = await deviceCommandService.AcknowledgeDevice(id);
+                    break;
+                case "reset":
+                    failure = await deviceCommandService.ResetDevice(id);
+                    break;
+                case "refresh":
+                    failure = await deviceCommandService.RefreshDevice(id);
+                    break;
+                default:
+                    return StatusCode(405);
+            }
+            if (failure == null)
+            {
+                return StatusCode(201);
+            }
+            else
+            {
+                return StatusCode(422, failure);
+            }
+        }
+
+        /// <summary>
+        /// 获取故障列表
+        /// </summary>
+        /// <response code="200">成功</response>
+        [HttpGet("errors")]
+        [ProducesResponseType(200)]
+        public async Task<IActionResult> GetError(
+            [FromQuery] string device,
+            [FromQuery] int? code,
+            [FromQuery] DateTime? startTimeFrom,
+            [FromQuery] DateTime? startTimeTo,
+            [FromQuery] DateTime? endTimeFrom,
+            [FromQuery] DateTime? endTimeTo,
+            [FromQuery] string sort,
+            [FromQuery] int? offset,
+            [FromQuery] int? limit)
+        {
+            var items = await deviceQueryService.GetErrorList(device, code, startTimeFrom, startTimeTo, endTimeFrom, endTimeTo, sort, offset, limit);
+            if (offset.HasValue || limit.HasValue)
+            {
+                var total = await deviceQueryService.GetErrorCount(device, code, startTimeFrom, startTimeTo, endTimeFrom, endTimeTo);
+                return StatusCode(200, new { items, total });
+            }
+            else
+            {
+                return StatusCode(200, new { items, total = items.Count() });
+            }
+        }
+    }
+}

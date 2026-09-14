@@ -1,0 +1,82 @@
+﻿using Microsoft.Extensions.DependencyInjection;
+
+namespace Kean.Domain.Device
+{
+    /// <summary>
+    /// 依赖注入
+    /// </summary>
+    public sealed class DependencyInjection
+    {
+        /// <summary>
+        /// 初始化 Kean.Domain.Device.DependencyInjection 类的新实例
+        /// </summary>
+        /// <param name="services">服务描述符</param>
+        public DependencyInjection(IServiceCollection services)
+        {
+            services.AddDomain();
+
+            services.AddAutoMapper(typeof(AutoMapper));
+
+            services.AddScoped<Shared.IDeviceService, SharedService>();
+
+
+            //制作地图
+            //  services.AddScoped<algorithmKUn.AStarAlgorithmMapp>();
+
+            // 修改WMS IO_CONTROL 的状态   没用单例 Kevin 
+           // services.AddScoped<States.ModifyStatus>();
+
+
+
+            //1.算法的基本属性类
+            services.AddScoped<algorithmKUn.CellCommon>();
+            //2.主算法
+            services.AddScoped<algorithmKUn.AStar>();
+
+            // services.AddScoped<algorithmKUn.Algorithm>();
+
+            //4.制作地图 存储当前运算的时时点属性的
+            // services.AddScoped<algorithmKUn.AStarAlgorithmMapp>();
+
+            //5.常用算法部分
+            services.AddScoped<States.PLogicAlgorithm>();
+
+            //6.避让部分代码
+            //services.AddSingleton<States.BiRang>();
+            services.AddScoped<States.BiRang>();
+           
+
+            //自动充电
+            services.AddScoped<States.AutoBettey>();
+
+            services.AddScoped<States.PreProcessing>();
+
+
+            // 整个应用生命周期只创建一个实例
+            services.AddSingleton<States.MDevice>();
+
+            //单例
+            services.AddSingleton<States.CommonOption>();
+
+
+
+            //这个所有状态内存 必须实例化 为单例模式
+            services.AddSingleton<States.CGetInfo>();
+
+            // KingKUn 1.0 Step8：车辆热态 Store（Receive 单写；Schedule 门控只读）
+            services.AddSingleton<States.VehicleRuntimeStore>();
+            // KingKUn 1.0 Step8：占格统一入口（加/解锁 cell_code 升序，降死锁）
+            // Scoped：内部依赖 ICellCommonRepository（随请求/UoW）；静态开关 UseSortedCellLease 跨实例同步
+            services.AddScoped<States.CellLeaseService>();
+
+            //guid
+            services.AddSingleton<States.GuidS>();
+
+            //找小黑屋货位的
+            services.AddScoped<States.CheckABBA>();
+
+            services.AddScoped<algorithmKUn.Algorithm>();
+
+        }
+    }
+}

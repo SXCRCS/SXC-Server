@@ -1,0 +1,20 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net8.0</TargetFramework>
+		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+		<AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+		<AssemblyName>Kean.Infrastructure.Hangfire</AssemblyName>
+		<RootNamespace>Kean.Infrastructure.Hangfire</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Hangfire.AspNetCore" Version="1.8.15" />
+		<PackageReference Include="Hangfire.Redis.StackExchange" Version="1.9.4" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<None Include="*.cs" Visible="False" />
+	</ItemGroup>
+
+</Project>

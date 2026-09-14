@@ -1,0 +1,26 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net8.0</TargetFramework>
+		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+		<AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+		<AssemblyName>Kean.Application.Command</AssemblyName>
+		<RootNamespace>Kean.Application.Command</RootNamespace>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="AutoMapper" Version="13.0.1" />
+		<PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\RCS.Domain.App\RCS.Domain.App.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Basic\RCS.Domain.Basic.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Device\RCS.Domain.Device.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Identity\RCS.Domain.Identity.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Interface\RCS.Domain.Interface.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Message\RCS.Domain.Message.csproj" />
+		<ProjectReference Include="..\RCS.Infrastructure.Utilities\RCS.Infrastructure.Utilities.csproj" />
+	</ItemGroup>
+
+</Project>

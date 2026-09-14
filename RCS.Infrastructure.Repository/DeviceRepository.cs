@@ -1,0 +1,315 @@
+﻿using AutoMapper;
+using Kean.Domain.Device.Enums;
+using Kean.Domain.Device.Models;
+using Kean.Infrastructure.Database;
+using Kean.Infrastructure.Database.Repository.Default;
+using Kean.Infrastructure.Database.Repository.Default.Entities;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+
+namespace Kean.Infrastructure.Repository
+{
+    /// <summary>
+    /// 设备仓库
+    /// </summary>
+    public class DeviceRepository(
+        IMapper mapper,     // 模型映射
+        IDefaultDb database // 默认数据库
+    ) : Domain.Device.Repositories.IDeviceRepository
+    {
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetDevices 方法
+         */
+        public async Task<IEnumerable<Device>> GetDevices()
+        {
+            var a = await database.From<T_DEVICE_MAIN>().Select();
+            return mapper.Map<IEnumerable<Device>>(await database.From<T_DEVICE_MAIN>().Select());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetDevices 方法
+         */
+        public async Task<IEnumerable<Device>> GetDevices(bool enabled)
+        {
+            return mapper.Map<IEnumerable<Device>>(await database.From<T_DEVICE_MAIN>()
+                .Where(d => d.DEVICE_FLAG == enabled)
+                .Select());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetDevices 方法
+         */
+        public async Task<IEnumerable<Device>> GetDevices(DeviceType type)
+        {
+            var deviceType = type.ToString();
+            return mapper.Map<IEnumerable<Device>>(await database.From<T_DEVICE_MAIN>()
+                .Where(d => d.DEVICE_TYPE == deviceType)
+                .Select());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetDevices 方法
+         */
+        public async Task<IEnumerable<Device>> GetDevices(params DeviceState[] state)
+        {
+            var range = state.Select(s => s.ToString());
+            return mapper.Map<IEnumerable<Device>>(await database.From<T_DEVICE_MAIN>()
+                .Where(d => range.Contains(d.DEVICE_STATUS))
+                .Select());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetDevice 方法
+         * 取出当前输送机的设备信息
+         */
+        public async Task<Device> GetDevice(string id)
+        {
+            return mapper.Map<Device>(await database.From<T_DEVICE_MAIN>()
+                .Where(d => d.DEVICE_ID == id)
+                .Single());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.LockDevice 方法
+         */
+        public async Task LockDevice(string id, params int[] instruction)
+        {
+            string locked = (await database.From<T_DEVICE_MAIN>()
+                .Where(d => d.DEVICE_ID == id)
+                .Single(d => new { d.DEVICE_LOCK }))
+                .DEVICE_LOCK;
+            await database.From<T_DEVICE_MAIN>()
+                .Where(d => d.DEVICE_ID == id)
+                .Update(new
+                {
+                    DEVICE_LOCK = string.Join(',', locked == string.Empty ? instruction : Array.ConvertAll(locked.Split(','), int.Parse).Union(instruction)),
+                    UPDATE_TIME = DateTime.Now
+                });
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.UnlockDevice 方法
+         */
+        public async Task UnlockDevice(string id, params int[] instruction)
+        {
+            string locked = (await database.From<T_DEVICE_MAIN>()
+                .Where(d => d.DEVICE_ID == id)
+                .Single(d => new { d.DEVICE_LOCK }))
+                .DEVICE_LOCK;
+
+            if (locked != string.Empty)
+            {
+                await database.From<T_DEVICE_MAIN>()
+                    .Where(d => d.DEVICE_ID == id)
+                    .Update(new
+                    {
+                        DEVICE_LOCK = string.Join(',', Array.ConvertAll(locked.Split(','), int.Parse).Except(instruction)),
+                        UPDATE_TIME = DateTime.Now
+                    });
+            }
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.EnableDevice 方法
+         */
+        public async Task EnableDevice(string id)
+        {
+            await database.From<T_DEVICE_MAIN>()
+                .Where(d => d.DEVICE_ID == id)
+                .Update(new
+                {
+                    DEVICE_FLAG = true,
+                    UPDATE_TIME = DateTime.Now
+                });
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.DisableDevice 方法
+         */
+        public async Task DisableDevice(string id)
+        {
+            await database.From<T_DEVICE_MAIN>()
+                .Where(d => d.DEVICE_ID == id)
+                .Update(new
+                {
+                    DEVICE_FLAG = false,
+                    UPDATE_TIME = DateTime.Now
+                });
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.RefreshDevice 方法
+         */
+        public async Task RefreshDevice(string id, Data data, DateTime? timestamp)
+        {
+            var parameters = new Parameters();
+            if (data.Loaded.HasValue)
+            {
+                parameters.Add(nameof(T_DEVICE_MAIN.DEVICE_LOADED), data.Loaded.Value);
+            }
+            if (data.State.HasValue)
+            {
+                parameters.Add(nameof(T_DEVICE_MAIN.DEVICE_STATUS), data.State.ToString());
+            }
+            if (data.Error.HasValue)
+            {
+                parameters.Add(nameof(T_DEVICE_MAIN.DEVICE_ERROR), data.Error.Value);
+            }
+            if (data.Instruction.HasValue)
+            {
+                parameters.Add(nameof(T_DEVICE_MAIN.DEVICE_TASK), data.Instruction.Value);
+            }
+            if (data.Raw != null)
+            {
+                parameters.Add(nameof(T_DEVICE_MAIN.DEVICE_DATA), data.Raw.ToString(Formatting.None));
+            }
+            if (timestamp.HasValue)
+            {
+                parameters.Add(nameof(T_DEVICE_MAIN.DEVICE_STATUS_TIME), timestamp.Value);
+            }
+            if (parameters.Any())
+            {
+                parameters.Add(nameof(T_DEVICE_MAIN.UPDATE_TIME), DateTime.Now);
+                await database.From<T_DEVICE_MAIN>()
+                    .Where(d => d.DEVICE_ID == id)
+                    .Update(parameters);
+            }
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetRoutes 方法
+         */
+        public async Task<IEnumerable<Route>> GetRoutes()
+        {
+            return mapper.Map<IEnumerable<Route>>(await database.From<T_DEVICE_ROUTE>()
+                .Where(r => r.ROUTE_FLAG == true)
+                .Select());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetRoutes 方法
+         */
+        public async Task<IEnumerable<Route>> GetRoutes(string device)
+        {
+            return mapper.Map<IEnumerable<Route>>(await database.From<T_DEVICE_ROUTE>()
+                .Where(r => (r.ROUTE_START == device || r.ROUTE_END == device) && r.ROUTE_FLAG == true)
+                .Select());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetRoutes 方法
+         */
+        public async Task<Route> GetRoute(int id)
+        {
+            return mapper.Map<Route>(await database.From<T_DEVICE_ROUTE>()
+                .Where(r => r.ROUTE_ID == id)
+                .Single());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetRoutes 方法
+         */
+        public async Task<Route> GetRoute(string start, string end)
+        {
+            return mapper.Map<Route>(await database.From<T_DEVICE_ROUTE>()
+                .Where(r => r.ROUTE_START == start && r.ROUTE_END == end)
+                .Single());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetOppositeRoute 方法
+         */
+        public async Task<Route> GetOppositeRoute(int id)
+        {
+            var route = await database.From<T_DEVICE_ROUTE>()
+                .Where(r => r.ROUTE_ID == id)
+                .Single();
+            return route == null ? null :
+                mapper.Map<Route>(await database.From<T_DEVICE_ROUTE>()
+                .Where(r => r.ROUTE_START == route.ROUTE_END && r.ROUTE_END == route.ROUTE_START)
+                .Single());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.LoadRoute 方法
+         */
+        public async Task LoadRoute(int id, int loading)
+        {
+            int loaded = (await database.From<T_DEVICE_ROUTE>()
+                .Where(r => r.ROUTE_ID == id)
+                .Single(r => new { r.ROUTE_LOAD }))
+                .ROUTE_LOAD;
+            loaded = Math.Max(0, loaded + loading);
+            await database.From<T_DEVICE_ROUTE>()
+                .Where(r => r.ROUTE_ID == id)
+                .Update(new
+                {
+                    ROUTE_LOAD = loaded,
+                    UPDATE_TIME = DateTime.Now
+                });
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.UpdateRoute 方法
+         */
+        public async Task UpdateRoute(int id, bool healthy)
+        {
+            await database.From<T_DEVICE_ROUTE>()
+                .Where(r => r.ROUTE_ID == id)
+                .Update(new
+                {
+                    ROUTE_STATUS = healthy,
+                    UPDATE_TIME = DateTime.Now
+                });
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.EnableRoutes 方法
+         */
+        public async Task EnableRoutes(params int[] id)
+        {
+          var a=  await database.From<T_DEVICE_ROUTE>()
+                .Where(r => id.Contains(r.ROUTE_ID))
+                .Update(new
+                {
+                    ROUTE_FLAG = true,
+                    UPDATE_TIME = DateTime.Now
+                });
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.DisableRoutes 方法
+         */
+        public async Task DisableRoutes(params int[] id)
+        {
+            await database.From<T_DEVICE_ROUTE>()
+                .Where(r => id.Contains(r.ROUTE_ID))
+                .Update(new
+                {
+                    ROUTE_FLAG = false,
+                    UPDATE_TIME = DateTime.Now
+                });
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.ArchiveError 方法
+         */
+        public async Task ArchiveError(string device, int error, DateTime start, DateTime end)
+        {
+            var timestamp = DateTime.Now;
+            await database.From<T_DEVICE_ERROR>().Add(new()
+            {
+                ERROR_DEVICE = device,
+                ERROR_CODE = error,
+                ERROR_START = start,
+                ERROR_END = end,
+                CREATE_TIME = timestamp,
+                UPDATE_TIME = timestamp
+            });
+        }
+    }
+}
