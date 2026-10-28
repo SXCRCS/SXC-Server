@@ -195,6 +195,7 @@ namespace Kean.Infrastructure.Connection
                 {
                     try
                     {
+                        //Update  KUn  New 1.0 没数据就睡 有数据立刻醒   傻逼财务草泥马  
                         foreach (var item in _buffer[key].GetConsumingEnumerable())
                         {
                             try

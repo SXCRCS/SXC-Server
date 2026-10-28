@@ -29,9 +29,9 @@ namespace Kean.Domain.Device.CommandHandlers
     /// </summary>
     public sealed class AutoEmptyApplyCommandHandler(
         ILogger<AutoEmptyApplyCommandHandler> logger,     // 日志
-                IDeviceRepository deviceRepository,
-                  IEventBus eventBus ,                                     // 事件总线
-                     IInterfaceService interfaceService
+        IDeviceRepository deviceRepository,
+        IEventBus eventBus ,                                     // 事件总线
+        IInterfaceService interfaceService
     ) : CommandHandler<AutoEmptyApplyCommand>
     {
 

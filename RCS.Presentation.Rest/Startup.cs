@@ -62,83 +62,83 @@ namespace Kean.Presentation.Rest
                     ////输送机
                     //options.Host<SiemensPlcBackground>();
                     //1021 车 LJ3
-                    //options.Host<SiemensPlcVehical1Background>();
+                    options.Host<SiemensPlcVehical1Background>();
                     //22
-                    //options.Host<SiemensPlcVehical2Background>();
-                    ////1023
-                    //options.Host<SiemensPlcVehical3Background>();
-                    ////24  
-                    //options.Host<SiemensPlcVehical4Background>();
-                    //////1025
-                    //options.Host<SiemensPlcVehical5Background>();
-                    ////1026
-                    //options.Host<SiemensPlcVehical6Background>();
-                    ////27
-                    //options.Host<SiemensPlcVehical7Background>();
-                    ////28
-                    //options.Host<SiemensPlcVehical8Background>();
-                    ////29  
-                    //options.Host<SiemensPlcVehical9Background>();
-                    ////30
-                    //options.Host<SiemensPlcVehical10Background>();
-                    ////31
-                    //options.Host<SiemensPlcVehical11Background>();
-                    ////32
-                    //options.Host<SiemensPlcVehical12Background>();
-                    ////33
-                    //options.Host<SiemensPlcVehical13Background>();
-                    ////34 
-                    //options.Host<SiemensPlcVehical14Background>();
-                    ////35
-                    //options.Host<SiemensPlcVehical15Background>();
-                    ////36
-                    //options.Host<SiemensPlcVehical16Background>();
-                    ////37
-                    //options.Host<SiemensPlcVehical17Background>();
-                    ////38
-                    //options.Host<SiemensPlcVehical18Background>();
+                    options.Host<SiemensPlcVehical2Background>();
+                    //1023
+                    options.Host<SiemensPlcVehical3Background>();
+                    //24  
+                    options.Host<SiemensPlcVehical4Background>();
+                    ////1025
+                    options.Host<SiemensPlcVehical5Background>();
+                    //1026
+                    options.Host<SiemensPlcVehical6Background>();
+                    //27
+                    options.Host<SiemensPlcVehical7Background>();
+                    //28
+                    options.Host<SiemensPlcVehical8Background>();
+                    //29  
+                    options.Host<SiemensPlcVehical9Background>();
+                    //30
+                    options.Host<SiemensPlcVehical10Background>();
+                    //31
+                    options.Host<SiemensPlcVehical11Background>();
+                    //32
+                    options.Host<SiemensPlcVehical12Background>();
+                    //33
+                    options.Host<SiemensPlcVehical13Background>();
+                    //34 
+                    options.Host<SiemensPlcVehical14Background>();
+                    //35
+                    options.Host<SiemensPlcVehical15Background>();
+                    //36
+                    options.Host<SiemensPlcVehical16Background>();
+                    //37
+                    options.Host<SiemensPlcVehical17Background>();
+                    //38
+                    options.Host<SiemensPlcVehical18Background>();
                 })
                 .AddHangfire(options =>
                 {
                     //ok 获取IOC 100%  LJ3 拆分任务
-                    //options.RecurringJobs.Add<Jobs.InstructionGenerateJob>();
+                    options.RecurringJobs.Add<Jobs.InstructionGenerateJob>();
 
-                    ////1.获取 IO_CONTROL  到  T_DEVICE_TASK 直接拆分成指令
-                    //options.RecurringJobs.Add<Jobs.AutoGetManageTaskJob>();
+                    //1.获取 IO_CONTROL  到  T_DEVICE_TASK 直接拆分成指令
+                    options.RecurringJobs.Add<Jobs.AutoGetManageTaskJob>();
 
-                    //////生成其他路径的方法 ok
-                    //options.RecurringJobs.Add<Jobs.AutoCheckOtherRouteTaskJob>();
-                    //options.RecurringJobs.Add<Jobs.AutoChangeLayerTaskJob>();
-
-
-
-                    ////////ok  自动充电 LJ3 测试
-                    //options.RecurringJobs.Add<Jobs.AutoBatteyTaskJob>();
-
-
-                    ////////ok lj3 测试20260523
-                    //options.RecurringJobs.Add<Jobs.AutoFinishInstructionTaskJob>();
-                    //////lj3 测试 20260523
-                    //options.RecurringJobs.Add<Jobs.AutoFinishRmsTaskJob>();
+                    ////生成其他路径的方法 ok
+                    options.RecurringJobs.Add<Jobs.AutoCheckOtherRouteTaskJob>();
+                    options.RecurringJobs.Add<Jobs.AutoChangeLayerTaskJob>();
 
 
 
-                    ////////ok  
-                    //options.RecurringJobs.Add<Jobs.AutoDealSelectRmsTaskJob>();
-                    //////ok
-                    //options.RecurringJobs.Add<Jobs.RmsUpToGetGoodsTaskJob>();
-                    //options.RecurringJobs.Add<Jobs.AutoCheckDeathLockJob>();
+                    //////ok  自动充电 LJ3 测试
+                    options.RecurringJobs.Add<Jobs.AutoBatteyTaskJob>();
 
 
-                    ////////ok  lj3 测试20260523
-                    //options.RecurringJobs.Add<Jobs.RmsTaskScheduleJob>();
-                    ////////ok lj3 测试 20260523
-                    //options.RecurringJobs.Add<Jobs.RmsInstructionsScheduleJob>();
+                    //////ok lj3 测试20260523
+                    options.RecurringJobs.Add<Jobs.AutoFinishInstructionTaskJob>();
+                    ////lj3 测试 20260523
+                    options.RecurringJobs.Add<Jobs.AutoFinishRmsTaskJob>();
 
-                    ////////Send Conveyor ok  100% lJ3测试
-                    //options.RecurringJobs.Add<Jobs.InstructionSendJob>();
-                    //////okLJ3
-                    //options.RecurringJobs.Add<Jobs.InstructionCompleteJob>();
+
+
+                    //////ok  
+                    options.RecurringJobs.Add<Jobs.AutoDealSelectRmsTaskJob>();
+                    ////ok
+                    options.RecurringJobs.Add<Jobs.RmsUpToGetGoodsTaskJob>();
+                    options.RecurringJobs.Add<Jobs.AutoCheckDeathLockJob>();
+
+
+                    //////ok  lj3 测试20260523
+                    options.RecurringJobs.Add<Jobs.RmsTaskScheduleJob>();
+                    //////ok lj3 测试 20260523
+                    options.RecurringJobs.Add<Jobs.RmsInstructionsScheduleJob>();
+
+                    //////Send Conveyor ok  100% lJ3测试
+                    options.RecurringJobs.Add<Jobs.InstructionSendJob>();
+                    ////okLJ3
+                    options.RecurringJobs.Add<Jobs.InstructionCompleteJob>();
                     ////////ok
                     ////options.RecurringJobs.Add<Jobs.AutoEmptyApplyTaskJob>();
 

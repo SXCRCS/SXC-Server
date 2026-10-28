@@ -17,6 +17,7 @@ namespace Kean.Presentation.Rest.Jobs
         public async Task Execute()
         {
           //  await Task.Delay(500);
+          //  await Task.Delay(500);
             await deviceService.RmsTaskSchedule();
         }
     }

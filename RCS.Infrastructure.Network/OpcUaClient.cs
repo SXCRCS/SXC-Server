@@ -1,5 +1,6 @@
 ﻿using Opc.Ua;
 using Opc.Ua.Client;
+using Org.BouncyCastle.Bcpg;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -8,9 +9,11 @@ using System.Threading.Tasks;
 namespace Kean.Infrastructure.Network
 {
     /// <summary>
+    /// Update KUn   2.0版本升级
     /// OPC UA 客户端
+    /// Update KUn  新增了: IDisposable 关闭程序时候用
     /// </summary>
-    public sealed class OpcUaClient
+    public sealed class OpcUaClient : IDisposable
     {
         private const string APPLICATION_NAME = "Kean.Infrastructure.Network.OpcUaClient";
         private const string APPLICATION_URI = "urn:kean";
@@ -21,6 +24,8 @@ namespace Kean.Infrastructure.Network
         private readonly int _reconnectPeriod;
         private readonly ApplicationConfiguration _configuration;
         private readonly IDictionary<string, Subscription> _subscriptions;
+        //Update KUn 发现共用一个bug  更新修改
+        private readonly IDictionary<MonitoredItem, MonitoredItemNotificationEventHandler> _notifications;
         private ISession _session;
         private SessionReconnectHandler _sessionReconnectHandler;
         private bool _connected;
@@ -34,28 +39,44 @@ namespace Kean.Infrastructure.Network
         /// <param name="reconnectPeriod">重连时间（毫秒） ：重连间隔 (ms)，5000ms=5 秒</param>
         public OpcUaClient(string serverUrl, bool useSecurity = false, int reconnectPeriod = 5000)
         {
+
+            //Opc.Ua.Client 项目：
+            //Session：会话管理、激活会话、自动重连逻辑 
+            //Subscription：订阅管理
+            //MonitoredItem：监控项、数据变更 / 事件回调
+            //SessionReconnectHandler 断线自动恢复
+
+
+
             _serverUrl = serverUrl;
             _useSecurity = useSecurity;
             _reconnectPeriod = reconnectPeriod;
             _subscriptions = new Dictionary<string, Subscription>();
+            //Update KUn 发现共用一个bug
+            _notifications = new Dictionary<MonitoredItem, MonitoredItemNotificationEventHandler>();
             var certificateValidator = new CertificateValidator();
-            //OPC‑UA 握手时，服务端证书到达会触发这个回调；
+            //OPC‑UA 握手时，服务端证书到达会触发这个回调； 
             //e.Accept = true：接受证书，继续连接；false：拒绝，断开连接  其它所有证书错误直接抛异常中断连接（证书过期、签名算法非法、密钥长度不足）
-            certificateValidator.CertificateValidation += (sender, e) => e.Accept = ServiceResult.IsGood(e.Error) || e.Error.StatusCode.Code == StatusCodes.BadCertificateUntrusted ? true :
-                throw new Exception($"证书验证失败 {e.Error.Code}: {e.Error.AdditionalInfo}");
+            //Uncertain 能读到数值，但这个数值不一定可信
+            //certificateValidator.CertificateValidation += (sender, e) => e.Accept = ServiceResult.IsGood(e.Error) || e.Error.StatusCode.Code == StatusCodes.BadCertificateUntrusted ? true :
+            //    throw new Exception($"证书验证失败 {e.Error.Code}: {e.Error.AdditionalInfo}");
+            //update KUn 更新代码
+            certificateValidator.CertificateValidation += CertificateValidation;
             certificateValidator.Update(new SecurityConfiguration
             {
                 AutoAcceptUntrustedCertificates = true, //自动接受不受信任证书
                 RejectSHA1SignedCertificates = false,//允许 SHA1 签名证书（新版本库默认拒绝，这里放开兼容老设备） 报证书错误 BadCertificateUntrusted、BadCertificateSignatureInvalid
-                MinimumCertificateKeySize = 1024,  //最小密钥1024  证书最小密钥长度
+                MinimumCertificateKeySize = 1024,  //最小密钥1024  证书最小密钥长度 
             });
             _configuration = new ApplicationConfiguration
             {
                 ApplicationName = APPLICATION_NAME,
                 ApplicationType = ApplicationType.Client,
                 CertificateValidator = certificateValidator,
-                ApplicationUri = APPLICATION_URI,
+                ApplicationUri = APPLICATION_URI,//UNR标识 OPC UA 应用实例唯一ID 写入证书subjectAltNameURI CreateSession 双向
                 ProductUri = PRODUCT_URI,
+
+                //Update  KUn 无效修改 冗余  这是服务端限制  这没用
                 ServerConfiguration = new ServerConfiguration
                 {
                     MaxSubscriptionCount = 100000, //服务端最多支持多少个订阅
@@ -75,17 +96,28 @@ namespace Kean.Infrastructure.Network
                         StorePath = "CurrentUser\\Kean", //当前登录 Windows 用户的证书存储区，不是本机机器存储   SDK 启动时会尝试自动生成自签名客户端证书，并且创建这个 Kean 存储；如果账号没有权限创建存储，直接报错
                         SubjectName = APPLICATION_NAME, //生成证书时，证书主题名称，一般填客户端应用名
                     },
+
+                    //信任的证书颁发机构 CA 证书
                     TrustedIssuerCertificates = new CertificateTrustList
                     {
                         StoreType = CertificateStoreType.X509Store,
                         StorePath = "CurrentUser\\Root" // 用的操作系统的内存
                     },
+                    //信任的 OPC UA 服务端对等证书
                     TrustedPeerCertificates = new CertificateTrustList
                     {
                         StoreType = CertificateStoreType.X509Store,
                         StorePath = "CurrentUser\\Root"
                     }
                 },
+                //OPC UA 客户端传输层配额  限制客户端 和 服务端之间的消息包大小 数据长度  单位是毫秒  字节
+                //OperationTimeout 100分钟- 客户端发出请求，超过这个时间没有收到服务端应答，直接判定超时，返回 `Bad_Timeout`。
+                //注意：只管单次 RPC 调用，**不是会话超时(SessionTimeout) * *。
+                //MaxStringLength  OPC UA 里 `String` 类型节点，解码时如果字符串字节超过这个值 → 直接拒绝、抛错误
+                //MaxByteStringLength 对应 OPC UA `ByteString` 类型（原始二进制、blob）。
+                //MaxArrayLength 一维数组最大元素个数
+                //MaxMessageSize 整条消息（完整 UA 报文）最大总字节数
+                //MaxBufferSize **底层传输分片缓冲区大小**，TCP 通道的单块分片 buffer
                 TransportQuotas = new TransportQuotas
                 {
                     OperationTimeout = 6000000,
@@ -148,6 +180,14 @@ namespace Kean.Infrastructure.Network
         public event EventHandler<OpcUaEventArgs> Reconnected;
 
         /// <summary>
+        /// 证书验证
+        /// </summary>
+        private void CertificateValidation(CertificateValidator sender, CertificateValidationEventArgs e)
+        {
+            e.Accept = ServiceResult.IsGood(e.Error) || e.Error.StatusCode.Code == StatusCodes.BadCertificateUntrusted ? true :
+                throw new Exception($"证书验证失败 {e.Error.Code}: {e.Error.AdditionalInfo}");
+        }
+        /// <summary>
         /// 连接到服务端
         /// </summary>
         public async Task Connect()
@@ -159,6 +199,8 @@ namespace Kean.Infrastructure.Network
             }
             if (_session != null)
             {
+                //Update KUn 发现bug 更新
+                _session.KeepAlive -= KeepAlive;
                 _session.Close();
                 _session = null;
             }
@@ -179,39 +221,86 @@ namespace Kean.Infrastructure.Network
                 ConnectFail?.Invoke(this, new() { Exception = ex });
                 if (_reconnectPeriod > 0)
                 {
-                   _=Task.Delay(_reconnectPeriod).ContinueWith(_ => Connect());
-                  //await  Task.Delay(_reconnectPeriod).ContinueWith(_ => Connect());
+                    _ = Task.Delay(_reconnectPeriod).ContinueWith(_ => Connect());
+                    //await  Task.Delay(_reconnectPeriod).ContinueWith(_ => Connect());
                 }
                 return;
             }
-            _session.KeepAlive += (sender, e) =>
-            {
-                if (ReferenceEquals(sender, _session))
-                {
-                    if (ServiceResult.IsBad(e.Status))
-                    {
-                        Disconnected?.Invoke(this, new() { Session = _session, Exception = new Exception(e.Status.ToString()) });
-                        if (_reconnectPeriod > 0 && _sessionReconnectHandler == null)
-                        {
-                            _sessionReconnectHandler = new SessionReconnectHandler();
-                            _sessionReconnectHandler.BeginReconnect(_session, _reconnectPeriod, (sender, e) =>
-                            {
-                                if (ReferenceEquals(sender, _sessionReconnectHandler))
-                                {
-                                    _session = _sessionReconnectHandler.Session;
-                                    _sessionReconnectHandler.Dispose();
-                                    _sessionReconnectHandler = null;
-                                    Reconnected?.Invoke(this, new() { Session = _session });
-                                }
-                            });
-                        }
-                    }
-                }
-            };
+            //_session.KeepAlive += (sender, e) =>
+            //{
+            //    if (ReferenceEquals(sender, _session))
+            //    {
+            //        if (ServiceResult.IsBad(e.Status))
+            //        {
+            //            Disconnected?.Invoke(this, new() { Session = _session, Exception = new Exception(e.Status.ToString()) });
+            //            if (_reconnectPeriod > 0 && _sessionReconnectHandler == null)
+            //            {
+            //                _sessionReconnectHandler = new SessionReconnectHandler();
+            //                _sessionReconnectHandler.BeginReconnect(_session, _reconnectPeriod, (sender, e) =>
+            //                {
+            //                    if (ReferenceEquals(sender, _sessionReconnectHandler))
+            //                    {
+            //                        _session = _sessionReconnectHandler.Session;
+            //                        _sessionReconnectHandler.Dispose();
+            //                        _sessionReconnectHandler = null;
+            //                        Reconnected?.Invoke(this, new() { Session = _session });
+            //                    }
+            //                });
+            //            }
+            //        }
+            //    }
+            //};
+            //新会话挂在保持
+            _session.KeepAlive += KeepAlive;
             _connected = true;
             ConnectSuccess?.Invoke(this, new() { Session = _session });
         }
+        /// <summary>
+        /// 保持连接
+        /// Update KUn 更新
+        /// 1.重连流程 重新创建SecureChannel 安全通道
+        /// 2.ActivateSession :尝试复用旧Session （如果Session还没超时），订阅可以直接迁移，不用重创建全部MonitoredItem
+        /// 3.如果Session 超时失败 新建session + 重建订阅 、测点
+        /// 4.支持Republish 补发断线期间缓存数据
+        /// </summary>
+        private void KeepAlive(ISession session, KeepAliveEventArgs e)
+        {
 
+
+            //SDK 内部是怎么“周期性触发”的
+            //OPC UA 会话的保活机制建立在 Publish / Subscribe 通道上：
+            //客户端 Session 内部会持续向服务端发 PublishRequest（只要存在订阅）；
+            //服务端按每个 Subscription 的 发布周期 × KeepAliveCount 回一个“空通知”的 PublishResponse（即保活包），确认双方都活着 —— SDK 收到后就 raise 一次 KeepAlive 事件（好状态）；
+            //如果 PublishRequest 超时、TCP 通道断开、会话失效，SDK 内部的 publish 完成处理（OnKeepAlive / OnPublishComplete）会以坏状态 raise 同一个 KeepAlive 事件（如 Bad_Timeout、Bad_ConnectionClosed）—— 这正是代码里 ServiceResult.IsBad(e.Status) 捕获的场景。
+            //所以“周期性”的间隔大致 = PublishingInterval × 服务端修订后的 KeepAliveCount。
+            //本项目订阅时写的是 PublishingInterval = 0、KeepAliveCount = uint.MaxValue，
+            //OPC UA 规范允许服务端把这些值修订成合法范围，实际保活频率由服务端修订后的值决定
+            //（通常几秒~几十秒一次）。这也意味着：这套检测依赖订阅存在（项目里在 ConnectSuccess 后做了 Subscribe，所以成立）。
+            if (ReferenceEquals(session, _session))
+            {
+                if (ServiceResult.IsBad(e.Status))
+                {
+                    Disconnected?.Invoke(this, new() { Session = _session, Exception = new Exception(e.Status.ToString()) });
+                    if (_reconnectPeriod > 0 && _sessionReconnectHandler == null)
+                    {
+                        _sessionReconnectHandler = new SessionReconnectHandler();
+                        _sessionReconnectHandler.BeginReconnect(_session, _reconnectPeriod, (sender, e) =>
+                        {
+                            if (ReferenceEquals(sender, _sessionReconnectHandler))
+                            {
+                                _session.KeepAlive -= KeepAlive;
+                                _session = _sessionReconnectHandler.Session;
+                                ////Update KUn 绑定回新事件 这个不对  要复用之前的 不能一人创建多个
+                                //_session.KeepAlive += KeepAlive;
+                                _sessionReconnectHandler.Dispose();
+                                _sessionReconnectHandler = null;
+                                Reconnected?.Invoke(this, new() { Session = _session });
+                            }
+                        });
+                    }
+                }
+            }
+        }
         /// <summary>
         /// 断开连接
         /// </summary>
@@ -228,6 +317,7 @@ namespace Kean.Infrastructure.Network
                     }
                     if (_session != null)
                     {
+                        _session.KeepAlive -= KeepAlive;
                         _session.Close(10000);
                         _session = null;
                     }
@@ -455,6 +545,18 @@ namespace Kean.Infrastructure.Network
                 Priority = 100,
                 DisplayName = unique
             };
+            //foreach (var key in keys)
+            //{
+            //    var item = new MonitoredItem
+            //    {
+            //        StartNodeId = new NodeId(key),
+            //        AttributeId = Attributes.Value,
+            //        DisplayName = key,
+            //        SamplingInterval = 100,
+            //    };
+            //    item.Notification += (sender, e) => callback?.Invoke(e.NotificationValue);
+            //    subscription.AddItem(item);
+            //}
             foreach (var key in keys)
             {
                 var item = new MonitoredItem
@@ -464,9 +566,37 @@ namespace Kean.Infrastructure.Network
                     DisplayName = key,
                     SamplingInterval = 100,
                 };
-                item.Notification += (sender, e) => callback?.Invoke(e.NotificationValue);
+                _notifications.Add(item, (sender, e) => callback?.Invoke(e.NotificationValue));
+                item.Notification += _notifications[item];
                 subscription.AddItem(item);
             }
+            //return Task.Run(() =>
+            //{
+            //    try
+            //    {
+            //        _session.AddSubscription(subscription);
+            //        subscription.Create();
+            //        lock (_subscriptions)
+            //        {
+            //            if (_subscriptions.TryGetValue(unique, out var item))
+            //            {
+            //                _session.RemoveSubscription(item);
+            //                item.Delete(true);
+            //                item.Dispose();
+            //            }
+            //            _session.AddSubscription(subscription);
+            //           // _subscriptions.Add(unique, subscription);
+            //           //Kiven
+            //            _subscriptions.TryAdd(unique, subscription);
+            //        }
+            //    }
+            //    catch (Exception ex )
+            //    {
+            //        var a = subscription;
+            //        throw;
+            //    }
+            //});
+
             return Task.Run(() =>
             {
                 try
@@ -478,18 +608,20 @@ namespace Kean.Infrastructure.Network
                         if (_subscriptions.TryGetValue(unique, out var item))
                         {
                             _session.RemoveSubscription(item);
+                            foreach (var mi in item.MonitoredItems)
+                            {
+                                mi.Notification -= _notifications[mi];
+                                _notifications.Remove(mi);
+                            }
                             item.Delete(true);
                             item.Dispose();
                         }
                         _session.AddSubscription(subscription);
-                       // _subscriptions.Add(unique, subscription);
-                       //Kiven
                         _subscriptions.TryAdd(unique, subscription);
                     }
                 }
-                catch (Exception ex )
+                catch (Exception)
                 {
-                    var a = subscription;
                     throw;
                 }
             });
@@ -505,11 +637,26 @@ namespace Kean.Infrastructure.Network
             {
                 try
                 {
+                    //lock (_subscriptions)
+                    //{
+                    //    if (_subscriptions.TryGetValue(unique, out var item))
+                    //    {
+                    //        _session.RemoveSubscription(item);
+                    //        item.Delete(true);
+                    //        item.Dispose();
+                    //        _subscriptions.Remove(unique);
+                    //    }
+                    //}
                     lock (_subscriptions)
                     {
                         if (_subscriptions.TryGetValue(unique, out var item))
                         {
                             _session.RemoveSubscription(item);
+                            foreach (var mi in item.MonitoredItems)
+                            {
+                                mi.Notification -= _notifications[mi];
+                                _notifications.Remove(mi);
+                            }
                             item.Delete(true);
                             item.Dispose();
                             _subscriptions.Remove(unique);
@@ -532,11 +679,26 @@ namespace Kean.Infrastructure.Network
             {
                 try
                 {
+                    //lock (_subscriptions)
+                    //{
+                    //    foreach (var item in _subscriptions)
+                    //    {
+                    //        _session.RemoveSubscription(item.Value);
+                    //        item.Value.Delete(true);
+                    //        item.Value.Dispose();
+                    //    }
+                    //    _subscriptions.Clear();
+                    //}
                     lock (_subscriptions)
                     {
                         foreach (var item in _subscriptions)
                         {
                             _session.RemoveSubscription(item.Value);
+                            foreach (var mi in item.Value.MonitoredItems)
+                            {
+                                mi.Notification -= _notifications[mi];
+                                _notifications.Remove(mi);
+                            }
                             item.Value.Delete(true);
                             item.Value.Dispose();
                         }
@@ -548,6 +710,34 @@ namespace Kean.Infrastructure.Network
                     throw;
                 }
             });
+        }
+
+
+        /// <summary>
+        /// 释放资源
+        /// </summary>
+        public async void Dispose()
+        {
+            if (_session != null)
+            {
+                foreach (var item in _subscriptions)
+                {
+                    _session.RemoveSubscription(item.Value);
+                    foreach (var mi in item.Value.MonitoredItems)
+                    {
+                        mi.Notification -= _notifications[mi];
+                        _notifications.Remove(mi);
+                    }
+                    item.Value.Delete(true);
+                    item.Value.Dispose();
+                }
+                _subscriptions.Clear();
+                _sessionReconnectHandler?.Dispose();
+                _session.KeepAlive -= KeepAlive;
+                _session.Close(10000);
+                _session = null;
+            }
+            _configuration.CertificateValidator.CertificateValidation -= CertificateValidation;
         }
     }
 }

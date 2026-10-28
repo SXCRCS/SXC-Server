@@ -7,7 +7,7 @@
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development"
       },
-      "applicationUrl": "http://127.0.0.1:9002"
+      "applicationUrl": "http://127.0.0.1:9012"
     }
   }
 }
