@@ -1,0 +1,226 @@
+﻿using System;
+using System.Buffers.Binary;
+
+namespace Kean.Infrastructure.Utilities
+{
+    /// <summary>
+    /// 自定义 TCP 报文的帧格式：帧头 + 长度字段 + 数据 + 校验 + 帧尾
+    /// </summary>
+    /// <remarks>
+    /// 只描述“一帧长什么样”以及怎么补齐、怎么检查，不关心数据区每个字段的含义（那是业务层的事）。
+    /// 校验范围：从帧头第 0 字节开始，到校验字段之前（不含校验和帧尾）。
+    /// 长度字段：u16，值为整帧字节数（含帧头、长度、校验、帧尾）。
+    /// 新协议只需要 new 一个 FrameFormat（或新增一个预设），收发流程不用改。
+    /// </remarks>
+    public sealed class FrameFormat
+    {
+        /// <summary>
+        /// GALAXIS（华德）穿梭板：帧头 cd 20、帧尾 02 ba、长度大端、CRC16/MODBUS 低位在前
+        /// </summary>
+        public static readonly FrameFormat Galaxis = new(
+            head: [0xCD, 0x20],
+            tail: [0x02, 0xBA],
+            lengthAt: 2,
+            lengthBigEndian: true,
+            crc: Crc16.Modbus,
+            crcLowFirst: true,
+            maxLength: 1024);
+
+        /// <summary>
+        /// 初始化 Kean.Infrastructure.Network.FrameFormat 类的新实例
+        /// </summary>
+        /// <param name="head">帧头字节</param>
+        /// <param name="tail">帧尾字节，可为空数组</param>
+        /// <param name="lengthAt">长度字段（u16）的偏移</param>
+        /// <param name="lengthBigEndian">长度字段是否高位在前</param>
+        /// <param name="crc">校验算法，null 表示没有校验</param>
+        /// <param name="crcLowFirst">校验值是否低位在前</param>
+        /// <param name="maxLength">一帧允许的最大字节数，超过的长度字段按错误处理</param>
+        public FrameFormat(byte[] head, byte[] tail, int lengthAt, bool lengthBigEndian, Crc16 crc, bool crcLowFirst, int maxLength)
+        {
+            ArgumentNullException.ThrowIfNull(head);
+            ArgumentNullException.ThrowIfNull(tail);
+            if (head.Length == 0)
+            {
+                throw new ArgumentException("帧头不能为空。", nameof(head));
+            }
+            if (lengthAt < head.Length)
+            {
+                throw new ArgumentOutOfRangeException(nameof(lengthAt), "长度字段不能和帧头重叠。");
+            }
+            Head = head;
+            Tail = tail;
+            LengthAt = lengthAt;
+            LengthBigEndian = lengthBigEndian;
+            Crc = crc;
+            CrcLowFirst = crcLowFirst;
+            MaxLength = maxLength;
+            if (maxLength < MinLength)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxLength), $"不能小于最小帧长 {MinLength}。");
+            }
+        }
+
+        /// <summary>
+        /// 获取帧头
+        /// </summary>
+        public byte[] Head { get; }
+
+        /// <summary>
+        /// 获取帧尾
+        /// </summary>
+        public byte[] Tail { get; }
+
+        /// <summary>
+        /// 获取长度字段的偏移
+        /// </summary>
+        public int LengthAt { get; }
+
+        /// <summary>
+        /// 获取长度字段是否高位在前
+        /// </summary>
+        public bool LengthBigEndian { get; }
+
+        /// <summary>
+        /// 获取校验算法，null 表示没有校验
+        /// </summary>
+        public Crc16 Crc { get; }
+
+        /// <summary>
+        /// 获取校验值是否低位在前
+        /// </summary>
+        public bool CrcLowFirst { get; }
+
+        /// <summary>
+        /// 获取一帧允许的最大字节数
+        /// </summary>
+        public int MaxLength { get; }
+
+        /// <summary>
+        /// 获取读到长度字段所需的最少字节数（帧头和长度字段都已收到）
+        /// </summary>
+        public int HeaderLength => Math.Max(Head.Length, LengthAt + 2);
+
+        /// <summary>
+        /// 获取最小帧长（没有数据区的一帧）
+        /// </summary>
+        public int MinLength => HeaderLength + CrcLength + Tail.Length;
+
+        /// <summary>
+        /// 获取校验字段的字节数
+        /// </summary>
+        public int CrcLength => Crc == null ? 0 : 2;
+
+        /// <summary>
+        /// 读取长度字段（缓冲区至少要有 HeaderLength 个字节）
+        /// </summary>
+        /// <param name="buffer">以帧头开始的缓冲区</param>
+        /// <returns>长度字段的值</returns>
+        public int ReadLength(ReadOnlySpan<byte> buffer)
+        {
+            return LengthBigEndian ?
+                BinaryPrimitives.ReadUInt16BigEndian(buffer[LengthAt..]) :
+                BinaryPrimitives.ReadUInt16LittleEndian(buffer[LengthAt..]);
+        }
+
+        /// <summary>
+        /// 补齐帧头、长度、校验、帧尾（数据区由调用方事先填好，帧长度就是 frame.Length）
+        /// </summary>
+        /// <param name="frame">整帧缓冲区</param>
+        public void Seal(Span<byte> frame)
+        {
+            if (frame.Length < MinLength || frame.Length > MaxLength)
+            {
+                throw new ArgumentException($"帧长度 {frame.Length} 不在 {MinLength} 至 {MaxLength} 之间。", nameof(frame));
+            }
+            Head.CopyTo(frame);
+            if (LengthBigEndian)
+            {
+                BinaryPrimitives.WriteUInt16BigEndian(frame[LengthAt..], (ushort)frame.Length);
+            }
+            else
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(frame[LengthAt..], (ushort)frame.Length);
+            }
+            if (Crc != null)
+            {
+                int crcAt = frame.Length - Tail.Length - CrcLength;
+                WriteCrc(frame[crcAt..], Crc.Compute(frame[..crcAt])); // 切片：只取校验字段之前的字节
+            }
+            Tail.CopyTo(frame[^Tail.Length..]);
+        }
+
+        /// <summary>
+        /// 帧尾是否正确（长度字段说的帧长和帧尾位置对得上，说明帧的边界可信）
+        /// </summary>
+        /// <param name="frame">整帧</param>
+        public bool TailMatches(ReadOnlySpan<byte> frame)
+        {
+            return Tail.Length == 0 || frame[^Tail.Length..].SequenceEqual(Tail);
+        }
+
+        /// <summary>
+        /// 检查一整帧：帧头、长度字段、帧尾、校验
+        /// </summary>
+        /// <param name="frame">整帧</param>
+        /// <returns>通过返回 null，否则返回原因</returns>
+        public string Check(ReadOnlySpan<byte> frame)
+        {
+            if (frame.Length < MinLength)
+            {
+                return $"帧太短（{frame.Length} 字节）";
+            }
+            if (frame.Length > MaxLength)
+            {
+                return $"帧过长（{frame.Length} 字节）";
+            }
+            if (!frame[..Head.Length].SequenceEqual(Head))
+            {
+                return "帧头不对";
+            }
+            int length = ReadLength(frame);
+            if (length != frame.Length)
+            {
+                return $"长度字段 {length} 与实际 {frame.Length} 字节不符";
+            }
+            if (!TailMatches(frame))
+            {
+                return "帧尾不对";
+            }
+            if (Crc != null)
+            {
+                int crcAt = frame.Length - Tail.Length - CrcLength;
+                ushort want = Crc.Compute(frame[..crcAt]);
+                ushort got = ReadCrc(frame[crcAt..]);
+                if (want != got)
+                {
+                    return $"CRC 不对（收到 {got:X4}，应为 {want:X4}）";
+                }
+            }
+            return null;
+        }
+
+        /*
+         * 按配置的字节序写入校验值
+         */
+        private void WriteCrc(Span<byte> target, ushort crc)
+        {
+            if (CrcLowFirst)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(target, crc);
+            }
+            else
+            {
+                BinaryPrimitives.WriteUInt16BigEndian(target, crc);
+            }
+        }
+
+        /*
+         * 按配置的字节序读取校验值
+         */
+        private ushort ReadCrc(ReadOnlySpan<byte> source)
+        {
+            return CrcLowFirst ? BinaryPrimitives.ReadUInt16LittleEndian(source) : BinaryPrimitives.ReadUInt16BigEndian(source);
+        }
+    }
+}

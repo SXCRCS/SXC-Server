@@ -46,9 +46,6 @@ namespace Kean.Domain
                         logger.LogDebug(log.EventId, $"过程【{{Hash}}】开始：{log.Message}", [hash, .. log.Args]);
                         stopwatch = Stopwatch.StartNew();
                     }
-                    //测试用
-                    var stackTrace = new StackTrace();
-                    var stackFrames = stackTrace.GetFrames();
                     await mediator.Send(command, cancellationToken).ContinueWith(task =>
                     {
                         if ((exception = task.Exception) == null)
@@ -63,9 +60,8 @@ namespace Kean.Domain
                                 }
                                 catch (Exception ex)
                                 {
-
-                                    var cmd = command;
-                                    var frame = stackFrames;
+                                    // 提交失败不再向上抛出（保持原行为），但必须留下日志，否则事务提交失败无从排查
+                                    logger.LogError(ex, "命令【{Command}】提交事务失败。", command.GetType().Name);
                                 }
                             }
                         }

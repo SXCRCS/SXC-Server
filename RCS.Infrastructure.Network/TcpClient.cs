@@ -1,4 +1,5 @@
-﻿using System;
+﻿using Kean.Infrastructure.Utilities;
+using System;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading.Tasks;
@@ -13,6 +14,7 @@ namespace Kean.Infrastructure.Network
         private readonly IPEndPoint _endPoint; // 目标网络终结点
         private readonly byte[] _buffer = new byte[1024 * 256]; // 缓冲区
         private readonly int _reconnectPeriod; // 重连时间
+        private FrameDecoder _decoder; // 帧解码器（仅设置了 Framing 时使用）
         private Socket _socket; // 套接字
         private bool _alive; // 活动标记
 
@@ -32,6 +34,15 @@ namespace Kean.Infrastructure.Network
         /// 获取或设置本地端口
         /// </summary>
         public int? LocalPort { get; set; }
+
+        /// <summary>
+        /// 获取或设置帧格式（须在 Connect 之前设置）
+        /// </summary>
+        /// <remarks>
+        /// 为 null（默认）时 DataReceived 给出的是收到的原始数据，可能是半帧也可能是多帧；
+        /// 设置后自动拆包，DataReceived 只给出校验通过的完整帧，不合格的数据通过 FrameRejected 通知。
+        /// </remarks>
+        public FrameFormat Framing { get; set; }
 
         /// <summary>
         /// 获取是否与目标成功建立连接
@@ -69,10 +80,16 @@ namespace Kean.Infrastructure.Network
         public event EventHandler<TcpEventArgs> Disconnected;
 
         /// <summary>
+        /// 设置了 Framing 后，丢弃不合格的数据时发生（杂乱数据、长度异常、CRC 错误等）
+        /// </summary>
+        public event EventHandler<FrameEventArgs> FrameRejected;
+
+        /// <summary>
         /// 打开连接
         /// </summary>
         public Task Connect()
         {
+            _decoder?.Reset(); // 新连接不能带着上一次连接遗留的半帧
             _socket?.Dispose();
             _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             var taskCompletionSource = new TaskCompletionSource();
@@ -247,13 +264,29 @@ namespace Kean.Infrastructure.Network
                         int length = socket.EndReceive(r);
                         if (length > 0)
                         {
-                            byte[] data = new byte[length];
-                            Array.Copy(_buffer, data, length);
-                            DataReceived?.Invoke(this, new()
+                            if (Framing != null)
                             {
-                                Socket = socket,
-                                Data = data
-                            });
+                                // 先拆包再校验：粘包拆开、半包等凑齐，只把校验通过的整帧交出去
+                                _decoder ??= CreateDecoder();
+                                foreach (var frame in _decoder.Feed(_buffer.AsSpan(0, length)))
+                                {
+                                    DataReceived?.Invoke(this, new()
+                                    {
+                                        Socket = socket,
+                                        Data = frame
+                                    });
+                                }
+                            }
+                            else
+                            {
+                                byte[] data = new byte[length];
+                                Array.Copy(_buffer, data, length);
+                                DataReceived?.Invoke(this, new()
+                                {
+                                    Socket = socket,
+                                    Data = data
+                                });
+                            }
                         }
                         else
                         {
@@ -314,6 +347,20 @@ namespace Kean.Infrastructure.Network
                 taskCompletionSource.SetException(new Exception("未建立连接。"));
             }
             return taskCompletionSource.Task;
+        }
+
+        /*
+         * 创建帧解码器，丢弃的数据通过 FrameRejected 通知
+         */
+        private FrameDecoder CreateDecoder()
+        {
+            var decoder = new FrameDecoder(Framing);
+            decoder.Rejected += (_, e) =>
+            {
+                e.Socket = _socket;
+                FrameRejected?.Invoke(this, e);
+            };
+            return decoder;
         }
 
         /*

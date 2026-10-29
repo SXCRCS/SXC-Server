@@ -1,4 +1,6 @@
-﻿using System;
+﻿using Kean.Infrastructure.Utilities;
+using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
@@ -14,9 +16,10 @@ namespace Kean.Infrastructure.Network
         private readonly string _ip; // 监听 IP
         private readonly int _port; // 监听端口
         private readonly int _backlog; // 挂起连接队列的最大长度
-        private readonly IDictionary<Socket, byte[]> _buffer = new Dictionary<Socket, byte[]>(); // 缓冲区
+        private readonly ConcurrentDictionary<Socket, byte[]> _buffer = new(); // 各连接的缓冲区
+        private readonly ConcurrentDictionary<Socket, FrameDecoder> _decoders = new(); // 各连接的帧解码器（仅设置了 Framing 时使用）
         private Socket _socket; // 套接字
-        private bool _alive; // 活动标记
+        private volatile bool _alive; // 活动标记
 
         /// <summary>
         /// 初始化 Kean.Infrastructure.Network.TcpServer 类的新实例
@@ -41,6 +44,15 @@ namespace Kean.Infrastructure.Network
             _port = port;
             _backlog = backlog;
         }
+
+        /// <summary>
+        /// 获取或设置帧格式（须在 Open 之前设置）
+        /// </summary>
+        /// <remarks>
+        /// 为 null（默认）时 DataReceived 给出的是收到的原始数据，可能是半帧也可能是多帧；
+        /// 设置后每个连接独立拆包，DataReceived 只给出校验通过的完整帧，不合格的数据通过 FrameRejected 通知。
+        /// </remarks>
+        public FrameFormat Framing { get; set; }
 
         /// <summary>
         /// 套接字打开成功时发生
@@ -78,11 +90,17 @@ namespace Kean.Infrastructure.Network
         public event EventHandler<TcpEventArgs> DataReceived;
 
         /// <summary>
+        /// 设置了 Framing 后，丢弃不合格的数据时发生（杂乱数据、长度异常、CRC 错误等）
+        /// </summary>
+        public event EventHandler<FrameEventArgs> FrameRejected;
+
+        /// <summary>
         /// 打开套接字
         /// </summary>
         public Task Open()
         {
             _buffer.Clear();
+            _decoders.Clear();
             _socket?.Dispose();
             _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             var taskCompletionSource = new TaskCompletionSource();
@@ -101,7 +119,7 @@ namespace Kean.Infrastructure.Network
                         try
                         {
                             remote = socket.EndAccept(r);
-                            _buffer.Add(remote, new byte[1024 * 256]);
+                            _buffer.TryAdd(remote, new byte[1024 * 256]);
                             ClientConnected?.Invoke(this, new() { Socket = remote });
                         }
                         finally
@@ -152,6 +170,8 @@ namespace Kean.Infrastructure.Network
                     }
                 }
                 _socket.Dispose();
+                _buffer.Clear();
+                _decoders.Clear();
                 taskCompletionSource.SetResult();
                 CloseSuccess?.Invoke(this, new() { Socket = _socket });
             }
@@ -194,9 +214,10 @@ namespace Kean.Infrastructure.Network
                             catch (Exception ex)
                             {
                                 taskCompletionSource.SetException(ex);
-                                if (_alive && ex is SocketException se)
+                                if (_alive)
                                 {
-                                    ClientDisconnected?.Invoke(this, new() { Socket = socket, Exception = se });
+                                    RemoveClientState(socket);
+                                    ClientDisconnected?.Invoke(this, new() { Socket = socket, Exception = ex as SocketException });
                                 }
                             }
                         },
@@ -205,6 +226,11 @@ namespace Kean.Infrastructure.Network
                 catch (Exception ex)
                 {
                     taskCompletionSource.SetException(ex);
+                    if (_alive)
+                    {
+                        RemoveClientState(socket);
+                        ClientDisconnected?.Invoke(this, new() { Socket = socket, Exception = ex as SocketException });
+                    }
                 }
             }
             else
@@ -231,13 +257,35 @@ namespace Kean.Infrastructure.Network
                         int length = socket.EndReceive(r);
                         if (length > 0)
                         {
-                            byte[] data = new byte[length];
-                            Array.Copy(_buffer[socket], data, length);
-                            DataReceived?.Invoke(this, new()
+                            // 发送失败可能已经提前移除该连接状态；此时停止接收，避免继续依赖已释放的缓冲区
+                            if (!_buffer.TryGetValue(socket, out var receiveBuffer))
                             {
-                                Socket = socket,
-                                Data = data
-                            });
+                                socket = null;
+                                return;
+                            }
+                            if (Framing != null)
+                            {
+                                // 先拆包再校验：粘包拆开、半包等凑齐，只把校验通过的整帧交出去
+                                var decoder = _decoders.GetOrAdd(socket, CreateDecoder);
+                                foreach (var frame in decoder.Feed(receiveBuffer.AsSpan(0, length)))
+                                {
+                                    DataReceived?.Invoke(this, new()
+                                    {
+                                        Socket = socket,
+                                        Data = frame
+                                    });
+                                }
+                            }
+                            else
+                            {
+                                byte[] data = new byte[length];
+                                Array.Copy(receiveBuffer, data, length);
+                                DataReceived?.Invoke(this, new()
+                                {
+                                    Socket = socket,
+                                    Data = data
+                                });
+                            }
                         }
                         else
                         {
@@ -252,20 +300,22 @@ namespace Kean.Infrastructure.Network
                     {
                         if (_alive)
                         {
+                            RemoveClientState(socket);
                             ClientDisconnected?.Invoke(this, new() { Socket = socket, Exception = ex });
                             socket = null;
                         }
                     }
                     finally
                     {
-                        if (_alive && socket != null)
+                        if (_alive && socket != null && _buffer.TryGetValue(socket, out var receiveBuffer))
                         {
                             try
                             {
-                                socket.BeginReceive(_buffer[socket], 0, _buffer[socket].Length, SocketFlags.None, callback, socket);
+                                socket.BeginReceive(receiveBuffer, 0, receiveBuffer.Length, SocketFlags.None, callback, socket);
                             }
                             catch (SocketException ex)
                             {
+                                RemoveClientState(socket);
                                 ClientDisconnected?.Invoke(this, new() { Socket = socket, Exception = ex });
                             }
                         }
@@ -285,6 +335,11 @@ namespace Kean.Infrastructure.Network
                 catch (Exception ex)
                 {
                     taskCompletionSource.SetException(ex);
+                    if (_alive)
+                    {
+                        RemoveClientState(socket);
+                        ClientDisconnected?.Invoke(this, new() { Socket = socket, Exception = ex as SocketException });
+                    }
                 }
             }
             else
@@ -295,15 +350,41 @@ namespace Kean.Infrastructure.Network
         }
 
         /*
+         * 创建连接对应的帧解码器，丢弃的数据通过 FrameRejected 通知
+         */
+        private FrameDecoder CreateDecoder(Socket socket)
+        {
+            var decoder = new FrameDecoder(Framing);
+            decoder.Rejected += (_, e) =>
+            {
+                e.Socket = socket;
+                FrameRejected?.Invoke(this, e);
+            };
+            return decoder;
+        }
+
+        /*
+         * 断开后立即释放该连接的接收缓冲区和帧解码器，避免车反复重连导致内存持续增长
+         */
+        private void RemoveClientState(Socket socket)
+        {
+            _buffer.TryRemove(socket, out _);
+            _decoders.TryRemove(socket, out _);
+        }
+
+        /*
          * 实现 System.IDisposable.Dispose() 方法
          */
         public void Dispose()
         {
+            _alive = false;
             foreach (var item in _buffer.Keys)
             {
                 item.Dispose();
             }
             _socket?.Dispose();
+            _buffer.Clear();
+            _decoders.Clear();
         }
     }
 }

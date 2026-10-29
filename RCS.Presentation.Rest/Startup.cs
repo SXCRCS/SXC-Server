@@ -63,6 +63,7 @@ namespace Kean.Presentation.Rest
                     //options.Host<SiemensPlcBackground>();
                     //1021 ³µ LJ3
                     options.Host<SiemensPlcVehical1Background>();
+                    options.Host<GalaxisTcpBackground>();
                     //22
                     options.Host<SiemensPlcVehical2Background>();
                     //1023

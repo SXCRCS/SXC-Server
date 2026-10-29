@@ -44,6 +44,13 @@ namespace Kean.Application.Command.Interfaces
         Task<Func<System.Threading.Tasks.Task>> CreateConnectionFour(string type, string vehicalNo);
 
         /// <summary>
+        /// 建立 TCP 设备连接
+        /// </summary>
+        /// <param name="type">连接类型</param>
+        /// <returns>终结器</returns>
+        Task<Func<System.Threading.Tasks.Task>> CreateConnectionTcp(string type);
+
+        /// <summary>
         /// 生成指令
         /// </summary>
         System.Threading.Tasks.Task GenerateInstruction();

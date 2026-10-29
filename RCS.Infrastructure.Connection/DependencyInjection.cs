@@ -35,6 +35,7 @@ namespace Kean.Infrastructure.Connection
             services.AddSingleton<Domain.Device.Connections.SiemensPlcVehical16Connection, SiemensPlcVehical16Connection>();
             services.AddSingleton<Domain.Device.Connections.SiemensPlcVehical17Connection, SiemensPlcVehical17Connection>();
             services.AddSingleton<Domain.Device.Connections.SiemensPlcVehical18Connection, SiemensPlcVehical18Connection>();
+            services.AddSingleton<Domain.Device.Connections.GalaxisTcpConnection, GalaxisTcpConnection>();
         }
     }
 }

@@ -312,6 +312,19 @@ namespace Kean.Application.Command.Implements
             return command.DeviceConnection.Close;
         }
 
+        /// <summary>
+        /// 建立 TCP 设备连接
+        /// </summary>
+        /// <param name="type"></param>
+        /// <returns></returns>
+        public async Task<Func<System.Threading.Tasks.Task>> CreateConnectionTcp(string type)
+        {
+            var command = new AutoConnectTcpCommand { ConnectionType = type };
+            await commandBus.Execute(command);
+            await command.DeviceConnection.Open();
+            return command.DeviceConnection.Close;
+        }
+
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.GenerateInstruction 方法
          */
