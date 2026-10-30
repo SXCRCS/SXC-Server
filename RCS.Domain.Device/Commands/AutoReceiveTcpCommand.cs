@@ -5,6 +5,9 @@ namespace Kean.Domain.Device.Commands
     /// <summary>
     /// 接收 TCP 设备数据命令
     /// </summary>
+    /// <remarks>
+    /// 只在设备状态（心跳序号除外）变化时执行；心跳应答和内存状态刷新已在连接的快路完成。
+    /// </remarks>
     public class AutoReceiveTcpCommand : CommandValidator<AutoReceiveTcpCommand>, ICommand
     {
         /// <summary>
@@ -13,9 +16,9 @@ namespace Kean.Domain.Device.Commands
         public string Device { get; set; }
 
         /// <summary>
-        /// 数据（一整帧，帧头、长度、CRC、帧尾已由连接校验）
+        /// 数据（快路已解码，不含 ack）
         /// </summary>
-        public byte[] Data { get; set; }
+        public Models.Data Data { get; set; }
 
         /// <summary>
         /// 验证项
@@ -26,15 +29,9 @@ namespace Kean.Domain.Device.Commands
         }
 
         /// <summary>
-        /// 确认
-        /// </summary>
-        [Output]
-        public byte[] Acknowledgment { get; private set; }
-
-        /// <summary>
         /// 命令日志
         /// </summary>
         CommandLogger ICommand.Log() =>
-            new(DomainParameter.LogEventId, "接收 TCP 设备【{Device}】的数据【{Data}】。", Device, Data == null ? null : string.Join(',', Data));
+            new(DomainParameter.LogEventId, "接收 TCP 设备【{Device}】的状态变化【{State}】。", Device, Data?.State);
     }
 }
