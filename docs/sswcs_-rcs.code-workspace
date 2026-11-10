@@ -1,0 +1,16 @@
+{
+	"folders": [
+		{
+			"path": ".."
+		},
+		{
+			"path": "../../sxc_-stand_-web"
+		},
+		{
+			"path": "../../common"
+		}
+	],
+	"trae": {
+		"workspaceId": "29e5987266ea203c14b8affcbedf0526"
+	}
+}
