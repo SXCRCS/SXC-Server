@@ -28,6 +28,7 @@ namespace Kean.Domain.Device.Drivers
 
         /*
          * 实现 Kean.Domain.Device.Drivers.IDriver.DecodeInput 方法
+         * 解析凯乐士协议驱动
          */
         public override Task<Data> DecodeInput(WCSDEVICE device, byte[] data)
         {
@@ -115,6 +116,8 @@ namespace Kean.Domain.Device.Drivers
 
             if (seqNo != 0)
             {
+                //帧头(2) + 长度(2) + 数据区(17) + CRC(2) + 帧尾(2) = 25 字节
+                //回写报文 不带7~20字节
                 var ack = new byte[25];
                 ack[4] = (byte)seqNo;       // 报文号原样回带
                 ack[5] = (byte)deviceType;  // 设备类型

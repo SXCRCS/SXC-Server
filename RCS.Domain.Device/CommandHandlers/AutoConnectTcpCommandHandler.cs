@@ -40,6 +40,7 @@ namespace Kean.Domain.Device.CommandHandlers
         {
             if (command.ValidationResult.IsValid)
             {
+                //connection  => GalaxisTcpConnection
                 var device = (await wcsDevieRepository.GetDevices())
                     .Where(d => d.Parameter?.Value<string>("connection") == command.ConnectionType)
                     .ToDictionary(d => d.DeviceId.ToString(), d => d);

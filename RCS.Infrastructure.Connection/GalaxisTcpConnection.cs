@@ -1,8 +1,10 @@
 ﻿using Kean.Domain.Device;
+using Kean.Domain.Shared;
 using Kean.Infrastructure.Network;
 using Kean.Infrastructure.Utilities;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using MySqlX.XDevAPI.Relational;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -27,12 +29,45 @@ namespace Kean.Infrastructure.Connection
     {
         private const int BufferCapacity = 100;
 
+        /// <summary>
+        /// 生命周期锁  考虑点是open() 和 close() 同一时刻只允许一个线程进入
+        /// 举例 正在open 进行到listen  这时候close  =》实际得消费线程是另一个线程这货来了 发现 server== null 了这server 就占了端口关不掉成了孤儿 哈哈哈
+        /// </summary>
         private readonly object _lifecycle = new();
+        /// <summary>
+        /// 每台车一个处理队列（键 = 设备ID，值 = BlockingCollection FIFO 队列）。
+        /// 生产者：Enqueue 把该车的帧 TryAdd 进来；
+        /// 消费者：该车专属的 Consume 线程 GetConsumingEnumerable 按顺序取走。
+        /// StringComparer.Ordinal：键比较按字符码值直接比（最快、不受语言文化影响），适合设备ID这类标识符。
+        /// </summary>
         private readonly Dictionary<string, BlockingCollection<byte[]>> _buffers = new(StringComparer.Ordinal);
+        /// <summary>
+        /// 每台车一个连接状态（键 = 设备ID，值 = DeviceConnectionState）。
+        /// 里面存：这台车"当前连接"的 Socket、最近收到的一帧、发送闸（SendGate，串行化应答）。
+        /// Attach 更新、DisconnectIfCurrent 验断、Detach 摘除，都围绕它。
+        /// </summary>
         private readonly Dictionary<string, DeviceConnectionState> _connections = new(StringComparer.Ordinal);
+        /// <summary>
+        /// 车号 → 设备ID 的对照表（键 = 车载设备号 1~255，值 = 设备ID）。
+        /// 启动时 BuildDeviceState 照设备表登记；运行时 Enqueue 拿报文里的 frame[6]（车号）查它认车。
+        /// </summary>
         private readonly Dictionary<int, string> _deviceByVehicleNo = new();
+        /// <summary>
+        /// 反向映射：Socket → 设备ID（键 = 连接 Socket 对象，值 = 设备ID）。
+        /// Enqueue 时登记；断线时 HandleDisconnect 靠它反查"断的是哪台车"。
+        /// 用 ConcurrentDictionary 因为它在多个线程池线程上并发读写。
+        /// </summary>
         private readonly ConcurrentDictionary<Socket, string> _deviceBySocket = new();
+        /// <summary>
+        /// 消费线程的"取消令牌源"：Open 时创建，Close 时 Cancel，
+        /// 让所有车 Consume 线程从 GetConsumingEnumerable 里醒来退出。
+        /// 非 readonly：每次 Open 都要换一个新的（旧的 Cancel 过不能复用）。
+        /// </summary>
         private CancellationTokenSource _consumersCts;
+        /// <summary>
+        /// 当前正在运行的 TcpServer（监听服务器）。
+        /// 非 null = 服务器在跑（Open 的防重入闸门靠它）；Close() 或打开失败时置回 null。
+        /// </summary>
         private TcpServer _server;
 
         /*
@@ -40,26 +75,38 @@ namespace Kean.Infrastructure.Connection
          */
         public override Task Open()
         {
+          //         DeviceService.CreateConnectionTcp
+          //└─ await connection.Open()          ← 拿到"打开结果"Task
+          //     └─ Open()：准备 5 步 → return OpenServer(server)
+          //          └─ await server.Open()    ← TcpServer.Open：Bind / Listen / BeginAccept + SetResult
+          //               └─ Task 完成 → 一路返回到最上层
+            //生命周期锁
             lock (_lifecycle)
             {
                 if (_server != null)
                 {
                     return Task.CompletedTask;
                 }
-
+                //读配置，按配置把 TcpServer  对应的配置文件里的端口和IP 取出来，做了校验
+                //正常无需校验  为了哥们以后可以犯错
                 var server = CreateServer();
+                //返回 TcpServer 类  返回个对象 起飞
                 if (server == null)
                 {
                     return Task.CompletedTask;
                 }
 
                 BuildDeviceState();
+
                 server.Framing = FrameFormat.Galaxis;
+                //下面就是做事件登记注册了
                 server.OpenSuccess += (_, _) => logger.LogInformation(DomainParameter.LogEventId, "穿梭板 TCP 服务已启动。");
                 server.OpenFail += (_, e) => logger.LogError(DomainParameter.LogEventId, e.Exception, "穿梭板 TCP 服务启动失败。");
+                //在TcpServer 里面open() 开启的invoke
                 server.ClientConnected += (_, e) =>
                 {
                     logger.LogInformation(DomainParameter.LogEventId, "穿梭板接入：{Endpoint}。", SafeEndpoint(e.Socket));
+                    //接收到切好的完整数据 业务使用********  触发DataReceived
                     server.Receive(e.Socket).ContinueWith(t =>
                     {
                         if (t.IsFaulted)
@@ -68,7 +115,12 @@ namespace Kean.Infrastructure.Connection
                         }
                     });
                 };
+
+
+                //收到的数据投给队列  被recive 触发   
                 server.DataReceived += (_, e) => Enqueue(e.Socket, e.Data);
+
+                //收到的报文异常丢弃了  这就是个通知事件 没业务逻辑  不要纠结哈
                 server.FrameRejected += (_, e) =>
                 {
                     logger.LogWarning(DomainParameter.LogEventId,
@@ -76,14 +128,15 @@ namespace Kean.Infrastructure.Connection
                         string.Join(',', e.Data.Select(i => $"0x{i:X2}")),
                         e.Reason);
                 };
+                
+                //推送当前车离线的
                 server.ClientDisconnected += (_, e) => HandleDisconnect(e.Socket);
 
                 _server = server;
                 _consumersCts = new CancellationTokenSource();
                 foreach (var deviceId in _buffers.Keys)
                 {
-                    Task.Factory.StartNew(
-                        () => Consume(deviceId, _consumersCts.Token),
+                    Task.Factory.StartNew(() => Consume(deviceId, _consumersCts.Token),
                         _consumersCts.Token,
                         TaskCreationOptions.LongRunning,
                         TaskScheduler.Default);
@@ -95,6 +148,7 @@ namespace Kean.Infrastructure.Connection
 
         /*
          * 实现 Kean.Domain.Device.Connections.GalaxisTcpConnection.Close 方法
+         * 连接层
          */
         public override async Task Close()
         {
@@ -190,6 +244,7 @@ namespace Kean.Infrastructure.Connection
 
         /*
          * 创建服务端，配置无效时只记错误，不阻止应用启动
+         * 哥们这写法不支持 localhost:8181 这写法  得写IP 哈哈哈 
          */
         private TcpServer CreateServer()
         {
@@ -199,20 +254,22 @@ namespace Kean.Infrastructure.Connection
                 logger.LogError(DomainParameter.LogEventId, "未配置 Connections:Tcp:Server:Galaxis。");
                 return null;
             }
-
+            //从后往前找最后一个冒号  127.0.0..0:9001  那冒号就是第9个  colon ==9
             int colon = endpoint.LastIndexOf(':');
+            //有冒号  且从0到第9个不包含 ：   代码只支持IPV4  排除IPV6 多个冒号得
             bool hasHost = colon >= 0 && !endpoint[..colon].Contains(':');
+            //取出 IP
             string host = hasHost ? endpoint[..colon].Trim() : null;
+            //取出端口
             string portText = hasHost ? endpoint[(colon + 1)..].Trim() : endpoint.Trim();
+            //加个傻缺校验 端口不是整形  端口是大于1小于65535的
             if (!int.TryParse(portText, out int port) || port is < 1 or > 65535)
             {
                 logger.LogError(DomainParameter.LogEventId, "穿梭板监听配置无效：{Endpoint}。", endpoint);
                 return null;
             }
-
-            return string.IsNullOrEmpty(host) || host is "*" or "0.0.0.0"
-                ? new TcpServer(port)
-                : new TcpServer(host, port);
+            //没IP 就只传端口  否则 按IP :端口
+            return string.IsNullOrEmpty(host) || host is "*" or "0.0.0.0"? new TcpServer(port): new TcpServer(host, port);
         }
 
         /*
@@ -273,6 +330,7 @@ namespace Kean.Infrastructure.Connection
                 }
                 foreach (var buffer in _buffers.Values)
                 {
+                    //buffer.CompleteAdding() 是 BlockingCollection 的方法：给队列盖个"到此为止"的章
                     buffer.CompleteAdding();
                 }
                 _consumersCts?.Cancel();
@@ -282,26 +340,36 @@ namespace Kean.Infrastructure.Connection
 
         /*
          * 识别设备并投递到该设备自己的处理队列
+         *  frame  拆好的完整帧
+         *  特殊写的 适配 协议  动态调整
          */
         private void Enqueue(Socket socket, byte[] frame)
         {
+            //校验报文合规不合规
+            //7单位是字节   加校验CRC 肯定是不小于7
             if (frame == null || frame.Length < 7)
             {
                 logger.LogWarning(DomainParameter.LogEventId, "收到过短的穿梭板报文，丢弃。");
                 return;
             }
-
+            //车号  按字节算的
+            //下标(字节):   0     1     2     3     4           5      6      7...
+            //             CD    20    长度 长度   报文号  设备类型  车号   任务号
+            //             第1   第2   第3     第4   第5     第6       第7    第8
             int vehicleNo = frame[6];
-            if (!_deviceByVehicleNo.TryGetValue(vehicleNo, out var deviceId) ||
-                !_connections.TryGetValue(deviceId, out var state) ||
-                !_buffers.TryGetValue(deviceId, out var buffer))
+
+            //校验当前车 连接 和 数据都有没有（有键就行）
+            if (!_deviceByVehicleNo.TryGetValue(vehicleNo, out var deviceId) || !_connections.TryGetValue(deviceId, out var state) || !_buffers.TryGetValue(deviceId, out var buffer))
             {
                 logger.LogWarning(DomainParameter.LogEventId, "收到未知穿梭板【{VehicleNo}】的报文，丢弃。", vehicleNo);
                 return;
             }
 
+
             var previous = state.Attach(socket, frame);
             _deviceBySocket[socket] = deviceId;
+
+            //判断每次接收数据的连接 跟上一个连接一样不一样  不一样关闭旧的
             if (previous != null && !ReferenceEquals(previous, socket))
             {
                 // 同一台车换了新连接：旧连接已不可用，主动关闭并清理，避免残留并抢占应答通道。
@@ -315,6 +383,8 @@ namespace Kean.Infrastructure.Connection
                 {
                 }
             }
+
+
             if (!TryEnqueue(buffer, frame))
             {
                 logger.LogWarning(DomainParameter.LogEventId, "穿梭板【{Device}】处理队列已满或已关闭，丢弃一帧。", deviceId);
@@ -368,6 +438,7 @@ namespace Kean.Infrastructure.Connection
                 {
                     // 监控推送单独容错，不能让监控异常阻断后面的业务处理和心跳回包。
                     await PushData(deviceId, frame);
+
                     if (frame == null)
                     {
                         continue;
@@ -421,6 +492,7 @@ namespace Kean.Infrastructure.Connection
 
         /*
          * 通知监控该车离线
+         * update KUn 让界面显示当前车离线了
          */
         private async Task NotifyOffline(string deviceId)
         {
@@ -485,6 +557,8 @@ namespace Kean.Infrastructure.Connection
 
             /// <summary>
             /// 保存新连接和最近一帧，返回被替换的旧连接
+            /// 这台车每来一帧就调一次：把"当前连接"换成发来这帧的 socket、存下最新一帧，
+            /// 并把旧连接交回去——调用方拿旧连接判断"是不是换了新连接"，是就关掉旧的。
             /// </summary>
             public Socket Attach(Socket socket, byte[] frame)
             {

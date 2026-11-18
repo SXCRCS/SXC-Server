@@ -37,7 +37,7 @@ namespace Kean.Infrastructure.Network
         /// </summary>
         /// <param name="ip">目标 IP</param>
         /// <param name="port">目标端口</param>
-        /// <param name="backlog">挂起连接队列的最大长度</param>
+        /// <param name="backlog">挂起连接队列的最大长度 同一时间没被EndAccept领走的TCP Client 连接数量  超过的拒绝</param>
         public TcpServer(string ip, int port, int backlog = 10)
         {
             _ip = ip;
@@ -95,48 +95,139 @@ namespace Kean.Infrastructure.Network
         public event EventHandler<FrameEventArgs> FrameRejected;
 
         /// <summary>
+        /// Update KUn 优化过开始 创建 TCP 
         /// 打开套接字
+        /// 缺少client 同一台车多次连接的时候判断当前IP连接在不在，在的话是否做成登出原来的 新建现在的？
+        /// 
+        /// 流程：
+        /// open() : socket ->bind -> listen -> beginAccept -> 返回
+        /// 车 1 ：接入 握手（内核）-> 取走 -> callback : 领到 EndAccept - > 初始化车1（执行接收数据的准备工作） - beginAcept
         /// </summary>
         public Task Open()
         {
+            //接收缓冲区"的字典
             _buffer.Clear();
+            //是"每台车 → 拼帧解码器"的字典
             _decoders.Clear();
+            // 是服务端唯一的监听 Socket
             _socket?.Dispose();
+            //1.add for KUn 先创建 监听的 socket   创建了个空壳 IPV4 + 字节流 + TCP 协议
             _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             var taskCompletionSource = new TaskCompletionSource();
             try
             {
+                //2.add for KUn 第二步 创建 bind 绑定 IP + 端口
+                //IP 没配置的的话 绑定0.0.0.0 端口 本机所有网卡都能接受连接
+                //IP 有值 把IP的字符串转成 IPaddress 在和端口组合成 IPEndpoint  只在这个IP 上接受这个连接
+                // 这一步骤才真正 把这个端口占用  当前这个socket 占用， 其他程序不能在绑定同一个IP ：端口
                 _socket.Bind(_ip == null ?
                     new IPEndPoint(IPAddress.Any, _port) :
                     new IPEndPoint(Dns.GetHostAddresses(_ip)[0], _port));
-                _socket.Listen(_backlog);
+                //3.add for KUn 第三步 创建listen 开始监听 内核开始接受握手  _backlog 限制同一时间没BeginAccept 的
+                //这时候才把普通状态切换成了监听状态  
+                //这一刻起 操作系统内核 开始替你处理客户端发来的 TCP 三次握手了
+                //握手 完全由操作系统内核完成 TCP 的三次握手  握手完成连接进入等待队列，最多排_backlog 个，限制是已经完成握手，但是还没被accept取走的连接数量  
+                //但是当前IP 肯定被占用  监听了listening
+                _socket.Listen(_backlog);  
+                //add  for KUn  这段代码你理解为只定义不执行 ，只有client 连接时候才触发
+                // 6.阶段二 ： 每来一台车执行一次 
+                
                 void callback(IAsyncResult r)
                 {
                     if (_alive && r != null)
                     {
+                        //拿到监听 socket 
                         var socket = r.AsyncState as Socket;
                         Socket remote = null;
                         try
                         {
+                            //7.领取客户端连接 remote
                             remote = socket.EndAccept(r);
+                            //新车进来先踢掉旧的 现场需要每台车是独立IP和端口  
+                            //8.踢掉旧连接
+                            KickOldConnection(remote);
+                            //9.分配缓存区
                             _buffer.TryAdd(remote, new byte[1024 * 256]);
+                            //10.通知上层 触发接收信息事件  这会开始接电话了
                             ClientConnected?.Invoke(this, new() { Socket = remote });
                         }
                         finally
                         {
                             try
                             {
+                                //11.在挂个钩子 等下一台车  为了接受下台车
                                 socket.BeginAccept(callback, socket);
                             }
-                            catch (SocketException)
+                            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
                             {
-                                Task.Delay(5000).ContinueWith(_ => callback(null));
+                                _ = Task.Run(async () =>
+                                {
+                                    // 重试直到挂上 BeginAccept；服务器已关闭或监听 Socket 已被替换时退出
+                                    while (_alive && ReferenceEquals(socket, _socket))
+                                    {
+                                        await Task.Delay(5000);            // 每次尝试间隔 5 秒
+                                        try
+                                        {
+                                            socket.BeginAccept(callback, socket);
+                                            return;                        // 挂上了，之后由 callback 接管
+                                        }
+                                        catch (ObjectDisposedException)
+                                        {
+                                            return;                        // 监听 Socket 已释放，不再重试
+                                        }
+                                        catch (Exception)
+                                        {
+                                               // 仍然失败，5 秒后再试
+                                        }
+                                    }
+                                });
                             }
+                            #region AI 大聪明写的 有点瑕疵 哈哈哈
+                            //catch (SocketException)
+                            //{
+                            //    //Task.Delay(5000).ContinueWith(_ => callback(null));
+                            //    //Task.Delay(5000).ContinueWith(_ =>
+                            //    //{
+                            //    //    if (_alive)
+                            //    //    {
+                            //    //        try { _socket.BeginAccept(callback, _socket); }
+                            //    //        catch { }
+                            //    //    }
+                            //    //});
+
+                            //    Task.Delay(5000).ContinueWith(async _ =>
+                            //    {
+                            //        // 重试直到挂上 BeginAccept；服务端已关闭或已换新的监听 Socket 时停止
+                            //        while (_alive && ReferenceEquals(socket, _socket))
+                            //        {
+                            //            try
+                            //            {
+                            //                socket.BeginAccept(callback, socket);
+                            //                return;                     // 挂上了，退出重试，之后由 callback 接管
+                            //            }
+                            //            catch (ObjectDisposedException)
+                            //            {
+                            //                return;                     // 监听 Socket 已释放，不再重试
+                            //            }
+                            //            catch (Exception)
+                            //            {
+                            //                await Task.Delay(5000);     // 仍然失败，5 秒后再试
+                            //            }
+                            //        }
+                            //    });
+                            //}
+                            #endregion
                         }
                     }
                 }
                 _alive = true;
+                //4.挂上第一个"接客钩子"，立即返回
+                // 实际作用就是 告诉系统 有连接就取一个出来 取到后调用callBack  第二个参数 _socket 会原样放进 r.AsyncState
+                //这个方法是立即返回的 不会卡在这
+                //车发起连接 操作系统内核完成三次握手 beginAccept 发起的操作把连接从队列取走  
+                //系统在线程池上调用callback(r) 这个是系统的单独的线程池 能被回收的
                 _socket.BeginAccept(callback, _socket);
+                //5.通知外部 ： 打开成功
                 taskCompletionSource.SetResult();
                 OpenSuccess?.Invoke(this, new() { Socket = _socket });
             }
@@ -151,6 +242,53 @@ namespace Kean.Infrastructure.Network
             return taskCompletionSource.Task;
         }
 
+
+        /// <summary>
+        /// 防止Client 同一个IP 连接成功了 还进行连接
+        /// 1. 每个Client 的IP 是固定的
+        /// 2. 10057 骚
+        /// 新车连进来后调用：关掉同 IP 的旧连接。
+        /// 只 Shutdown，不删字典、不发事件——旧连接挂着的 BeginReceive 会立刻以 0 字节返回，
+        /// 走 Receive 里原有的关闭分支完成清理并发一次断线事件，不会重复。
+        /// </summary>
+        void KickOldConnection(Socket remote)
+        {
+            var newEp = remote.RemoteEndPoint as IPEndPoint;
+            if (newEp == null) return;
+
+            //变量_buffer 里面所有已登记的连接
+            foreach (var kv in _buffer)
+            {
+                //ReferenceEquals 比的是对象   同一个对象跳过  同一个IP 不会
+                //因为这创建连接的线程不是原来的线程 是个系统的单独线程
+                //验证过的   老子也不知道这狗东西不是一个线程  是自己启动了个系统的线程池 单独创建新的连接
+                //第一次连接 → Socket 对象①（IP 192.168.1.101）   ← 已登记在 _buffer 里
+                //重连       → Socket 对象②（IP 192.168.1.101）   ← 这就是 remote
+                if (ReferenceEquals(kv.Key, remote)) continue;   // 跳过自己
+
+                var oldEp = kv.Key.RemoteEndPoint as IPEndPoint;
+                if (oldEp == null) continue;
+
+                //client 要是每次连接都不同的端口 也给他弄了  默认一个client 只能是一个IP ，不管他能不呢自动生成端口
+                if (oldEp.Address.Equals(newEp.Address))         // 只比 IP，不比端口
+                {
+                    try
+                    {
+                        //只要socket 对象在 这货就不报错  
+                        //测试 2种报错 1. socket close 后 Shutdown: 失败 ObjectDisposedException
+                        //2.从来没连接过socket Shutdown: 失败 10057（套接字没有连接） 就是只创建了 Socket 对象，但它从来没有和对方建立过 TCP 连接。这傻逼玩应  第一回测出来
+                        kv.Key.Shutdown(SocketShutdown.Both);    // 触发 pending Receive 返回 0 → 原路径清理
+                    }
+                    catch
+                    {
+                        // 连接早已损坏、Shutdown 都失败：兜底手动清（此时原路径大概率已走不到）
+                        kv.Key.Dispose();
+                        _buffer.TryRemove(kv.Key, out _);
+                        _decoders.TryRemove(kv.Key, out _);
+                    }
+                }
+            }
+        }
         /// <summary>
         /// 关闭套接字
         /// </summary>
@@ -242,6 +380,8 @@ namespace Kean.Infrastructure.Network
 
         /// <summary>
         /// 接收数据
+        /// Update by KUn  优化后的开始 end 循环接收数据
+        /// 启动点火后 这在内部循环
         /// </summary>
         /// <param name="socket">套接字</param>
         public Task Receive(Socket socket)
@@ -249,24 +389,32 @@ namespace Kean.Infrastructure.Network
             var taskCompletionSource = new TaskCompletionSource();
             if (_alive)
             {
+                //同样是只定义不执行
+                //真取到数据
                 void callback(IAsyncResult r)
                 {
                     var socket = r.AsyncState as Socket;
                     try
                     {
+                        //返回实际收了多少字节
                         int length = socket.EndReceive(r);
                         if (length > 0)
                         {
+                            #region 防御型编程   校验下已经移除连接的车不在收消息
                             // 发送失败可能已经提前移除该连接状态；此时停止接收，避免继续依赖已释放的缓冲区
                             if (!_buffer.TryGetValue(socket, out var receiveBuffer))
                             {
                                 socket = null;
                                 return;
                             }
+                            #endregion
+
                             if (Framing != null)
                             {
                                 // 先拆包再校验：粘包拆开、半包等凑齐，只把校验通过的整帧交出去
                                 var decoder = _decoders.GetOrAdd(socket, CreateDecoder);
+
+                                //receiveBuffer.AsSpan(0, length) 每次传来的都是新值
                                 foreach (var frame in decoder.Feed(receiveBuffer.AsSpan(0, length)))
                                 {
                                     DataReceived?.Invoke(this, new()
@@ -275,9 +423,11 @@ namespace Kean.Infrastructure.Network
                                         Data = frame
                                     });
                                 }
+
                             }
                             else
                             {
+                                //因为写了 server.Framing = FrameFormat.Galaxis。
                                 byte[] data = new byte[length];
                                 Array.Copy(receiveBuffer, data, length);
                                 DataReceived?.Invoke(this, new()
@@ -289,6 +439,7 @@ namespace Kean.Infrastructure.Network
                         }
                         else
                         {
+                            //没收到消息的
                             socket.Shutdown(SocketShutdown.Both);
                             socket.Disconnect(false);
                             socket.Close();
@@ -321,14 +472,16 @@ namespace Kean.Infrastructure.Network
                         }
                     }
                 }
+
+                //开始接收数据
                 try
                 {
                     socket.BeginReceive(
-                        buffer: _buffer[socket],
-                        offset: 0,
-                        size: _buffer[socket].Length,
-                        socketFlags: SocketFlags.None,
-                        callback: callback,
+                        buffer: _buffer[socket],// 1.数据放到哪  一开始是空箱子 ，在end 接收到数据后 3.在来新数据是从头开始覆盖，如果数据包比原来小，他覆盖多少后，后面得数据都忽略了
+                        offset: 0,              // 2. 从第几个字节开始放
+                        size: _buffer[socket].Length, // 3.这次最多放多少字节  决定上限值   open 里得callback 设置得     _buffer.TryAdd(remote, new byte[1024 * 256]);
+                        socketFlags: SocketFlags.None,  // 4.接收方式（特殊选项） 有只peek 的 只看不拿
+                        callback: callback, //5.系统线程池调用
                         state: socket);
                     taskCompletionSource.SetResult();
                 }
@@ -337,6 +490,7 @@ namespace Kean.Infrastructure.Network
                     taskCompletionSource.SetException(ex);
                     if (_alive)
                     {
+                        //断线移除
                         RemoveClientState(socket);
                         ClientDisconnected?.Invoke(this, new() { Socket = socket, Exception = ex as SocketException });
                     }

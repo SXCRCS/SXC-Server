@@ -15,7 +15,7 @@ namespace Kean.Infrastructure.Utilities
     public sealed class Crc16
     {
         /// <summary>
-        /// CRC16/MODBUS，标准校验值（"123456789"）0x4B37
+        /// CRC16/MODBUS，标准校验值（"123456789"）0x4B37   用的这个
         /// </summary>
         public static readonly Crc16 Modbus = new(0x8005, 0xFFFF, true, true, 0x0000);
 
@@ -52,6 +52,8 @@ namespace Kean.Infrastructure.Utilities
 
         /// <summary>
         /// 初始化 Kean.Infrastructure.Network.Crc16 类的新实例
+        /// 这段代码是在"提前算出 256 种字节各自的 CRC 中间结果"，生成 _table；Modbus 走的是检查最低位、右移、异或 0xA001 的分支
+        /// 后续就不用每次都算了  直接查找
         /// </summary>
         /// <param name="polynomial">多项式（正序写法，如 0x8005、0x1021）</param>
         /// <param name="init">初值</param>
@@ -60,11 +62,17 @@ namespace Kean.Infrastructure.Utilities
         /// <param name="xorOut">结果异或值</param>
         public Crc16(ushort polynomial, ushort init, bool reflectIn, bool reflectOut, ushort xorOut)
         {
+            //CRC16/MODBUS
             _init = init;
+            //true
             _reflectIn = reflectIn;
+            //true
             _reflectOut = reflectOut;
+            //0x0000
             _xorOut = xorOut;
+            //polynomial  = 》 0x8005
             ushort reversed = Reverse(polynomial); // 输入反转时查表按右移计算，用多项式的反序形式
+
             for (int i = 0; i < 256; i++)
             {
                 ushort crc = (ushort)(reflectIn ? i : i << 8);
@@ -85,11 +93,14 @@ namespace Kean.Infrastructure.Utilities
 
         /// <summary>
         /// 计算校验值
+        /// 校验范围：从头帧字段开始，到校验位字段结束（包含头帧，不包含校验位本身）
         /// </summary>
         /// <param name="data">参与校验的字节（用 Span 切片传入即可，不会拷贝）</param>
         /// <returns>CRC16 值</returns>
         public ushort Compute(ReadOnlySpan<byte> data)
         {
+            //Crc16.Modbus  用的这个
+            //提示下  就是 2个数的异或  就是 2个数相加或者相减对2取余数   对于二进制
             ushort crc = _init;
             foreach (byte b in data)
             {
@@ -105,7 +116,9 @@ namespace Kean.Infrastructure.Utilities
         }
 
         /*
-         * 16 位按位倒序
+         * 16 位按位倒序0x8005=8×4096+0×256+0×16+5=32773
+         * crc  x16+x15+x2+1  x 后面是次幂 crc modbus 固定除数
+         * 转换成二进制逆序  
          */
         private static ushort Reverse(ushort value)
         {

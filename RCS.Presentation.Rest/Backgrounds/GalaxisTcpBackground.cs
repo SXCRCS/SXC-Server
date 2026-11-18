@@ -8,6 +8,7 @@ namespace Kean.Presentation.Rest.Backgrounds
 {
     /// <summary>
     /// GALAXIS 穿梭板 TCP 通讯后台
+    /// 1.连
     /// </summary>
     public class GalaxisTcpBackground(
         ILogger<GalaxisTcpBackground> logger,                                // 日志

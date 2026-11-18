@@ -31,11 +31,20 @@ namespace Kean.Domain.Device.Connections
 
         /*
          * 实现 Kean.Domain.Device.Connections.IDeviceConnection.DataChannel 属性
+         * 数据推送通道：把某台车的状态/数据推给监控端（SignalR Broadcast）。
+         * 委托签名：Func<string, byte[], Task> = 输入(设备ID, 数据) → 输出 Task；
+         *  由上层（AutoConnectTcpCommandHandler）在 Open 之前注入实现；
+         *  唯一调用点：PushData(deviceId, data)——PushData 已做空判断 + 异常兜底（只记日志不抛）。
          */
         public Func<string, byte[], Task> DataChannel { get; set; }
 
         /*
          * 实现 Kean.Domain.Device.Connections.IDeviceConnection.DataHandler 属性
+         * 业务处理器（快路）：每收到一帧完整报文调用一次。
+         * 委托签名：Func<string, byte[], Task<byte[]>> = 输入(设备ID, 原始帧字节) → 输出 Task<byte[]>；
+         * 返回值是给车的心跳应答帧（ack），不需要应答时返回 null。
+         * 由上层（AutoConnectTcpCommandHandler）注入：解码（driver.DecodeInput）→ 推监控 → 刷新内存设备状态 → 生成 ack。
+         *  唯一调用点：Consume 线程（第 441 行）——拿到 ack 后 Write 回给车。
          */
         public Func<string, byte[], Task<byte[]>> DataHandler { get; set; }
 
