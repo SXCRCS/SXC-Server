@@ -4,6 +4,18 @@
         <name>Kean.Presentation.Rest</name>
     </assembly>
     <members>
+        <member name="T:Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground">
+            <summary>
+            GALAXIS 穿梭板 TCP 通讯后台
+            1.连
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground.#ctor(Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground},Kean.Application.Command.Interfaces.IDeviceService)">
+            <summary>
+            GALAXIS 穿梭板 TCP 通讯后台
+            1.连
+            </summary>
+        </member>
         <member name="T:Kean.Presentation.Rest.Backgrounds.InitDictdateBackground">
              <summary>
             容器用法

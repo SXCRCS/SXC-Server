@@ -15,7 +15,8 @@ namespace Kean.Infrastructure.Utilities
     public sealed class FrameFormat
     {
         /// <summary>
-        /// GALAXIS（华德）穿梭板：帧头 cd 20、帧尾 02 ba、长度大端、CRC16/MODBUS 低位在前
+        /// GALAXIS（华德）穿梭板：帧头 cd 20、帧尾 02 ba、长度大端、CRC16/MODBUS 低位在前  CRC 是小端
+        /// 车做Client  RCS 做server  TCP 都是大端  高级名称网络字节序
         /// </summary>
         public static readonly FrameFormat Galaxis = new(
             head: [0xCD, 0x20],
@@ -35,7 +36,7 @@ namespace Kean.Infrastructure.Utilities
         /// <param name="lengthBigEndian">长度字段是否高位在前</param>
         /// <param name="crc">校验算法，null 表示没有校验</param>
         /// <param name="crcLowFirst">校验值是否低位在前</param>
-        /// <param name="maxLength">一帧允许的最大字节数，超过的长度字段按错误处理</param>
+        /// <param name="maxLength">一帧允许的最大字节数，超过的长度字段按错误处理 1024 单位是字节</param>
         public FrameFormat(byte[] head, byte[] tail, int lengthAt, bool lengthBigEndian, Crc16 crc, bool crcLowFirst, int maxLength)
         {
             ArgumentNullException.ThrowIfNull(head);
@@ -103,6 +104,7 @@ namespace Kean.Infrastructure.Utilities
 
         /// <summary>
         /// 获取最小帧长（没有数据区的一帧）
+        /// 头帧 + Crc16 + 尾帧
         /// </summary>
         public int MinLength => HeaderLength + CrcLength + Tail.Length;
 
@@ -112,15 +114,14 @@ namespace Kean.Infrastructure.Utilities
         public int CrcLength => Crc == null ? 0 : 2;
 
         /// <summary>
-        /// 读取长度字段（缓冲区至少要有 HeaderLength 个字节）
+        /// 读取长度字段（缓冲区至少要有 HeaderLength 个字节）  
+        /// Update KUn  根据配置完成大端模式  还是小端模式的转换 读取当前接收数据的长度
         /// </summary>
         /// <param name="buffer">以帧头开始的缓冲区</param>
         /// <returns>长度字段的值</returns>
         public int ReadLength(ReadOnlySpan<byte> buffer)
         {
-            return LengthBigEndian ?
-                BinaryPrimitives.ReadUInt16BigEndian(buffer[LengthAt..]) :
-                BinaryPrimitives.ReadUInt16LittleEndian(buffer[LengthAt..]);
+            return LengthBigEndian ? BinaryPrimitives.ReadUInt16BigEndian(buffer[LengthAt..]) : BinaryPrimitives.ReadUInt16LittleEndian(buffer[LengthAt..]);
         }
 
         /// <summary>
@@ -161,37 +162,48 @@ namespace Kean.Infrastructure.Utilities
 
         /// <summary>
         /// 检查一整帧：帧头、长度字段、帧尾、校验
+        /// Update for KUn 优化
         /// </summary>
         /// <param name="frame">整帧</param>
         /// <returns>通过返回 null，否则返回原因</returns>
         public string Check(ReadOnlySpan<byte> frame)
         {
+            // 头帧 + Crc16 + 尾帧   当前帧不能比最小帧长还小
             if (frame.Length < MinLength)
             {
                 return $"帧太短（{frame.Length} 字节）";
             }
+            //   当前帧不能比最大1024字节还大
             if (frame.Length > MaxLength)
             {
                 return $"帧过长（{frame.Length} 字节）";
             }
+            //检验整个报文的帧头对不对
             if (!frame[..Head.Length].SequenceEqual(Head))
             {
                 return "帧头不对";
             }
+            //校验当前报文长度和报文中上报的长度能否对应  对应不上 不接收
             int length = ReadLength(frame);
             if (length != frame.Length)
             {
                 return $"长度字段 {length} 与实际 {frame.Length} 字节不符";
             }
+            //校验尾帧对不对
             if (!TailMatches(frame))
             {
                 return "帧尾不对";
             }
+
             if (Crc != null)
             {
+                //校验范围：从头帧字段开始，到校验位字段结束（包含头帧，不包含校验位本身）CRC
                 int crcAt = frame.Length - Tail.Length - CrcLength;
+                //算出CRC 16 Modbus的结果
                 ushort want = Crc.Compute(frame[..crcAt]);
+                //取出客户端Client 上传的 CRC 16 Modbus 的校验结果
                 ushort got = ReadCrc(frame[crcAt..]);
+                //比对CRC16的校验值
                 if (want != got)
                 {
                     return $"CRC 不对（收到 {got:X4}，应为 {want:X4}）";
