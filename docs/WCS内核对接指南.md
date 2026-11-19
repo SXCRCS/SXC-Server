@@ -329,10 +329,10 @@ WCS: kernel.DispatchBatchAsync("WH01", tasks)
 Kernel: IVehicleEventPort.PositionChanged 事件触发
     │
     ├─ 更新 LastConfirmedCell
-    ├─ 释放前一格硬锁
-    ├─ 续期当前格硬锁
-    ├─ 更新硬锁时间窗
-    ├─ 自动重规划（如果硬锁超出 Route.Reservations.ToTick）
+    ├─ 释放前一格硬租约
+    ├─ 续期当前格硬租约
+    ├─ 更新硬租约时间窗
+    ├─ 自动重规划（如果硬租约超出 Route.Reservations.ToTick）
     ├─ 死锁检测（WaitForGraph 环）→ Victim 解除
     └─ 停滞检测（超时 + 缓冲还没 Confirmed）→ Suspect + 告警
     │
