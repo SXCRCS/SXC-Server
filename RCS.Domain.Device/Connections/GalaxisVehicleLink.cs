@@ -1,5 +1,4 @@
 using Kean.Domain.Kernel.Vehicles;
-using Kean.Domain.Kernel.Vehicles.Galaxis;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -9,9 +8,9 @@ using System.Threading.Tasks;
 namespace Kean.Domain.Device.Connections
 {
     /// <summary>
-    /// shk：穿梭板链路桥接（线 D，用户确认 D-2 放在 Domain.Device）：把现有 GalaxisTcpConnection（一个端口接入全部车、每车一个消费线程）接到内核车辆网关的 IVehicleLink。
-    /// shk：作用逻辑：Attach 后连接的 DataHandler 改由本类处理——每帧先按帧生成心跳应答（seqNo ≠ 0 才应答，不等内核、不等数据库），再把整帧交给网关邮箱；
-    /// shk：DataChannel 收到 null（离线哨兵）转成 Disconnected。只在内核模式（Kernel:Mode ≠ Off）由线 E 调用 Attach，Off 模式主程序原链路不变【迁移方案§2.3.11 D-2】
+    /// shk：穿梭板链路桥接（线 D，用户确认 D-2 放在 Domain.Device）：只负责内核下行——按内核车号把任务帧交给原 GalaxisTcpConnection.Write。
+    /// shk：作用逻辑：TCP 连接归原程序（GalaxisTcpBackground → AutoConnectTcpCommandHandler 建立、接收、应答、关闭），本类不再接管 DataHandler / DataChannel；
+    /// shk：上行由 AutoReceiveTcpCommandHandler 用原驱动解码后经网关 PostStatus / PostOffline 投给内核，所以 FrameReceived / Disconnected 不会触发（保留只为满足 IVehicleLink）
     /// </summary>
     public sealed class GalaxisVehicleLink : IVehicleLink
     {
@@ -31,31 +30,9 @@ namespace Kean.Domain.Device.Connections
             _deviceByRms = _rmsByDevice.ToDictionary(p => p.Value, p => p.Key);
         }
 
-        public event Action<int, byte[]> FrameReceived;
-        public event Action<int> Disconnected;
-
-        /// <summary>shk：接管连接的数据回调（在 connection.Open 之前调用）</summary>
-        public void Attach()
-        {
-            _connection.DataHandler = (device, frame) =>
-            {
-                // shk：快路：先生成应答，由连接消费线程回写；业务交网关邮箱（只入队，不阻塞心跳应答）
-                var ack = GalaxisCodec.AckFor(frame);
-                if (_rmsByDevice.TryGetValue(device, out var rms))
-                {
-                    FrameReceived?.Invoke(rms, frame);
-                }
-                return Task.FromResult(ack);
-            };
-            _connection.DataChannel = (device, data) =>
-            {
-                if (data == null && _rmsByDevice.TryGetValue(device, out var rms))
-                {
-                    Disconnected?.Invoke(rms);
-                }
-                return Task.CompletedTask;
-            };
-        }
+        // shk：上行不走链路（见类注释），事件只留空实现
+        public event Action<int, byte[]> FrameReceived { add { } remove { } }
+        public event Action<int> Disconnected { add { } remove { } }
 
         /// <summary>shk：按内核车号发帧（连接层 SendGate 串行；未连接抛异常，执行器按回执超时同号重发）</summary>
         public Task SendAsync(int rmsId, byte[] frame, CancellationToken ct = default)

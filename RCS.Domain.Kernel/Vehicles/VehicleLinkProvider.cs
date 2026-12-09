@@ -5,7 +5,7 @@ namespace Kean.Domain.Kernel.Vehicles;
 /// shk：（Domain.Device 已引用内核，反向会循环引用），由 Domain.Device 实现并在其 DependencyInjection 注册（Galaxis = GalaxisVehicleLinkProvider）【迁移方案§2.3.12 E-1 / E-Q4】
 /// </summary>
 public interface IVehicleLinkProvider {
-    /// <summary>shk：加载设备、建链路并接管连接回调；不打开端口（由组装方在网关订阅完链路事件后调 OpenAsync，避免首帧丢在无人订阅的窗口里）</summary>
+    /// <summary>shk：加载设备、建链路（生产实现只管下行，TCP 连接归原程序）；OpenAsync 由组装方最后调用（生产实现只确认连接在监听，测试链路在此打开）</summary>
     Task<VehicleLinkSession> CreateAsync(CancellationToken ct = default);
 }
 

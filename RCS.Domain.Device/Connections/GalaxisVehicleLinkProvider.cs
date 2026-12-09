@@ -12,7 +12,8 @@ namespace Kean.Domain.Device.Connections
 {
     /// <summary>
     /// shk：穿梭板链路提供者（实现内核的 IVehicleLinkProvider，E-1）：按 WCS_DEVICE.DEVICE_PARAMS.connection = "GalaxisTcpConnection" 取车，
-    /// shk：设备 ID 即内核车号，车载设备号取参数 tcpNo、没有则取 DeviceNo（与 GalaxisTcpConnection 分车规则一致，E-Q5）；建 GalaxisVehicleLink 并接管连接回调，打开 / 关闭交给内核组装方。
+    /// shk：设备 ID 即内核车号，车载设备号取参数 tcpNo、没有则取 DeviceNo（与 GalaxisTcpConnection 分车规则一致，E-Q5）；建 GalaxisVehicleLink（只管下行）。
+    /// shk：TCP 连接归原程序：本类不设置连接的设备表、不接管回调、不打开也不关闭连接；内核启动时连接没在监听就启动失败，由宿主按 StartRetrySec 重试。
     /// shk：作用逻辑：只在内核模式（Kernel:Mode ≠ Off）由 StartKernel 调用；Off 模式不会被解析，GalaxisTcpConnection 的原链路不变【迁移方案§2.3.12 E-1 / E-Q4】
     /// </summary>
     public sealed class GalaxisVehicleLinkProvider : IVehicleLinkProvider
@@ -62,21 +63,17 @@ namespace Kean.Domain.Device.Connections
             var deviceToRms = devices.ToDictionary(p => p.Key, p => p.Value.DeviceId, StringComparer.Ordinal);
             var deviceNos = devices.Values.ToDictionary(d => d.DeviceId, d => d.Parameter?.Value<int?>("tcpNo") ?? d.DeviceNo);
 
-            _connection.Device = devices;
             var link = new GalaxisVehicleLink(_connection, deviceToRms);
-            link.Attach();
             return new VehicleLinkSession
             {
                 Link = link,
                 DeviceNos = deviceNos,
-                // shk：打开后确认真的在监听（端口被占 / 配置无效时 Open 只记日志不抛）；未监听抛出 → 内核启动失败、链路回收、不挂载，宿主按 StartRetrySec 重试【迁移方案§2.3.12 E-3 遗留】
-                OpenAsync = async () =>
-                {
-                    await _connection.Open().ConfigureAwait(false);
-                    if (!_connection.IsListening)
-                        throw new InvalidOperationException("穿梭板 TCP 服务没有在监听（端口被占用或 Connections:Tcp:Server:Galaxis 配置无效），内核不启动。");
-                },
-                CloseAsync = _connection.Close,
+                // shk：连接由原程序 GalaxisTcpBackground 打开，这里只确认在监听；还没起来（启动顺序）、端口被占或配置无效都抛出 → 内核启动失败、不挂载，宿主按 StartRetrySec 重试【迁移方案§2.3.12 E-3 遗留】
+                OpenAsync = () => _connection.IsListening
+                    ? Task.CompletedTask
+                    : Task.FromException(new InvalidOperationException("穿梭板 TCP 服务没有在监听（原程序通讯尚未启动、端口被占用或 Connections:Tcp:Server:Galaxis 配置无效），内核暂不启动。")),
+                // shk：连接归原程序，内核停止时不关闭
+                CloseAsync = () => Task.CompletedTask,
                 IsListening = () => _connection.IsListening,   // shk：状态查询显示链路是否在监听【迁移方案§2.3.12 E-4】
             };
         }

@@ -155,7 +155,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
             // shk：⑨ 自动登记：库里没有、链路里有的车，收到第一条有效位置时按车自报的格登记（之后的帧照常上线、判自洽）
             if (options.AutoRegisterVehicles) HookAutoRegister(session, model.ModelId, known);
 
-            // shk：⑩ 打开链路（此时网关已订阅链路事件，首帧不会落空）
+            // shk：⑩ 打开链路（生产：只确认原程序连接在监听，上行由 AutoReceiveTcpCommandHandler 在会话挂到 KernelHost 后经网关 PostStatus 投入；会话挂上前的帧丢弃，下一帧即上线）
             await link.OpenAsync().ConfigureAwait(false);
             return session;
         }

@@ -13,6 +13,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
         public readonly Channel<Func<Task>> Queue = Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions { SingleReader = true });
         public Task Loop = Task.CompletedTask;
         public int TickQueued;
+        public long LastDepthWarn = long.MinValue / 4;
     }
 
     private readonly ConcurrentDictionary<int, VehicleExecutor> _exec = new();
@@ -50,7 +51,32 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     public void Post(int rmsId, Func<Task> work) {
         if (_disposed || !_boxes.TryGetValue(rmsId, out var box)) return;
         Interlocked.Increment(ref _pending);
-        if (!box.Queue.Writer.TryWrite(work)) Interlocked.Decrement(ref _pending);
+        if (!box.Queue.Writer.TryWrite(work)) { Interlocked.Decrement(ref _pending); return; }
+        WarnIfBacklogged(rmsId, box);
+    }
+
+    // shk：邮箱积压告警：只告警不丢弃（停稳证据要数连续帧、任务回执可能只在某一帧出现，丢帧会漏判）；10 秒内同车只告警一次
+    private void WarnIfBacklogged(int rmsId, Mailbox box) {
+        int limit = Options.MailboxWarnDepth;
+        if (limit <= 0) return;
+        int depth = box.Queue.Reader.Count;
+        if (depth < limit) return;
+        long now = Environment.TickCount64, last = Interlocked.Read(ref box.LastDepthWarn);
+        if (now - last < 10000 || Interlocked.CompareExchange(ref box.LastDepthWarn, now, last) != last) return;
+        Log(rmsId, $"邮箱积压 {depth} 项（阈值 {limit}），内核处理跟不上上报，检查写库 / 发帧耗时");
+    }
+
+    /// <summary>
+    /// shk：上行入口（生产）：原程序 AutoReceiveTcpCommandHandler 用原驱动解码、规范化后投进该车邮箱，只入队就返回，不等处理（不拖住原连接的消费循环和心跳应答）；
+    /// shk：未登记的车、网关已关闭时静默丢弃
+    /// </summary>
+    public void PostStatus(int rmsId, VehicleStatus status) {
+        if (_exec.TryGetValue(rmsId, out var e)) Post(rmsId, () => e.OnStatusAsync(status));
+    }
+
+    /// <summary>shk：上行入口（生产）：原连接报该车断开，投进该车邮箱立即离线（与状态帧同一顺序）</summary>
+    public void PostOffline(int rmsId) {
+        if (_exec.TryGetValue(rmsId, out var e)) Post(rmsId, e.OnDisconnectedAsync);
     }
 
     void IExecutorHost.PostWhenDone(int rmsId, Task external, Func<Task> work) {

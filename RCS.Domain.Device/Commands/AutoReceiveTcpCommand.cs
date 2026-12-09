@@ -6,7 +6,9 @@ namespace Kean.Domain.Device.Commands
     /// 接收 TCP 设备数据命令
     /// </summary>
     /// <remarks>
-    /// 只在设备状态（心跳序号除外）变化时执行；心跳应答和内存状态刷新已在连接的快路完成。
+    /// 每帧都执行（在该车的连接消费循环上，已完成解码、监控推送、内存刷新和心跳应答之后）：
+    /// 每帧把状态推给调度内核（内核要数连续帧判停稳、按最后收帧时间判离线）；原业务只在 Changed 时处理。
+    /// 连接断开时也执行一次，Data.State = Offline。
     /// </remarks>
     public class AutoReceiveTcpCommand : CommandValidator<AutoReceiveTcpCommand>, ICommand
     {
@@ -21,6 +23,11 @@ namespace Kean.Domain.Device.Commands
         public Models.Data Data { get; set; }
 
         /// <summary>
+        /// 状态是否变化（心跳序号、报文序号除外）；离线恒为 true
+        /// </summary>
+        public bool Changed { get; set; }
+
+        /// <summary>
         /// 验证项
         /// </summary>
         protected override void Validation()
@@ -31,7 +38,9 @@ namespace Kean.Domain.Device.Commands
         /// <summary>
         /// 命令日志
         /// </summary>
-        CommandLogger ICommand.Log() =>
-            new(DomainParameter.LogEventId, "接收 TCP 设备【{Device}】的状态变化【{State}】。", Device, Data?.State);
+        /// <remarks>每帧都执行，只有状态变化时才记命令日志，避免心跳刷屏</remarks>
+        CommandLogger ICommand.Log() => Changed
+            ? new(DomainParameter.LogEventId, "接收 TCP 设备【{Device}】的状态变化【{State}】。", Device, Data?.State)
+            : null;
     }
 }

@@ -21,8 +21,9 @@ namespace Kean.Domain.Device.CommandHandlers
     /// </summary>
     /// <remarks>
     /// 设备参数（WCS_DEVICE.Parameter）的 connection 等于连接类型的设备，都归这一个连接管理。
-    /// 每帧走快路：解码一次、推送监控、刷新内存状态、立即回 ack，不建 scope、不访问数据库；
-    /// 只有状态（心跳序号除外）发生变化时才走慢路，建独立 scope 执行 AutoReceiveTcpCommand 处理业务。
+    /// 每帧走快路：解码一次、推送监控、刷新内存状态、立即回 ack，不访问数据库；
+    /// 然后每帧建独立 scope 执行 AutoReceiveTcpCommand（带 Changed）：Handler 每帧把状态推给调度内核（只入队），原业务只在状态变化时处理。
+    /// 连接断开时也执行一次 AutoReceiveTcpCommand（State = Offline），让内核立即判离线。
     /// </remarks>
     public sealed class AutoConnectTcpCommandHandler(
         ILogger<AutoConnectTcpCommandHandler> logger, // 日志
@@ -52,7 +53,17 @@ namespace Kean.Domain.Device.CommandHandlers
                     // 在线数据由 DataHandler 解码后推送，这里只负责离线通知，避免同一帧解码两次。
                     if (da == null)
                     {
-                        await socketConnection.Broadcast(de, new Data { State = DeviceState.Offline });
+                        var offline = new Data { State = DeviceState.Offline };
+                        try
+                        {
+                            await socketConnection.Broadcast(de, offline);
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogError(DomainParameter.LogEventId, ex, "推送穿梭板【{Device}】离线状态失败。", de);
+                        }
+                        // 离线也交给 AutoReceiveTcpCommand：内核立即判离线（与该车状态帧同在消费循环上，顺序不乱）。
+                        await ExecuteReceive(de, offline, changed: true);
                     }
                 };
                 connection.DataHandler = async (de, da) =>
@@ -95,16 +106,8 @@ namespace Kean.Domain.Device.CommandHandlers
                         }
                     }
 
-                    // 慢路：只有状态变化才执行业务命令。多台车并发消费，每次单独建 scope，避免 scoped CommandBus/Notification 互相污染。
-                    if (changed)
-                    {
-                        using var scope = serviceProvider.CreateScope();
-                        await scope.ServiceProvider.GetRequiredService<ICommandBus>().Execute(new AutoReceiveTcpCommand
-                        {
-                            Device = de,
-                            Data = data
-                        });
-                    }
+                    // 每帧执行：Handler 里内核推送每帧都要（只入队不等），原业务按 Changed 过滤。
+                    await ExecuteReceive(de, data, changed);
 
                     // 应答已在上面发出，不再交给连接层回写。
                     return null;
@@ -119,7 +122,30 @@ namespace Kean.Domain.Device.CommandHandlers
         }
 
         /*
+         * 执行 AutoReceiveTcpCommand。多台车并发消费，每次单独建 scope，避免 scoped CommandBus/Notification 互相污染；
+         * 异常只记日志，不影响该车后续帧
+         */
+        private async Task ExecuteReceive(string device, Data data, bool changed)
+        {
+            try
+            {
+                using var scope = serviceProvider.CreateScope();
+                await scope.ServiceProvider.GetRequiredService<ICommandBus>().Execute(new AutoReceiveTcpCommand
+                {
+                    Device = device,
+                    Data = data,
+                    Changed = changed
+                });
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(DomainParameter.LogEventId, ex, "处理穿梭板【{Device}】接收命令失败。", device);
+            }
+        }
+
+        /*
          * 用解码后的心跳刷新内存中的车辆状态，返回除心跳序号外是否有字段变化
+         * shk：seqNo 与 HeartBeat 同值、每帧都变，两者都要排除，否则 changed 恒为 true
          */
         private bool Refresh(string device, Data data)
         {
@@ -133,7 +159,7 @@ namespace Kean.Domain.Device.CommandHandlers
             var raw = data.Raw;
             var previous = devinfo.ValuePre;
             bool changed = previous == null || raw.Properties()
-                .Where(p => p.Name != "HeartBeat")
+                .Where(p => p.Name != "HeartBeat" && p.Name != "seqNo")
                 .Any(p => !JToken.DeepEquals(p.Value, previous[p.Name]));
             int bay = raw.Value<int>("curX");
             int row = raw.Value<int>("curY");

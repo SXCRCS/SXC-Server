@@ -11,7 +11,15 @@ public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions opti
 
     public VehicleStatus? Decode(byte[] frame) {
         var s = GalaxisCodec.DecodeStatus(frame);
-        if (s == null) return null;
+        return s == null ? null : Normalize(s);
+    }
+
+    /// <summary>
+    /// shk：协议字段 → 规范化状态（纯函数，可在任意线程调用）。作用逻辑：上行改由原程序驱动（FourWayVehicleGalaxisDriver.DecodeInput）解码，
+    /// shk：AutoReceiveTcpCommandHandler 把原驱动的字段组装成 Status 后调这里规范化（车坐标 → 全局格、故障码表、运行态），内核不再解析上行字节；
+    /// shk：Decode(byte[]) 保留给验收 / 模拟链路用，两条路径共用这一份规范化逻辑
+    /// </summary>
+    public VehicleStatus Normalize(GalaxisCodec.Status s) {
         int? cell = s.BarcodePosition is { } p ? wire.ToCell(p.X, p.Y, p.Z) : null;
         int? logical = s.CurX == 0 && s.CurY == 0 && s.CurZ == 0 ? null : wire.ToCell(s.CurX, s.CurY, s.CurZ);
         var result = s.TaskResult switch {

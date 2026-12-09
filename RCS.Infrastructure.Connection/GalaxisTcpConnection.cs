@@ -11,6 +11,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net.Sockets;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Connection
@@ -37,12 +38,14 @@ namespace Kean.Infrastructure.Connection
 
 
         /// <summary>
-        /// 每台车一个处理队列（键 = 设备ID，值 = BlockingCollection FIFO 队列）。
-        /// 生产者：Enqueue 把该车的帧 TryAdd 进来；
-        /// 消费者：该车专属的 Consume 线程 GetConsumingEnumerable 按顺序取走。
+        /// 每台车一个处理队列（键 = 设备ID，值 = 有界 Channel FIFO 队列，满了 TryWrite 返回 false 由调用方丢帧告警）。
+        /// 生产者：Enqueue 把该车的帧 TryWrite 进来；
+        /// 消费者：该车自己的 Consume 循环 ReadAllAsync 按顺序取走。
+        /// shk：原先用 BlockingCollection + GetConsumingEnumerable：async Consume 第一次 await 之后就落到线程池，没帧时同步阻塞一个线程池线程，
+        /// shk：车多时会把线程池占满（Web 请求、定时器、内核循环一起变慢）；改成 Channel 异步读，没帧时不占线程，顺序与"一车一串行"语义不变
         /// StringComparer.Ordinal：键比较按字符码值直接比（最快、不受语言文化影响），适合设备ID这类标识符。
         /// </summary>
-        private readonly Dictionary<string, BlockingCollection<byte[]>> _buffers = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Channel<byte[]>> _buffers = new(StringComparer.Ordinal);
         /// <summary>
         /// 每台车一个连接状态（键 = 设备ID，值 = DeviceConnectionState）。
         /// 里面存：这台车"当前连接"的 Socket、最近收到的一帧、发送闸（SendGate，串行化应答）。
@@ -62,7 +65,7 @@ namespace Kean.Infrastructure.Connection
         private readonly ConcurrentDictionary<Socket, string> _deviceBySocket = new();
         /// <summary>
         /// 消费线程的"取消令牌源"：Open 时创建，Close 时 Cancel，
-        /// 让所有车 Consume 线程从 GetConsumingEnumerable 里醒来退出。
+        /// 让所有车 Consume 循环从 ReadAllAsync 里醒来退出。
         /// 非 readonly：每次 Open 都要换一个新的（旧的 Cancel 过不能复用）。
         /// </summary>
         private CancellationTokenSource _consumersCts;
@@ -144,12 +147,11 @@ namespace Kean.Infrastructure.Connection
 
                 _server = server;
                 _consumersCts = new CancellationTokenSource();
+                var token = _consumersCts.Token;
                 foreach (var deviceId in _buffers.Keys)
                 {
-                    Task.Factory.StartNew(() => Consume(deviceId, _consumersCts.Token),
-                        _consumersCts.Token,
-                        TaskCreationOptions.LongRunning,
-                        TaskScheduler.Default);
+                    // shk：Consume 全程异步（ReadAllAsync），不需要 LongRunning 专用线程
+                    _ = Task.Run(() => Consume(deviceId, token), token);
                 }
 
                 return OpenServer(server);
@@ -175,7 +177,7 @@ namespace Kean.Infrastructure.Connection
 
             foreach (var buffer in _buffers.Values)
             {
-                buffer.CompleteAdding();
+                buffer.Writer.TryComplete();
             }
             _consumersCts?.Cancel();
 
@@ -300,7 +302,12 @@ namespace Kean.Infrastructure.Connection
                 }
                 else if (_deviceByVehicleNo.TryAdd(vehicleNo, pair.Key))
                 {
-                    _buffers[pair.Key] = new BlockingCollection<byte[]>(BufferCapacity);
+                    _buffers[pair.Key] = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(BufferCapacity)
+                    {
+                        FullMode = BoundedChannelFullMode.Wait,   // shk：Wait 模式下 TryWrite 满了返回 false（不阻塞），由 Enqueue 丢帧告警，与原 TryAdd 一致
+                        SingleReader = true,
+                        SingleWriter = false,
+                    });
                     _connections[pair.Key] = new DeviceConnectionState();
                 }
                 else
@@ -340,8 +347,8 @@ namespace Kean.Infrastructure.Connection
                 }
                 foreach (var buffer in _buffers.Values)
                 {
-                    //buffer.CompleteAdding() 是 BlockingCollection 的方法：给队列盖个"到此为止"的章
-                    buffer.CompleteAdding();
+                    // 给队列盖个"到此为止"的章：之后 TryWrite 返回 false，消费循环读完剩余后退出
+                    buffer.Writer.TryComplete();
                 }
                 _consumersCts?.Cancel();
                 server.Dispose();
@@ -441,26 +448,19 @@ namespace Kean.Infrastructure.Connection
         /*
          * 投递到处理队列，队列已满或已停止接收时返回 false，不抛异常
          */
-        private static bool TryEnqueue(BlockingCollection<byte[]> buffer, byte[] item)
+        private static bool TryEnqueue(Channel<byte[]> buffer, byte[] item)
         {
-            try
-            {
-                return buffer.TryAdd(item);
-            }
-            catch (InvalidOperationException)
-            {
-                return false;
-            }
+            return buffer.Writer.TryWrite(item);
         }
 
         /*
-         * 每台车一个消费线程，保证监控推送、业务处理和应答顺序一致
+         * 每台车一个消费循环（异步，不独占线程），保证监控推送、业务处理和应答顺序一致
          */
         private async Task Consume(string deviceId, CancellationToken cancellationToken)
         {
             try
             {
-                foreach (var frame in _buffers[deviceId].GetConsumingEnumerable(cancellationToken))
+                await foreach (var frame in _buffers[deviceId].Reader.ReadAllAsync(cancellationToken))
                 {
                     // 监控推送单独容错，不能让监控异常阻断后面的业务处理和心跳回包。
                     await PushData(deviceId, frame);

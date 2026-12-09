@@ -98,4 +98,6 @@ public sealed class VehicleGatewayOptions {
     public int TimerMs { get; set; } = 200;
     /// <summary>shk：Shadow 模式：只解码、上报事件，不发任务帧（DispatchRoute 只记录、回 Accepted）【迁移方案§2.3.11 第四节】</summary>
     public bool Shadow { get; set; }
+    /// <summary>shk：单车邮箱积压告警阈值（项）：内核处理（写库 / 发帧）跟不上上报时告警，10 秒内同车只告警一次；0 = 不告警</summary>
+    public int MailboxWarnDepth { get; set; } = 50;
 }
