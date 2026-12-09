@@ -1,7 +1,5 @@
-using AutoMapper;
 using Kean.Domain.Kernel;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Repositories;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
@@ -18,12 +16,10 @@ namespace Kean.Infrastructure.Repository.Kernel
     /// </summary>
     public sealed class KernelProjectionRepository : IKernelProjectionRepository
     {
-        private readonly IMapper _mapper;
         private readonly IDefaultDb _database;
 
-        public KernelProjectionRepository(IMapper mapper, IDefaultDb database, KernelOptions options)
+        public KernelProjectionRepository(IDefaultDb database, KernelOptions options)
         {
-            _mapper = mapper;
             _database = database;
             _database.CommandTimeout = Math.Max(1, (options.StoreTimeoutMs + 999) / 1000);
         }
@@ -31,7 +27,7 @@ namespace Kean.Infrastructure.Repository.Kernel
         /// <summary>保存一批车辆投影到 rms_vehicles、WCS_CELL 与 vehicle_occupancy</summary>
         public async Task<ProjectionWriteResult> SaveProjectionBatchAsync(
             ProjectionBatch batch,
-            IReadOnlyList<VehicleOccupancyRowModel> occupancyRows)
+            IReadOnlyList<vehicle_occupancy> occupancyRows)
         {
             var missing = new List<int>();
             int conflicts = 0;
@@ -178,10 +174,10 @@ namespace Kean.Infrastructure.Repository.Kernel
                         .Delete()
                         .ConfigureAwait(false);
 
-                    var rows = occupancyRows.Where(r => r.OwnerRms == rms).ToList();
+                    var rows = occupancyRows.Where(r => r.owner_rms == rms).ToList();
                     if (rows.Count == 0) continue;
 
-                    var entities = _mapper.Map<List<vehicle_occupancy>>(rows);
+                    var entities = rows;
                     await _database.From<vehicle_occupancy>()
                         .AddRange(entities)
                         .ConfigureAwait(false);

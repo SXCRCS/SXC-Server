@@ -1,8 +1,6 @@
 #nullable enable
-using AutoMapper;
 using Kean.Domain.Kernel;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Repositories;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
@@ -15,7 +13,7 @@ namespace Kean.Infrastructure.Repository.Kernel
     /// <summary>
     /// 设备任务持久化仓储（对应 device_task）
     /// </summary>
-    public sealed class DeviceTaskRepository(IMapper mapper, IDefaultDb database, KernelOptions options) : IDeviceTaskRepository
+    public sealed class DeviceTaskRepository(IDefaultDb database, KernelOptions options) : IDeviceTaskRepository
     {
         private readonly int _timeoutSec = Math.Max(1, (options.StoreTimeoutMs + 999) / 1000);
 
@@ -34,14 +32,14 @@ namespace Kean.Infrastructure.Repository.Kernel
             return row?.layer;
         }
 
-        public async Task<DeviceTaskRowModel?> GetForUpdateAsync(long taskId)
+        public async Task<device_task?> GetForUpdateAsync(long taskId)
         {
             var row = await Db().From<device_task>()
                 .Lock(Lock.Ulock)
                 .Where(t => t.task_id == taskId)
                 .Single()
                 .ConfigureAwait(false);
-            return mapper.Map<DeviceTaskRowModel?>(row);
+            return row.AsUtc();
         }
 
         public Task<long> NextWireCommandSeqAsync()
@@ -49,18 +47,18 @@ namespace Kean.Infrastructure.Repository.Kernel
             return Db().NextSequenceAsync("device_task_seq");
         }
 
-        public async Task InsertAsync(DeviceTaskRowModel model)
+        public async Task InsertAsync(device_task model)
         {
             await Db().From<device_task>()
-                .Add(mapper.Map<device_task>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
 
-        public async Task UpdateAsync(DeviceTaskRowModel model)
+        public async Task UpdateAsync(device_task model)
         {
             await Db().From<device_task>()
                 .Update(
-                    mapper.Map<device_task>(model),
+                    model,
                     nameof(device_task.site_id),
                     nameof(device_task.wire_command_id),
                     nameof(device_task.adapter_generation),
@@ -68,24 +66,24 @@ namespace Kean.Infrastructure.Repository.Kernel
                 .ConfigureAwait(false);
         }
 
-        public async Task<List<DeviceTaskRowModel>> GetByVehicleAsync(string siteId, int rmsId)
+        public async Task<List<device_task>> GetByVehicleAsync(string siteId, int rmsId)
         {
             var rows = await Db().From<device_task>()
                 .Where(t => t.site_id == siteId && t.rms_id == rmsId)
                 .OrderBy(t => t.task_id, Order.Ascending)
                 .Select()
                 .ConfigureAwait(false);
-            return mapper.Map<List<DeviceTaskRowModel>>(rows);
+            return rows.AsUtc();
         }
 
-        public async Task<List<DeviceTaskRowModel>> GetActiveAsync(string siteId)
+        public async Task<List<device_task>> GetActiveAsync(string siteId)
         {
             var rows = await Db().From<device_task>()
                 .Where(t => t.site_id == siteId && t.active == true)
                 .OrderBy(t => t.task_id, Order.Ascending)
                 .Select()
                 .ConfigureAwait(false);
-            return mapper.Map<List<DeviceTaskRowModel>>(rows);
+            return rows.AsUtc();
         }
 
         public async Task ClearBySiteAsync(string siteId)

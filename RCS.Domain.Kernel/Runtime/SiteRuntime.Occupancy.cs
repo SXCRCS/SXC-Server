@@ -122,8 +122,7 @@ public sealed partial class SiteRuntime {
         });
         // yzc: 先改完内存再通知适配层取消（同线程重入回来的旧事件按路线号已对不上，会被丢弃）
         if (!wasClosing) {
-            try { WaitDevice(ct => _cmd.CancelRouteAsync(v.RmsId, CancelMode.Immediate, ct), "取消路线"); }   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
-            catch (Exception ex) { Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId, $"车{v.RmsId} 取消路线 {cur.RouteId} 失败：{ex.Message}"); }
+            TryDevice(ct => _cmd.CancelRouteAsync(v.RmsId, CancelMode.Immediate, ct), "取消路线", AlarmKind.ReplanFailed, v.RmsId, ex => $"车{v.RmsId} 取消路线 {cur.RouteId} 失败：{ex.Message}");   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
         }
         AuditStop(v, e, stopPose.CellIdx, StopEvidenceOutcome.Legalized, cur.RouteId, before, requeue, why);
         Raise(AlarmLevel.Info, AlarmKind.ReplanFailed, v.RmsId,
@@ -185,8 +184,7 @@ public sealed partial class SiteRuntime {
                 Raise(AlarmLevel.Warning, AlarmKind.VehicleStalled, v.RmsId,
                       $"车{v.RmsId} {what}滞留：路线 {r.RouteId} {what}中已 {now - since} 拍没有停稳证据（阈值 {_cfg.ClosingStallTicks}），占用保持，要求适配层补报停稳步");
                 Audit((seq, tick, utc) => new ClosingStalled(seq, tick, utc, v.RmsId, r.RouteId, since, OccSnapshot(v), false, $"{what}中：要求适配层补报停稳步"));
-                try { WaitDevice(ct => _cmd.CancelRouteAsync(v.RmsId, v.RouteState?.CancelMode ?? CancelMode.FinishCurrentSegment, ct), "取消路线"); }   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
-                catch (Exception ex) { Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId, $"车{v.RmsId} {what}要证据的取消调用失败：{ex.Message}"); }
+                TryDevice(ct => _cmd.CancelRouteAsync(v.RmsId, v.RouteState?.CancelMode ?? CancelMode.FinishCurrentSegment, ct), "取消路线", AlarmKind.ReplanFailed, v.RmsId, ex => $"车{v.RmsId} {what}要证据的取消调用失败：{ex.Message}");   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
                 continue;   // yzc: 取消调用里同线程重入的停稳证据可能已经结束了路线，下一拍再看
             }
             if (now - since <= _cfg.ClosingStallTicks + _cfg.ClosingFaultTicks) continue;

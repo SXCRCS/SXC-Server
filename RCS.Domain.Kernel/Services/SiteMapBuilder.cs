@@ -28,7 +28,7 @@ public static class SiteMapBuilder
     /// 转换与校验（纯函数）。校验不通过抛 InvalidOperationException，不发布：
     /// ① 方向码推出的可通行边必须与车型规则推出的边逐条一致；② 提升机口不能是充电位；③ 提升机至少服务两层且各层出入口存在；④ 提升机编号不重复
     /// </summary>
-    public static Built Build(IReadOnlyList<KernelWcsCellModel> cells, IReadOnlyList<KernelDictModel> dicts, SiteMapOptions opt) =>
+    public static Built Build(IReadOnlyList<KernelWcsCellModel> cells, IReadOnlyList<KernelDictModel> dicts, SiteMapOptions opt, IVehicleAdapter model) =>
         // shk：坐标任一为空的格不入图，类型为空按停用格，子轨标记保留 NULL；作用逻辑：与重构前仓储直读 SQL 的语义一致【内核集成开发规格§1】
         BuildCore(
             cells.Where(c => c.FZ != null && c.FX != null && c.FY != null)
@@ -45,7 +45,7 @@ public static class SiteMapBuilder
             dicts.Where(d => d.Code != null)
                 .Select(d => (d.Code!.Trim(), d.Value ?? ""))
                 .ToList(),
-            opt);
+            opt, model);
 
     /// <summary>从已发布的静态定义领域模型重建地图、巷道、关键格、提升机与格码对照</summary>
     public static SitePublication Reconstruct(
@@ -126,7 +126,7 @@ public static class SiteMapBuilder
         return new SitePublication(sc.BuildId, sc.ConfigVersion, map, new CellCodeIndex(codes), true, Array.Empty<string>());
     }
 
-    private static Built BuildCore(IReadOnlyList<WcsCellRowView> cells, IReadOnlyList<(string Code, string Value)> dicts, SiteMapOptions opt)
+    private static Built BuildCore(IReadOnlyList<WcsCellRowView> cells, IReadOnlyList<(string Code, string Value)> dicts, SiteMapOptions opt, IVehicleAdapter model)
     {
         var warnings = new List<string>();
         if (cells.Count == 0) throw new InvalidOperationException("WCS_CELL 没有可用的格，不能发布地图");
@@ -294,8 +294,7 @@ public static class SiteMapBuilder
             Facilities: lifts,
             Layers: layers);
 
-        // 校验①：库里方向码推出的边 = 车型规则推出的边（不经提升机），逐格逐方向
-        var model = new FourWayModelAdapter();
+        // 校验①：库里方向码推出的边 = 车型规则推出的边（不经提升机），逐格逐方向；车型由调用方经 IVehicleModelProvider 给出（2026-12-09 不再在内核里 new 具体车型）
         var mismatch = new List<string>();
         (int dx, int dy, char d, char r)[] dirs = { (0, -1, 'U', 'D'), (0, 1, 'D', 'U'), (-1, 0, 'L', 'R'), (1, 0, 'R', 'L') };
         foreach (var c in cells.Where(c => types[c] != CellType.Wall))

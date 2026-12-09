@@ -4,7 +4,6 @@ using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
 using Kean.Domain.Kernel;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Repositories;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using System;

@@ -151,8 +151,7 @@ public sealed partial class SiteRuntime {
                       $"车{v.RmsId} 完成滞留：路线 {r.RouteId} 已到末步 {r.LastStep}，{now - since} 拍没有终态（阈值 {warn}），要求适配层补报");
                 AuditLiveness(LivenessEventKind.FinishLinger, new[] { v.RmsId }, v.RmsId, null,
                               $"路线 {r.RouteId} 已到末步 {now - since} 拍无终态（阈值 {warn}，计时起点 {since}），要求适配层补报终态");
-                try { WaitDevice(ct => _cmd.RequestStatusReportAsync(v.RmsId, ct), "补报状态"); }   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
-                catch (Exception ex) { Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId, $"车{v.RmsId} 完成滞留要终态的调用失败：{ex.Message}"); }
+                TryDevice(ct => _cmd.RequestStatusReportAsync(v.RmsId, ct), "补报状态", AlarmKind.ReplanFailed, v.RmsId, ex => $"车{v.RmsId} 完成滞留要终态的调用失败：{ex.Message}");   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
                 continue;   // yzc: 调用里同线程重入的终态事件可能已经结束了路线，下一拍再看
             }
             if (now - since <= warn + _cfg.ClosingFaultTicks) continue;

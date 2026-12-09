@@ -24,23 +24,13 @@ namespace Kean.Domain.Kernel
             services.TryAddSingleton(new KernelOptions());
 
             // shk：旧调度作业门控（宿主作业经 Domain.Shared 接口调用；只有 Active 挂载时跳过）【迁移方案§2.3.12 E-3】
-            services.AddSingleton<Shared.ILegacyJobGate, LegacyJobGate>();
+            services.AddSingleton<Shared.ILegacyJobGate, Legacy.LegacyJobGate>();
 
             // shk：旧人工入口转调内核（旧处理器经 Domain.Shared 接口调用；Active 才转调）；命令总线是 Scoped，所以按 Scoped 注册【迁移方案§2.3.12 E-4】
-            services.AddScoped<Shared.IKernelManualPort, KernelManualPort>();
+            services.AddScoped<Shared.IKernelManualPort, Legacy.KernelManualPort>();
 
-            // 纯领域持久化服务端口（调用 Infrastructure.Repository 提供的 Scoped IXxxRepository）
-            // shk：事务统一走 Seedwork 的 IBackgroundWorkUnit（Seedwork 注册）→ CommandBus 提交，内核不再自行 Enter / Exit【内核集成开发规格§3】
-            services.AddSingleton<ISiteMapService, SiteMapService>();
-            services.AddSingleton<IKernelStore, PersistentKernelStore>();
-            services.AddSingleton<IDeviceTaskStore, PersistentDeviceTaskStore>();
-            services.AddSingleton<PersistentJobStore>();
-            services.AddSingleton<IPersistentJobStore>(sp => sp.GetRequiredService<PersistentJobStore>());
-            services.AddSingleton<IJobStore>(sp => sp.GetRequiredService<PersistentJobStore>());
-            services.AddSingleton<IBusinessTaskPort, BusinessTaskService>();
-            services.AddSingleton<IKernelProjectionSink, PersistentProjectionSink>();
-            services.AddSingleton<IKernelAuditSink, PersistentKernelAuditSink>();
-            services.AddSingleton<IKernelUserOpLog, PersistentUserOpLog>();
+            // 内核持久化端口（IKernelStore / IJobStore / IDeviceTaskStore / IBusinessTaskPort / 投影 / 审计 / 人工操作 / 地图服务）的实现
+            // 在 RCS.Infrastructure.Repository/Kernel/Persistence，由 Infrastructure.Repository 的 DependencyInjection 注册（2026-12-09 DDD 重构迁出领域层）
         }
     }
 }

@@ -1,7 +1,5 @@
-using AutoMapper;
 using Kean.Domain.Kernel;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Repositories;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
@@ -15,12 +13,10 @@ namespace Kean.Infrastructure.Repository.Kernel
     /// </summary>
     public sealed class KernelAuditRepository : IKernelAuditRepository
     {
-        private readonly IMapper _mapper;
         private readonly IDefaultDb _database;
 
-        public KernelAuditRepository(IMapper mapper, IDefaultDb database, KernelOptions options)
+        public KernelAuditRepository(IDefaultDb database, KernelOptions options)
         {
-            _mapper = mapper;
             _database = database;
             _database.CommandTimeout = Math.Max(1, (options.StoreTimeoutMs + 999) / 1000);
         }
@@ -47,26 +43,26 @@ namespace Kean.Infrastructure.Repository.Kernel
         }
 
         /// <summary>插入一条内核审计记录</summary>
-        public async Task InsertAuditAsync(KernelAuditRowModel model)
+        public async Task InsertAuditAsync(kernel_audit model)
         {
             await _database.From<kernel_audit>()
-                .Add(_mapper.Map<kernel_audit>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
 
         /// <summary>插入一条车辆告警记录</summary>
-        public async Task InsertAlarmAsync(VehicleAlarmRowModel model)
+        public async Task InsertAlarmAsync(vehicle_alarm model)
         {
             await _database.From<vehicle_alarm>()
-                .Add(_mapper.Map<vehicle_alarm>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
 
         /// <summary>插入一条旧系统日志记录</summary>
-        public async Task InsertSysLogAsync(KernelSysLogRowModel model)
+        public async Task InsertSysLogAsync(T_SYS_LOG model)
         {
             await _database.From<T_SYS_LOG>()
-                .Add(_mapper.Map<T_SYS_LOG>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
     }

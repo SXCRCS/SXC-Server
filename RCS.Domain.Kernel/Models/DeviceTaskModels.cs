@@ -18,30 +18,3 @@ public sealed record DeviceTask(
     public bool IsActive => Status is DeviceTaskStatus.Sent or DeviceTaskStatus.Accepted or DeviceTaskStatus.Unknown;
 }
 
-/// <summary>设备任务行领域模型（映射 device_task）</summary>
-public sealed class DeviceTaskRowModel
-{
-    public long TaskId { get; set; }
-    public string SiteId { get; set; } = "";
-    public int RmsId { get; set; }
-    public string RouteId { get; set; } = "";
-    public int Seq { get; set; }
-    public string Kind { get; set; } = "";
-    public int FromStep { get; set; }
-    public int ToStep { get; set; }
-    public int FromLayer { get; set; }
-    public int FromCellIdx { get; set; }
-    public int ToLayer { get; set; }
-    public int ToCellIdx { get; set; }
-    public byte Axis { get; set; }
-    public string State { get; set; } = "";
-    public bool Active { get; set; }
-    public string WireCommandId { get; set; } = "";
-    public string CommandPayloadJson { get; set; } = "";
-    public byte[] PayloadHash { get; set; } = Array.Empty<byte>();
-    public long AdapterGeneration { get; set; }
-    public DateTime CreatedAtUtc { get; set; }
-    public DateTime? FinishedAtUtc { get; set; }
-    public long Version { get; set; }
-    public DateTime UpdatedAtUtc { get; set; }
-}

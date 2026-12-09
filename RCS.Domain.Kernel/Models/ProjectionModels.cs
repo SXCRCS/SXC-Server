@@ -24,16 +24,3 @@ public sealed record ProjectionBatch(string SiteId, long BuildId, long SourceVer
 /// <summary>shk：一批投影的写入结果</summary>
 public sealed record ProjectionWriteResult(IReadOnlyList<int> MissingVehicles, int LockConflicts);
 
-/// <summary>车辆占用投影行领域模型（映射 vehicle_occupancy）</summary>
-public sealed class VehicleOccupancyRowModel
-{
-    public string SiteId { get; set; } = "";
-    public long BuildId { get; set; }
-    public int Layer { get; set; }
-    public int CellIdx { get; set; }
-    public int OwnerRms { get; set; }
-    public string Source { get; set; } = "exec";
-    public string SourceRef { get; set; } = "";
-    public long SourceVersion { get; set; }
-    public DateTime ProjectedAtUtc { get; set; }
-}

@@ -1,0 +1,398 @@
+﻿// 迁移期旧系统桥接（防腐层）：只为对接旧表 / 旧作业 / 旧人工入口而存在；旧系统下线后整个 Legacy 目录删除（2026-12-09 DDD 重构集中到此）
+using Kean.Domain.Kernel.Vehicles;
+
+namespace Kean.Domain.Kernel.Legacy;
+
+/// <summary>
+/// shk：业务桥接（Active）：rms_tasks ⇄ 内核作业库。旧链路 IO_CONTROL → T_DEVICE_TASK → rms_tasks（InstructionGenerate / InstructionSend / AutoGetManageTask）照跑，
+/// shk：桥接接替 Active 下被门控跳过的旧作业的业务部分（选车、推进、取放确认、完成回写、取消 / 改车），角色等同 demo 的 DemoBusinessDriver。
+/// shk：① 入池：status = 0、job_id 空、task_kind ∈ {0,1,2,3} → 格码换全局格 → JobRecord（作业号 RMS-{Task_no}，优先级 = task_level，下单时间 = create_time）→ 作业库 Add → 条件回写 job_id；
+/// shk：   作业号由 Task_no 决定，Add 成功、回写失败的下一轮直接补回写（幂等，重启不重复入池）。task_kind 5 / 97～100 不进内核（E-Q6）、指定车任务不入池（用户确认），只告警。
+/// shk：② 进度回写（按作业状态推出、不一致才写）：认领 → 1 + 车号；段 1 到起点 → 2；取货确认后 → 3；段 2 到终点 → 4；回池 → 0、清车号。
+/// shk：③ 取放：段完成后经网关原地服务顶升 / 放下（用户确认：网关加原地服务入口，内核不改），车已是目标载货状态（重启后）就不再下发；
+/// shk：   取货 → 起点货位回写 → status 3 → ConfirmPickup（提交段 2）；放货 → 终点货位 + 条码 + IO_CONTROL = 12 → 收尾（T_DEVICE_TASK 推进、UpdateVehicle、删行，E-Q7）→ ConfirmDropoff。
+/// shk：   先业务回写、后确认作业：崩在中间重启后作业仍在，按"车已放下 + 行已删"补确认，不重复回写 WMS。
+/// shk：④ 取消 / 改车：900 → CancelJob（作废后删行，同旧 DealTaskWithStatus_Cancel）；600 → CancelJob(改车)，回池后写回 0；行被删 = 取消；载货中拒绝并转人工（用户确认）。
+/// shk：⑤ 充电作业：段到桩（请求完成）→ ConfirmChargingStarted；结束由充电策略按电量判（EndCharging），桥接不管。
+/// shk：作用逻辑：独立循环（Kernel:Bridge:TickMs），不在内核 Pump 线程上，业务库读写不拖慢内核；所有写入可重复执行，失败只告警、下一轮重试【迁移方案§2.3.12 E-3】
+/// </summary>
+public sealed class BusinessBridge
+{
+    /// <summary>shk：业务作业号前缀（内核作业号 = 前缀 + rms_tasks.Task_no）</summary>
+    public const string JobPrefix = "RMS-";
+
+    private readonly SiteMap _map;
+    private readonly CellCodeIndex _codes;
+    private readonly IBusinessTaskPort _repo;
+    private readonly IJobStore _jobs;
+    private readonly DispatchCoordinator _coordinator;
+    private readonly IMoveGateway _moves;
+    private readonly Func<int, MoveKind, Task<VehicleServiceResult>> _service;
+    private readonly Func<IReadOnlyList<VehicleView>> _vehicles;
+    private readonly Func<int> _nowTick;
+    private readonly Func<DateTime> _utcNow;
+    private readonly BridgeOptions _opt;
+    private readonly Action<string> _info;
+    private readonly Action<string> _warn;
+
+    private Dictionary<long, BusinessTask> _rows = new();
+    private Dictionary<string, BusinessTask> _byJob = new(StringComparer.Ordinal);
+    private bool _scanned;
+    private DateTime _lastScan = DateTime.MinValue;
+    private int _running;
+    private readonly Dictionary<string, (MoveKind Kind, Task<VehicleServiceResult> Task)> _svc = new(StringComparer.Ordinal);   // shk：在途原地服务（作业号#段 → 动作 + 结果；按段区分，取货的结果不会被当成放货）
+    private readonly Dictionary<string, DateTime> _retryAt = new(StringComparer.Ordinal);                                        // shk：原地服务失败后的重试时刻（作业号#段）
+    private readonly HashSet<string> _serviceDone = new(StringComparer.Ordinal);    // shk：本进程内已成功的原地服务（作业号#段），防止回写失败重试时重复顶升 / 放下
+    private readonly HashSet<string> _dropWritten = new(StringComparer.Ordinal);    // shk：放货回写（货位 / IO_CONTROL）已成功的作业，收尾失败重试时不再重复通知 WMS
+    private readonly Dictionary<string, DateTime> _warned = new(StringComparer.Ordinal);
+    private readonly List<string> _events = new();
+
+    /// <summary>shk：构造：依赖都由 StartKernel 的 Active 组装传入（网关原地服务、内核快照、执行器、作业库、移动网关）【迁移方案§2.3.12 E-3】</summary>
+    public BusinessBridge(SiteMap map, CellCodeIndex codes, IBusinessTaskPort repo, IJobStore jobs, DispatchCoordinator coordinator, IMoveGateway moves,
+                          Func<int, MoveKind, Task<VehicleServiceResult>> service, Func<IReadOnlyList<VehicleView>> vehicles,
+                          Func<int> nowTick, Func<DateTime> utcNow, BridgeOptions options, Action<string>? info = null, Action<string>? warn = null)
+    {
+        _map = map; _codes = codes; _repo = repo; _jobs = jobs; _coordinator = coordinator; _moves = moves;
+        _service = service; _vehicles = vehicles; _nowTick = nowTick; _utcNow = utcNow; _opt = options;
+        _info = info ?? (_ => { });
+        _warn = warn ?? (_ => { });
+    }
+
+    /// <summary>shk：作业号 ↔ Task_no</summary>
+    public static string JobIdOf(long taskNo) => JobPrefix + taskNo;
+
+    /// <summary>shk：最近的桥接事件（诊断 / 验收用，最多保留 2000 条）</summary>
+    public IReadOnlyList<string> Events { get { lock (_events) return _events.ToList(); } }
+
+    /// <summary>
+    /// shk：桥接一拍（由宿主的桥接循环调用；上一拍没结束则本拍跳过，不重入）：到扫描间隔先整表扫描（入池 / 取消 / 改车 / 孤儿行），再跟进作业进度与原地取放【迁移方案§2.3.12 E-3】
+    /// </summary>
+    public async Task TickAsync()
+    {
+        if (Interlocked.Exchange(ref _running, 1) == 1) return;
+        try
+        {
+            var utc = _utcNow();
+            bool scanned = false;
+            if (!_scanned || (utc - _lastScan).TotalMilliseconds >= _opt.ScanMs)
+            {
+                await ScanAsync().ConfigureAwait(false);
+                _lastScan = utc;
+                _scanned = true;
+                scanned = true;
+            }
+            await ProgressAsync(scanned).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Warn("tick", $"业务桥接本拍异常：{ex.GetBaseException().Message}");
+        }
+        finally
+        {
+            Volatile.Write(ref _running, 0);
+        }
+    }
+
+    // ============================== 扫描：入池 / 取消 / 改车 ==============================
+
+    /// <summary>shk：整表扫描 rms_tasks：未入池的按规则入池；已入池的处理 900 / 600 与作业库对不上的情况【迁移方案§2.3.12 E-3】</summary>
+    private async Task ScanAsync()
+    {
+        var rows = await _repo.ScanAsync().ConfigureAwait(false);
+        _rows = rows.GroupBy(r => r.TaskNo).ToDictionary(g => g.Key, g => g.First());
+        _byJob = _rows.Values.Where(r => r.JobId != null).GroupBy(r => r.JobId!).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        foreach (var r in _rows.Values.ToList())
+        {
+            try
+            {
+                if (r.JobId is null) await IntakeAsync(r).ConfigureAwait(false);
+                else await BoundRowAsync(r).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Warn($"row:{r.TaskNo}", $"rms_tasks {r.TaskNo} 处理失败（下一轮重试）：{ex.GetBaseException().Message}");
+            }
+        }
+    }
+
+    /// <summary>shk：未入池的业务行：按 E-Q6 / 指定车规则筛选，合格的建作业入池并回写 job_id【迁移方案§2.3.12 E-3】</summary>
+    private async Task IntakeAsync(BusinessTask r)
+    {
+        if (r.TaskKind is not (0 or 1 or 2 or 3))
+        {
+            if (r.Status < 600)
+                Warn($"kind:{r.TaskNo}", $"rms_tasks {r.TaskNo} task_kind = {r.TaskKind}（换层 / 充电 / 避让）Active 下不进内核，已忽略；内核自己决定换层、充电、避让（E-Q6）");
+            return;
+        }
+        if (r.Status != 0)
+        {
+            if (r.Status == 1 && r.RmsId != 0)
+                Warn($"fixed:{r.TaskNo}", $"rms_tasks {r.TaskNo} 是指定车任务（车 {r.RmsId}），Active 下不入内核，请人工处理或改为普通任务");
+            else if (r.Status < 600)
+                Warn($"legacy:{r.TaskNo}", $"rms_tasks {r.TaskNo} 状态 {r.Status} 且未入内核（Active 前旧调度已开始的任务），内核不接管，请人工处理");
+            return;
+        }
+        if (!_codes.TryGetCell(r.StartCell ?? "", out int from) || !_codes.TryGetCell(r.EndCell ?? "", out int to))
+        {
+            Warn($"cell:{r.TaskNo}", $"rms_tasks {r.TaskNo} 起点 {r.StartCell} 或终点 {r.EndCell} 不在已发布地图上，不入内核");
+            return;
+        }
+        string jobId = JobIdOf(r.TaskNo);
+        if (_jobs.Get(jobId) is null) _jobs.Add(NewJob(jobId, r, from, to));
+        if (await _repo.BindJobAsync(r.TaskNo, jobId).ConfigureAwait(false))
+        {
+            var bound = r with { JobId = jobId };
+            _rows[r.TaskNo] = bound;
+            _byJob[jobId] = bound;
+            Event($"入池 {jobId}：{r.StartCell} → {r.EndCell}，优先级 {r.Level}");
+        }
+    }
+
+    /// <summary>shk：由业务行建内核作业（下单时间按本地时间转 UTC；段 1 未载货可安全中止，允许死锁级 3 自动撤销回池）【迁移方案§2.3.12 E-3】</summary>
+    private JobRecord NewJob(string jobId, BusinessTask r, int from, int to) => new()
+    {
+        JobId = jobId,
+        Kind = IntentKind.Transport,
+        Pickup = new PoseGoal(_map.LayerOf(from), from),
+        Dropoff = new PoseGoal(_map.LayerOf(to), to),
+        Priority = r.Level,
+        OrderTimeUtc = r.CreateTime is DateTime ct
+            ? (ct.Kind == DateTimeKind.Utc ? ct : DateTime.SpecifyKind(ct, DateTimeKind.Local).ToUniversalTime())
+            : _utcNow(),
+        Abortable = true,
+    };
+
+    /// <summary>shk：已入池的业务行：处理取消（900）/ 改车（600），以及作业库里查不到或已作废的作业【迁移方案§2.3.12 E-3】</summary>
+    private async Task BoundRowAsync(BusinessTask r)
+    {
+        var j = _jobs.Get(r.JobId!);
+        int now = _nowTick();
+        if (r.Status == 900 || j?.Status == JobStatus.Cancelled)
+        {
+            var res = j is null || j.Status == JobStatus.Cancelled ? null : _coordinator.CancelJob(r.JobId!, now, false, $"业务取消（rms_tasks {r.TaskNo} status = 900）");
+            j = _jobs.Get(r.JobId!);
+            if (j is null || j.Status == JobStatus.Cancelled)
+            {
+                await _repo.CancelledAsync(r).ConfigureAwait(false);
+                Forget(r);
+                Event($"取消 {r.JobId}：作业已作废，业务行已删除");
+            }
+            else if (res is { State: CancelJobState.Rejected })
+                Warn($"cancel:{r.TaskNo}", $"rms_tasks {r.TaskNo} 取消被拒：{res.Reason}");
+            return;
+        }
+        if (j is null)
+        {
+            // shk：作业库里没有（如作业行被清）：待选车的重新入池（同号作业已结束的整行覆盖），其余只告警
+            if (r.Status == 0 && _codes.TryGetCell(r.StartCell ?? "", out int from) && _codes.TryGetCell(r.EndCell ?? "", out int to))
+            {
+                _jobs.Add(NewJob(r.JobId!, r, from, to));
+                Event($"重新入池 {r.JobId}（作业库里没有该作业）");
+            }
+            else Warn($"nojob:{r.TaskNo}", $"rms_tasks {r.TaskNo} 已关联作业 {r.JobId}，但作业库里没有该作业（status {r.Status}），请人工处理");
+            return;
+        }
+        if (r.Status == 600)
+        {
+            var res = _coordinator.CancelJob(r.JobId!, now, true, $"业务改车（rms_tasks {r.TaskNo} status = 600）");
+            if (res.State == CancelJobState.Rejected) Warn($"reassign:{r.TaskNo}", $"rms_tasks {r.TaskNo} 改车被拒：{res.Reason}");
+            if (_jobs.Get(r.JobId!)?.Status == JobStatus.New)
+            {
+                await _repo.UpdateProgressAsync(r.TaskNo, 0, 0).ConfigureAwait(false);
+                Remember(r with { Status = 0, RmsId = 0 });
+                Event($"改车 {r.JobId}：已关闭认领回池，重新选车");
+            }
+        }
+    }
+
+    // ============================== 进度：回写 / 原地取放 / 确认 ==============================
+
+    /// <summary>shk：跟进全部活动作业：业务作业回写进度并在段完成后取放；充电作业到桩确认；业务行已删的作业按孤儿处理【迁移方案§2.3.12 E-3】</summary>
+    private async Task ProgressAsync(bool scanned)
+    {
+        IReadOnlyList<VehicleView>? vs = null;
+        VehicleView? Vehicle(int rms) => (vs ??= _vehicles()).FirstOrDefault(v => v.RmsId == rms);
+        foreach (var j in _jobs.All().Where(x => InMemoryJobStore.IsActive(x.Status)).ToList())
+        {
+            try
+            {
+                if (j.Kind == IntentKind.Charging)
+                {
+                    // shk：在桩充电中：执行器只在"可派作业 / 空闲车"变化时跑派车轮，场地空闲时充满也不会被评估结束；按扫描节拍置脏，让充电策略能给出 EndCharging【迁移方案§2.3.12 E-3】
+                    if (j.Status == JobStatus.InService && scanned) _coordinator.MarkDirty();
+                    if (j.Status == JobStatus.Dispatched && j.RequestId is not null && _moves.QueryRequest(j.RequestId) == RequestState.Completed)
+                    {
+                        _coordinator.ConfirmChargingStarted(j.JobId, _nowTick());
+                        Event($"充电到桩 {j.JobId}：车 {j.ClaimedBy}（{j.ChargerCode}）");
+                    }
+                    continue;
+                }
+                if (!j.JobId.StartsWith(JobPrefix, StringComparison.Ordinal)) continue;
+                if (!_byJob.TryGetValue(j.JobId, out var r))
+                {
+                    if (_scanned) await OrphanAsync(j, Vehicle).ConfigureAwait(false);
+                    continue;
+                }
+                if (r.Status >= 600) continue;   // shk：改车 / 取消由扫描处理，进度回写不覆盖
+                bool arrived = j.RequestId is not null && _moves.QueryRequest(j.RequestId) == RequestState.Completed;
+                int rms = j.ClaimedBy ?? 0;
+                int? want = j.Status switch
+                {
+                    JobStatus.New => 0,
+                    JobStatus.Claimed or JobStatus.Queued => 1,
+                    JobStatus.Dispatched => arrived ? 2 : 1,
+                    JobStatus.PickedUp => arrived ? 4 : 3,
+                    _ => null,
+                };
+                if (want is int w && (w != r.Status || r.RmsId != (w == 0 ? 0 : rms)))
+                {
+                    await _repo.UpdateProgressAsync(r.TaskNo, w, w == 0 ? 0 : rms).ConfigureAwait(false);
+                    r = r with { Status = w, RmsId = w == 0 ? 0 : rms };
+                    Remember(r);
+                }
+                if (j.Status == JobStatus.ManualRequired)
+                    Warn($"manual:{j.JobId}", $"作业 {j.JobId}（rms_tasks {r.TaskNo}，车 {rms}）待人工处理");
+                else if (j.Status == JobStatus.Dispatched && j.Segment == 1 && arrived)
+                    await PickupAsync(j, r, Vehicle(rms)).ConfigureAwait(false);
+                else if (j.Status == JobStatus.PickedUp && arrived)
+                    await DropoffAsync(j, r, Vehicle(rms)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Warn($"job:{j.JobId}", $"作业 {j.JobId} 桥接处理失败（下一轮重试）：{ex.GetBaseException().Message}");
+            }
+        }
+    }
+
+    /// <summary>shk：段 1 到起点：顶升（车已载货则跳过）→ 起点货位回写 → status 3 → ConfirmPickup 提交段 2【迁移方案§2.3.12 E-3】</summary>
+    private async Task PickupAsync(JobRecord j, BusinessTask r, VehicleView? v)
+    {
+        int rms = j.ClaimedBy!.Value;
+        string key = j.JobId + "#1";
+        if (!_serviceDone.Contains(key) && v?.Load != LoadState.Loaded)
+        {
+            var res = Service(key, rms, MoveKind.PickUp);
+            if (res is null) return;
+            if (!res.Ok) { Warn($"svc:{key}", $"作业 {j.JobId} 车 {rms} 取货（顶升）未完成：{res.Reason}，稍后重试"); return; }
+        }
+        _serviceDone.Add(key);
+        EndService(key);
+        await _repo.PickedUpAsync(r).ConfigureAwait(false);
+        await _repo.UpdateProgressAsync(r.TaskNo, 3, rms).ConfigureAwait(false);
+        Remember(r with { Status = 3, RmsId = rms });
+        var o = _coordinator.ConfirmPickup(j.JobId, _nowTick());
+        _serviceDone.Remove(key);
+        if (o.Status == SubmitStatus.Rejected) Warn($"seg2:{j.JobId}", $"作业 {j.JobId} 段 2 提交被拒：{o.Reason}");
+        Event($"取货完成 {j.JobId}：车 {rms} 在 {r.StartCell}，段 2 {o.Status}");
+    }
+
+    /// <summary>shk：段 2 到终点：放下（车已空载则跳过）→ 终点货位 + IO_CONTROL = 12 → 收尾删行 → ConfirmDropoff【迁移方案§2.3.12 E-3】</summary>
+    private async Task DropoffAsync(JobRecord j, BusinessTask r, VehicleView? v)
+    {
+        int rms = j.ClaimedBy!.Value;
+        string key = j.JobId + "#2";
+        if (!_serviceDone.Contains(key) && v?.Load != LoadState.Empty)
+        {
+            var res = Service(key, rms, MoveKind.DropOff);
+            if (res is null) return;
+            if (!res.Ok) { Warn($"svc:{key}", $"作业 {j.JobId} 车 {rms} 放货（放下）未完成：{res.Reason}，稍后重试"); return; }
+        }
+        _serviceDone.Add(key);
+        EndService(key);
+        if (!_dropWritten.Contains(j.JobId))
+        {
+            await _repo.DroppedAsync(r).ConfigureAwait(false);
+            _dropWritten.Add(j.JobId);
+        }
+        await _repo.FinishAsync(r, rms).ConfigureAwait(false);
+        Forget(r);
+        _coordinator.ConfirmDropoff(j.JobId, _nowTick());
+        _serviceDone.Remove(key);
+        _dropWritten.Remove(j.JobId);
+        Event($"放货完成 {j.JobId}：车 {rms} 在 {r.EndCell}，业务已回写（IO_CONTROL = 12、T_DEVICE_TASK 推进、删行）");
+    }
+
+    /// <summary>
+    /// shk：业务行已不在的活动作业：载货段已到终点且车已放下（收尾后、确认前中断）→ 补 ConfirmDropoff；未取货的 → 取消（行被删 = 业务取消）；其余载货中的只告警等人工【迁移方案§2.3.12 E-3】
+    /// </summary>
+    private Task OrphanAsync(JobRecord j, Func<int, VehicleView?> vehicle)
+    {
+        int now = _nowTick();
+        bool loadedSeg = j.Status == JobStatus.PickedUp || j.Segment == 2;
+        if (loadedSeg)
+        {
+            var v = j.ClaimedBy is int rms ? vehicle(rms) : null;
+            bool arrived = j.RequestId is not null && _moves.QueryRequest(j.RequestId) == RequestState.Completed;
+            if (v is not null && v.Load == LoadState.Empty && (arrived || v.LastConfirmed.CellIdx == j.Dropoff.CellIdx))
+            {
+                _coordinator.ConfirmDropoff(j.JobId, now);
+                Event($"补确认放货 {j.JobId}：业务已收尾（行已删），车 {j.ClaimedBy} 已放下");
+            }
+            else Warn($"orphan:{j.JobId}", $"作业 {j.JobId} 载货中但业务行已删除，请人工处理");
+            return Task.CompletedTask;
+        }
+        var res = _coordinator.CancelJob(j.JobId, now, false, "业务行已删除");
+        if (res.State == CancelJobState.Cancelled) Event($"取消 {j.JobId}：业务行已删除，作业已作废");
+        else if (res.State == CancelJobState.Rejected) Warn($"orphan:{j.JobId}", $"作业 {j.JobId} 业务行已删除，取消被拒：{res.Reason}");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// shk：原地服务一步（键 = 作业号#段）：没在途就发起并返回 null；在途未完成返回 null；完成返回结果（失败记重试时刻，到点前不再发起）【迁移方案§2.3.12 E-3】
+    /// </summary>
+    private VehicleServiceResult? Service(string key, int rms, MoveKind kind)
+    {
+        if (_svc.TryGetValue(key, out var s))
+        {
+            if (!s.Task.IsCompleted) return null;
+            _svc.Remove(key);
+            var res = s.Task.IsCompletedSuccessfully ? s.Task.Result : new VehicleServiceResult(false, s.Task.Exception?.GetBaseException().Message ?? "原地服务异常");
+            if (!res.Ok) _retryAt[key] = _utcNow().AddMilliseconds(_opt.ServiceRetryMs);
+            return res;
+        }
+        if (_retryAt.TryGetValue(key, out var at) && _utcNow() < at) return null;
+        _retryAt.Remove(key);
+        _svc[key] = (kind, _service(rms, kind));
+        Event($"原地{(kind == MoveKind.PickUp ? "取货（顶升）" : "放货（放下）")} {key}：车 {rms}");
+        return null;
+    }
+
+    /// <summary>shk：本段原地服务已有定论（车报完成，或车已是目标载货状态）：清掉在途 / 重试记录，避免残留结果被后续误用【迁移方案§2.3.12 E-3】</summary>
+    private void EndService(string key)
+    {
+        _svc.Remove(key);
+        _retryAt.Remove(key);
+    }
+
+    private void Remember(BusinessTask r)
+    {
+        _rows[r.TaskNo] = r;
+        if (r.JobId != null) _byJob[r.JobId] = r;
+    }
+
+    private void Forget(BusinessTask r)
+    {
+        _rows.Remove(r.TaskNo);
+        if (r.JobId != null) _byJob.Remove(r.JobId);
+    }
+
+    private void Event(string s)
+    {
+        lock (_events)
+        {
+            _events.Add(s);
+            if (_events.Count > 2000) _events.RemoveRange(0, _events.Count - 2000);
+        }
+        _info(s);
+    }
+
+    /// <summary>shk：按键限频告警（同一键 WarnRepeatSec 秒内只报一次）</summary>
+    private void Warn(string key, string s)
+    {
+        var now = _utcNow();
+        if (_warned.TryGetValue(key, out var last) && (now - last).TotalSeconds < _opt.WarnRepeatSec) return;
+        _warned[key] = now;
+        lock (_events) _events.Add("告警：" + s);
+        _warn(s);
+    }
+}

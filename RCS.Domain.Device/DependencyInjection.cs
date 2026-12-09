@@ -1,4 +1,5 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Kean.Domain.Device
 {
@@ -79,6 +80,10 @@ namespace Kean.Domain.Device
 
             // shk：内核车辆链路提供者（单例，只在 Kernel:Mode ≠ Off 时被 StartKernel 解析；Off 模式不建任何对象）【迁移方案§2.3.12 E-1】
             services.AddSingleton<Kernel.Vehicles.IVehicleLinkProvider, Connections.GalaxisVehicleLinkProvider>();
+
+            // 内核车型提供者（Galaxis 四向穿梭板）：车型适配 + 帧编解码；Galaxis 参数由 Startup 按 Kernel:Galaxis 节绑定，未绑定时用默认值（2026-12-09 自内核迁入）
+            services.TryAddSingleton(new Vehicles.Galaxis.GalaxisOptions());
+            services.AddSingleton<Kernel.Vehicles.IVehicleModelProvider, Vehicles.GalaxisFourWayModelProvider>();
 
             // 前端监控推送适配器（由 Domain.Kernel 经 IKernelFrontendNotifier 调用，隔离 ISocketConnection）
             services.AddScoped<Kernel.Connections.IKernelFrontendNotifier, Connections.KernelFrontendNotifier>();

@@ -7,11 +7,12 @@ using System.Threading.Tasks;
 namespace Kean.Presentation.Rest.Backgrounds
 {
     /// <summary>
-    /// GALAXIS 穿梭板 TCP 通讯后台
-    /// 1.连
+    /// GALAXIS 穿梭板 TCP 通讯后台：连接归原程序，内核只经 TcpVehicleGateway 入队、启动时校验链路在监听。
+    /// Kernel:Mode = Off 时不打开（穿梭板只由内核调度，旧调度不支持 Galaxis 协议），保持迁移前行为。
     /// </summary>
     public class GalaxisTcpBackground(
         ILogger<GalaxisTcpBackground> logger,                                // 日志
+        Domain.Kernel.KernelOptions kernelOptions,                           // 内核配置（Off 时不打开穿梭板通讯）
         Application.Command.Interfaces.IDeviceService deviceCommandService  // 设备命令服务
     ) : BackgroundService
     {
@@ -22,6 +23,11 @@ namespace Kean.Presentation.Rest.Backgrounds
          */
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
+            if (kernelOptions.Mode == Domain.Kernel.KernelMode.Off)
+            {
+                logger.LogInformation("调度内核未启用（Kernel:Mode = Off），不打开穿梭板 TCP 通讯。");
+                return;
+            }
             try
             {
                 _finalizer = await deviceCommandService.CreateConnectionTcp("GalaxisTcpConnection");

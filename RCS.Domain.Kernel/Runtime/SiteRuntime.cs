@@ -61,6 +61,8 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
                        IClock clock, IKernelStore? store = null, IEvasionScorer? evasionScorer = null,
                        IKernelInputRecorder? inputRecorder = null,   // yzc: 【章节13-编排层】可选输入消息记录器（回放日志）
                        IKernelAuditSink? auditSink = null) {   // shk：可选审计 / 告警外发端口，放在末尾不影响现有构造调用【迁移方案§1.2-阶段0】
+        // 有序外发通道最先建：之后任何 Raise 都经它外发告警（2026-12-09 自 Host 抽出为 HostOutbox）
+        _host = new HostOutbox(auditSink, p => PermitAvailable?.Invoke(p), ReportHostFault);
         _map = map;
         // shk：多层地图自检：格数必须 = 每层格数 × 层数、层号不重复，否则全局格号换算会错位（宁可不启动）【迁移方案§2.3.10】
         if (map.Cells.Count != map.LayerSize * map.LayerCount)
@@ -69,7 +71,6 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
             throw new ArgumentException("地图层号有重复", nameof(map));
         _recorder = inputRecorder;
         _cfg = map.Config ?? new KernelConfig();
-        _auditSink = auditSink;
         // shk：生产配置要求必须注入持久化实现；漏配时直接拒绝启动，而不是静默退回内存库（重启会丢全部占用）【迁移方案§1.2-阶段0】
         if (store == null && _cfg.RequireStore)
             throw new ArgumentNullException(nameof(store), "KernelConfig.RequireStore=true：生产模式必须注入 IKernelStore，不允许退回内存库");

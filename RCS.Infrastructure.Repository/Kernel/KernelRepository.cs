@@ -1,9 +1,7 @@
 #nullable enable
-using AutoMapper;
 using Kean.Domain.Kernel;
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Repositories;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
@@ -17,7 +15,7 @@ namespace Kean.Infrastructure.Repository.Kernel
     /// <summary>
     /// 调度内核运行态持久化仓储（对应 site_runtime / tick_epoch / vehicle_runtime / route / route_step / vehicle_intent / lease / kernel_operation）
     /// </summary>
-    public sealed class KernelRepository(IMapper mapper, IDefaultDb database, KernelOptions options) : IKernelRuntimeRepository
+    public sealed class KernelRepository(IDefaultDb database, KernelOptions options) : IKernelRuntimeRepository
     {
         private readonly int _timeoutSec = Math.Max(1, (options.StoreTimeoutMs + 999) / 1000);
 
@@ -27,27 +25,27 @@ namespace Kean.Infrastructure.Repository.Kernel
             return database;
         }
 
-        public async Task<SiteRuntimeModel?> GetSiteRuntimeForUpdateAsync(string siteId, bool holdLock = false)
+        public async Task<site_runtime?> GetSiteRuntimeForUpdateAsync(string siteId, bool holdLock = false)
         {
             var row = await Db().From<site_runtime>()
                 .Lock(holdLock ? Lock.UHoldLock : Lock.Ulock)
                 .Where(s => s.site_id == siteId)
                 .Single()
                 .ConfigureAwait(false);
-            return mapper.Map<SiteRuntimeModel?>(row);
+            return row.AsUtc();
         }
 
-        public async Task InsertSiteRuntimeAsync(SiteRuntimeModel model)
+        public async Task InsertSiteRuntimeAsync(site_runtime model)
         {
             await Db().From<site_runtime>()
-                .Add(mapper.Map<site_runtime>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
 
-        public async Task UpdateSiteRuntimeAsync(SiteRuntimeModel model)
+        public async Task UpdateSiteRuntimeAsync(site_runtime model)
         {
             await Db().From<site_runtime>()
-                .Update(mapper.Map<site_runtime>(model))
+                .Update(model)
                 .ConfigureAwait(false);
         }
 
@@ -67,9 +65,9 @@ namespace Kean.Infrastructure.Repository.Kernel
                 .ConfigureAwait(false);
         }
 
-        public async Task<long> InsertTickEpochAsync(TickEpochModel model)
+        public async Task<long> InsertTickEpochAsync(tick_epoch model)
         {
-            var entity = mapper.Map<tick_epoch>(model);
+            var entity = model;
             var id = await Db().From<tick_epoch>().Add(entity).ConfigureAwait(false);
             return Convert.ToInt64(id);
         }
@@ -110,36 +108,36 @@ namespace Kean.Infrastructure.Repository.Kernel
                 .ConfigureAwait(false);
         }
 
-        public async Task<VehicleRuntimeRowModel?> GetVehicleForUpdateAsync(string siteId, int rmsId)
+        public async Task<vehicle_runtime?> GetVehicleForUpdateAsync(string siteId, int rmsId)
         {
             var row = await Db().From<vehicle_runtime>()
                 .Lock(Lock.Ulock)
                 .Where(v => v.site_id == siteId && v.rms_id == rmsId)
                 .Single()
                 .ConfigureAwait(false);
-            return mapper.Map<VehicleRuntimeRowModel?>(row);
+            return row.AsUtc();
         }
 
-        public async Task<VehicleRuntimeRowModel?> GetVehicleAsync(string siteId, int rmsId)
+        public async Task<vehicle_runtime?> GetVehicleAsync(string siteId, int rmsId)
         {
             var row = await Db().From<vehicle_runtime>()
                 .Where(v => v.site_id == siteId && v.rms_id == rmsId)
                 .Single()
                 .ConfigureAwait(false);
-            return mapper.Map<VehicleRuntimeRowModel?>(row);
+            return row.AsUtc();
         }
 
-        public async Task InsertVehicleAsync(VehicleRuntimeRowModel model)
+        public async Task InsertVehicleAsync(vehicle_runtime model)
         {
             await Db().From<vehicle_runtime>()
-                .Add(mapper.Map<vehicle_runtime>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
 
-        public async Task UpdateVehicleAsync(VehicleRuntimeRowModel model)
+        public async Task UpdateVehicleAsync(vehicle_runtime model)
         {
             await Db().From<vehicle_runtime>()
-                .Update(mapper.Map<vehicle_runtime>(model))
+                .Update(model)
                 .ConfigureAwait(false);
         }
 
@@ -153,24 +151,24 @@ namespace Kean.Infrastructure.Repository.Kernel
             return row != null;
         }
 
-        public async Task InsertRouteAsync(RouteRowModel route, IReadOnlyList<RouteStepRowModel> steps)
+        public async Task InsertRouteAsync(route route, IReadOnlyList<route_step> steps)
         {
             var db = Db();
-            await db.From<route>().Add(mapper.Map<route>(route)).ConfigureAwait(false);
+            await db.From<route>().Add(route).ConfigureAwait(false);
             if (steps.Count > 0)
             {
-                await db.From<route_step>().AddRange(mapper.Map<List<route_step>>(steps)).ConfigureAwait(false);
+                await db.From<route_step>().AddRange(steps).ConfigureAwait(false);
             }
         }
 
-        public async Task<VehicleIntentRowModel?> GetActiveIntentForUpdateAsync(string siteId, int rmsId, string intentKind)
+        public async Task<vehicle_intent?> GetActiveIntentForUpdateAsync(string siteId, int rmsId, string intentKind)
         {
             var row = await Db().From<vehicle_intent>()
                 .Lock(Lock.Ulock)
                 .Where(i => i.site_id == siteId && i.rms_id == rmsId && i.intent_kind == intentKind && i.state == "Active")
                 .Single()
                 .ConfigureAwait(false);
-            return mapper.Map<VehicleIntentRowModel?>(row);
+            return row.AsUtc();
         }
 
         public async Task UpdateIntentStateAsync(Guid intentId, string toState, long newVersion, DateTime updatedAtUtc)
@@ -181,10 +179,10 @@ namespace Kean.Infrastructure.Repository.Kernel
                 .ConfigureAwait(false);
         }
 
-        public async Task InsertIntentAsync(VehicleIntentRowModel model)
+        public async Task InsertIntentAsync(vehicle_intent model)
         {
             await Db().From<vehicle_intent>()
-                .Add(mapper.Map<vehicle_intent>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
 
@@ -222,44 +220,44 @@ namespace Kean.Infrastructure.Repository.Kernel
                 .ConfigureAwait(false);
         }
 
-        public async Task<KernelOperationRowModel?> GetOperationAsync(string siteId, Guid operationId)
+        public async Task<kernel_operation?> GetOperationAsync(string siteId, Guid operationId)
         {
             var row = await Db().From<kernel_operation>()
                 .Where(o => o.site_id == siteId && o.operation_id == operationId)
                 .Single()
                 .ConfigureAwait(false);
-            return mapper.Map<KernelOperationRowModel?>(row);
+            return row.AsUtc();
         }
 
-        public async Task InsertOperationAsync(KernelOperationRowModel model)
+        public async Task InsertOperationAsync(kernel_operation model)
         {
             await Db().From<kernel_operation>()
-                .Add(mapper.Map<kernel_operation>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
 
-        public async Task<LeaseRowModel?> GetLeaseForUpdateAsync(Guid leaseId)
+        public async Task<lease?> GetLeaseForUpdateAsync(Guid leaseId)
         {
             var row = await Db().From<lease>()
                 .Lock(Lock.Ulock)
                 .Where(l => l.lease_id == leaseId)
                 .Single()
                 .ConfigureAwait(false);
-            return mapper.Map<LeaseRowModel?>(row);
+            return row.AsUtc();
         }
 
-        public async Task InsertLeaseAsync(LeaseRowModel model)
+        public async Task InsertLeaseAsync(lease model)
         {
             await Db().From<lease>()
-                .Add(mapper.Map<lease>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
 
-        public async Task UpdateLeaseAsync(LeaseRowModel model)
+        public async Task UpdateLeaseAsync(lease model)
         {
             await Db().From<lease>()
                 .Update(
-                    mapper.Map<lease>(model),
+                    model,
                     nameof(lease.site_id),
                     nameof(lease.build_id),
                     nameof(lease.layer),
@@ -330,11 +328,11 @@ namespace Kean.Infrastructure.Repository.Kernel
             }
 
             return new KernelRawSnapshotData(
-                mapper.Map<List<VehicleRuntimeRowModel>>(vehicles),
-                mapper.Map<List<RouteRowModel>>(routes),
-                mapper.Map<List<RouteStepRowModel>>(steps),
-                mapper.Map<List<VehicleIntentRowModel>>(intents),
-                mapper.Map<List<LeaseRowModel>>(leases));
+                vehicles.AsUtc(),
+                routes.AsUtc(),
+                steps.AsUtc(),
+                intents.AsUtc(),
+                leases.AsUtc());
         }
     }
 }

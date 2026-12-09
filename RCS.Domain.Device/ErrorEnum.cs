@@ -39,5 +39,7 @@
         public const string 等待安迈分配货位中 = "09031";
         public const string 提升机未上报入车完成 = "09032";
         public const string 允许AGV取放 = "09033";
+        public const string 内核管理车辆不支持该人工操作 = "09034";
+        public const string 内核人工命令未执行 = "09035";
     }
 }

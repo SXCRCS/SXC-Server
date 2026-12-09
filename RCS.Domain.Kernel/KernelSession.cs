@@ -25,7 +25,7 @@ namespace Kean.Domain.Kernel
         }
 
         /// <summary>shk：Active 时挂上派车执行器、作业库、移动网关（Shadow 不挂）【迁移方案§2.3.12 E-3】</summary>
-        internal void AttachDispatch(DispatchCoordinator coordinator, IJobStore jobs, IMoveGateway moves, Kean.Domain.Kernel.Bridge.BusinessBridge? bridge = null,
+        internal void AttachDispatch(DispatchCoordinator coordinator, IJobStore jobs, IMoveGateway moves, Kean.Domain.Kernel.Legacy.BusinessBridge? bridge = null,
                                      StrategyConfig? strategy = null, IReadOnlyList<ChargerConfig>? chargers = null)
         {
             Coordinator = coordinator;
@@ -43,16 +43,16 @@ namespace Kean.Domain.Kernel
         public IReadOnlyList<ChargerConfig> Chargers { get; private set; } = Array.Empty<ChargerConfig>();
 
         /// <summary>shk：业务桥接（Active；Shadow 为 null）；由宿主的桥接循环按 Kernel:Bridge:TickMs 调 TickAsync【迁移方案§2.3.12 E-3】</summary>
-        public Kean.Domain.Kernel.Bridge.BusinessBridge? Bridge { get; private set; }
+        public Kean.Domain.Kernel.Legacy.BusinessBridge? Bridge { get; private set; }
 
         /// <summary>shk：桥接一拍（会话已关停或非 Active 直接返回）；异常在桥接内部只告警【迁移方案§2.3.12 E-3】</summary>
         public Task PumpBridgeAsync() => Volatile.Read(ref _disposed) != 0 || Bridge is null ? Task.CompletedTask : Bridge.TickAsync();
 
         /// <summary>shk：投影写入器（Off 不建；Kernel:Projection:Enabled = false 时为 null）【迁移方案§2.3.12 E-4】</summary>
-        public Kean.Domain.Kernel.Projection.ProjectionWriter? Projection { get; private set; }
+        public Kean.Domain.Kernel.Legacy.ProjectionWriter? Projection { get; private set; }
 
         /// <summary>shk：挂上投影写入器（组装时调用，会话关停时先于内核停止）【迁移方案§2.3.12 E-4】</summary>
-        internal void AttachProjection(Kean.Domain.Kernel.Projection.ProjectionWriter projection) => Projection = projection;
+        internal void AttachProjection(Kean.Domain.Kernel.Legacy.ProjectionWriter projection) => Projection = projection;
 
         /// <summary>shk：内核时钟（单调）</summary>
         public IClock Clock { get; }

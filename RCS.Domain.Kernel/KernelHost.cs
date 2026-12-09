@@ -23,6 +23,9 @@ namespace Kean.Domain.Kernel
         /// <summary>当前运行模式（未启动为 Off）</summary>
         public KernelMode Mode => Session?.Mode ?? KernelMode.Off;
 
+        /// <summary>内核是否以 Active 挂载（旧作业门控、人工入口转调统一按此判断）</summary>
+        public bool IsActive => Mode == KernelMode.Active;
+
         /// <summary>
         /// shk：挂载会话；已有会话时拒绝（返回 false），作用逻辑：同一进程同一时刻只允许一个内核写者，重启必须先 Detach 并回收旧会话【迁移方案§2.3.12 E-1】
         /// </summary>

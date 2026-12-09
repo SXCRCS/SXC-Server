@@ -16,5 +16,3 @@ public sealed record BusinessTask(
     int RmsId,
     string? JobId);
 
-/// <summary>取/放货后返回给领域层的前端货位状态广播提示（事务提交后由领域层推送）</summary>
-public sealed record CellBroadcastHint(bool ShouldBroadcast, string CellCode, int Loaded);

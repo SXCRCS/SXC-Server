@@ -29,7 +29,8 @@ namespace Kean.Domain.Device.CommandHandlers
         IInterfaceService interfaceService,
         CommonOption common,
         AutoBettey autoBettey,
-        IRmsvehiclesRepository rmsvehiclesRepository
+        IRmsvehiclesRepository rmsvehiclesRepository,
+        IKernelManualPort kernelManual          // 旧人工入口转调内核（E-4）
     ) : CommandHandler<ManualSendCommand>
     {
         /// <summary>
@@ -37,6 +38,21 @@ namespace Kean.Domain.Device.CommandHandlers
         /// </summary>
         public override async Task Handle(ManualSendCommand command, CancellationToken cancellationToken)
         {
+            // E-4：内核以 Active 管理该车时，手动换层转为内核人工移车到目标层的格（不再手动建 task_kind = 5 的 rms_tasks）
+            if (command.ValidationResult.IsValid && command.Id == 0 && command.Type == InstructionType.ElevatorChangeLayer
+                && int.TryParse(command.Device, out var kernelVehicle) && kernelManual.Manages(kernelVehicle))
+            {
+                var target = command.DestinationCoordinate?.Length == 8 ? common.GetCellFromZXY(command.DestinationCoordinate) : null;
+                if (target == null)
+                {
+                    await commandBus.Notify(nameof(command.DestinationCoordinate), ErrorEnum.四向车起点或终点坐标不正确, command.DestinationCoordinate,
+                        cancellationToken: cancellationToken);
+                    return;
+                }
+                await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, "Move", kernelVehicle, target.cell_code,
+                    "旧界面手动换层", nameof(command.Device), command.Device, cancellationToken);
+                return;
+            }
             if (command.ValidationResult.IsValid)
             {
                 // 标准指令

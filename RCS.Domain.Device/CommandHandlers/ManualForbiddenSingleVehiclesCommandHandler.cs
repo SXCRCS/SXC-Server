@@ -23,7 +23,9 @@ namespace Kean.Domain.Device.CommandHandlers
         ILogger<ManualForbiddenSingleVehiclesCommandHandler> logger,     // 日志
         IRmsvehiclesRepository rmsvehiclesRepository,
          ISocketConnection socketConnection,
-         CGetInfo cGetInfo
+         CGetInfo cGetInfo,
+        ICommandBus commandBus,                 // 命令总线
+        IKernelManualPort kernelManual          // 旧人工入口转调内核（E-4）
     ) : CommandHandler<ManualForbiddenSingleVehiclesCommand>
     {
         /// <summary>
@@ -33,6 +35,14 @@ namespace Kean.Domain.Device.CommandHandlers
         {
             //0禁用  1 自动
             //enable    disable
+            // E-4：内核以 Active 管理该车时，启用 / 禁用转为内核人工命令，不再直接写 rms_vehicles.auto
+            if (command != null && command.Vehicle != 0 && kernelManual.Manages(command.Vehicle))
+            {
+                var action = command.Forbidden == "enable" ? "Enable" : "Disable";
+                await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, action, command.Vehicle, null,
+                    "旧界面单车启用 / 停用", nameof(command.Vehicle), command.Vehicle, cancellationToken);
+                return;
+            }
             if (command != null)
             {
                 bool ifis =true;

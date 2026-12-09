@@ -43,6 +43,7 @@ namespace Kean.Presentation.Rest
             DependencyInject(services
                 // shk：先按 appsettings 的 Kernel 节注册绑定好的内核配置（内核领域与仓储里的 TryAdd 默认值就不会生效）【迁移方案§2.3.12 E-1】
                 .AddSingleton(configuration.GetSection("Kernel").Get<Domain.Kernel.KernelOptions>() ?? new Domain.Kernel.KernelOptions())
+                .AddSingleton(configuration.GetSection("Kernel:Galaxis").Get<Domain.Device.Vehicles.Galaxis.GalaxisOptions>() ?? new Domain.Device.Vehicles.Galaxis.GalaxisOptions())
                 .AddSwaggerGen(options =>
                 {
                     options.OperationFilter<SwaggerFilter>();
@@ -63,13 +64,14 @@ namespace Kean.Presentation.Rest
                 .AddBackground(options =>
                 {
                     options.Host<InitDictdateBackground>();
-                    // shk：调度内核后台（Mode = Off 直接返回；GalaxisTcpBackground 仍保持注释，内核模式由内核打开穿梭板 TCP）【迁移方案§2.3.12 E-1】
+                    // 穿梭板 TCP 通讯后台：连接归原程序（建立 / 接收 / ACK / 关闭），内核只经 TcpVehicleGateway 入队；Kernel:Mode = Off 时不打开，保持迁移前行为。须排在 KernelBackground 之前，内核启动时会校验链路已在监听
+                    options.Host<GalaxisTcpBackground>();
+                    // 调度内核后台（Mode = Off 直接返回）
                     options.Host<KernelBackground>();
                     ////输送机
                     //options.Host<SiemensPlcBackground>();
                     //1021 车 LJ3
                     options.Host<SiemensPlcVehical1Background>();
-                    //options.Host<GalaxisTcpBackground>();
                     //22
                     options.Host<SiemensPlcVehical2Background>();
                     //1023

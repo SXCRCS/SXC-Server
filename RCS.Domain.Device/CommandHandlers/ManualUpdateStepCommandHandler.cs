@@ -28,7 +28,8 @@ namespace Kean.Domain.Device.CommandHandlers
         IRMSTaskRepository rMSTaskRepository,
         ICellCommonRepository cellCommonRepository,
         CGetInfo cGetInfo,
-        IRmsInstructionsRepository rmsInstructionsRepository
+        IRmsInstructionsRepository rmsInstructionsRepository,
+        IKernelManualPort kernelManual          // 旧人工入口转调内核（E-4）
     ) : CommandHandler<ManualUpdateStepCommand>
     {
         /// <summary>
@@ -37,6 +38,12 @@ namespace Kean.Domain.Device.CommandHandlers
         /// </summary>
         public override async Task Handle(ManualUpdateStepCommand command, CancellationToken cancellationToken)
         {
+            // E-4：内核以 Active 管理该车时，人工修改步骤直接拒绝（用户 2026-12-09 确认）
+            if (command.ValidationResult.IsValid && kernelManual.Manages(command.vehicles))
+            {
+                await KernelManualRoute.Reject(commandBus, nameof(command.Id), command.Id, cancellationToken);
+                return;
+            }
             if (command.ValidationResult.IsValid)
             {
                 var allowedTaskKinds = new[] { 1, 2, 3 };

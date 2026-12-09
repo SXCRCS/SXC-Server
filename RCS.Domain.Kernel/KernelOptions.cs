@@ -113,8 +113,7 @@ namespace Kean.Domain.Kernel
         /// <summary>shk：车辆网关参数（Kernel:Gateway 节）；启动时复制一份，Shadow 由 Mode 决定，不读配置里的 Shadow【迁移方案§2.3.12 E-1】</summary>
         public Vehicles.VehicleGatewayOptions Gateway { get; set; } = new();
 
-        /// <summary>shk：Galaxis 车型参数（Kernel:Galaxis 节）；DeviceNos 未配的车由链路提供者按 WCS_DEVICE 的 tcpNo / DeviceNo 补齐【迁移方案§2.3.12 E-1 / E-Q5】</summary>
-        public Vehicles.Galaxis.GalaxisOptions Galaxis { get; set; } = new();
+        // Galaxis 车型参数（Kernel:Galaxis 节）已随车型迁到 RCS.Domain.Device（GalaxisOptions，由 Startup 绑定），内核不再持有具体车型配置（2026-12-09）
 
         /// <summary>shk：自动登记新车：库里没有、但链路里有的车，收到第一条有效位置时按车自报的格登记进内核；作用逻辑：首次上线不用逐台人工登记，位置以车载码板为准（false = 只能人工登记）【迁移方案§2.3.12 E-1】</summary>
         public bool AutoRegisterVehicles { get; set; } = true;

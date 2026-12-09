@@ -17,7 +17,7 @@ public sealed partial class SiteRuntime {
     /// </summary>
     public Task<SegmentPermitResult> RequestPermitAsync(int rmsId, string routeId, int fromStep, int toStep, CancellationToken ct = default) {
         SegmentPermitResult NotReady() => new SegmentPermitResult.Hold(new PermitBlocker(null, Math.Max(0, fromStep), WaitReason.NotReady));
-        if (_disposed || OnLoop || _recoveryFailed || _writerFenced) return Task.FromResult(NotReady());   // shk：重建失败 fail-closed 时不判许可【迁移方案§5-C-9】
+        if (_disposed || OnLoop || _recoveryFailed || _fence.IsFenced) return Task.FromResult(NotReady());   // shk：重建失败 fail-closed 时不判许可【迁移方案§5-C-9】
         var pending = Enqueue(KernelMessageKind.Permit, nameof(RequestPermitAsync), (rmsId, routeId, fromStep, toStep),
                               () => EvaluatePermit(rmsId, routeId, fromStep, toStep), onDisposed: NotReady);
         if (_cfg.HostedAsyncMode) return AwaitPermitAsync(pending, ct);   // shk：宿主异步模式走真异步，不占住调用线程【迁移方案§5-C-6】

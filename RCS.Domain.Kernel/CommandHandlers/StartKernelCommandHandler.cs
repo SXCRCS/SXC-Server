@@ -1,6 +1,5 @@
 using Kean.Domain.Kernel.Commands;
 using Kean.Domain.Kernel.Vehicles;
-using Kean.Domain.Kernel.Vehicles.Galaxis;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 
@@ -23,6 +22,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
         IDeviceTaskStore deviceTasks,                // 设备任务台账
         IKernelAuditSink audit,                      // 审计 / 告警外发
         IVehicleLinkProvider links,                  // 车辆链路提供者（Domain.Device 实现）
+        IVehicleModelProvider vehicleModels,         // 车型提供者：车型适配 + 帧编解码（Domain.Device 实现，2026-12-09 迁出内核）
         IPersistentJobStore jobs,                    // 作业库（Active 用，E-2 的 KernelJobRepository）
         IBusinessTaskPort business,                  // shk：业务桥接端口（Active 的业务桥接用，rms_tasks / 货位 / IO_CONTROL / T_DEVICE_TASK）【迁移方案§2.3.12 E-3】
         IKernelProjectionSink projection             // shk：投影输出（rms_vehicles / 锁格 / vehicle_occupancy / 推前端）【迁移方案§2.3.12 E-4】
@@ -102,9 +102,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
             var link = await links.CreateAsync(ct).ConfigureAwait(false);
             cleanup.Push(async () => await link.CloseAsync().ConfigureAwait(false));
 
-            // shk：⑤ 编解码：配置里没写车载设备号的车，用链路提供者按设备配置给出的号补齐（E-Q5）；seer 键是格码，换成全局格，地图上没有的格码忽略
-            var gal = options.Galaxis;
-            foreach (var (rms, no) in link.DeviceNos) gal.DeviceNos.TryAdd(rms, no);
+            // shk：⑤ 编解码：由车型提供者按链路给出的车载设备号建（配置里没写设备号的车按链路补齐，E-Q5）；seer 键是格码，换成全局格，地图上没有的格码忽略
             var seerByCode = await maps.LoadSeerAsync().ConfigureAwait(false);
             var seer = new Dictionary<int, CellSeer>();
             int seerMissing = 0;
@@ -113,7 +111,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 if (pub.Codes.TryGetCell(code, out int cell)) seer[cell] = v; else seerMissing++;
             }
             if (seerMissing > 0) logger.LogWarning(DomainParameter.LogEventId, "WCS_CELL 有 {Count} 个格码不在已发布地图上，其实测坐标忽略。", seerMissing);
-            var codec = new GalaxisVehicleCodec(new GalaxisWireMap(map, gal, seer), gal);
+            var codec = vehicleModels.CreateCodec(map, link.DeviceNos, seer);
 
             // shk：⑥ 网关：参数复制一份，Shadow 只由模式决定（不读配置里的 Shadow，防止 Active 被误配成不下发）
             var g = options.Gateway;
@@ -123,7 +121,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 StopEvidenceTimeoutMs = g.StopEvidenceTimeoutMs, PermitRetryMs = g.PermitRetryMs, TelemetryPeriodMs = g.TelemetryPeriodMs,
                 MaxSegmentCells = g.MaxSegmentCells, TimerMs = g.TimerMs, Shadow = mode == KernelMode.Shadow,
             };
-            var model = new FourWayModelAdapter();   // shk：车型耗时先用默认值，待现场标定（§2.3.9 C-6）
+            var model = vehicleModels.CreateAdapter();   // shk：车型耗时先用默认值，待现场标定（§2.3.9 C-6）
             var clock = new MonotonicClock();
             var gateway = new TcpVehicleGateway(map, model, codec, link.Link, deviceTasks, clock, gwOptions, lift: null,
                 log: s => logger.LogInformation(DomainParameter.LogEventId, "车辆网关：{Message}", s));
@@ -169,7 +167,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
         /// shk：⑤ 业务桥接（rms_tasks ⇄ 作业库，原地取放经网关）挂到会话，由宿主的桥接循环驱动。
         /// shk：执行器首拍会自己先做重启对账（Recover），所以这里不另调
         /// </summary>
-        private async Task BuildDispatchAsync(KernelSession session, SiteMap map, FourWayModelAdapter model, IClock clock, TcpVehicleGateway gateway)
+        private async Task BuildDispatchAsync(KernelSession session, SiteMap map, IVehicleAdapter model, IClock clock, TcpVehicleGateway gateway)
         {
             var runtime = session.Runtime;
             jobs.BindClock(runtime.UtcOfTick, runtime.TickOfUtc);
@@ -191,7 +189,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
             var coordinator = new DispatchCoordinator(options.SiteId, cfg, map, models, jobs, moves, builder,
                 new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => clock.UtcNow);
             // shk：⑤ 业务桥接：原地取放走网关原地服务；车况取内核快照；告警写日志【迁移方案§2.3.12 E-3】
-            var bridge = new Bridge.BusinessBridge(map, session.Publication.Codes, business, jobs, coordinator, moves,
+            var bridge = new Legacy.BusinessBridge(map, session.Publication.Codes, business, jobs, coordinator, moves,
                 (rms, kind) => gateway.ServiceAsync(rms, kind), () => runtime.Query().Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,
                 info: s => logger.LogInformation(DomainParameter.LogEventId, "业务桥接：{Message}", s),
                 warn: s => logger.LogWarning(DomainParameter.LogEventId, "业务桥接：{Message}", s));
@@ -233,7 +231,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
         /// </summary>
         private void AttachProjection(KernelSession session)
         {
-            var writer = new Projection.ProjectionWriter(options.SiteId, session.Publication, session.Mode, projection,
+            var writer = new Legacy.ProjectionWriter(options.SiteId, session.Publication, session.Mode, projection,
                 rms => session.Gateway.View(rms)?.LastTaskNo ?? 0,
                 rms => session.Jobs?.All().Any(j => j.Kind == IntentKind.Charging && j.Status == JobStatus.InService && j.ClaimedBy == rms) ?? false,
                 options.Projection.PeriodMs,

@@ -1,5 +1,4 @@
-﻿using Dapper;
-using Google.Protobuf.WellKnownTypes;
+﻿using Google.Protobuf.WellKnownTypes;
 using Kean.Domain.Device.algorithmKUn;
 using Kean.Domain.Device.Commands;
 using Kean.Domain.Device.Enums;

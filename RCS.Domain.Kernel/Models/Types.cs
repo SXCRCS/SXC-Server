@@ -108,7 +108,6 @@ public record KernelConfig(
     // yzc: false = 旧规则（原窗口过期即只看物理占用），仅用于仿真对照（KernelRunner --no-strict-order）
     bool StrictPassageOrder = true,
     int ResequenceWaitTicks = 4,          // yzc: 严格顺序下，后车因判据② 等一台原窗口已过期的晚点车超过此拍数 → 让晚点车重新规划（重排先后）
-    int PlanWaitBranches = 3,             // yzc: 已停用：编排层 #26 起规划器改为"递延等待 + 逐空闲区间出发"的完备等待（见 Planning.cs），不再读此项；保留字段只为 KernelRunner --no-wait-branches 等旧参数兼容
     // yzc: 编排层 #3（13-编排层 §3.3）：下发抛异常 = 结果未知，不回滚，按同一路线号每隔 N 拍重发；超过超时拍数仍未成功 → 转收尾（占用保持，等停稳证据 / 人工）
     int DispatchRetryIntervalTicks = 2,
     int DispatchRetryTimeoutTicks = 30,

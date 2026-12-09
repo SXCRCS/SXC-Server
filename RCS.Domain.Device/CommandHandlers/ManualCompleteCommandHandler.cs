@@ -21,7 +21,8 @@ namespace Kean.Domain.Device.CommandHandlers
         IInstructionRepository instructionRepository,   // 指令仓库
         IInterfaceService interfaceService,              // 接口域共享服务
         IRMSTaskRepository rMSTaskRepository,
-        ICellCommonRepository cellCommonRepository
+        ICellCommonRepository cellCommonRepository,
+        IKernelManualPort kernelManual          // 旧人工入口转调内核（E-4）
     ) : CommandHandler<ManualCompleteCommand>
     {
         /// <summary>
@@ -38,6 +39,13 @@ namespace Kean.Domain.Device.CommandHandlers
                 {
                     await commandBus.Notify(nameof(command.Id), ErrorEnum.指令不存在, command.Id,
                         cancellationToken: cancellationToken);
+                    return;
+                }
+
+                // E-4：涉及内核以 Active 管理的车时，人工完成直接拒绝（用户 2026-12-09 确认）
+                if (kernelManual.IsActive && await TouchesKernelVehicleAsync(instruction, command.Id < 0))
+                {
+                    await KernelManualRoute.Reject(commandBus, nameof(command.Id), command.Id, cancellationToken);
                     return;
                 }
 
@@ -226,6 +234,20 @@ namespace Kean.Domain.Device.CommandHandlers
                 await commandBus.Notify(command.ValidationResult,
                     cancellationToken: cancellationToken);
             }
+        }
+
+        /// <summary>E-4：该指令（或整组）的四向车虚拟指令所对应的 rms_tasks 是否落在内核管理的车上</summary>
+        private async Task<bool> TouchesKernelVehicleAsync(Instruction instruction, bool wholeGroup)
+        {
+            var items = wholeGroup && instruction.Task > 0
+                ? await instructionRepository.GetInstructions((nameof(Instruction.Task), instruction.Task))
+                : new[] { instruction };
+            foreach (var item in items.Where(i => i.Type == InstructionType.LanewayVirtual))
+            {
+                var task = await rMSTaskRepository.GetRmsTaskByTaskNo(item.Number);
+                if (task != null && task.Rms_Id != 0 && kernelManual.Manages(task.Rms_Id)) return true;
+            }
+            return false;
         }
     }
 }

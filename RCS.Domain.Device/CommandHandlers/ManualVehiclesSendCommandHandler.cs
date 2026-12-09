@@ -4,6 +4,7 @@ using Kean.Domain.Device.Drivers;
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
+using Kean.Domain.Shared;
 using Kean.Domain.Device.States;
 using Microsoft.Extensions.Logging;
 using Org.BouncyCastle.Ocsp;
@@ -27,7 +28,8 @@ namespace Kean.Domain.Device.CommandHandlers
         IRMSTaskRepository rMSTaskRepository,
         IRmsInstructionsRepository rmsInstructionsRepository,
         ICellCommonRepository cellCommonRepository,
-         CGetInfo cGetInfo
+         CGetInfo cGetInfo,
+        IKernelManualPort kernelManual          // 旧人工入口转调内核（E-4）
     ) : CommandHandler<ManualVehiclesSendCommand>
     {
         /// <summary>
@@ -36,6 +38,25 @@ namespace Kean.Domain.Device.CommandHandlers
         /// </summary>
         public override async Task Handle(ManualVehiclesSendCommand command, CancellationToken cancellationToken)
         {
+            // E-4：内核以 Active 管理该车时：指定车去某格 → 内核人工移车（不再手动建 rms_tasks）；手动重发 → 拒绝
+            if (command.ValidationResult.IsValid && int.TryParse(command.Device, out var kernelVehicle) && kernelManual.Manages(kernelVehicle))
+            {
+                if (command.Id != 0)
+                {
+                    await KernelManualRoute.Reject(commandBus, nameof(command.Id), command.Id, cancellationToken);
+                    return;
+                }
+                var target = command.OriginalCoordinate?.Length == 8 ? com.GetCellFromZXY(command.OriginalCoordinate) : null;
+                if (target == null)
+                {
+                    await commandBus.Notify(nameof(command.OriginalCoordinate), ErrorEnum.起点设备不存在, command.OriginalCoordinate,
+                        cancellationToken: cancellationToken);
+                    return;
+                }
+                await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, "Move", kernelVehicle, target.cell_code,
+                    "旧界面指定车去某格", nameof(command.Device), command.Device, cancellationToken);
+                return;
+            }
             if (command.ValidationResult.IsValid)
             {
                 if (command.Id == 0)

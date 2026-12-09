@@ -311,8 +311,7 @@ public sealed partial class SiteRuntime {
         // yzc: 【章节10-Shk-指令与任务状态机】E-11：重启前已请求取消的路线（取消属性随位置组落库）——不续跑，恢复结束时按原方式再发一次取消（幂等），
         // yzc: 要停稳证据；调用失败只告警，之后由"等停稳证据滞留"再要
         foreach (var v in _vehicles.Values.Where(x => x.CancelPending && x.PendingRegistration == null).ToList()) {
-            try { WaitDevice(ct => _cmd.CancelRouteAsync(v.RmsId, v.RouteState!.CancelMode!.Value, ct), "取消路线"); }   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
-            catch (Exception ex) { Raise(AlarmLevel.Warning, AlarmKind.KernelRecovery, v.RmsId, $"车{v.RmsId} 重启后补发取消失败：{ex.Message}"); }
+            TryDevice(ct => _cmd.CancelRouteAsync(v.RmsId, v.RouteState!.CancelMode!.Value, ct), "取消路线", AlarmKind.KernelRecovery, v.RmsId, ex => $"车{v.RmsId} 重启后补发取消失败：{ex.Message}");   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
         }
         _changeVersion++;
         Raise(AlarmLevel.Info, AlarmKind.KernelRecovery, null, $"重启恢复完成（用时 {now - _recoveryStartTick} 拍），场地恢复运行");

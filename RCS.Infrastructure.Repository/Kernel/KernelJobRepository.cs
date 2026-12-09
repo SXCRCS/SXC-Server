@@ -1,8 +1,6 @@
 #nullable enable
-using AutoMapper;
 using Kean.Domain.Kernel;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Repositories;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
@@ -16,7 +14,7 @@ namespace Kean.Infrastructure.Repository.Kernel
     /// <summary>
     /// 内核作业与出箱持久化仓储（对应 kernel_job / outbox_msg）
     /// </summary>
-    public sealed class KernelJobRepository(IMapper mapper, IDefaultDb database, KernelOptions options) : IKernelJobRepository
+    public sealed class KernelJobRepository(IDefaultDb database, KernelOptions options) : IKernelJobRepository
     {
         private static readonly List<string> FinishedStatuses = ["Completed", "Cancelled"];
         private readonly int _timeoutSec = Math.Max(1, (options.StoreTimeoutMs + 999) / 1000);
@@ -27,23 +25,23 @@ namespace Kean.Infrastructure.Repository.Kernel
             return database;
         }
 
-        public async Task<List<KernelJobRowModel>> GetActiveJobsAsync(string siteId)
+        public async Task<List<kernel_job>> GetActiveJobsAsync(string siteId)
         {
             var rows = await Db().From<kernel_job>()
                 .Where(j => j.site_id == siteId && j.status != "Completed" && j.status != "Cancelled")
                 .Select()
                 .ConfigureAwait(false);
-            return mapper.Map<List<KernelJobRowModel>>(rows);
+            return rows.AsUtc();
         }
 
-        public async Task<List<OutboxMsgRowModel>> GetPendingOutboxAsync(string siteId)
+        public async Task<List<outbox_msg>> GetPendingOutboxAsync(string siteId)
         {
             var rows = await Db().From<outbox_msg>()
                 .Where(o => o.site_id == siteId && o.aggregate_type == "Job" && o.published_at_utc == null)
                 .OrderBy(o => o.seq, Order.Ascending)
                 .Select()
                 .ConfigureAwait(false);
-            return mapper.Map<List<OutboxMsgRowModel>>(rows);
+            return rows.AsUtc();
         }
 
         public async Task<long> GetMaxOutboxSeqAsync(string siteId)
@@ -56,26 +54,26 @@ namespace Kean.Infrastructure.Repository.Kernel
             return latest?.seq ?? 0L;
         }
 
-        public async Task<KernelJobRowModel?> GetJobForUpdateAsync(string siteId, string jobId)
+        public async Task<kernel_job?> GetJobForUpdateAsync(string siteId, string jobId)
         {
             var row = await Db().From<kernel_job>()
                 .Lock(Lock.UHoldLock)
                 .Where(j => j.site_id == siteId && j.job_id == jobId)
                 .Single()
                 .ConfigureAwait(false);
-            return mapper.Map<KernelJobRowModel?>(row);
+            return row.AsUtc();
         }
 
-        public async Task InsertJobAsync(KernelJobRowModel model)
+        public async Task InsertJobAsync(kernel_job model)
         {
             await Db().From<kernel_job>()
-                .Add(mapper.Map<kernel_job>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
 
-        public async Task OverwriteFinishedJobAsync(KernelJobRowModel model)
+        public async Task OverwriteFinishedJobAsync(kernel_job model)
         {
-            var entity = mapper.Map<kernel_job>(model);
+            var entity = model;
             string site = entity.site_id;
             string id = entity.job_id;
             var parameters = BuildJobUpdateParameters(entity, includeCreatedAt: true);
@@ -86,9 +84,9 @@ namespace Kean.Infrastructure.Repository.Kernel
                 .ConfigureAwait(false);
         }
 
-        public async Task<bool> TryUpdateJobVersionAsync(KernelJobRowModel model, long expectedVersion)
+        public async Task<bool> TryUpdateJobVersionAsync(kernel_job model, long expectedVersion)
         {
-            var entity = mapper.Map<kernel_job>(model);
+            var entity = model;
             string site = entity.site_id;
             string id = entity.job_id;
             var parameters = BuildJobUpdateParameters(entity, includeCreatedAt: false);
@@ -100,19 +98,19 @@ namespace Kean.Infrastructure.Repository.Kernel
             return affected == 1;
         }
 
-        public async Task InsertOutboxAsync(OutboxMsgRowModel model)
+        public async Task InsertOutboxAsync(outbox_msg model)
         {
             await Db().From<outbox_msg>()
-                .Add(mapper.Map<outbox_msg>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
 
-        public async Task InsertOutboxBatchAsync(IReadOnlyList<OutboxMsgRowModel> models)
+        public async Task InsertOutboxBatchAsync(IReadOnlyList<outbox_msg> models)
         {
             if (models.Count == 0) return;
 
             await Db().From<outbox_msg>()
-                .AddRange(mapper.Map<List<outbox_msg>>(models))
+                .AddRange(models)
                 .ConfigureAwait(false);
         }
 

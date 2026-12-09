@@ -1,7 +1,5 @@
-using AutoMapper;
 using Kean.Domain.Kernel;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Repositories;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using System;
@@ -14,12 +12,10 @@ namespace Kean.Infrastructure.Repository.Kernel
     /// </summary>
     public sealed class KernelUserOpRepository : IKernelUserOpRepository
     {
-        private readonly IMapper _mapper;
         private readonly IDefaultDb _database;
 
-        public KernelUserOpRepository(IMapper mapper, IDefaultDb database, KernelOptions options)
+        public KernelUserOpRepository(IDefaultDb database, KernelOptions options)
         {
-            _mapper = mapper;
             _database = database;
             _database.CommandTimeout = Math.Max(1, (options.StoreTimeoutMs + 999) / 1000);
         }
@@ -35,10 +31,10 @@ namespace Kean.Infrastructure.Repository.Kernel
         }
 
         /// <summary>插入一条人工操作记录</summary>
-        public async Task InsertAsync(KernelUserOpRowModel model)
+        public async Task InsertAsync(wcs_user_op model)
         {
             await _database.From<wcs_user_op>()
-                .Add(_mapper.Map<wcs_user_op>(model))
+                .Add(model)
                 .ConfigureAwait(false);
         }
     }

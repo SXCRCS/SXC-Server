@@ -5,7 +5,6 @@ namespace Kean.Domain.Kernel.Strategies;
 //      加载即校验（Validate）：K≤KMax、预算>0、权重非负、ResumeThreshold>ChargeThreshold、k安全>1；能力缺项拒绝开启对应功能。
 
 public enum Segment2Mode { SpatioTemporal, Static }   // yzc: Static 仅另期实验（§3.3【偏离】），未验收不默认启用
-public enum MatchingAlgorithm { StrictOrderMinSum }    // yzc: 首版只实现 StrictOrder + MinSumCost；Greedy 不可冒充（§3.5）
 
 public sealed record DispatchConfig(
     int K = 5,

@@ -2,7 +2,7 @@
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
 using Kean.Domain.Kernel;
-using Kean.Domain.Kernel.Vehicles.Galaxis;
+using Kean.Domain.Device.Vehicles.Galaxis;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json.Linq;
 using System;

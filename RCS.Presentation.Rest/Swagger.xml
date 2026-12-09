@@ -6,14 +6,14 @@
     <members>
         <member name="T:Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground">
             <summary>
-            GALAXIS 穿梭板 TCP 通讯后台
-            1.连
+            GALAXIS 穿梭板 TCP 通讯后台：连接归原程序，内核只经 TcpVehicleGateway 入队、启动时校验链路在监听。
+            Kernel:Mode = Off 时不打开（穿梭板只由内核调度，旧调度不支持 Galaxis 协议），保持迁移前行为。
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground.#ctor(Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground},Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground.#ctor(Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground},Kean.Domain.Kernel.KernelOptions,Kean.Application.Command.Interfaces.IDeviceService)">
             <summary>
-            GALAXIS 穿梭板 TCP 通讯后台
-            1.连
+            GALAXIS 穿梭板 TCP 通讯后台：连接归原程序，内核只经 TcpVehicleGateway 入队、启动时校验链路在监听。
+            Kernel:Mode = Off 时不打开（穿梭板只由内核调度，旧调度不支持 Galaxis 协议），保持迁移前行为。
             </summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Backgrounds.InitDictdateBackground">

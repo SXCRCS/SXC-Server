@@ -150,7 +150,7 @@ public sealed partial class SiteRuntime {
     /// <summary>yzc: 写入口前置校验：已关闭抛 ObjectDisposedException；循环线程上（内核回调里）同步重入写入口属于调用方编程错误，直接拒绝</summary>
     private void GuardWrite(string name) {
         // shk：写权已被新实例接管：任何写入口（含 Recover）都拒绝，由新实例接管场地【v0.4 §1.3】
-        if (_writerFenced)
+        if (_fence.IsFenced)
             throw new InvalidOperationException("场地写权已被新实例接管，本实例已 fail-closed，不再接受写入");
         // shk：重启重建失败后 fail-closed：只放行再次 Recover，其余写入口一律拒绝【迁移方案§5-C-9】
         if (_recoveryFailed && name != nameof(Recover))
@@ -248,7 +248,7 @@ public sealed partial class SiteRuntime {
         _events.Telemetry -= _onTelemetry;
         _events.CommandsInvalidated -= _onInvalidated;
         _channel.Writer.TryComplete();
-        _hostOut.Writer.TryComplete();   // shk：关闭有序外发通道：已排队的推送 / 审计 / 告警发完后发布任务退出【迁移方案§5-C-7】
+        _host.Complete();   // shk：关闭有序外发通道：已排队的推送 / 审计 / 告警发完后发布任务退出【迁移方案§5-C-7】
     }
 
     /// <summary>
@@ -266,24 +266,11 @@ public sealed partial class SiteRuntime {
         SiteSnapshot snap;
         try { snap = BuildSnapshot(); }
         catch (Exception ex) { Raise(AlarmLevel.Warning, AlarmKind.InvariantViolated, null, $"快照构造异常（已隔离）：{ex.Message}"); return; }
-        var prev = _lastPushed;
-        var changed = new List<int>();
-        var before = prev?.Vehicles.ToDictionary(x => x.RmsId) ?? new Dictionary<int, VehicleView>();
-        foreach (var v in snap.Vehicles)
-            if (!before.TryGetValue(v.RmsId, out var o) || !SameView(o, v)) changed.Add(v.RmsId);
-        foreach (var id in before.Keys) if (!snap.Vehicles.Any(x => x.RmsId == id)) changed.Add(id);   // yzc: 被移除的车（重置）也算变化
-        bool other = prev == null || prev.RunState != snap.RunState || prev.Alarms.Count != snap.Alarms.Count
-                     || !ReferenceEquals(prev.Alarms.LastOrDefault(), snap.Alarms.LastOrDefault())
-                     || prev.Leases.Count != snap.Leases.Count || prev.WaitEdges.Count != snap.WaitEdges.Count
-                     || (prev.Audit?.LastOrDefault()?.Seq ?? -1) != (snap.Audit?.LastOrDefault()?.Seq ?? -1);
-        if (changed.Count == 0 && !other) return;
+        if (!SnapshotDiff.HasChanges(_lastPushed, snap, out var changed)) return;   // 比对逻辑见 SnapshotDiff（2026-12-09 抽出）
         _lastPushed = snap;
         _snapshotOut.Writer.TryWrite(new SiteSnapshotPush(++_pushVersion, snap, changed));
     }
 
-    /// <summary>yzc: 车辆视图是否相同（占用格列表按内容比，其余字段按记录值比）</summary>
-    private static bool SameView(VehicleView a, VehicleView b) =>
-        a with { OccupiedCells = Array.Empty<int>() } == b with { OccupiedCells = Array.Empty<int>() } && a.OccupiedCells.SequenceEqual(b.OccupiedCells);
 
     /// <summary>yzc: 【章节13-编排层】快照增量有序发布（独立任务，不在循环线程回调订阅者）；订阅者异常经收件箱告警</summary>
     private async Task PublishSnapshotsAsync() {
