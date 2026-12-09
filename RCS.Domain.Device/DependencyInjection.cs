@@ -80,6 +80,9 @@ namespace Kean.Domain.Device
             // shk：内核车辆链路提供者（单例，只在 Kernel:Mode ≠ Off 时被 StartKernel 解析；Off 模式不建任何对象）【迁移方案§2.3.12 E-1】
             services.AddSingleton<Kernel.Vehicles.IVehicleLinkProvider, Connections.GalaxisVehicleLinkProvider>();
 
+            // 前端监控推送适配器（由 Domain.Kernel 经 IKernelFrontendNotifier 调用，隔离 ISocketConnection）
+            services.AddScoped<Kernel.Connections.IKernelFrontendNotifier, Connections.KernelFrontendNotifier>();
+
         }
     }
 }

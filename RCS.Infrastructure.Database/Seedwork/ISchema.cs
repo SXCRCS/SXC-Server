@@ -26,6 +26,12 @@ namespace Kean.Infrastructure.Database
         Task<object> Add(T entity);
 
         /// <summary>
+        /// 批量插入新记录
+        /// </summary>
+        /// <param name="entities">实体集合</param>
+        Task<int> AddRange(IEnumerable<T> entities);
+
+        /// <summary>
         /// 更新记录
         /// </summary>
         /// <param name="entity">实体对象</param>

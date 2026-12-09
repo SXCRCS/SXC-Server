@@ -22,7 +22,7 @@ public sealed class BusinessBridge
 
     private readonly SiteMap _map;
     private readonly CellCodeIndex _codes;
-    private readonly IBusinessTaskRepository _repo;
+    private readonly IBusinessTaskPort _repo;
     private readonly IJobStore _jobs;
     private readonly DispatchCoordinator _coordinator;
     private readonly IMoveGateway _moves;
@@ -47,7 +47,7 @@ public sealed class BusinessBridge
     private readonly List<string> _events = new();
 
     /// <summary>shk：构造：依赖都由 StartKernel 的 Active 组装传入（网关原地服务、内核快照、执行器、作业库、移动网关）【迁移方案§2.3.12 E-3】</summary>
-    public BusinessBridge(SiteMap map, CellCodeIndex codes, IBusinessTaskRepository repo, IJobStore jobs, DispatchCoordinator coordinator, IMoveGateway moves,
+    public BusinessBridge(SiteMap map, CellCodeIndex codes, IBusinessTaskPort repo, IJobStore jobs, DispatchCoordinator coordinator, IMoveGateway moves,
                           Func<int, MoveKind, Task<VehicleServiceResult>> service, Func<IReadOnlyList<VehicleView>> vehicles,
                           Func<int> nowTick, Func<DateTime> utcNow, BridgeOptions options, Action<string>? info = null, Action<string>? warn = null)
     {

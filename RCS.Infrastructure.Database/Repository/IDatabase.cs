@@ -1,4 +1,6 @@
-﻿namespace Kean.Infrastructure.Database.Repository
+﻿using System.Threading.Tasks;
+
+namespace Kean.Infrastructure.Database.Repository
 {
     /// <summary>
     /// 表示数据库连接
@@ -9,6 +11,17 @@
         /// 获取数据库连接上下文
         /// </summary>
         IDbContext Context { get; }
+
+        /// <summary>
+        /// 获取或设置命令超时（秒）
+        /// </summary>
+        int? CommandTimeout { get; set; }
+
+        /// <summary>
+        /// 获取指定数据库序列的下一个值
+        /// </summary>
+        /// <param name="sequenceName">序列名称</param>
+        Task<long> NextSequenceAsync(string sequenceName);
 
         /// <summary>
         /// 保存数据

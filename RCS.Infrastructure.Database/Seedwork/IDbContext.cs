@@ -1,4 +1,5 @@
 ﻿using System.Data;
+using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Database
 {
@@ -16,6 +17,17 @@ namespace Kean.Infrastructure.Database
         /// 获取事务
         /// </summary>
         IDbTransaction Transaction { get; }
+
+        /// <summary>
+        /// 获取或设置命令超时（秒）
+        /// </summary>
+        int? CommandTimeout { get; set; }
+
+        /// <summary>
+        /// 获取指定数据库序列的下一个值
+        /// </summary>
+        /// <param name="sequenceName">序列名称</param>
+        Task<long> NextSequenceAsync(string sequenceName);
 
         /// <summary>
         /// 指定对象目标

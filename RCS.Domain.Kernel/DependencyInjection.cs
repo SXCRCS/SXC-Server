@@ -28,6 +28,19 @@ namespace Kean.Domain.Kernel
 
             // shk：旧人工入口转调内核（旧处理器经 Domain.Shared 接口调用；Active 才转调）；命令总线是 Scoped，所以按 Scoped 注册【迁移方案§2.3.12 E-4】
             services.AddScoped<Shared.IKernelManualPort, KernelManualPort>();
+
+            // 统一工作单元执行器与纯领域持久化服务端口（调用 Infrastructure.Repository 提供的 Scoped IXxxRepository）
+            services.AddSingleton<KernelUnitOfWorkExecutor>();
+            services.AddSingleton<ISiteMapService, SiteMapService>();
+            services.AddSingleton<IKernelStore, PersistentKernelStore>();
+            services.AddSingleton<IDeviceTaskStore, PersistentDeviceTaskStore>();
+            services.AddSingleton<PersistentJobStore>();
+            services.AddSingleton<IPersistentJobStore>(sp => sp.GetRequiredService<PersistentJobStore>());
+            services.AddSingleton<IJobStore>(sp => sp.GetRequiredService<PersistentJobStore>());
+            services.AddSingleton<IBusinessTaskPort, BusinessTaskService>();
+            services.AddSingleton<IKernelProjectionSink, PersistentProjectionSink>();
+            services.AddSingleton<IKernelAuditSink, PersistentKernelAuditSink>();
+            services.AddSingleton<IKernelUserOpLog, PersistentUserOpLog>();
         }
     }
 }

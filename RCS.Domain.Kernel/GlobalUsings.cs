@@ -6,6 +6,7 @@ global using Kean.Domain.Kernel.Enums;
 global using Kean.Domain.Kernel.Models;
 global using Kean.Domain.Kernel.Repositories;
 global using Kean.Domain.Kernel.Runtime;
+global using Kean.Domain.Kernel.Services;
 global using Kean.Domain.Kernel.Strategies;
 global using Kean.Domain.Kernel.Strategies.Dispatch;
 global using Kean.Domain.Kernel.Strategies.Execution;

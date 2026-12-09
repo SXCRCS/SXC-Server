@@ -1,10 +1,10 @@
-using Dapper;
-using Kean.Domain.Device.Connections;
+using AutoMapper;
 using Kean.Domain.Kernel;
+using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Repositories;
+using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
-using Microsoft.Extensions.DependencyInjection;
-using Newtonsoft.Json.Linq;
+using Kean.Infrastructure.Database.Repository.Default.Entities;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -13,102 +13,181 @@ using System.Threading.Tasks;
 namespace Kean.Infrastructure.Repository.Kernel
 {
     /// <summary>
-    /// shk：内核投影输出（IKernelProjectionSink，线 E-4）：一个事务里写
-    /// shk：① rms_vehicles 内核车的 8 列（与旧 updateRmsvehicleTable 同一组列；只更新不新建，real_cell 取 WCS_CELL.cell_code_rms；电量未知不覆盖）；
-    /// shk：② Active：WCS_CELL.run_status_rms 锁格（先清本车离开的格、再锁本车占用格，只动本车车号与空闲格，每改一格同步换 GuidNew，旧锁格乐观锁不失配）；
-    /// shk：③ Active：vehicle_occupancy 按车整体替换（来源 exec，版本 = 内核快照版本）；
-    /// shk：提交后按旧格式推前端（MonitorSocketConnection：key = 车号，{loaded, state, error, instruction}），推送失败不影响写库【迁移方案§2.3.12 E-4】
+    /// shk：内核投影输出仓储（IKernelProjectionRepository，线 E-4）：Scoped 仓储，基于 IDefaultDb + AutoMapper；
+    /// shk：① 更新 rms_vehicles 8 列；② 按需更新 WCS_CELL.run_status_rms 锁格；③ 按需整体替换 vehicle_occupancy（source='exec'）【迁移方案§2.3.12 E-4】
     /// </summary>
-    public sealed class KernelProjectionRepository(IServiceScopeFactory scopes, KernelOptions options) : IKernelProjectionSink
+    public sealed class KernelProjectionRepository : IKernelProjectionRepository
     {
-        private readonly int _timeoutSec = Math.Max(1, (options.StoreTimeoutMs + 999) / 1000);
-        private const string NewGuidSql = "REPLACE(CONVERT(VARCHAR(36), NEWID()), '-', '')";
+        private readonly IMapper _mapper;
+        private readonly IDefaultDb _database;
 
-        /*
-         * 实现 Kean.Domain.Kernel.Repositories.IKernelProjectionSink.WriteAsync 方法
-         */
-        public async Task<ProjectionWriteResult> WriteAsync(ProjectionBatch batch)
+        public KernelProjectionRepository(IMapper mapper, IDefaultDb database, KernelOptions options)
+        {
+            _mapper = mapper;
+            _database = database;
+            _database.CommandTimeout = Math.Max(1, (options.StoreTimeoutMs + 999) / 1000);
+        }
+
+        /// <summary>保存一批车辆投影到 rms_vehicles、WCS_CELL 与 vehicle_occupancy</summary>
+        public async Task<ProjectionWriteResult> SaveProjectionBatchAsync(
+            ProjectionBatch batch,
+            IReadOnlyList<VehicleOccupancyRowModel> occupancyRows)
         {
             var missing = new List<int>();
             int conflicts = 0;
-            using (var scope = scopes.CreateScope())
+
+            var codes = batch.Vehicles
+                .Select(v => v.CellCode)
+                .Where(c => !string.IsNullOrEmpty(c))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var realCellByCode = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (codes.Count > 0)
             {
-                var db = scope.ServiceProvider.GetRequiredService<IDefaultDb>();
-                try
+                var cellRows = await _database.From<WCS_CELL>()
+                    .Where(c => codes.Contains(c.cell_code))
+                    .Select()
+                    .ConfigureAwait(false);
+                foreach (var c in cellRows)
                 {
-                    var cn = db.Context.Connection;
-                    var tx = db.Context.Transaction;
-                    foreach (var v in batch.Vehicles)
+                    if (!string.IsNullOrEmpty(c.cell_code) && c.cell_code_rms != null && !realCellByCode.ContainsKey(c.cell_code))
                     {
-                        int n = await cn.ExecuteAsync(new CommandDefinition(@"UPDATE dbo.rms_vehicles SET
-                                current_cell = @cell,
-                                real_cell = ISNULL((SELECT TOP 1 c.cell_code_rms FROM dbo.WCS_CELL c WHERE c.cell_code = @cell), real_cell),
-                                current_layer = @layer, battey = ISNULL(@battery, battey), batteing = @charging, rms_status = @status,
-                                task_no = @task, hand_status = @hand, update_time = GETDATE()
-                            WHERE rms_id = @rms",
-                            new { rms = v.RmsId, cell = v.CellCode, layer = v.Layer, battery = v.Battery, charging = v.Charging ? 1 : 0, status = v.RmsStatus, task = v.TaskNo, hand = v.HandStatus },
-                            tx, _timeoutSec)).ConfigureAwait(false);
-                        if (n == 0) missing.Add(v.RmsId);
-                    }
-                    if (batch.WriteCellLocks)
-                    {
-                        // shk：先清后锁：同一批里 A 车离开、B 车进入的格不会被 A 的旧锁挡住
-                        foreach (var v in batch.Vehicles)
-                        {
-                            string notIn = v.OccupiedCodes.Count > 0 ? " AND cell_code NOT IN @codes" : "";
-                            await cn.ExecuteAsync(new CommandDefinition(
-                                $"UPDATE dbo.WCS_CELL SET run_status_rms = 0, GuidNew = {NewGuidSql} WHERE run_status_rms = @rms{notIn}",
-                                new { rms = v.RmsId, codes = v.OccupiedCodes }, tx, _timeoutSec)).ConfigureAwait(false);
-                        }
-                        foreach (var v in batch.Vehicles.Where(v => v.OccupiedCodes.Count > 0))
-                        {
-                            await cn.ExecuteAsync(new CommandDefinition(
-                                $"UPDATE dbo.WCS_CELL SET run_status_rms = @rms, GuidNew = {NewGuidSql} WHERE cell_code IN @codes AND ISNULL(run_status_rms, 0) = 0",
-                                new { rms = v.RmsId, codes = v.OccupiedCodes }, tx, _timeoutSec)).ConfigureAwait(false);
-                            conflicts += await cn.ExecuteScalarAsync<int>(new CommandDefinition(
-                                "SELECT COUNT(*) FROM dbo.WCS_CELL WHERE cell_code IN @codes AND ISNULL(run_status_rms, 0) NOT IN (0, @rms)",
-                                new { rms = v.RmsId, codes = v.OccupiedCodes }, tx, _timeoutSec)).ConfigureAwait(false);
-                        }
-                    }
-                    if (batch.WriteOccupancy)
-                    {
-                        var now = DateTime.UtcNow;
-                        foreach (var v in batch.Vehicles)
-                        {
-                            await cn.ExecuteAsync(new CommandDefinition(
-                                "DELETE FROM dbo.vehicle_occupancy WHERE site_id = @s AND owner_rms = @rms AND source = 'exec'",
-                                new { s = batch.SiteId, rms = v.RmsId }, tx, _timeoutSec)).ConfigureAwait(false);
-                            if (v.Occupied.Count == 0) continue;
-                            await cn.ExecuteAsync(new CommandDefinition(@"INSERT INTO dbo.vehicle_occupancy
-                                    (site_id, build_id, layer, cell_idx, owner_rms, source, source_ref, source_version, projected_at_utc)
-                                VALUES (@s, @b, @layer, @cell, @rms, 'exec', @ref, @ver, @at)",
-                                v.Occupied.Distinct().Select(o => new { s = batch.SiteId, b = batch.BuildId, layer = o.Layer, cell = o.Local, rms = v.RmsId, @ref = v.SourceRef, ver = batch.SourceVersion, at = now }).ToList(),
-                                tx, _timeoutSec)).ConfigureAwait(false);
-                        }
-                    }
-                    db.Save();
-                }
-                catch
-                {
-                    db.Flush();
-                    throw;
-                }
-                // shk：推前端（提交之后；没有前端连接或推送失败都不影响投影）
-                if (scope.ServiceProvider.GetService<ISocketConnection>() is { } socket)
-                {
-                    foreach (var v in batch.Vehicles)
-                    {
-                        try
-                        {
-                            await socket.Broadcast(v.RmsId.ToString(), new JObject
-                            {
-                                ["loaded"] = v.Loaded ? 1 : 0, ["state"] = v.FrontState, ["error"] = 0, ["instruction"] = v.TaskNo,
-                            }).ConfigureAwait(false);
-                        }
-                        catch { }
+                        realCellByCode[c.cell_code] = c.cell_code_rms;
                     }
                 }
             }
+
+            var localNow = DateTime.Now;
+            foreach (var v in batch.Vehicles)
+            {
+                int rms = v.RmsId;
+                var existing = await _database.From<rms_vehicles>()
+                    .Where(r => r.rms_id == rms)
+                    .Single()
+                    .ConfigureAwait(false);
+                if (existing == null)
+                {
+                    missing.Add(rms);
+                    continue;
+                }
+
+                string realCell = existing.real_cell;
+                if (!string.IsNullOrEmpty(v.CellCode) && realCellByCode.TryGetValue(v.CellCode, out var mappedRealCell))
+                {
+                    realCell = mappedRealCell;
+                }
+
+                string currentCell = v.CellCode;
+                int layer = v.Layer;
+                int battery = v.Battery ?? existing.battey;
+                int charging = v.Charging ? 1 : 0;
+                int status = v.RmsStatus;
+                int taskNo = v.TaskNo;
+                int hand = v.HandStatus;
+
+                await _database.From<rms_vehicles>()
+                    .Where(r => r.rms_id == rms)
+                    .Update(new
+                    {
+                        current_cell = currentCell,
+                        real_cell = realCell,
+                        current_layer = layer,
+                        battey = battery,
+                        batteing = charging,
+                        rms_status = status,
+                        task_no = taskNo,
+                        hand_status = hand,
+                        update_time = localNow
+                    })
+                    .ConfigureAwait(false);
+            }
+
+            if (batch.WriteCellLocks)
+            {
+                // 先清后锁：同一批里 A 车离开、B 车进入的格不会被 A 的旧锁挡住
+                foreach (var v in batch.Vehicles)
+                {
+                    int rms = v.RmsId;
+                    var lockedRows = await _database.From<WCS_CELL>()
+                        .Lock(Lock.Ulock)
+                        .Where(c => c.run_status_rms == rms)
+                        .Select()
+                        .ConfigureAwait(false);
+
+                    var keep = v.OccupiedCodes.Count > 0
+                        ? new HashSet<string>(v.OccupiedCodes, StringComparer.OrdinalIgnoreCase)
+                        : null;
+
+                    foreach (var row in lockedRows)
+                    {
+                        if (keep != null && row.cell_code != null && keep.Contains(row.cell_code))
+                        {
+                            continue;
+                        }
+
+                        long cellId = row.cell_Id;
+                        string guid = Guid.NewGuid().ToString("N");
+                        await _database.From<WCS_CELL>()
+                            .Where(c => c.cell_Id == cellId && c.run_status_rms == rms)
+                            .Update(new { run_status_rms = 0, GuidNew = guid })
+                            .ConfigureAwait(false);
+                    }
+                }
+
+                foreach (var v in batch.Vehicles)
+                {
+                    if (v.OccupiedCodes.Count == 0) continue;
+                    int rms = v.RmsId;
+                    var occCodes = v.OccupiedCodes.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    if (occCodes.Count == 0) continue;
+
+                    var targetRows = await _database.From<WCS_CELL>()
+                        .Lock(Lock.Ulock)
+                        .Where(c => occCodes.Contains(c.cell_code))
+                        .Select()
+                        .ConfigureAwait(false);
+
+                    foreach (var row in targetRows)
+                    {
+                        if (row.run_status_rms == 0)
+                        {
+                            long cellId = row.cell_Id;
+                            string guid = Guid.NewGuid().ToString("N");
+                            await _database.From<WCS_CELL>()
+                                .Where(c => c.cell_Id == cellId && c.run_status_rms == 0)
+                                .Update(new { run_status_rms = rms, GuidNew = guid })
+                                .ConfigureAwait(false);
+                        }
+                        else if (row.run_status_rms != rms)
+                        {
+                            conflicts++;
+                        }
+                    }
+                }
+            }
+
+            if (batch.WriteOccupancy)
+            {
+                string siteId = batch.SiteId;
+                foreach (var v in batch.Vehicles)
+                {
+                    int rms = v.RmsId;
+                    await _database.From<vehicle_occupancy>()
+                        .Where(o => o.site_id == siteId && o.owner_rms == rms && o.source == "exec")
+                        .Delete()
+                        .ConfigureAwait(false);
+
+                    var rows = occupancyRows.Where(r => r.OwnerRms == rms).ToList();
+                    if (rows.Count == 0) continue;
+
+                    var entities = _mapper.Map<List<vehicle_occupancy>>(rows);
+                    await _database.From<vehicle_occupancy>()
+                        .AddRange(entities)
+                        .ConfigureAwait(false);
+                }
+            }
+
             return new ProjectionWriteResult(missing, conflicts);
         }
     }

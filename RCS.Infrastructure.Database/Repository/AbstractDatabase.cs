@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Data;
+using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Database.Repository
 {
@@ -12,6 +13,20 @@ namespace Kean.Infrastructure.Database.Repository
         protected readonly IDriver _driver = Configuration.Configure(config); // 驱动
         protected IDbContext _context; // 连接上下文
         private bool _transaction; // 是否开启事务
+
+        /// <summary>
+        /// 获取或设置命令超时（秒）
+        /// </summary>
+        public int? CommandTimeout
+        {
+            get => Context.CommandTimeout;
+            set => Context.CommandTimeout = value;
+        }
+
+        /// <summary>
+        /// 获取指定数据库序列的下一个值
+        /// </summary>
+        public Task<long> NextSequenceAsync(string sequenceName) => Context.NextSequenceAsync(sequenceName);
 
         /*
          * 实现 Kean.Infrastructure.Database.Repository.IDatabase.Context

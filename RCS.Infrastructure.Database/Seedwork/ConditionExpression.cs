@@ -173,6 +173,8 @@ namespace Kean.Infrastructure.Database
                 _sql.AppendFormat(" {0} ", _operator);
                 Visit(right);
                 _sql.Append(')');
+                _operator = null;
+                _method = null;
             }
             return node;
         }

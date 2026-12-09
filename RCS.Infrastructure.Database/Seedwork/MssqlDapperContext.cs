@@ -1,7 +1,13 @@
-﻿using Microsoft.Data.SqlClient;
+﻿using Dapper;
+using Microsoft.Data.SqlClient;
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Data;
+using System.Linq;
+using System.Reflection;
+using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Database
 {
@@ -10,6 +16,9 @@ namespace Kean.Infrastructure.Database
     /// </summary>
     internal sealed class MssqlDapperContext : IDbContext
     {
+        private sealed record TypeMeta(bool HasDateTime, (PropertyInfo Prop, bool IsDateTime)[] Props);
+        private static readonly ConcurrentDictionary<Type, TypeMeta> _metaCache = new();
+
         private readonly Hashtable _cache = [];
         
         /// <summary>
@@ -21,6 +30,133 @@ namespace Kean.Infrastructure.Database
         public IDbConnection Connection { get; }
 
         public IDbTransaction Transaction { get; private set; }
+
+        public int? CommandTimeout { get; set; }
+
+        public async Task<long> NextSequenceAsync(string sequenceName)
+        {
+            if (string.IsNullOrWhiteSpace(sequenceName) || !sequenceName.All(c => char.IsLetterOrDigit(c) || c == '_'))
+            {
+                throw new ArgumentException("Invalid sequence name.", nameof(sequenceName));
+            }
+            return await ExecuteScalarAsync<long>($"SELECT NEXT VALUE FOR [dbo].[{sequenceName}]", null, Transaction).ConfigureAwait(false);
+        }
+
+        internal Task<int> ExecuteAsync(string sql, object param = null, IDbTransaction transaction = null) =>
+            Connection.ExecuteAsync(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
+
+        internal Task<object> ExecuteScalarAsync(string sql, object param = null, IDbTransaction transaction = null) =>
+            Connection.ExecuteScalarAsync(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
+
+        internal Task<TResult> ExecuteScalarAsync<TResult>(string sql, object param = null, IDbTransaction transaction = null) =>
+            Connection.ExecuteScalarAsync<TResult>(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
+
+        internal Task<IEnumerable<TRow>> QueryAsync<TRow>(string sql, object param = null, IDbTransaction transaction = null) =>
+            Connection.QueryAsync<TRow>(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
+
+        internal Task<IEnumerable<dynamic>> QueryAsync(string sql, object param = null, IDbTransaction transaction = null) =>
+            Connection.QueryAsync<dynamic>(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
+
+        private static object NormalizeParam(object param)
+        {
+            if (param == null)
+            {
+                return null;
+            }
+            if (param is Parameters ps)
+            {
+                bool hasDateTime = false;
+                foreach (var kv in ps)
+                {
+                    if (kv.Value is DateTime)
+                    {
+                        hasDateTime = true;
+                        break;
+                    }
+                }
+                if (!hasDateTime)
+                {
+                    return ps;
+                }
+                var dp = new DynamicParameters();
+                foreach (var kv in ps)
+                {
+                    if (kv.Value is DateTime dt)
+                    {
+                        dp.Add(kv.Key, dt, DbType.DateTime2);
+                    }
+                    else
+                    {
+                        dp.Add(kv.Key, kv.Value);
+                    }
+                }
+                return dp;
+            }
+            if (param is DynamicParameters)
+            {
+                return param;
+            }
+            if (param is IEnumerable<KeyValuePair<string, object>> kvs)
+            {
+                var dp = new DynamicParameters();
+                foreach (var kv in kvs)
+                {
+                    if (kv.Value is DateTime dt)
+                    {
+                        dp.Add(kv.Key, dt, DbType.DateTime2);
+                    }
+                    else
+                    {
+                        dp.Add(kv.Key, kv.Value);
+                    }
+                }
+                return dp;
+            }
+            if (param is IEnumerable seq && param is not string && param is not byte[])
+            {
+                var list = new List<object>();
+                foreach (var item in seq)
+                {
+                    list.Add(NormalizeSingleObject(item));
+                }
+                return list;
+            }
+            return NormalizeSingleObject(param);
+        }
+
+        private static object NormalizeSingleObject(object obj)
+        {
+            if (obj == null || obj is DynamicParameters)
+            {
+                return obj;
+            }
+            var meta = _metaCache.GetOrAdd(obj.GetType(), static t =>
+            {
+                var props = t.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                    .Where(p => p.CanRead && p.GetCustomAttribute<ComputedAttribute>() == null)
+                    .Select(p => (Prop: p, IsDateTime: (Nullable.GetUnderlyingType(p.PropertyType) ?? p.PropertyType) == typeof(DateTime)))
+                    .ToArray();
+                return new TypeMeta(props.Any(p => p.IsDateTime), props);
+            });
+            if (!meta.HasDateTime)
+            {
+                return obj;
+            }
+            var dp = new DynamicParameters();
+            foreach (var (prop, isDateTime) in meta.Props)
+            {
+                var val = prop.GetValue(obj);
+                if (isDateTime)
+                {
+                    dp.Add(prop.Name, val, DbType.DateTime2);
+                }
+                else
+                {
+                    dp.Add(prop.Name, val);
+                }
+            }
+            return dp;
+        }
 
         public ISchema<T> From<T>()
              where T : IEntity 

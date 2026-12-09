@@ -18,7 +18,7 @@ namespace Kean.Infrastructure.Repository
     /// <summary>
     /// 模型映射配置
     /// </summary>
-    public sealed class AutoMapper : Profile
+    public sealed partial class AutoMapper : Profile
     {
         /// <summary>
         /// 初始化 Kean.Application.Repository.AutoMapper 类的新实例
@@ -435,6 +435,7 @@ namespace Kean.Infrastructure.Repository
 
 
 
+            ConfigureKernelMappings();
         }
     }
 }

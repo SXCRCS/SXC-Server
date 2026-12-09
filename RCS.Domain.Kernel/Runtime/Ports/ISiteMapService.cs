@@ -1,0 +1,21 @@
+namespace Kean.Domain.Kernel.Runtime;
+
+/// <summary>
+/// 场地地图领域服务端口（供 StartKernelCommandHandler 等使用：发布/校验/加载地图与字典）
+/// </summary>
+public interface ISiteMapService
+{
+    /// <summary>从业务库生成地图、校验并发布；校验不通过抛 InvalidOperationException</summary>
+    Task<SitePublication> PublishAsync(SiteMapOptions options, string createdBy);
+
+    /// <summary>加载已发布的地图（buildId 为空 = 最新版本）；没有发布过返回 null</summary>
+    Task<SitePublication?> LoadAsync(long? buildId = null);
+
+    /// <summary>读业务库格表的实测坐标（WCS_CELL.x_seer / y_seer，毫米），键为格码</summary>
+    Task<IReadOnlyDictionary<string, CellSeer>> LoadSeerAsync() =>
+        Task.FromResult<IReadOnlyDictionary<string, CellSeer>>(new Dictionary<string, CellSeer>());
+
+    /// <summary>读旧字典（sys_dict_data）里指定键的当前值</summary>
+    Task<IReadOnlyDictionary<string, string>> LoadDictAsync(IEnumerable<string> codes) =>
+        Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
+}

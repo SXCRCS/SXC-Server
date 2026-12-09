@@ -18,13 +18,13 @@ namespace Kean.Domain.Kernel.CommandHandlers
         ILogger<StartKernelCommandHandler> logger,   // 日志
         KernelHost host,                             // 内核持有者（单例）
         KernelOptions options,                       // Kernel 配置
-        ISiteMapRepository maps,                     // 地图发布 / 加载
+        ISiteMapService maps,                        // 地图发布 / 加载
         IKernelStore store,                          // 内核真源存储
         IDeviceTaskStore deviceTasks,                // 设备任务台账
         IKernelAuditSink audit,                      // 审计 / 告警外发
         IVehicleLinkProvider links,                  // 车辆链路提供者（Domain.Device 实现）
         IPersistentJobStore jobs,                    // 作业库（Active 用，E-2 的 KernelJobRepository）
-        IBusinessTaskRepository business,            // shk：业务表仓储（Active 的业务桥接用，rms_tasks / 货位 / IO_CONTROL / T_DEVICE_TASK）【迁移方案§2.3.12 E-3】
+        IBusinessTaskPort business,                  // shk：业务桥接端口（Active 的业务桥接用，rms_tasks / 货位 / IO_CONTROL / T_DEVICE_TASK）【迁移方案§2.3.12 E-3】
         IKernelProjectionSink projection             // shk：投影输出（rms_vehicles / 锁格 / vehicle_occupancy / 推前端）【迁移方案§2.3.12 E-4】
     ) : CommandHandler<StartKernelCommand>
     {

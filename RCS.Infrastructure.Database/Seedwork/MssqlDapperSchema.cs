@@ -16,7 +16,7 @@ namespace Kean.Infrastructure.Database
     internal sealed class MssqlDapperSchema<T> : ISchema<T>
              where T : IEntity
     {
-        private readonly IDbContext _context; // 上下文
+        private readonly MssqlDapperContext _context; // 上下文
         private readonly string _schema; // 对象
         private IEnumerable<(string property, string name, string alias, IdentifierAttribute identifier, ComputedAttribute computed)> _columns; //字段
         private string _where; // 条件语句
@@ -30,7 +30,7 @@ namespace Kean.Infrastructure.Database
         private Parameters _param; // 参数（查询）
         private Parameters _value; // 值（更新）
 
-        internal MssqlDapperSchema(IDbContext context, string name = null)
+        internal MssqlDapperSchema(MssqlDapperContext context, string name = null)
         {
             _context = context;
             _schema = $"[{name ?? typeof(T).Name.Split('`')[0]}]";
@@ -79,6 +79,16 @@ namespace Kean.Infrastructure.Database
                     increment.name
                 );
             }
+        }
+
+        private string BuildBatchInsert()
+        {
+            var cols = _columns.Where(c => c.computed == null && c.identifier?.Increment != true).ToList();
+            return string.Format("INSERT INTO {0} ({1}) VALUES ({2})",
+                _schema,
+                string.Join(',', cols.Select(c => c.name)),
+                string.Join(',', cols.Select(c => $"@{c.property}"))
+            );
         }
 
         private string BuildUpdate()
@@ -162,159 +172,222 @@ namespace Kean.Infrastructure.Database
 
         public Query Query(Expression<Func<T, object>> expression)
         {
-            var mapping = MappingExpression.Build(expression, null, "[]");
-            _columns = mapping.Select(i =>
-            (
-                default(string),
-                i.Item1,
-                i.Item2,
-                default(IdentifierAttribute),
-                default(ComputedAttribute)
-            ));
-            var query = new Query
+            try
             {
-                Expression = BuildSelect(),
-                Parameters = _param
-            };
-            Initialize();
-            return query;
+                var mapping = MappingExpression.Build(expression, null, "[]");
+                _columns = mapping.Select(i =>
+                (
+                    default(string),
+                    i.Item1,
+                    i.Item2,
+                    default(IdentifierAttribute),
+                    default(ComputedAttribute)
+                ));
+                return new Query
+                {
+                    Expression = BuildSelect(),
+                    Parameters = _param
+                };
+            }
+            finally
+            {
+                Initialize();
+            }
         }
 
         public async Task<object> Add(T entity)
         {
-            var sql = BuildInsert();
-            var increment = _columns.SingleOrDefault(c => c.identifier?.Increment == true);
-            if (increment.property == null)
+            try
             {
-                await _context.ExecuteAsync(sql, entity, _context.Transaction);
-                Initialize();
-                return null;
+                var sql = BuildInsert();
+                var increment = _columns.SingleOrDefault(c => c.identifier?.Increment == true);
+                if (increment.property == null)
+                {
+                    await _context.ExecuteAsync(sql, entity, _context.Transaction).ConfigureAwait(false);
+                    return null;
+                }
+                else
+                {
+                    var prop = typeof(T).GetProperty(increment.property);
+                    var id = await _context.ExecuteScalarAsync(sql, entity, _context.Transaction).ConfigureAwait(false);
+                    prop.SetValue(entity, id);
+                    return id;
+                }
             }
-            else
+            finally
             {
-                var prop = typeof(T).GetProperty(increment.property);
-                var id = await _context.ExecuteScalarAsync(sql, entity, _context.Transaction);
-                prop.SetValue(entity, id);
                 Initialize();
-                return id;
+            }
+        }
+
+        public async Task<int> AddRange(IEnumerable<T> entities)
+        {
+            try
+            {
+                if (entities == null)
+                {
+                    return 0;
+                }
+                var list = entities as ICollection<T> ?? entities.ToList();
+                if (list.Count == 0)
+                {
+                    return 0;
+                }
+                var sql = BuildBatchInsert();
+                return await _context.ExecuteAsync(sql, list, _context.Transaction).ConfigureAwait(false);
+            }
+            finally
+            {
+                Initialize();
             }
         }
 
         public async Task<int> Update(T entity, params string[] ignore)
         {
-            var i = 0;
-            _param = new Parameters();
-            _where = string.Join(" AND ", _columns
-                .Where(c => c.identifier != null)
-                .Select(c =>
-                {
-                    _param.Add($"p{i}", typeof(T).GetProperty(c.property).GetValue(entity));
-                    return $"{c.name}=@p{i++}";
-                }));
-            i = 0;
-            _value = new Parameters();
-            _param.AddDynamicParams(_columns
-                .Where(c => c.identifier == null && c.computed == null)
-                .ExceptBy(ignore, c => c.property)
-                .ToDictionary(
-                    c => $"v{i++}",
-                    c =>
+            try
+            {
+                var i = 0;
+                _param = new Parameters();
+                _where = string.Join(" AND ", _columns
+                    .Where(c => c.identifier != null)
+                    .Select(c =>
                     {
-                        var val = typeof(T).GetProperty(c.property).GetValue(entity);
-                        _value.Add(c.property, val);
-                        return val;
+                        _param.Add($"p{i}", typeof(T).GetProperty(c.property).GetValue(entity));
+                        return $"{c.name}=@p{i++}";
                     }));
-            var sql = BuildUpdate();
-            var result = await _context.ExecuteAsync(sql, _param, _context.Transaction);
-            Initialize();
-            return result;
+                i = 0;
+                _value = new Parameters();
+                _param.AddDynamicParams(_columns
+                    .Where(c => c.identifier == null && c.computed == null)
+                    .ExceptBy(ignore, c => c.property)
+                    .ToDictionary(
+                        c => $"v{i++}",
+                        c =>
+                        {
+                            var val = typeof(T).GetProperty(c.property).GetValue(entity);
+                            _value.Add(c.property, val);
+                            return val;
+                        }));
+                var sql = BuildUpdate();
+                return await _context.ExecuteAsync(sql, _param, _context.Transaction).ConfigureAwait(false);
+            }
+            finally
+            {
+                Initialize();
+            }
         }
 
         public async Task<int> Update(Parameters parameters)
         {
-            var i = 0;
-            _value = parameters;
-            _param.AddDynamicParams(parameters
-                .ToDictionary(
-                    c => $"v{i++}",
-                    c => c.Value
-                )
-            );
-            var sql = BuildUpdate();
-            var result = await _context.ExecuteAsync(sql, _param, _context.Transaction);
-            Initialize();
-            return result;
+            try
+            {
+                var i = 0;
+                _value = parameters;
+                _param ??= new Parameters();
+                _param.AddDynamicParams(parameters
+                    .ToDictionary(
+                        c => $"v{i++}",
+                        c => c.Value
+                    )
+                );
+                var sql = BuildUpdate();
+                return await _context.ExecuteAsync(sql, _param, _context.Transaction).ConfigureAwait(false);
+            }
+            finally
+            {
+                Initialize();
+            }
         }
 
         public async Task<int> Update(dynamic parameters)
         {
             _value = new Parameters();
             _value.AddDynamicParams(parameters);
-            return await Update(_value);
+            return await Update(_value).ConfigureAwait(false);
         }
 
         public async Task<int> Delete()
         {
-            var sql = BuildDelete();
-            var result = await _context.ExecuteAsync(sql, _param, _context.Transaction);
-            Initialize();
-            return result;
+            try
+            {
+                var sql = BuildDelete();
+                return await _context.ExecuteAsync(sql, _param, _context.Transaction).ConfigureAwait(false);
+            }
+            finally
+            {
+                Initialize();
+            }
         }
 
         public async Task<int> Delete(T entity)
         {
-            var i = 0;
-            _param = new Parameters();
-            _where = string.Join(" AND ", _columns
-                .Where(c => c.identifier != null)
-                .Select(c =>
-                {
-                    _param.Add($"p{i}", typeof(T).GetProperty(c.property).GetValue(entity));
-                    return $"{c.name}=@p{i++}";
-                }));
-            var sql = BuildDelete();
-            var result = await _context.ExecuteAsync(sql, _param, _context.Transaction);
-            Initialize();
-            return result;
+            try
+            {
+                var i = 0;
+                _param = new Parameters();
+                _where = string.Join(" AND ", _columns
+                    .Where(c => c.identifier != null)
+                    .Select(c =>
+                    {
+                        _param.Add($"p{i}", typeof(T).GetProperty(c.property).GetValue(entity));
+                        return $"{c.name}=@p{i++}";
+                    }));
+                var sql = BuildDelete();
+                return await _context.ExecuteAsync(sql, _param, _context.Transaction).ConfigureAwait(false);
+            }
+            finally
+            {
+                Initialize();
+            }
         }
 
         public async Task<T> Single()
         {
             Take(1);
-            var records = await Select();
+            var records = await Select().ConfigureAwait(false);
             return records.SingleOrDefault();
         }
 
         public async Task<dynamic> Single(Expression<Func<T, dynamic>> expression)
         {
             Take(1);
-            var records = await Select(expression);
+            var records = await Select(expression).ConfigureAwait(false);
             return records.SingleOrDefault();
         }
 
         public async Task<IEnumerable<T>> Select()
         {
-            var sql = BuildSelect();
-            var records = await _context.QueryAsync<T>(sql, _param, _context.Transaction);
-            Initialize();
-            return records;
+            try
+            {
+                var sql = BuildSelect();
+                return await _context.QueryAsync<T>(sql, _param, _context.Transaction).ConfigureAwait(false);
+            }
+            finally
+            {
+                Initialize();
+            }
         }
 
         public async Task<IEnumerable<dynamic>> Select(Expression<Func<T, dynamic>> expression)
         {
-            var mapping = MappingExpression.Build(expression, null, "[]");
-            _columns = mapping.Select(i =>
-            (
-                default(string),
-                i.Item1,
-                i.Item2,
-                default(IdentifierAttribute),
-                default(ComputedAttribute)
-            ));
-            var sql = BuildSelect();
-            var records = await _context.QueryAsync<dynamic>(sql, _param, _context.Transaction);
-            Initialize();
-            return records;
+            try
+            {
+                var mapping = MappingExpression.Build(expression, null, "[]");
+                _columns = mapping.Select(i =>
+                (
+                    default(string),
+                    i.Item1,
+                    i.Item2,
+                    default(IdentifierAttribute),
+                    default(ComputedAttribute)
+                ));
+                var sql = BuildSelect();
+                return await _context.QueryAsync(sql, _param, _context.Transaction).ConfigureAwait(false);
+            }
+            finally
+            {
+                Initialize();
+            }
         }
 
         public ISchema<T> Where(Expression<Func<T, bool?>> expression)
@@ -450,6 +523,8 @@ namespace Kean.Infrastructure.Database
                 Database.Lock.Slock => "HOLDLOCK",
                 Database.Lock.Xlock => "XLOCK",
                 Database.Lock.NoLock => "NOLOCK",
+                Database.Lock.Ulock => "UPDLOCK, ROWLOCK",
+                Database.Lock.UHoldLock => "UPDLOCK, HOLDLOCK",
                 _ => null
             };
             return this;
@@ -483,7 +558,7 @@ namespace Kean.Infrastructure.Database
              where T1 : IEntity
              where T2 : IEntity
     {
-        private readonly IDbContext _context; // 上下文
+        private readonly MssqlDapperContext _context; // 上下文
         private readonly IDictionary<string, string> _schema; // 对象
         private IEnumerable<(string name, string alias)> _columns; //字段
         private string _join; // 连接语句
@@ -496,7 +571,7 @@ namespace Kean.Infrastructure.Database
         private bool _distinct; // 去重标记
         private Parameters _param; // 参数
 
-        internal MssqlDapperSchema(IDbContext context, string name1 = null, string name2 = null)
+        internal MssqlDapperSchema(MssqlDapperContext context, string name1 = null, string name2 = null)
         {
             _context = context;
             _schema = new Dictionary<string, string>
@@ -804,7 +879,7 @@ namespace Kean.Infrastructure.Database
              where T2 : IEntity
              where T3 : IEntity
     {
-        private readonly IDbContext _context; // 上下文
+        private readonly MssqlDapperContext _context; // 上下文
         private readonly IDictionary<string, string> _schema; // 对象
         private IEnumerable<(string name, string alias)> _columns; //字段
         private string _join; // 连接语句
@@ -818,7 +893,7 @@ namespace Kean.Infrastructure.Database
         private Parameters _param; // 参数
         private List<string> _alias; // 已连接对象
 
-        internal MssqlDapperSchema(IDbContext context, string name1 = null, string name2 = null, string name3 = null)
+        internal MssqlDapperSchema(MssqlDapperContext context, string name1 = null, string name2 = null, string name3 = null)
         {
             _context = context;
             _schema = new Dictionary<string, string>

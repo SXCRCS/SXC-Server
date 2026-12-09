@@ -17,6 +17,16 @@
         /// <summary>
         /// Update KUn 6.0 不加锁
         /// </summary>
-        NoLock
+        NoLock,
+
+        /// <summary>
+        /// 行级更新锁（UPDLOCK, ROWLOCK）
+        /// </summary>
+        Ulock,
+
+        /// <summary>
+        /// 范围更新锁（UPDLOCK, HOLDLOCK）
+        /// </summary>
+        UHoldLock
     }
 }

@@ -83,6 +83,16 @@ namespace Kean.Infrastructure.Database
             }
         }
 
+        private string BuildBatchInsert()
+        {
+            var cols = _columns.Where(c => c.computed == null && c.identifier?.Increment != true).ToList();
+            return string.Format("INSERT INTO {0} ({1}) VALUES ({2})",
+                _schema,
+                string.Join(',', cols.Select(c => c.name)),
+                string.Join(',', cols.Select(c => $":{c.property}"))
+            );
+        }
+
         private string BuildUpdate()
         {
             var i = 0;
@@ -163,23 +173,50 @@ namespace Kean.Infrastructure.Database
 
         public async Task<object> Add(T entity)
         {
-            var sql = BuildInsert();
-            var increment = _columns.SingleOrDefault(c => c.identifier?.Increment == true);
-            if (increment.property == null)
+            try
             {
-                await _context.ExecuteAsync(sql, entity, _context.Transaction);
-                Initialize();
-                return null;
+                var sql = BuildInsert();
+                var increment = _columns.SingleOrDefault(c => c.identifier?.Increment == true);
+                if (increment.property == null)
+                {
+                    await _context.ExecuteAsync(sql, entity, _context.Transaction);
+                    return null;
+                }
+                else
+                {
+                    var prop = typeof(T).GetProperty(increment.property);
+                    var arg = Expression.Parameter(typeof(T), "a");
+                    var param = new DynamicParameters(entity)
+                        .Output(entity, Expression.Lambda<Func<T, object>>(Expression.Convert(Expression.Property(arg, prop), typeof(object)), arg));
+                    await _context.ExecuteAsync(sql, param, _context.Transaction);
+                    return prop.GetValue(entity);
+                }
             }
-            else
+            finally
             {
-                var prop = typeof(T).GetProperty(increment.property);
-                var arg = Expression.Parameter(typeof(T), "a");
-                var param = new DynamicParameters(entity)
-                    .Output(entity, Expression.Lambda<Func<T, object>>(Expression.Convert(Expression.Property(arg, prop), typeof(object)), arg));
-                await _context.ExecuteAsync(sql, param, _context.Transaction);
                 Initialize();
-                return prop.GetValue(entity);
+            }
+        }
+
+        public async Task<int> AddRange(IEnumerable<T> entities)
+        {
+            try
+            {
+                if (entities == null)
+                {
+                    return 0;
+                }
+                var list = entities as ICollection<T> ?? entities.ToList();
+                if (list.Count == 0)
+                {
+                    return 0;
+                }
+                var sql = BuildBatchInsert();
+                return await _context.ExecuteAsync(sql, list, _context.Transaction);
+            }
+            finally
+            {
+                Initialize();
             }
         }
 
@@ -215,18 +252,25 @@ namespace Kean.Infrastructure.Database
 
         public async Task<int> Update(Parameters parameters)
         {
-            var i = 0;
-            _value = parameters;
-            _param.AddDynamicParams(parameters
-                .ToDictionary(
-                    c => $"v{i++}",
-                    c => c.Value
-                )
-            );
-            var sql = BuildUpdate();
-            var result = await _context.ExecuteAsync(sql, _param, _context.Transaction);
-            Initialize();
-            return result;
+            try
+            {
+                var i = 0;
+                _value = parameters;
+                _param ??= new Parameters();
+                _param.AddDynamicParams(parameters
+                    .ToDictionary(
+                        c => $"v{i++}",
+                        c => c.Value
+                    )
+                );
+                var sql = BuildUpdate();
+                var result = await _context.ExecuteAsync(sql, _param, _context.Transaction);
+                return result;
+            }
+            finally
+            {
+                Initialize();
+            }
         }
 
         public async Task<int> Update(dynamic parameters)
@@ -433,6 +477,8 @@ namespace Kean.Infrastructure.Database
                 Database.Lock.Slock => "S",//共享锁
                 Database.Lock.Xlock => "X",//排他锁
                 Database.Lock.NoLock => "NOLOCK",
+                Database.Lock.Ulock => "X",
+                Database.Lock.UHoldLock => "X",
 
                 _ => null
             };

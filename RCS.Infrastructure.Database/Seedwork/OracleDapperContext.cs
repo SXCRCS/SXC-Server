@@ -1,7 +1,10 @@
-﻿using Oracle.ManagedDataAccess.Client;
+﻿using Dapper;
+using Oracle.ManagedDataAccess.Client;
 using System;
 using System.Collections;
 using System.Data;
+using System.Linq;
+using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Database
 {
@@ -21,6 +24,17 @@ namespace Kean.Infrastructure.Database
         public IDbConnection Connection { get; }
 
         public IDbTransaction Transaction { get; private set; }
+
+        public int? CommandTimeout { get; set; }
+
+        public Task<long> NextSequenceAsync(string sequenceName)
+        {
+            if (string.IsNullOrWhiteSpace(sequenceName) || !sequenceName.All(c => char.IsLetterOrDigit(c) || c == '_'))
+            {
+                throw new ArgumentException("Invalid sequence name.", nameof(sequenceName));
+            }
+            return Connection.ExecuteScalarAsync<long>($"SELECT \"{sequenceName}\".NEXTVAL FROM DUAL", null, Transaction, CommandTimeout);
+        }
 
         public ISchema<T> From<T>()
              where T : IEntity 
