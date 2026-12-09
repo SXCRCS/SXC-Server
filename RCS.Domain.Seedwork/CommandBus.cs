@@ -46,33 +46,25 @@ namespace Kean.Domain
                         logger.LogDebug(log.EventId, $"过程【{{Hash}}】开始：{log.Message}", [hash, .. log.Args]);
                         stopwatch = Stopwatch.StartNew();
                     }
-                    await mediator.Send(command, cancellationToken).ContinueWith(task =>
+                    // shk：等处理程序真正结束（含取消）再判定提交；作用逻辑：原 ContinueWith 写法在处理程序被取消时 task.Exception 为空会误提交、令牌取消时又会跳过回调，改为 try/await【内核集成开发规格§3】
+                    try
                     {
-                        if ((exception = task.Exception) == null)
-                        {
-                            // 如果没有异常通知则提交事务，否则回滚（Dispose时会回滚）
-                            if (notification.Count == 0)
-                            {
-                                //unitOfWork.Exit();
-                                try
-                                {
-                                    unitOfWork.Exit();
-                                }
-                                catch (Exception ex)
-                                {
-                                    // 提交失败不再向上抛出（保持原行为），但必须留下日志，否则事务提交失败无从排查
-                                    logger.LogError(ex, "命令【{Command}】提交事务失败。", command.GetType().Name);
-                                }
-                            }
-                        }
-                        else
-                        {
-                            unitOfWork.Catch(exception.InnerException);
-                        }
-                    }, cancellationToken);
+                        await mediator.Send(command, cancellationToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        exception = ex;
+                        unitOfWork.Catch(ex);
+                    }
+                    // 如果没有异常通知则提交事务，否则回滚（Dispose时会回滚）
+                    if (exception == null && notification.Count == 0)
+                    {
+                        exception = TryExit(command);
+                    }
                 }
                 // 重试
-                if (unitOfWork.IsDeadlock)
+                // shk：工作单元命令只有标明可重放才重试，其余命令保持原行为；作用逻辑：不可重放的工作死锁后直接把异常交给调用方【内核集成开发规格§3】
+                if (unitOfWork.IsDeadlock && (command is not WorkUnitCommand workUnit || workUnit.Replayable))
                 {
                     await Task.Delay(Random.Shared.Next(10, 100), cancellationToken);
                     exception = null;
@@ -92,13 +84,19 @@ namespace Kean.Domain
 
                     using (unitOfWork.Enter())
                     {
-                        await mediator.Send(command, cancellationToken).ContinueWith(task =>
+                        // shk：重试只做一次，写法同首次；作用逻辑：重试的提交失败同样向调用方传播，不再二次重试【内核集成开发规格§3】
+                        try
                         {
-                            if ((exception = task.Exception) == null && notification.Count == 0)
-                            {
-                                unitOfWork.Exit();
-                            }
-                        }, cancellationToken);
+                            await mediator.Send(command, cancellationToken);
+                        }
+                        catch (Exception ex)
+                        {
+                            exception = ex;
+                        }
+                        if (exception == null && notification.Count == 0)
+                        {
+                            exception = TryExit(command);
+                        }
                     }
                 }
             }
@@ -126,6 +124,24 @@ namespace Kean.Domain
                 }
 
                 throw new Exception($"{hash}", exception);
+            }
+        }
+
+        /// <summary>
+        /// shk：提交工作单元，返回提交异常（成功为 null）；作用逻辑：提交失败不再吞掉，交给 Execute 末尾统一记日志并抛给调用方，
+        /// shk：调用方 await 返回即代表事务已真正提交（UnitOfWork.Exit 内同步 Commit），据此保证落库失败不发任务帧；提交失败不走死锁重试，避免重放已部分提交的工作【内核集成开发规格§3】
+        /// </summary>
+        private Exception TryExit(ICommand command)
+        {
+            try
+            {
+                unitOfWork.Exit();
+                return null;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "命令【{Command}】提交事务失败。", command.GetType().Name);
+                return ex;
             }
         }
 

@@ -4,16 +4,16 @@ namespace Kean.Domain.Kernel.Services;
 
 /// <summary>
 /// 场地地图领域服务实现（ISiteMapService）：
-/// 通过 KernelUnitOfWorkExecutor 在单次工作单元内调度 ISiteMapRepository 完成发布、加载与字典/实测坐标读取。
+/// 通过 Seedwork 后台工作单元（IBackgroundWorkUnit → CommandBus） 在单次工作单元内调度 ISiteMapRepository 完成发布、加载与字典/实测坐标读取。
 /// </summary>
-public sealed class SiteMapService(KernelUnitOfWorkExecutor uow, KernelOptions options) : ISiteMapService
+public sealed class SiteMapService(IBackgroundWorkUnit uow, KernelOptions options) : ISiteMapService
 {
     private readonly string _site = options.SiteId;
     private const int SchemaVersion = 1;
 
     /// <summary>读业务库 → 转换 → 校验 → 与最近一次发布比哈希：相同沿用，不同 build_id / config_version 各加一并写入全部静态定义</summary>
     public Task<SitePublication> PublishAsync(SiteMapOptions opt, string createdBy) =>
-        uow.ExecuteAsync(async sp =>
+        uow.Execute(async sp =>
         {
             var repo = sp.GetRequiredService<ISiteMapRepository>();
             var cells = await repo.GetActiveSourceCellsAsync().ConfigureAwait(false);
@@ -85,7 +85,7 @@ public sealed class SiteMapService(KernelUnitOfWorkExecutor uow, KernelOptions o
 
     /// <summary>从已发布的静态定义重建地图、巷道、关键格、提升机与格码对照</summary>
     public Task<SitePublication?> LoadAsync(long? buildId = null) =>
-        uow.ExecuteAsync<SitePublication?>(async sp =>
+        uow.Execute<SitePublication?>(async sp =>
         {
             var repo = sp.GetRequiredService<ISiteMapRepository>();
             var sc = await repo.GetConfigAsync(_site, buildId).ConfigureAwait(false);
@@ -101,7 +101,7 @@ public sealed class SiteMapService(KernelUnitOfWorkExecutor uow, KernelOptions o
 
     /// <summary>读 WCS_CELL 的 x_seer / y_seer（毫米），键为格码</summary>
     public Task<IReadOnlyDictionary<string, CellSeer>> LoadSeerAsync() =>
-        uow.ExecuteAsync<IReadOnlyDictionary<string, CellSeer>>(async sp =>
+        uow.Execute<IReadOnlyDictionary<string, CellSeer>>(async sp =>
         {
             var repo = sp.GetRequiredService<ISiteMapRepository>();
             var rows = await repo.GetActiveSourceCellsAsync().ConfigureAwait(false);
@@ -109,7 +109,7 @@ public sealed class SiteMapService(KernelUnitOfWorkExecutor uow, KernelOptions o
             foreach (var r in rows)
             {
                 if (r.CellCode == null) continue;
-                d[r.CellCode.Trim()] = new CellSeer(r.XSeer, r.YSeer);
+                d[r.CellCode.Trim()] = new CellSeer(r.XSeer ?? 0, r.YSeer ?? 0);   // shk：实测坐标为空按 0，与旧实现一致【内核集成开发规格§1】
             }
             return d;
         });
@@ -120,7 +120,7 @@ public sealed class SiteMapService(KernelUnitOfWorkExecutor uow, KernelOptions o
         var want = new HashSet<string>(codes.Where(c => !string.IsNullOrWhiteSpace(c)), StringComparer.Ordinal);
         var d = new Dictionary<string, string>(StringComparer.Ordinal);
         if (want.Count == 0) return Task.FromResult<IReadOnlyDictionary<string, string>>(d);
-        return uow.ExecuteAsync<IReadOnlyDictionary<string, string>>(async sp =>
+        return uow.Execute<IReadOnlyDictionary<string, string>>(async sp =>
         {
             var repo = sp.GetRequiredService<ISiteMapRepository>();
             var rows = await repo.GetAllDictItemsAsync().ConfigureAwait(false);

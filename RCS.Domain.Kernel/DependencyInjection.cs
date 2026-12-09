@@ -29,8 +29,8 @@ namespace Kean.Domain.Kernel
             // shk：旧人工入口转调内核（旧处理器经 Domain.Shared 接口调用；Active 才转调）；命令总线是 Scoped，所以按 Scoped 注册【迁移方案§2.3.12 E-4】
             services.AddScoped<Shared.IKernelManualPort, KernelManualPort>();
 
-            // 统一工作单元执行器与纯领域持久化服务端口（调用 Infrastructure.Repository 提供的 Scoped IXxxRepository）
-            services.AddSingleton<KernelUnitOfWorkExecutor>();
+            // 纯领域持久化服务端口（调用 Infrastructure.Repository 提供的 Scoped IXxxRepository）
+            // shk：事务统一走 Seedwork 的 IBackgroundWorkUnit（Seedwork 注册）→ CommandBus 提交，内核不再自行 Enter / Exit【内核集成开发规格§3】
             services.AddSingleton<ISiteMapService, SiteMapService>();
             services.AddSingleton<IKernelStore, PersistentKernelStore>();
             services.AddSingleton<IDeviceTaskStore, PersistentDeviceTaskStore>();

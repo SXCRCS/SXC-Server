@@ -6,9 +6,9 @@ namespace Kean.Domain.Kernel.Services;
 
 /// <summary>
 /// 调度内核持久化存储服务（IKernelStore + IMapBoundStore）：
-/// 保留同车串行链、写权令牌 fencing 校验、死锁重试与整行快照/写组语义，通过 KernelUnitOfWorkExecutor 调用纯仓储 IKernelRuntimeRepository。
+/// 保留同车串行链、写权令牌 fencing 校验、死锁重试与整行快照/写组语义，通过 Seedwork 后台工作单元（IBackgroundWorkUnit → CommandBus） 调用纯仓储 IKernelRuntimeRepository。
 /// </summary>
-public sealed class PersistentKernelStore(KernelUnitOfWorkExecutor uow, KernelOptions options) : IKernelStore, IMapBoundStore
+public sealed class PersistentKernelStore(IBackgroundWorkUnit uow, KernelOptions options) : IKernelStore, IMapBoundStore
 {
     private readonly string _site = options.SiteId;
     private long _token;
@@ -49,12 +49,12 @@ public sealed class PersistentKernelStore(KernelUnitOfWorkExecutor uow, KernelOp
     // ==================== 事务骨架 ====================
 
     private Task<T> Tx<T>(Func<IKernelRuntimeRepository, Task<T>> body, bool fence = true) =>
-        uow.ExecuteAsync(async sp =>
+        uow.Execute(async sp =>
         {
             var repo = sp.GetRequiredService<IKernelRuntimeRepository>();
             if (fence) await CheckFence(repo).ConfigureAwait(false);
             return await body(repo).ConfigureAwait(false);
-        }, retryOnDeadlock: true);
+        }, replayable: true);   // shk：仓储写组无外部副作用，允许死锁整体重放（与原执行器一致）【内核集成开发规格§3】
 
     private Task Tx(Func<IKernelRuntimeRepository, Task> body, bool fence = true) =>
         Tx<bool>(async repo => { await body(repo).ConfigureAwait(false); return true; }, fence);

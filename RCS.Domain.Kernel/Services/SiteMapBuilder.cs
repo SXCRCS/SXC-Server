@@ -29,13 +29,15 @@ public static class SiteMapBuilder
     /// ① 方向码推出的可通行边必须与车型规则推出的边逐条一致；② 提升机口不能是充电位；③ 提升机至少服务两层且各层出入口存在；④ 提升机编号不重复
     /// </summary>
     public static Built Build(IReadOnlyList<KernelWcsCellModel> cells, IReadOnlyList<KernelDictModel> dicts, SiteMapOptions opt) =>
+        // shk：坐标任一为空的格不入图，类型为空按停用格，子轨标记保留 NULL；作用逻辑：与重构前仓储直读 SQL 的语义一致【内核集成开发规格§1】
         BuildCore(
-            cells.Select(c => new WcsCellRowView(
+            cells.Where(c => c.FZ != null && c.FX != null && c.FY != null)
+                .Select(c => new WcsCellRowView(
                     c.CellCode?.Trim() ?? "",
-                    c.FZ,
-                    c.FX,
-                    c.FY,
-                    c.CellType,
+                    c.FZ!.Value,
+                    c.FX!.Value,
+                    c.FY!.Value,
+                    c.CellType ?? opt.DisabledCellType,
                     c.DoubleFork,
                     (c.GroupDirection ?? "").Trim().ToUpperInvariant(),
                     c.GroupCell))

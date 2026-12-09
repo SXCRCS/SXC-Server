@@ -7,9 +7,9 @@ namespace Kean.Domain.Kernel.Services;
 
 /// <summary>
 /// 设备任务存储的领域服务实现（IDeviceTaskStore + IMapBoundStore）：
-/// 计算 command_payload_json 与 payload_hash、换算多层坐标并经 KernelUnitOfWorkExecutor 调用 IDeviceTaskRepository。
+/// 计算 command_payload_json 与 payload_hash、换算多层坐标并经 Seedwork 后台工作单元（IBackgroundWorkUnit → CommandBus） 调用 IDeviceTaskRepository。
 /// </summary>
-public sealed class PersistentDeviceTaskStore(KernelUnitOfWorkExecutor uow, KernelOptions options) : IDeviceTaskStore, IMapBoundStore
+public sealed class PersistentDeviceTaskStore(IBackgroundWorkUnit uow, KernelOptions options) : IDeviceTaskStore, IMapBoundStore
 {
     private readonly string _site = options.SiteId;
 
@@ -17,7 +17,7 @@ public sealed class PersistentDeviceTaskStore(KernelUnitOfWorkExecutor uow, Kern
 
     public void BindMap(SiteMap map, long buildId, long configVersion) => Map = map;
 
-    public Task SaveAsync(DeviceTask t) => uow.ExecuteAsync(async sp =>
+    public Task SaveAsync(DeviceTask t) => uow.Execute(async sp =>
     {
         var repo = sp.GetRequiredService<IDeviceTaskRepository>();
         var now = DateTime.UtcNow;
@@ -117,21 +117,21 @@ public sealed class PersistentDeviceTaskStore(KernelUnitOfWorkExecutor uow, Kern
     });
 
     public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) =>
-        uow.ExecuteAsync<IReadOnlyList<DeviceTask>>(async sp =>
+        uow.Execute<IReadOnlyList<DeviceTask>>(async sp =>
         {
             var rows = await sp.GetRequiredService<IDeviceTaskRepository>().GetByVehicleAsync(_site, rmsId).ConfigureAwait(false);
             return rows.Select(FromRow).ToList();
         });
 
     public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() =>
-        uow.ExecuteAsync<IReadOnlyList<DeviceTask>>(async sp =>
+        uow.Execute<IReadOnlyList<DeviceTask>>(async sp =>
         {
             var rows = await sp.GetRequiredService<IDeviceTaskRepository>().GetActiveAsync(_site).ConfigureAwait(false);
             return rows.Select(FromRow).ToList();
         });
 
     public Task ClearAsync() =>
-        uow.ExecuteAsync(sp => sp.GetRequiredService<IDeviceTaskRepository>().ClearBySiteAsync(_site));
+        uow.Execute(sp => sp.GetRequiredService<IDeviceTaskRepository>().ClearBySiteAsync(_site));
 
     private DeviceTask FromRow(DeviceTaskRowModel x)
     {

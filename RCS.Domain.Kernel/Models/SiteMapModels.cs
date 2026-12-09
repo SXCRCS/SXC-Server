@@ -81,20 +81,23 @@ public sealed class LiftOptions
     public bool CarriesLoaded { get; set; }
 }
 
-/// <summary>业务源货位领域模型（映射 WCS_CELL）</summary>
+/// <summary>
+/// 业务源货位领域模型（映射 WCS_CELL）
+/// shk：数值列保持可空，与库里 NULL 一一对应；作用逻辑：构图跳过坐标为空的格、类型为空按停用格、实测坐标为空按 0，由领域服务按旧语义处理【内核集成开发规格§1】
+/// </summary>
 public sealed class KernelWcsCellModel
 {
     public string? CellCode { get; set; }
-    public int FZ { get; set; }
-    public int FX { get; set; }
-    public int FY { get; set; }
-    public int CellType { get; set; }
-    public int DoubleFork { get; set; }
+    public int? FZ { get; set; }
+    public int? FX { get; set; }
+    public int? FY { get; set; }
+    public int? CellType { get; set; }
+    public int? DoubleFork { get; set; }
     public string? GroupDirection { get; set; }
     public string? GroupCell { get; set; }
-    public int XSeer { get; set; }
-    public int YSeer { get; set; }
-    public bool IsDelete { get; set; }
+    public int? XSeer { get; set; }
+    public int? YSeer { get; set; }
+    public bool? IsDelete { get; set; }
     public string? CellCodeRms { get; set; }
 }
 

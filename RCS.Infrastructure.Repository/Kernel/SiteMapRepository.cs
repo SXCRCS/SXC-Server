@@ -28,8 +28,12 @@ namespace Kean.Infrastructure.Repository.Kernel
 
         public async Task<List<KernelWcsCellModel>> GetActiveSourceCellsAsync()
         {
-            var rows = await Db().From<WCS_CELL>().Select().ConfigureAwait(false);
-            return mapper.Map<List<KernelWcsCellModel>>(rows.Where(c => !c.is_delete).ToList());
+            // shk：删除过滤下推到 SQL，等价旧 ISNULL(is_delete, 0) = 0；作用逻辑：用可空只读实体读 WCS_CELL，保留 f_z / cell_type / x_seer 等的 NULL【内核集成开发规格§1】
+            var rows = await Db().From<KernelWcsCellSource>(nameof(WCS_CELL))
+                .Where(c => c.is_delete == null || c.is_delete == false)
+                .Select()
+                .ConfigureAwait(false);
+            return mapper.Map<List<KernelWcsCellModel>>(rows.ToList());
         }
 
         public async Task<List<KernelDictModel>> GetAllDictItemsAsync()

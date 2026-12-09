@@ -11,8 +11,9 @@ namespace Kean.Infrastructure.Repository
 
         private void ConfigureKernelMappings()
         {
-            // 1. WCS_CELL -> KernelWcsCellModel
-            CreateMap<WCS_CELL, KernelWcsCellModel>()
+            // 1. WCS_CELL（可空只读实体）-> KernelWcsCellModel
+            // shk：源实体改为 KernelWcsCellSource，NULL 原样带到领域模型；作用逻辑：公共实体 WCS_CELL 为非空 int，读 NULL 会变 0【内核集成开发规格§1】
+            CreateMap<KernelWcsCellSource, KernelWcsCellModel>()
                 .ForMember(m => m.CellCode, o => o.MapFrom(e => e.cell_code))
                 .ForMember(m => m.FZ, o => o.MapFrom(e => e.f_z))
                 .ForMember(m => m.FX, o => o.MapFrom(e => e.f_x))

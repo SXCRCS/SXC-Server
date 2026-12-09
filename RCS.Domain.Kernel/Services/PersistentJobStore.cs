@@ -5,9 +5,9 @@ namespace Kean.Domain.Kernel.Services;
 
 /// <summary>
 /// 调度内核作业库的写穿存储服务（IPersistentJobStore + IJobStore + IMapBoundStore）：
-/// 复用 InMemoryJobStore 的锁内判定与状态迁移语义，每次变更同步经 KernelUnitOfWorkExecutor 写穿至 IKernelJobRepository。
+/// 复用 InMemoryJobStore 的锁内判定与状态迁移语义，每次变更同步经 Seedwork 后台工作单元（IBackgroundWorkUnit → CommandBus） 写穿至 IKernelJobRepository。
 /// </summary>
-public sealed class PersistentJobStore(KernelUnitOfWorkExecutor uow, KernelOptions options) : IPersistentJobStore, IMapBoundStore
+public sealed class PersistentJobStore(IBackgroundWorkUnit uow, KernelOptions options) : IPersistentJobStore, IMapBoundStore
 {
     private readonly string _site = options.SiteId;
     private readonly object _tx = new();

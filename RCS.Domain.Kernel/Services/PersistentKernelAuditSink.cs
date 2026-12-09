@@ -8,7 +8,7 @@ namespace Kean.Domain.Kernel.Services;
 /// 内核审计与告警持久化服务（IKernelAuditSink）：
 /// 将审计事件写入 kernel_audit（幂等 operation_id），告警写入 vehicle_alarm 并按 WriteSysLog 同步写 T_SYS_LOG。
 /// </summary>
-public sealed class PersistentKernelAuditSink(KernelUnitOfWorkExecutor uow, KernelOptions options) : IKernelAuditSink
+public sealed class PersistentKernelAuditSink(IBackgroundWorkUnit uow, KernelOptions options) : IKernelAuditSink
 {
     private readonly string _site = options.SiteId;
 
