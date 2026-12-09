@@ -34,6 +34,8 @@ namespace Kean.Infrastructure.Connection
         /// 举例 正在open 进行到listen  这时候close  =》实际得消费线程是另一个线程这货来了 发现 server== null 了这server 就占了端口关不掉成了孤儿 哈哈哈
         /// </summary>
         private readonly object _lifecycle = new();
+
+
         /// <summary>
         /// 每台车一个处理队列（键 = 设备ID，值 = BlockingCollection FIFO 队列）。
         /// 生产者：Enqueue 把该车的帧 TryAdd 进来；
@@ -73,6 +75,14 @@ namespace Kean.Infrastructure.Connection
         /*
          * 实现 Kean.Domain.Device.Connections.GalaxisTcpConnection.Open 方法
          */
+        /// <summary>
+        /// shk：是否正在监听：服务端对象在跑即为真（监听配置无效时没建服务端、绑定失败时 OpenServer 已置空，Close 后也为空）【迁移方案§2.3.12 E-3 遗留】
+        /// </summary>
+        public override bool IsListening
+        {
+            get { lock (_lifecycle) return _server != null; }
+        }
+
         public override Task Open()
         {
           //         DeviceService.CreateConnectionTcp
@@ -215,7 +225,7 @@ namespace Kean.Infrastructure.Connection
             {
                 return;
             }
-            var error = FrameFormat.Galaxis.Check(data);
+            var error = FrameFormat.Galaxis.Check(data, strictCrc: true);   // shk：发帧口径严格校验 CRC（自己 Seal 的帧不允许 00 00）；收帧口径放过未填 CRC 只用于上行【迁移方案§2.3.11 D-1】
             if (error != null)
             {
                 throw new ArgumentException($"发送给穿梭板【{device}】的帧不合格：{error}。", nameof(data));
@@ -363,6 +373,22 @@ namespace Kean.Infrastructure.Connection
             {
                 logger.LogWarning(DomainParameter.LogEventId, "收到未知穿梭板【{VehicleNo}】的报文，丢弃。", vehicleNo);
                 return;
+            }
+
+            // ★③ 序号校验：frame[4] = 报文序号（1 字节 0~255 循环）
+            //    重复/回退的帧直接丢，不入队（Consume 不用白处理）
+            int seq = frame[4];
+            if (!state.AcceptSeq(socket, seq, out int gap))
+            {
+                logger.LogWarning(DomainParameter.LogEventId,
+                    "穿梭板【{Device}】报文序号重复/回退（seq={Seq}），丢弃。", deviceId, seq);
+                return;                          // ← 不入队，直接结束
+            }
+            if (gap > 0)
+            {
+                // 跳号 = 中间丢帧：不拒绝，只告警（丢的帧确实没了，但后面的帧照样处理）
+                logger.LogWarning(DomainParameter.LogEventId,
+                    "穿梭板【{Device}】报文丢帧 {Gap} 帧（seq 跳到 {Seq}）。", deviceId, gap, seq);
             }
 
 
@@ -519,8 +545,15 @@ namespace Kean.Infrastructure.Connection
         /// </summary>
         private sealed class DeviceConnectionState
         {
+
+
+
             private Socket _socket;
             private byte[] _lastFrame;
+
+            // ===== 新增：报文序号校验状态（每车一份）=====
+            private int _lastSeq = -1;        // 上一次接受的 seq；-1 = 还没收到过
+            private Socket _seqSocket;        // 这个 seq 属于哪条连接（换连接即复位）
 
             /// <summary>
             /// 串行化同一连接的发送，避免两个应答在 socket 上交错
@@ -554,7 +587,46 @@ namespace Kean.Infrastructure.Connection
                     }
                 }
             }
+            /// <summary>
+            /// 报文序号校验（Galaxis 的 frame[4]，1 字节循环序号 0~255）：
+            ///   差值 1~127 → 前进，接受（可检测跳号）
+            ///   差值 0     → 重复，拒绝
+            ///   差值 128~255 → 回退/迟到旧报文，拒绝
+            ///   换连接（重连）→ 自动复位，接受第一条
+            /// </summary>
+            /// <param name="gapCount">返回中间缺了几帧（0 = 连续）</param>
+            public bool AcceptSeq(Socket socket, int seq, out int gapCount)
+            {
+                lock (this)
+                {
+                    if (!ReferenceEquals(_seqSocket, socket))
+                    {
+                        // 新连接 = 新的一轮序号，复位（重连后 seq 从 0 重新开始）
+                        _seqSocket = socket;
+                        _lastSeq = -1;
+                    }
 
+                    gapCount = 0;
+                    // shk：seqNo = 0 是车"收到任务后的状态回复"（不需要应答），不参与去重、也不改最近序号；
+                    // shk：作用逻辑：否则它把最近序号拉成 0，之后与 0 差 ≥ 128 的心跳被判回退全部丢弃（最长约 64 秒收不到位置 / 回执），它自己也可能被判回退丢掉回执【迁移方案§2.3.11 D-1 / F-2】
+                    if (seq == 0)
+                    {
+                        return true;
+                    }
+                    if (_lastSeq >= 0)
+                    {
+                        int diff = (seq - _lastSeq + 256) % 256;
+                        if (diff == 0 || diff >= 128)
+                        {
+                            return false;          // 重复 / 回退 → 调用方丢弃
+                        }
+                        gapCount = diff - 1;       // 跳号：缺了几帧
+                    }
+
+                    _lastSeq = seq;
+                    return true;
+                }
+            }
             /// <summary>
             /// 保存新连接和最近一帧，返回被替换的旧连接
             /// 这台车每来一帧就调一次：把"当前连接"换成发来这帧的 socket、存下最新一帧，

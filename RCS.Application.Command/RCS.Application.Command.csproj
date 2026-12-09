@@ -18,6 +18,8 @@
 		<ProjectReference Include="..\RCS.Domain.Basic\RCS.Domain.Basic.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Device\RCS.Domain.Device.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Identity\RCS.Domain.Identity.csproj" />
+		<!-- shk：内核命令服务（启停、人工命令）走内核领域的命令总线【迁移方案§2.3.12 E-1】 -->
+		<ProjectReference Include="..\RCS.Domain.Kernel\RCS.Domain.Kernel.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Interface\RCS.Domain.Interface.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Message\RCS.Domain.Message.csproj" />
 		<ProjectReference Include="..\RCS.Infrastructure.Utilities\RCS.Infrastructure.Utilities.csproj" />

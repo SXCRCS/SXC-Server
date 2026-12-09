@@ -26,6 +26,26 @@
             容器用法
              </summary>
         </member>
+        <member name="T:Kean.Presentation.Rest.Backgrounds.KernelBackground">
+            <summary>
+            shk：调度内核后台（常驻单实例，C-4）：Kernel:Mode = Off 直接返回，主程序行为与迁移前一致；
+            shk：否则经 IKernelService 启动内核（失败按 StartRetrySec 重试，期间内核不挂载、旧系统不受影响），再用 PeriodicTimer 按 Kernel:TickMs 驱动内核定时拍；
+            shk：关停时先停定时、再停内核（网关 → 链路 → 内核）。不用 Hangfire 驱动：内核拍必须是单实例、不重入、不被清空的常驻循环【迁移方案§2.3.12 E-1 / §3.5】
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Backgrounds.KernelBackground.#ctor(Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Backgrounds.KernelBackground},Kean.Domain.Kernel.KernelOptions,Kean.Domain.Kernel.KernelHost,Microsoft.Extensions.DependencyInjection.IServiceScopeFactory)">
+            <summary>
+            shk：调度内核后台（常驻单实例，C-4）：Kernel:Mode = Off 直接返回，主程序行为与迁移前一致；
+            shk：否则经 IKernelService 启动内核（失败按 StartRetrySec 重试，期间内核不挂载、旧系统不受影响），再用 PeriodicTimer 按 Kernel:TickMs 驱动内核定时拍；
+            shk：关停时先停定时、再停内核（网关 → 链路 → 内核）。不用 Hangfire 驱动：内核拍必须是单实例、不重入、不被清空的常驻循环【迁移方案§2.3.12 E-1 / §3.5】
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Backgrounds.KernelBackground.ExecutorLoopAsync(System.Threading.CancellationToken)">
+            <summary>shk：执行器循环：按 Kernel:Bridge:TickMs 调当前会话的执行器拍（派车执行器 Tick + 业务桥接；会话为空 / 非 Active 时空转）；任何异常不冒出【迁移方案§2.3.12 E-3】</summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Backgrounds.KernelBackground.Call``1(System.Func{Kean.Application.Command.Interfaces.IKernelService,System.Threading.Tasks.Task{``0}})">
+            <summary>shk：在独立作用域里调应用服务（不把 Scoped 服务注入单例后台）</summary>
+        </member>
         <member name="T:Kean.Presentation.Rest.Backgrounds.SiemensPlcBackground">
             <summary>
             西门子 PLC 通讯后台（OPC UA Client）
@@ -984,7 +1004,7 @@
             自动换层
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoBatteyTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Jobs.AutoBatteyTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
             <summary>
             自动换层
             </summary>
@@ -994,7 +1014,7 @@
             自动换层
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoChangeLayerTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Jobs.AutoChangeLayerTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
             <summary>
             自动换层
             </summary>
@@ -1004,7 +1024,7 @@
             自动换层
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoCheckDeathLockJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Jobs.AutoCheckDeathLockJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
             <summary>
             自动换层
             </summary>
@@ -1014,7 +1034,7 @@
             自动更换路径
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoCheckOtherRouteTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Jobs.AutoCheckOtherRouteTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
             <summary>
             自动更换路径
             </summary>
@@ -1024,7 +1044,7 @@
             四向车小任务完成
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoDealSelectRmsTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Jobs.AutoDealSelectRmsTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
             <summary>
             四向车小任务完成
             </summary>
@@ -1044,7 +1064,7 @@
             四向车小任务完成
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoFinishInstructionTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Jobs.RmsInstructionsScheduleJob})">
+        <member name="M:Kean.Presentation.Rest.Jobs.AutoFinishInstructionTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Jobs.RmsInstructionsScheduleJob},Kean.Domain.Shared.ILegacyJobGate)">
             <summary>
             四向车小任务完成
             </summary>
@@ -1054,7 +1074,7 @@
             四向车小任务完成
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoFinishRmsTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Jobs.AutoFinishRmsTaskJob})">
+        <member name="M:Kean.Presentation.Rest.Jobs.AutoFinishRmsTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Jobs.AutoFinishRmsTaskJob},Kean.Domain.Shared.ILegacyJobGate)">
             <summary>
             四向车小任务完成
             </summary>
@@ -1114,7 +1134,7 @@
             设备指令发送作业
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.RmsInstructionsScheduleJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Jobs.RmsInstructionsScheduleJob})">
+        <member name="M:Kean.Presentation.Rest.Jobs.RmsInstructionsScheduleJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Jobs.RmsInstructionsScheduleJob},Kean.Domain.Shared.ILegacyJobGate)">
             <summary>
             设备指令发送作业
             </summary>
@@ -1124,7 +1144,7 @@
             设备指令发送作业
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.RmsTaskScheduleJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Jobs.RmsTaskScheduleJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
             <summary>
             设备指令发送作业
             </summary>
@@ -1134,7 +1154,7 @@
             自动换层
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.RmsUpToGetGoodsTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Jobs.RmsUpToGetGoodsTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
             <summary>
             自动换层
             </summary>

@@ -46,6 +46,18 @@
 		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_USER%40000.sql" />
 		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_USER_MESSAGE%40000.sql" />
 		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\T_SYS_USER_ROLE%40000.sql" />
+		<!-- shk：调度内核线 B 迁移脚本（Version_001，只支持 SqlServer）【迁移方案§2.3.4】 -->
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_TABLES%40001.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_INDEXES%40001.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_COMMENTS%40001.sql" />
+		<!-- shk：调度内核线 C 迁移脚本（Version_002：静态定义表 + 多层补列）【迁移方案§2.3.9】 -->
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_TABLES%40002.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_INDEXES%40002.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_COMMENTS%40002.sql" />
+		<!-- shk：调度内核线 E 迁移脚本（Version_003：作业库 kernel_job、出箱、人工操作、占用投影 + rms_tasks.job_id）【迁移方案§2.3.12 E-2】 -->
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_TABLES%40003.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_INDEXES%40003.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_COMMENTS%40003.sql" />
 	</ItemGroup>
 
 	<ItemGroup>

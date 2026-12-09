@@ -19,6 +19,8 @@
 		<ProjectReference Include="..\RCS.Domain.Device\RCS.Domain.Device.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Identity\RCS.Domain.Identity.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Interface\RCS.Domain.Interface.csproj" />
+		<!-- shk：调度内核仓储（KernelRepository 等）实现 Domain.Kernel 的存储接口【迁移方案§2.3.2】 -->
+		<ProjectReference Include="..\RCS.Domain.Kernel\RCS.Domain.Kernel.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Message\RCS.Domain.Message.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Seedwork\RCS.Domain.Seedwork.csproj" />
 		<ProjectReference Include="..\RCS.Infrastructure.Database\RCS.Infrastructure.Database.csproj" />

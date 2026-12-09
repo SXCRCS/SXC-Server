@@ -25,6 +25,8 @@ namespace Kean.Application.Command
             services.AddScoped<IIdentityService, IdentityService>();
             services.AddScoped<IInterfaceService, InterfaceService>();
             services.AddScoped<IMessageService, MessageService>();
+            // shk：内核命令服务（启停 / 人工），与其它服务一样按作用域注册【迁移方案§2.3.12 E-1】
+            services.AddScoped<IKernelService, KernelService>();
         }
     }
 }

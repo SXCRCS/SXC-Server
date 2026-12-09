@@ -163,6 +163,11 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// </summary>
         public string remarkGuid { get; set; }
 
+        /// <summary>
+        /// shk：对应的调度内核作业号（Version_003 加的列；业务桥接入池时条件回写，空 = 未入内核）；旧插入路径不填即为 NULL，旧更新都按列更新不受影响【迁移方案§2.3.12 E-3】
+        /// </summary>
+        public string job_id { get; set; }
+
 
     }
 

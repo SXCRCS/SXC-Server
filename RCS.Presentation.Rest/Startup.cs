@@ -27,6 +27,8 @@ namespace Kean.Presentation.Rest
             .Add<Domain.App.DependencyInjection>()
             .Add<Domain.Basic.DependencyInjection>()
             .Add<Domain.Device.DependencyInjection>()
+            // shk：调度内核领域（命令 / 处理器、KernelHost）；Kernel:Mode = Off 时只注册不启动【迁移方案§2.3.12 E-1】
+            .Add<Domain.Kernel.DependencyInjection>()
             .Add<Domain.Identity.DependencyInjection>()
             .Add<Domain.Interface.DependencyInjection>()
             .Add<Domain.Message.DependencyInjection>()
@@ -39,6 +41,8 @@ namespace Kean.Presentation.Rest
         /// </summary>
         public void ConfigureServices(IServiceCollection services) =>
             DependencyInject(services
+                // shk：先按 appsettings 的 Kernel 节注册绑定好的内核配置（内核领域与仓储里的 TryAdd 默认值就不会生效）【迁移方案§2.3.12 E-1】
+                .AddSingleton(configuration.GetSection("Kernel").Get<Domain.Kernel.KernelOptions>() ?? new Domain.Kernel.KernelOptions())
                 .AddSwaggerGen(options =>
                 {
                     options.OperationFilter<SwaggerFilter>();
@@ -59,6 +63,8 @@ namespace Kean.Presentation.Rest
                 .AddBackground(options =>
                 {
                     options.Host<InitDictdateBackground>();
+                    // shk：调度内核后台（Mode = Off 直接返回；GalaxisTcpBackground 仍保持注释，内核模式由内核打开穿梭板 TCP）【迁移方案§2.3.12 E-1】
+                    options.Host<KernelBackground>();
                     ////输送机
                     //options.Host<SiemensPlcBackground>();
                     //1021 车 LJ3

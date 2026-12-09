@@ -7,7 +7,8 @@ namespace Kean.Presentation.Rest.Jobs
     /// 自动更换路径
     /// </summary>
     public class AutoCheckOtherRouteTaskJob(
-        Application.Command.Interfaces.IDeviceService deviceService // 设备命令服务
+        Application.Command.Interfaces.IDeviceService deviceService, // 设备命令服务
+        Domain.Shared.ILegacyJobGate gate   // shk：旧作业门控：Kernel:Mode = Active 时跳过本作业【迁移方案§2.3.12 E-3】
     ) : IRecurringJob
     {
         /*
@@ -16,6 +17,8 @@ namespace Kean.Presentation.Rest.Jobs
         [DisallowConcurrentExecution]
         public async Task Execute()
         {
+            // shk：内核 Active 时面向车的旧作业不执行（不删作业、不改 Hangfire 注册，切回 Off / Shadow 即恢复）；判断在拿写任务门闩之前【迁移方案§2.3.12 E-3】
+            if (gate.Skip(nameof(AutoCheckOtherRouteTaskJob))) return;
            // await Task.Delay(500);
             await deviceService.TaskAutoCheckOtherRoute();
         }

@@ -25,7 +25,8 @@ namespace Kean.Infrastructure.Utilities
             lengthBigEndian: true,
             crc: Crc16.Modbus,
             crcLowFirst: true,
-            maxLength: 1024);
+            maxLength: 1024,
+            acceptUnfilledCrc: true);   // shk：真车上行帧 CRC 位为 00 00（厂家未填，两条真实报文均如此）；收帧时 00 00 视为"未填"照收，非 0 仍严格校验；下行帧 Seal 照常算 CRC【迁移方案§2.3.11 D-1 / F-1】
 
         /// <summary>
         /// 初始化 Kean.Infrastructure.Network.FrameFormat 类的新实例
@@ -37,8 +38,10 @@ namespace Kean.Infrastructure.Utilities
         /// <param name="crc">校验算法，null 表示没有校验</param>
         /// <param name="crcLowFirst">校验值是否低位在前</param>
         /// <param name="maxLength">一帧允许的最大字节数，超过的长度字段按错误处理 1024 单位是字节</param>
-        public FrameFormat(byte[] head, byte[] tail, int lengthAt, bool lengthBigEndian, Crc16 crc, bool crcLowFirst, int maxLength)
+        /// <param name="acceptUnfilledCrc">shk：收帧时校验位全 0 是否视为"对方未填"而照收（默认 false = 严格校验）；作用逻辑：只放过 00 00，其它错值仍拒收【迁移方案§2.3.11 D-1】</param>
+        public FrameFormat(byte[] head, byte[] tail, int lengthAt, bool lengthBigEndian, Crc16 crc, bool crcLowFirst, int maxLength, bool acceptUnfilledCrc = false)
         {
+            AcceptUnfilledCrc = acceptUnfilledCrc;   // shk：见构造参数说明【迁移方案§2.3.11 D-1】
             ArgumentNullException.ThrowIfNull(head);
             ArgumentNullException.ThrowIfNull(tail);
             if (head.Length == 0)
@@ -96,6 +99,11 @@ namespace Kean.Infrastructure.Utilities
         /// 获取一帧允许的最大字节数
         /// </summary>
         public int MaxLength { get; }
+
+        /// <summary>
+        /// shk：收帧时校验位全 0 是否视为"未填"照收；作用逻辑：Check(frame) 收帧口径用它，Check(frame, strictCrc: true) 发帧口径不用【迁移方案§2.3.11 D-1】
+        /// </summary>
+        public bool AcceptUnfilledCrc { get; }
 
         /// <summary>
         /// 获取读到长度字段所需的最少字节数（帧头和长度字段都已收到）
@@ -166,7 +174,15 @@ namespace Kean.Infrastructure.Utilities
         /// </summary>
         /// <param name="frame">整帧</param>
         /// <returns>通过返回 null，否则返回原因</returns>
-        public string Check(ReadOnlySpan<byte> frame)
+        public string Check(ReadOnlySpan<byte> frame) => Check(frame, strictCrc: false);   // shk：收帧口径（FrameDecoder 调用），按 AcceptUnfilledCrc 放过未填的 CRC【迁移方案§2.3.11 D-1】
+
+        /// <summary>
+        /// shk：检查一整帧；strictCrc = true 为发帧口径（自己 Seal 的帧必须 CRC 正确），false 为收帧口径（按 AcceptUnfilledCrc 放过 00 00）【迁移方案§2.3.11 D-1】
+        /// </summary>
+        /// <param name="frame">整帧</param>
+        /// <param name="strictCrc">是否严格校验 CRC（不放过全 0）</param>
+        /// <returns>通过返回 null，否则返回原因</returns>
+        public string Check(ReadOnlySpan<byte> frame, bool strictCrc)
         {
             // 头帧 + Crc16 + 尾帧   当前帧不能比最小帧长还小
             if (frame.Length < MinLength)
@@ -204,7 +220,8 @@ namespace Kean.Infrastructure.Utilities
                 //取出客户端Client 上传的 CRC 16 Modbus 的校验结果
                 ushort got = ReadCrc(frame[crcAt..]);
                 //比对CRC16的校验值
-                if (want != got)
+                // shk：收帧口径下对方没填校验（00 00）照收；作用逻辑：Galaxis 真车上行不填 CRC，不放过会丢掉全部心跳【迁移方案§2.3.11 D-1 / F-1】
+                if (want != got && !(got == 0 && AcceptUnfilledCrc && !strictCrc))
                 {
                     return $"CRC 不对（收到 {got:X4}，应为 {want:X4}）";
                 }

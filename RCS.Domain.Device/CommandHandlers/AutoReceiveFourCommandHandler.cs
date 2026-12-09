@@ -295,6 +295,8 @@ namespace Kean.Domain.Device.CommandHandlers
                                         int intFaultCode2 = devinfo.FaultCode2;
 
                                         //sync 处理 并 行
+
+                                        //1.更新车表
                                         var rms_Vehicle = new Rms_vehicles
                                         {
                                             current_cell = strCurrentCell,
@@ -312,13 +314,14 @@ namespace Kean.Domain.Device.CommandHandlers
 
 
 
-                                        //货位表真实 
+                                        //货位表真实   纯校验
                                         var CurTotalH = com.GetCellFromRmsCellCode(strCurrentCell);
                                         if (CurTotalH == null)
                                         {
                                             logger.LogInformation(1, "订阅方法****当前车位置不存在异常***" + strCurrentCell);
                                             break;
                                         }
+
 
                                         // ---------------------------------------------------------------------------
                                         // KingKUn 1.0 Step8：车态热缓存 Publish（单写者；调度门控只读）
@@ -386,7 +389,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
                                         #region
 
-
+                                        #region 注释部分
                                         //Update KUn 101.0: 去重键改为本轮 Trigger 成功后再写入，避免失败后键已前进、库未提交导致位置卡死
                                         //devinfo.CheackCell = $"{devinfo.CommandID}_{strCurrentCell}_{intDevice}";
                                         //devinfo.CheackVehical = $"{CurTotalH.cell_code}_{intFaultStatus}_{rms_Vehicle.rms_status}_{intDevice}_{strCurrentCell}_{devinfo.BatteryStatus}_{devinfo.ChargeStatus}_{devinfo.handStatus}";
@@ -455,6 +458,8 @@ namespace Kean.Domain.Device.CommandHandlers
 
                                         //    }, cancellationToken);
                                         //}
+
+                                        #endregion
 
 
 

@@ -440,9 +440,9 @@ namespace Kean.Infrastructure.Network
                         else
                         {
                             //没收到消息的
-                            socket.Shutdown(SocketShutdown.Both);
-                            socket.Disconnect(false);
-                            socket.Close();
+                            // shk：对端正常断开：关闭序列包一层容错——服务端可能已在别的线程 Close / Dispose 了这个 socket（关服务、KickOldConnection），
+                            // shk：此时 Shutdown 抛 ObjectDisposedException；原来只捕获 SocketException，异常逃出线程池回调会让整个进程崩溃【迁移方案§2.3.12 E-Q2】
+                            CloseQuietly(socket);
                             throw new SocketException();
                         }
 
@@ -456,6 +456,16 @@ namespace Kean.Infrastructure.Network
                             socket = null;
                         }
                     }
+                    catch (ObjectDisposedException)
+                    {
+                        // shk：socket 已被服务端释放（EndReceive / Shutdown 竞态）：按断线处理，不再续收；服务仍在运行时照常移除状态并通知断线【迁移方案§2.3.12 E-Q2】
+                        if (_alive)
+                        {
+                            RemoveClientState(socket);
+                            ClientDisconnected?.Invoke(this, new() { Socket = socket, Exception = new SocketException((int)SocketError.ConnectionAborted) });
+                        }
+                        socket = null;
+                    }
                     finally
                     {
                         if (_alive && socket != null && _buffer.TryGetValue(socket, out var receiveBuffer))
@@ -464,10 +474,11 @@ namespace Kean.Infrastructure.Network
                             {
                                 socket.BeginReceive(receiveBuffer, 0, receiveBuffer.Length, SocketFlags.None, callback, socket);
                             }
-                            catch (SocketException ex)
+                            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
                             {
+                                // shk：续收时 socket 已被释放同样按断线处理（原来只捕获 SocketException）【迁移方案§2.3.12 E-Q2】
                                 RemoveClientState(socket);
-                                ClientDisconnected?.Invoke(this, new() { Socket = socket, Exception = ex });
+                                ClientDisconnected?.Invoke(this, new() { Socket = socket, Exception = ex as SocketException ?? new SocketException((int)SocketError.ConnectionAborted) });
                             }
                         }
                     }
@@ -524,6 +535,16 @@ namespace Kean.Infrastructure.Network
         {
             _buffer.TryRemove(socket, out _);
             _decoders.TryRemove(socket, out _);
+        }
+
+        /// <summary>
+        /// shk：容错关闭对端已断开的 socket：Shutdown / Disconnect / Close 任一步遇到"已释放 / 已断开"都忽略，保证后续断线通知照常走【迁移方案§2.3.12 E-Q2】
+        /// </summary>
+        private static void CloseQuietly(Socket socket)
+        {
+            try { socket.Shutdown(SocketShutdown.Both); } catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
+            try { socket.Disconnect(false); } catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
+            try { socket.Close(); } catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
         }
 
         /*

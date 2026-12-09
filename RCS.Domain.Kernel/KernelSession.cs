@@ -1,0 +1,132 @@
+using Kean.Domain.Kernel.Vehicles;
+
+namespace Kean.Domain.Kernel
+{
+    /// <summary>
+    /// shk：一次内核运行会话：由 StartKernel 组装（地图 → 存储 → 链路 → 网关 → 内核 → 恢复），挂到 KernelHost；StopKernel 按"先停发、再断链路、最后停内核"的顺序回收。
+    /// shk：作用逻辑：把一次启动建出来的全部长生命周期对象收在一处，宿主只管 Pump 与关停，人工命令 / 投影经 KernelHost.Session 取用【迁移方案§2.3.12 E-1】
+    /// </summary>
+    public sealed class KernelSession : IAsyncDisposable
+    {
+        private readonly Action<string>? _log;
+        private int _disposed;
+
+        /// <summary>shk：由 StartKernelCommandHandler 构造；调用方负责在构造后再打开链路</summary>
+        internal KernelSession(KernelMode mode, SitePublication publication, SiteRuntime runtime, TcpVehicleGateway gateway,
+                               VehicleLinkSession link, IClock clock, Action<string>? log)
+        {
+            Mode = mode;
+            Publication = publication;
+            Runtime = runtime;
+            Gateway = gateway;
+            Link = link;
+            Clock = clock;
+            _log = log;
+        }
+
+        /// <summary>shk：Active 时挂上派车执行器、作业库、移动网关（Shadow 不挂）【迁移方案§2.3.12 E-3】</summary>
+        internal void AttachDispatch(DispatchCoordinator coordinator, IJobStore jobs, IMoveGateway moves, Kean.Domain.Kernel.Bridge.BusinessBridge? bridge = null,
+                                     StrategyConfig? strategy = null, IReadOnlyList<ChargerConfig>? chargers = null)
+        {
+            Coordinator = coordinator;
+            Jobs = jobs;
+            Moves = moves;
+            Bridge = bridge;
+            Strategy = strategy;
+            Chargers = chargers ?? Array.Empty<ChargerConfig>();
+        }
+
+        /// <summary>shk：Active 生效的策略配置（含按 Kernel:Charging / 旧字典绑定的充电参数）；Shadow 为 null。状态查询 / 验收用【迁移方案§2.3.12 E-3】</summary>
+        public StrategyConfig? Strategy { get; private set; }
+
+        /// <summary>shk：Active 的充电位（地图充电格，桩名 = 格码）；Shadow 为空【迁移方案§2.3.12 E-3】</summary>
+        public IReadOnlyList<ChargerConfig> Chargers { get; private set; } = Array.Empty<ChargerConfig>();
+
+        /// <summary>shk：业务桥接（Active；Shadow 为 null）；由宿主的桥接循环按 Kernel:Bridge:TickMs 调 TickAsync【迁移方案§2.3.12 E-3】</summary>
+        public Kean.Domain.Kernel.Bridge.BusinessBridge? Bridge { get; private set; }
+
+        /// <summary>shk：桥接一拍（会话已关停或非 Active 直接返回）；异常在桥接内部只告警【迁移方案§2.3.12 E-3】</summary>
+        public Task PumpBridgeAsync() => Volatile.Read(ref _disposed) != 0 || Bridge is null ? Task.CompletedTask : Bridge.TickAsync();
+
+        /// <summary>shk：投影写入器（Off 不建；Kernel:Projection:Enabled = false 时为 null）【迁移方案§2.3.12 E-4】</summary>
+        public Kean.Domain.Kernel.Projection.ProjectionWriter? Projection { get; private set; }
+
+        /// <summary>shk：挂上投影写入器（组装时调用，会话关停时先于内核停止）【迁移方案§2.3.12 E-4】</summary>
+        internal void AttachProjection(Kean.Domain.Kernel.Projection.ProjectionWriter projection) => Projection = projection;
+
+        /// <summary>shk：内核时钟（单调）</summary>
+        public IClock Clock { get; }
+
+        /// <summary>shk：作业库（Active；Shadow 为 null）</summary>
+        public IJobStore? Jobs { get; private set; }
+
+        /// <summary>shk：派车执行器的移动网关（查询请求状态用；Active；Shadow 为 null）</summary>
+        public IMoveGateway? Moves { get; private set; }
+
+        /// <summary>shk：当前内核拍号（与派车执行器同源）</summary>
+        public int NowTick => Runtime.TickOfUtc(Clock.UtcNow);
+
+        /// <summary>shk：运行模式（Shadow = 只观察不下发；Active = 接管调度）</summary>
+        public KernelMode Mode { get; }
+
+        /// <summary>shk：本次使用的地图发布（build_id、格码对照）</summary>
+        public SitePublication Publication { get; }
+
+        /// <summary>shk：内核实例</summary>
+        public SiteRuntime Runtime { get; }
+
+        /// <summary>shk：TCP 车辆网关（下发端口 + 上报端口）</summary>
+        public TcpVehicleGateway Gateway { get; }
+
+        /// <summary>shk：车辆链路会话</summary>
+        public VehicleLinkSession Link { get; }
+
+        /// <summary>shk：派车执行器（Active；Shadow 为 null）</summary>
+        public DispatchCoordinator? Coordinator { get; private set; }
+
+        /// <summary>shk：已自动登记的车数（诊断用）</summary>
+        public int AutoRegistered => _autoRegistered;
+        internal int _autoRegistered;
+
+        /// <summary>
+        /// shk：定时拍：内核 Pump（晚点顺延、停滞检测、活性、恢复结束判定等）；作用逻辑：由 KernelBackground 的 PeriodicTimer 按 Kernel:TickMs 调用，
+        /// shk：只做内核自己的拍（派车执行器不在这里，见 PumpExecutorAsync）；单拍异常只记日志不中断定时（下一拍照常）【迁移方案§2.3.12 E-1】
+        /// </summary>
+        public void Pump()
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            try { Runtime.Pump(); }
+            catch (Exception ex) { _log?.Invoke($"内核定时拍异常：{ex.Message}"); }
+        }
+
+        /// <summary>
+        /// shk：执行器拍（Active；由宿主的执行器循环按 Kernel:Bridge:TickMs 调用）：先派车执行器 Tick（重启对账 → 常规对账 → 死锁监督 → 按节拍派车），再业务桥接一拍。
+        /// shk：作用逻辑：派车轮在大地图上一轮可达数秒（BR-7 实测单拍最长约 4.6 s），放在内核 Pump 的定时上会把内核拍一起拖住；
+        /// shk：执行器与桥接同在这条"执行器线程"上串行（作业库同步写库只在执行器线程，§2.3.12 第四节），与人工命令经执行器锁串行（C-3）【迁移方案§2.3.12 E-3】
+        /// </summary>
+        public async Task PumpExecutorAsync()
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            if (Coordinator is { } c)
+            {
+                try { c.Tick(NowTick); }
+                catch (Exception ex) { _log?.Invoke($"派车执行器定时拍异常：{ex.Message}"); }
+            }
+            await PumpBridgeAsync().ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// shk：关停：① 网关先停（不再发任务帧、定时器停）② 关链路（关 TCP 监听、断开车）③ 内核停（单写者线程退出）。
+        /// shk：每步单独容错，前一步失败不影响后一步，保证端口与线程都能回收；可重复调用【迁移方案§2.3.12 E-1】
+        /// </summary>
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            // shk：先停投影循环（之后不再写旧表）【迁移方案§2.3.12 E-4】
+            if (Projection is { } pj) { try { await pj.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"停止投影失败：{ex.Message}"); } }
+            try { await Gateway.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"关闭车辆网关失败：{ex.Message}"); }
+            try { await Link.CloseAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"关闭车辆链路失败：{ex.Message}"); }
+            try { Runtime.Dispose(); } catch (Exception ex) { _log?.Invoke($"停止内核失败：{ex.Message}"); }
+        }
+    }
+}

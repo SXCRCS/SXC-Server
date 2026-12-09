@@ -1,0 +1,139 @@
+namespace Kean.Domain.Kernel
+{
+    /// <summary>
+    /// 内核运行模式
+    /// shk：Off = 不启动内核（默认，旧调度照常）；Shadow = 只接收上报、建模、判许可，不下发；Active = 内核接管调度（旧作业按开关门控）【迁移方案§3.5 / §6 阶段3】
+    /// </summary>
+    public enum KernelMode
+    {
+        Off,
+        Shadow,
+        Active,
+    }
+
+    /// <summary>
+    /// 内核配置（对应 appsettings 的 Kernel 节，绑定在线 E 的宿主里做）
+    /// shk：只放宿主层参数；内核算法参数仍在 KernelConfig（地图 site_config 发布），生产统一取 KernelConfig.ForProduction【迁移方案§2.3.3 / §3.5】
+    /// </summary>
+    /// <summary>shk：旧作业门控配置；SkipWhenActive 为空 = 用内置默认列表（配置绑定对列表是追加，所以默认值不放在初始值里）【迁移方案§2.3.12 E-3】</summary>
+    public sealed class LegacyJobsOptions
+    {
+        public List<string>? SkipWhenActive { get; set; }
+    }
+
+    /// <summary>
+    /// shk：Active 的充电策略配置（Kernel:Charging 节）：充电位取地图里的充电格（Kernel:Map:ChargerDicts，即旧字典 AllChargingPositions），桩名 = 格码、进桩方向 Cross；
+    /// shk：作用逻辑：Active 下旧 AutoBattey 被门控跳过，由内核充电策略接管（用户 2026-12-08 确认 E-3 一并做）。阈值按旧行为取默认：
+    /// shk：触发线 = 旧字典"不分配任务的电量"（未配按 30）、满电结束 95（旧代码写死）、一桩一车不排队（旧行为）；容量 / 保底 / 安全系数无旧来源，取内核默认，待现场标定【迁移方案§2.3.12 E-3】
+    /// </summary>
+    public sealed class ChargingOptions
+    {
+        /// <summary>shk：是否启用内核充电（Active 有效；Shadow 不派车）</summary>
+        public bool Enabled { get; set; } = true;
+
+        /// <summary>shk：触发充电的电量百分比（空闲车 SoC ≤ 该值去充）；不配 = 读旧字典 ChargeThresholdDict，字典也没有 = 30</summary>
+        public double? ChargeThreshold { get; set; }
+
+        /// <summary>shk：触发线取值的旧字典键（sys_dict_data.code）</summary>
+        public string ChargeThresholdDict { get; set; } = "不分配任务的电量";
+
+        /// <summary>shk：充到该电量百分比结束（旧 ChargeEnd 写死 95）；须大于触发线</summary>
+        public double ResumeThreshold { get; set; } = 95;
+
+        /// <summary>shk：每桩排队上限（旧系统一桩一车 = 0）</summary>
+        public int MaxQueueLength { get; set; } = 0;
+
+        /// <summary>shk：电池有效容量（Wh，待现场标定）</summary>
+        public double EffectiveCapacityWh { get; set; } = 2000;
+
+        /// <summary>shk：保底能量（Wh，待现场标定）</summary>
+        public double ReserveWh { get; set; } = 50;
+
+        /// <summary>shk：能耗安全系数（&gt; 1，待现场标定）</summary>
+        public double SafetyFactor { get; set; } = 1.2;
+
+        /// <summary>shk：电量遥测过期秒数（过期按电量未知，不派充电）</summary>
+        public double MaxTelemetryAgeSec { get; set; } = 120;
+
+        /// <summary>shk：同一车充电建议冷却（拍）</summary>
+        public int CooldownTicks { get; set; } = 60;
+    }
+
+    /// <summary>
+    /// shk：业务桥接参数（Kernel:Bridge 节）：作用逻辑：桥接独立于内核定时拍循环运行（读写业务库不拖慢内核 Pump）【迁移方案§2.3.12 E-3】
+    /// </summary>
+    public sealed class BridgeOptions
+    {
+        /// <summary>shk：桥接循环间隔（毫秒）：跟进作业进度、原地取放、确认取放 / 充电到桩</summary>
+        public int TickMs { get; set; } = 500;
+
+        /// <summary>shk：整表扫描 rms_tasks 的间隔（毫秒）：入池、取消 / 改车、行被删</summary>
+        public int ScanMs { get; set; } = 1000;
+
+        /// <summary>shk：原地取 / 放失败（车未停稳、离线、回执不明等）后的重试间隔（毫秒）</summary>
+        public int ServiceRetryMs { get; set; } = 3000;
+
+        /// <summary>shk：同一条告警的最短重复间隔（秒），防止刷屏</summary>
+        public int WarnRepeatSec { get; set; } = 60;
+    }
+
+    /// <summary>shk：投影参数（Kernel:Projection 节）：内核车况写回旧表的合并周期；作用逻辑：投影独立于内核拍循环，写库慢不拖内核【迁移方案§2.3.12 E-4】</summary>
+    public sealed class ProjectionOptions
+    {
+        /// <summary>shk：是否启用投影（默认启用；关掉后旧界面看不到内核车）</summary>
+        public bool Enabled { get; set; } = true;
+
+        /// <summary>shk：合并写周期（毫秒，与旧 MonitorHub 推送节流一致）</summary>
+        public int PeriodMs { get; set; } = 500;
+    }
+
+    public sealed class KernelOptions
+    {
+        /// <summary>运行模式，默认 Off：未配置时主程序行为与迁移前完全一致</summary>
+        public KernelMode Mode { get; set; } = KernelMode.Off;
+
+        /// <summary>场地标识（v0.4 各表的 site_id）</summary>
+        public string SiteId { get; set; } = "SXC";
+
+        /// <summary>定时拍间隔（毫秒），KernelBackground 按它驱动 Pump</summary>
+        public int TickMs { get; set; } = 1000;
+
+        /// <summary>设备端口限时（毫秒），写入 KernelConfig.DevicePortTimeoutMs</summary>
+        public int DevicePortTimeoutMs { get; set; } = 2000;
+
+        /// <summary>落库限时（毫秒），写入 KernelConfig.StoreTimeoutMs</summary>
+        public int StoreTimeoutMs { get; set; } = 5000;
+
+        /// <summary>连续多少毫秒收不到车的心跳判离线（TCP 适配器用）</summary>
+        public int VehicleOfflineMs { get; set; } = 3000;
+
+        /// <summary>shk：地图转换与场地规则（appsettings 的 Kernel:Map 节）；启动时按它发布 / 沿用地图；作用逻辑：宿主与验收用同一份配置，代码不写位置数据【迁移方案§2.3.12 E-1】</summary>
+        public SiteMapOptions Map { get; set; } = new();
+
+        /// <summary>shk：车辆网关参数（Kernel:Gateway 节）；启动时复制一份，Shadow 由 Mode 决定，不读配置里的 Shadow【迁移方案§2.3.12 E-1】</summary>
+        public Vehicles.VehicleGatewayOptions Gateway { get; set; } = new();
+
+        /// <summary>shk：Galaxis 车型参数（Kernel:Galaxis 节）；DeviceNos 未配的车由链路提供者按 WCS_DEVICE 的 tcpNo / DeviceNo 补齐【迁移方案§2.3.12 E-1 / E-Q5】</summary>
+        public Vehicles.Galaxis.GalaxisOptions Galaxis { get; set; } = new();
+
+        /// <summary>shk：自动登记新车：库里没有、但链路里有的车，收到第一条有效位置时按车自报的格登记进内核；作用逻辑：首次上线不用逐台人工登记，位置以车载码板为准（false = 只能人工登记）【迁移方案§2.3.12 E-1】</summary>
+        public bool AutoRegisterVehicles { get; set; } = true;
+
+        /// <summary>
+        /// shk：Active 时在入口跳过的旧作业（作业类名，Kernel:LegacyJobs:SkipWhenActive）；不配 = 内置默认（面向车的 10 个作业，见 LegacyJobGate.DefaultSkipWhenActive）【迁移方案§2.3.12 E-3】
+        /// </summary>
+        public LegacyJobsOptions LegacyJobs { get; set; } = new();
+
+        /// <summary>shk：Active 的充电策略配置（Kernel:Charging 节）【迁移方案§2.3.12 E-3】</summary>
+        public ChargingOptions Charging { get; set; } = new();
+
+        /// <summary>shk：业务桥接参数（Kernel:Bridge 节）【迁移方案§2.3.12 E-3】</summary>
+        public BridgeOptions Bridge { get; set; } = new();
+
+        /// <summary>shk：投影参数（Kernel:Projection 节）【迁移方案§2.3.12 E-4】</summary>
+        public ProjectionOptions Projection { get; set; } = new();
+
+        /// <summary>shk：启动失败后的重试间隔（秒，0 = 不重试）；作用逻辑：开机时库 / 网络暂不可用不至于让内核永久不起，失败期间内核不挂载、旧系统不受影响【迁移方案§2.3.12 E-1】</summary>
+        public int StartRetrySec { get; set; } = 10;
+    }
+}

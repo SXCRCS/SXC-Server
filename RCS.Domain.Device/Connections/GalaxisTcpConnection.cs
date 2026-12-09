@@ -53,6 +53,12 @@ namespace Kean.Domain.Device.Connections
          */
         public abstract Task Open();
 
+        /// <summary>
+        /// shk：是否正在监听（Open 完成后服务端在跑）；作用逻辑：端口被占 / 监听配置无效时 Open 只记日志不抛，内核启动靠它判断链路是否真的打开，
+        /// shk：未监听就启动失败（fail-closed、按 StartRetrySec 重试），不再以"已启动、无车上报"运行。默认 true，旧实现不受影响【迁移方案§2.3.12 E-3 遗留】
+        /// </summary>
+        public virtual bool IsListening => true;
+
         /*
          * 实现 Kean.Domain.Device.Connections.IDeviceConnection.Close 方法
          */

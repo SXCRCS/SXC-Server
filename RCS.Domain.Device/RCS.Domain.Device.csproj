@@ -18,6 +18,8 @@
 		<ProjectReference Include="..\RCS.Domain.Shared\RCS.Domain.Shared.csproj" />
 		<ProjectReference Include="..\RCS.Infrastructure.Database\RCS.Infrastructure.Database.csproj" />
 		<ProjectReference Include="..\RCS.Infrastructure.Utilities\RCS.Infrastructure.Utilities.csproj" />
+		<!-- shk：线 D：GalaxisVehicleLink 把穿梭板 TCP 连接接到内核车辆网关（IVehicleLink），需要内核领域的契约（用户确认 D-2）【迁移方案§2.3.11 D-2】 -->
+		<ProjectReference Include="..\RCS.Domain.Kernel\RCS.Domain.Kernel.csproj" />
 	</ItemGroup>
 
 </Project>

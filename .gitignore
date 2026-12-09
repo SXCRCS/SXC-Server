@@ -360,3 +360,6 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# shk：线 B 执行迁移前的原库完整备份（体积大，不入库）【迁移方案§2.3.7-C-c】
+docs/*.bak

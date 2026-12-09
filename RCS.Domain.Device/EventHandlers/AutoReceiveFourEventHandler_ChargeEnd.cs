@@ -30,7 +30,7 @@ namespace Kean.Domain.Device.EventHandlers
     ) : EventHandler<AutoReceiveFourEvent>
     {
         /// <summary>
-        /// 更新任务为已发送状态
+        /// 满电结束
         /// </summary>
         public override async Task Handle(AutoReceiveFourEvent @event, CancellationToken cancellationToken)
         {

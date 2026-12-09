@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!-- shk：内核领域项目：kernel-demo 的契约 / 内核 / 策略 / 车型适配整体迁入，按主程序"一个领域一个项目"落位【迁移方案§2.3.3】 -->
+	<PropertyGroup>
+		<TargetFramework>net8.0</TargetFramework>
+		<AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+		<AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+		<AssemblyName>Kean.Domain.Kernel</AssemblyName>
+		<RootNamespace>Kean.Domain.Kernel</RootNamespace>
+		<!-- shk：与 kernel-demo 一致开启隐式 using 与可空引用；搬过来的代码不用补 using、可空注解照常生效（主程序其它项目不受影响）【迁移方案§2.3.1】 -->
+		<ImplicitUsings>enable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" />
+	</ItemGroup>
+
+	<!-- shk：线 D：Galaxis 告警码表（由《报警详细描述.xlsx》生成，D-10）作为嵌入资源，随程序集发布【迁移方案§2.3.11 D-10】 -->
+	<ItemGroup>
+		<EmbeddedResource Include="Vehicles\Galaxis\GalaxisFaultCodes.json" />
+	</ItemGroup>
+
+	<!-- shk：只引用 Seedwork（命令 / 事件基类、AddDomain）与 Shared；不引用 Infrastructure.Database，内核逻辑可脱离数据库做回归【迁移方案§2.3.3】 -->
+	<ItemGroup>
+		<ProjectReference Include="..\RCS.Domain.Seedwork\RCS.Domain.Seedwork.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Shared\RCS.Domain.Shared.csproj" />
+		<!-- shk：线 D：Galaxis 编解码复用主程序的帧格式（FrameFormat.Galaxis：帧头 / 长度 / CRC16 / 帧尾），不另写一份；Utilities 无数据库依赖，内核仍可脱离数据库回归【迁移方案§2.3.11】 -->
+		<ProjectReference Include="..\RCS.Infrastructure.Utilities\RCS.Infrastructure.Utilities.csproj" />
+	</ItemGroup>
+
+</Project>
