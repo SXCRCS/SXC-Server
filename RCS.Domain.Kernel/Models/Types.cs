@@ -1,4 +1,7 @@
-﻿// shk：迁自 kernel-demo Scheduling.Contracts/Types.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Models，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Adapters;
+// shk：迁自 kernel-demo Scheduling.Contracts/Types.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Models，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 namespace Kean.Domain.Kernel.Models;
 
 // yzc: v0.7 契约定稿（修复方案 T11）。所有类型只带数据，不带行为（方案 §0.1），

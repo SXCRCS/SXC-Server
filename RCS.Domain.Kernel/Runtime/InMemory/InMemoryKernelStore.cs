@@ -1,4 +1,8 @@
-﻿// shk：迁自 kernel-demo Scheduling.Kernel/Infrastructure.cs（第 27-229 行）（693e0a4），命名空间改为 Kean.Domain.Kernel.Runtime；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+// shk：迁自 kernel-demo Scheduling.Kernel/Infrastructure.cs（第 27-229 行）（693e0a4），命名空间改为 Kean.Domain.Kernel.Runtime；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 // shk：线 B 整行单车快照改造：改为按车存整行快照（与数据库实现同一套版本规则）+ 资源账本 + 操作回执 + 路线号序列 + 写权令牌；
 // shk：原按字段分组的字典（Routes / Granted / States / Progress / …）改为从快照派生的只读视图，只给回归验收读【迁移方案§2.3.8】
 namespace Kean.Domain.Kernel.Runtime;

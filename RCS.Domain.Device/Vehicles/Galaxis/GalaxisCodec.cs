@@ -1,16 +1,7 @@
 #nullable enable
 using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
-using Kean.Domain.Kernel;
-using Kean.Domain.Kernel.Connections;
-using Kean.Domain.Kernel.Enums;
-using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Runtime;
-using Kean.Domain.Kernel.Vehicles;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using Kean.Infrastructure.Utilities;
 
 namespace Kean.Domain.Device.Vehicles.Galaxis;

@@ -1,3 +1,6 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Runtime;
 namespace Kean.Domain.Kernel.Commands
 {
     /// <summary>
@@ -70,5 +73,10 @@ namespace Kean.Domain.Kernel.Commands
         protected override void Validation()
         {
         }
+
+        /// <summary>命令日志</summary>
+        CommandLogger ICommand.Log() =>
+            new(DomainParameter.LogEventId, "内核人工命令【{Action}】，车【{Vehicle}】，格【{Cell}】，作业【{JobId}】，操作人【{Operator}】。",
+                Action, Vehicle, Cell, JobId, Operator);
     }
 }

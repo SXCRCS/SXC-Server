@@ -1,4 +1,6 @@
-﻿#nullable enable
+#nullable enable
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Runtime;
 using Kean.Domain.Kernel.Models;
 using System.Collections.Generic;
 using System.Threading.Tasks;

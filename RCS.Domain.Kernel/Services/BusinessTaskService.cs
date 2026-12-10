@@ -1,4 +1,7 @@
-﻿using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Repositories;
@@ -34,8 +37,18 @@ namespace Kean.Domain.Kernel.Services
         public Task<bool> BindJobAsync(long taskNo, string jobId) =>
             uow.Execute((repo, _) => repo.TryBindJobAsync(taskNo, jobId, DateTime.Now));
 
+        public Task<HashSet<long>> BindJobsBatchAsync(IReadOnlyList<(long TaskNo, string JobId)> items) =>
+            items.Count == 0
+                ? Task.FromResult(new HashSet<long>())
+                : uow.Execute((repo, _) => repo.BindJobsBatchAsync(items, DateTime.Now));
+
         public Task UpdateProgressAsync(long taskNo, int status, int rmsId) =>
             uow.Execute((repo, _) => repo.UpdateProgressIfChangedAsync(taskNo, status, rmsId, DateTime.Now));
+
+        public Task UpdateProgressBatchAsync(IReadOnlyList<(long TaskNo, int Status, int RmsId)> items) =>
+            items.Count == 0
+                ? Task.CompletedTask
+                : uow.Execute((repo, _) => repo.UpdateProgressBatchAsync(items, DateTime.Now));
 
         /// <summary>【TCP车辆链路补齐方案 §6】首次开始：写 start_time（仅首次）+ 回告 WMS VehicleExecute（RelativeTaskNo>0 才回告，与旧 AutoReceiveFourEventHandler_Status 一致）</summary>
         public Task StartedAsync(BusinessTask task) =>

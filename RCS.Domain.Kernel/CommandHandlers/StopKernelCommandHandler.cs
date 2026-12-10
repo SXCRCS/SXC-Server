@@ -1,3 +1,9 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Services;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Execution;
 using Kean.Domain.Kernel.Commands;
 using Microsoft.Extensions.Logging;
 
@@ -8,6 +14,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
     /// </summary>
     public sealed class StopKernelCommandHandler(
         ILogger<StopKernelCommandHandler> logger,   // 日志
+        ICommandBus commandBus,                     // 命令总线
         KernelHost host                             // 内核持有者（单例）
     ) : CommandHandler<StopKernelCommand>
     {
@@ -21,7 +28,12 @@ namespace Kean.Domain.Kernel.CommandHandlers
             try
             {
                 var session = host.Detach();
-                if (session == null) return;
+                if (session == null)
+                {
+                    await commandBus.Notify(nameof(StopKernelCommand), ErrorEnum.内核未启动, null, nameof(ErrorCode.Precondition),
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                    return;
+                }
                 await session.DisposeAsync().ConfigureAwait(false);
                 logger.LogInformation(DomainParameter.LogEventId, "内核已停止（模式 {Mode}）。", session.Mode);
                 Output(nameof(command.Stopped), true);

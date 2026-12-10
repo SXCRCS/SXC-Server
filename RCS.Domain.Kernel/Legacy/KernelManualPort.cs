@@ -1,4 +1,12 @@
-﻿// 迁移期旧系统桥接（防腐层）：只为对接旧表 / 旧作业 / 旧人工入口而存在；旧系统下线后整个 Legacy 目录删除（2026-12-09 DDD 重构集中到此）
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+// 迁移期旧系统桥接（防腐层）：只为对接旧表 / 旧作业 / 旧人工入口而存在；旧系统下线后整个 Legacy 目录删除（2026-12-09 DDD 重构集中到此）
 using Kean.Domain.Kernel.Commands;
 using Kean.Domain.Shared;
 
@@ -8,7 +16,7 @@ namespace Kean.Domain.Kernel.Legacy
     /// shk：旧人工入口转调内核的实现（Domain.Shared.IKernelManualPort）：判断 Active 与"车是否由内核管理"，执行经命令总线发 KernelManualCommand（与新控制器同一条路，同样写 wcs_user_op）；
     /// shk：作用逻辑：旧处理器只认 Shared 接口，Active 时把与内核冲突的旧写库路径（rms_vehicles.auto、手动建 rms_tasks）换成内核人工命令【迁移方案§2.3.12 E-4】
     /// </summary>
-    public sealed class KernelManualPort(KernelHost host, ICommandBus commandBus) : IKernelManualPort
+    public sealed class KernelManualPort(KernelHost host, IScopeFactory<ICommandBus> commandBusFactory) : IKernelManualPort
     {
         /*
          * 实现 Kean.Domain.Shared.IKernelManualPort.IsActive 属性
@@ -29,7 +37,8 @@ namespace Kean.Domain.Kernel.Legacy
         {
             if (!Enum.TryParse<KernelManualAction>(action, true, out var a)) return (false, $"不支持的内核人工动作 {action}");
             var command = new KernelManualCommand { Action = a, Vehicle = vehicle, Cell = cell, Reason = reason, Operator = operatorId };
-            await commandBus.Execute(command).ConfigureAwait(false);
+            using var scope = commandBusFactory.Create();
+            await scope.Service.Execute(command).ConfigureAwait(false);
             return (command.Done, command.Message ?? "");
         }
     }

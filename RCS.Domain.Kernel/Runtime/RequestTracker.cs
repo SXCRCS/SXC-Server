@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -19,19 +23,18 @@ internal sealed class RequestTracker
     private readonly KernelIo _io;
     private readonly KernelJournal _journal;
 
-    public RequestTracker(SiteMap map, KernelConfig cfg, IClock clock, IKernelStore store, Dictionary<int, VehicleRuntime> vehicles,
-                          DistanceCache dist, SiteState state, SiteTicks ticks, KernelIo io, KernelJournal journal)
+    public RequestTracker(RuntimeContext ctx)
     {
-        _map = map;
-        _cfg = cfg;
-        _clock = clock;
-        _store = store;
-        _vehicles = vehicles;
-        _dist = dist;
-        _state = state;
-        _ticks = ticks;
-        _io = io;
-        _journal = journal;
+        _map = ctx.Map;
+        _cfg = ctx.Cfg;
+        _clock = ctx.Clock;
+        _store = ctx.Store;
+        _vehicles = ctx.Vehicles;
+        _dist = ctx.Dist;
+        _state = ctx.State;
+        _ticks = ctx.Ticks;
+        _io = ctx.Io;
+        _journal = ctx.Journal;
     }
 
     /// <summary>yzc: 当前未结束的业务请求身份：活跃路线 → 排队 → 续程 → 进展记账，取第一个非空的</summary>

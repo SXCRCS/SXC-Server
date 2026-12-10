@@ -27,6 +27,8 @@ namespace Kean.Application.Command
             services.AddScoped<IMessageService, MessageService>();
             // shk：内核命令服务（启停 / 人工），与其它服务一样按作用域注册【迁移方案§2.3.12 E-1】
             services.AddScoped<IKernelService, KernelService>();
+            // 内核后台运行驱动器（单例）：隔离表现层后台服务对 KernelHost / KernelOptions 的直接依赖
+            services.AddSingleton<IKernelRuntimeDriver, KernelRuntimeDriver>();
         }
     }
 }

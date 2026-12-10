@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -24,17 +28,17 @@ internal sealed class RouteLifecycle
     private readonly LeaseService _leases;
     private readonly RequestTracker _requests;
 
-    public RouteLifecycle(KernelConfig cfg, IClock clock, IVehicleCommandPort cmd, Dictionary<int, VehicleRuntime> vehicles, ReservationTable table, SiteState state, SiteTicks ticks, KernelIo io, KernelJournal journal, VehicleFlags flags, LeaseService leases, RequestTracker requests)
+    public RouteLifecycle(RuntimeContext ctx, VehicleFlags flags, LeaseService leases, RequestTracker requests)
     {
-        _cfg = cfg;
-        _clock = clock;
-        _cmd = cmd;
-        _vehicles = vehicles;
-        _table = table;
-        _state = state;
-        _ticks = ticks;
-        _io = io;
-        _journal = journal;
+        _cfg = ctx.Cfg;
+        _clock = ctx.Clock;
+        _cmd = ctx.Cmd;
+        _vehicles = ctx.Vehicles;
+        _table = ctx.Table;
+        _state = ctx.State;
+        _ticks = ctx.Ticks;
+        _io = ctx.Io;
+        _journal = ctx.Journal;
         _flags = flags;
         _leases = leases;
         _requests = requests;

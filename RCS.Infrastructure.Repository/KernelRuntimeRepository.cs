@@ -266,6 +266,11 @@ namespace Kean.Infrastructure.Repository
             return database.NextSequenceAsync("kernel_route_seq");
         }
 
+        public Task<long> NextRouteSeqRangeAsync(int count)
+        {
+            return database.NextSequenceRangeAsync("kernel_route_seq", count);
+        }
+
         public async Task<KernelRawSnapshotData> LoadRawSnapshotAsync(string siteId)
         {
             var vehicles = (await database.From<vehicle_runtime>()

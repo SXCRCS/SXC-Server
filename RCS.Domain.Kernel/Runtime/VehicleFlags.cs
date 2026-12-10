@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -17,14 +21,14 @@ internal sealed class VehicleFlags
     private readonly KernelIo _io;
     private readonly KernelJournal _journal;
 
-    public VehicleFlags(KernelConfig cfg, Dictionary<int, VehicleRuntime> vehicles, SiteState state, SiteTicks ticks, KernelIo io, KernelJournal journal)
+    public VehicleFlags(RuntimeContext ctx)
     {
-        _cfg = cfg;
-        _vehicles = vehicles;
-        _state = state;
-        _ticks = ticks;
-        _io = io;
-        _journal = journal;
+        _cfg = ctx.Cfg;
+        _vehicles = ctx.Vehicles;
+        _state = ctx.State;
+        _ticks = ctx.Ticks;
+        _io = ctx.Io;
+        _journal = ctx.Journal;
     }
 
     /// <summary>yzc: 编排层 #3：进入"下发结果未知"冻结：新增许可冻结（已获许可不撤销），从下一个重发周期起按同一路线号重发</summary>

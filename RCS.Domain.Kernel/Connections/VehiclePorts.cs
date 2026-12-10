@@ -1,4 +1,6 @@
-﻿// shk：迁自 kernel-demo Scheduling.Contracts/Ports.cs（第 3-52 行）（693e0a4），命名空间改为 Kean.Domain.Kernel.Connections，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+// shk：迁自 kernel-demo Scheduling.Contracts/Ports.cs（第 3-52 行）（693e0a4），命名空间改为 Kean.Domain.Kernel.Connections，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 namespace Kean.Domain.Kernel.Connections;
 
 // yzc: v0.7 三个端口 + 时钟 + 持久化接口（方案 §2.4、§14.2，修复方案 T1/T11/T12）

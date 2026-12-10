@@ -50,6 +50,7 @@ namespace Kean.Domain.Kernel.Repositories
         Task UpdateLeaseAsync(LeaseModel model);
 
         Task<long> NextRouteSeqAsync();
+        Task<long> NextRouteSeqRangeAsync(int count);
         Task<KernelRawSnapshotData> LoadRawSnapshotAsync(string siteId);
     }
 }

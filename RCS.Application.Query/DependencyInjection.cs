@@ -25,6 +25,7 @@ namespace Kean.Application.Query
             services.AddScoped<IIdentityService, IdentityService>();
             services.AddScoped<IInterfaceService, InterfaceService>();
             services.AddScoped<IMessageService, MessageService>();
+            services.AddScoped<IKernelQueryService, KernelQueryService>();
         }
     }
 }

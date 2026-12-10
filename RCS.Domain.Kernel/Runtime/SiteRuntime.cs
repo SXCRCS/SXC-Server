@@ -1,4 +1,8 @@
-﻿// shk：迁自 kernel-demo Scheduling.Kernel/SiteRuntime.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Runtime，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+// shk：迁自 kernel-demo Scheduling.Kernel/SiteRuntime.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Runtime，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 namespace Kean.Domain.Kernel.Runtime;
 
 
@@ -106,18 +110,25 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
         _dist = new DistanceCache(_cfg.DistanceCacheSize);
         _ticks = new SiteTicks(clock, map);
         _io = new KernelIo(_store, _cfg, clock, _fence, _ticks, _journal);
-        _requests = new RequestTracker(map, _cfg, clock, _store, _vehicles, _dist, _state, _ticks, _io, _journal);
-        _flags = new VehicleFlags(_cfg, _vehicles, _state, _ticks, _io, _journal);
-        _leases = new LeaseService(_catalog, _ledger, _lanes, _zones, _store, clock, _vehicles, _state, _io, _journal);
+        var ctx = new RuntimeContext
+        {
+            Map = map, Cfg = _cfg, Clock = clock, Cmd = _cmd, Store = _store, Models = _models,
+            Vehicles = _vehicles, Table = _table, Catalog = _catalog, Ledger = _ledger, Lanes = _lanes, Zones = _zones,
+            Dist = _dist, Planner = _planner, State = _state, Ticks = _ticks, Io = _io, Journal = _journal,
+            Pushes = _pushes, CycleRegistry = _cycleRegistry, EvasionScorer = _evasionScorer, EvasionCfg = _evasionCfg, KeyCells = _keyCells,
+        };
+        _requests = new RequestTracker(ctx);
+        _flags = new VehicleFlags(ctx);
+        _leases = new LeaseService(ctx);
         _goods = new GoodsState(map);
-        _permits = new PermitService(_cfg, clock, map, _vehicles, _table, _ledger, _store, _state, _ticks, _io, _journal, _flags, _leases, _goods, _pushes);
-        _routes = new RouteLifecycle(_cfg, clock, _cmd, _vehicles, _table, _state, _ticks, _io, _journal, _flags, _leases, _requests);
-        _life = new VehicleLifecycle(_cfg, clock, _cmd, map, _vehicles, _table, _ledger, _state, _ticks, _io, _journal, _flags, _leases, _permits, _requests, _routes);
-        _exec = new ExecutionTracker(_cfg, _cmd, _vehicles, _table, _state, _ticks, _io, _journal, _flags, _leases, _permits, _requests, _routes, _life);
-        _dispatch = new RouteDispatcher(map, _cfg, clock, _cmd, _store, _vehicles, _table, _ledger, _dist, _planner, _state, _ticks, _io, _journal, _flags, _leases, _goods, _permits, _requests, _routes, _life, _exec);
-        _evasion = new EvasionService(map, _cfg, clock, _vehicles, _catalog, _ledger, _dist, _evasionScorer, _evasionCfg, _keyCells, _ticks, _journal, _requests, _dispatch);
-        _liveness = new LivenessMonitor(map, _cfg, _cmd, _vehicles, _table, _cycleRegistry, _state, _ticks, _io, _journal, _flags, _leases, _permits, _requests, _routes, _life, _exec, _dispatch, _evasion, _pushes);
-        _recovery = new RecoveryService(_cfg, clock, _cmd, _models, _store, _vehicles, _table, _ledger, _cycleRegistry, _state, _ticks, _io, _journal, _leases, _life, _liveness);
+        _permits = new PermitService(ctx, _flags, _leases, _goods);
+        _routes = new RouteLifecycle(ctx, _flags, _leases, _requests);
+        _life = new VehicleLifecycle(ctx, _flags, _leases, _permits, _requests, _routes);
+        _exec = new ExecutionTracker(ctx, _flags, _leases, _permits, _requests, _routes, _life);
+        _dispatch = new RouteDispatcher(ctx, _flags, _leases, _goods, _permits, _requests, _routes, _life, _exec);
+        _evasion = new EvasionService(ctx, _requests, _dispatch);
+        _liveness = new LivenessMonitor(ctx, _flags, _leases, _permits, _requests, _routes, _life, _exec, _dispatch, _evasion);
+        _recovery = new RecoveryService(ctx, _leases, _life, _liveness);
 
         // yzc: 上行事件只投递进单写者收件箱，适配层线程不直接改内核状态（方案 §2.4；编排层 #18 见 Post）
         _events = eventPort;
@@ -183,10 +194,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
     }
 
     private void SetInitialGoodsStateCore(IReadOnlyList<int> list) {
-        Array.Clear(_goods.Cells);
-        foreach (int c in list)
-            if (c >= 0 && c < _goods.Cells.Length && _map.Cells[c].Type == CellType.Cell) _goods.Cells[c] = true;
-        _goods.Version++;
+        _goods.SetInitial(list);
         _state.ChangeVersion++;
     }
 
@@ -200,16 +208,13 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
 
     /// <summary>查询单个货位当前内核内存有货状态</summary>
     public bool GetGoodsState(int cellIdx) {
-        bool Read() => cellIdx >= 0 && cellIdx < _goods.Cells.Length && _goods.Cells[cellIdx];
+        bool Read() => _goods.GetCell(cellIdx);
         if (OnLoop || _disposed) return Read();
         return Enqueue(KernelMessageKind.Query, nameof(GetGoodsState), cellIdx, Read, onDisposed: Read).GetAwaiter().GetResult().Result;
     }
 
     private void SetGoodsStateCore(int cellIdx, bool hasGoods) {
-        if (cellIdx < 0 || cellIdx >= _goods.Cells.Length || _map.Cells[cellIdx].Type != CellType.Cell) return;
-        if (_goods.Cells[cellIdx] == hasGoods) return;
-        _goods.Cells[cellIdx] = hasGoods;
-        _goods.Version++;
+        if (!_goods.SetCell(cellIdx, hasGoods)) return;
         _state.ChangeVersion++;
         if (hasGoods) {
             CheckRouteAfterGoodsChange(cellIdx);
@@ -551,7 +556,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
             throw new InvalidOperationException("KernelConfig.AllowResetAll=false：生产模式禁止 ResetAll（它只清内存不清库）");
         Run(() => {
             _vehicles.Clear(); _table.Clear(); _ledger.Clear(); _dist.Clear(); _journal.ClearAlarms(); _liveness.LastEdges.Clear(); _cycleRegistry.Clear();
-            Array.Clear(_goods.Cells); _goods.Version = 0;
+            _goods.Reset();
             _journal.ClearAudit();   // yzc: 【章节8.4-Shk-执行期占用】审计事件随场地重置清空
             _ticks.ResetOrigin(); _state.RunState = SiteRunState.Running; _recovery.RecoveryStartTick = 0; _lastLivenessTick = long.MinValue / 4; _state.ChangeVersion = 0; _liveness.RetriedVersion = -1;
         });

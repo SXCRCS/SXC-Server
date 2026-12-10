@@ -1,3 +1,14 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Services;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+using Kean.Domain.Kernel.Vehicles;
+using Kean.Domain.Kernel.Legacy;
 namespace Kean.Domain.Kernel
 {
     /// <summary>shk：内核状态里的一台车（格码、状态、在线、载货、路线、是否待人工）【迁移方案§2.3.12 E-4】</summary>
@@ -31,7 +42,7 @@ namespace Kean.Domain.Kernel
             var snap = s.Runtime.Query();
             var vehicles = snap.Vehicles.OrderBy(v => v.RmsId).Select(v => new KernelVehicleStatus(v.RmsId, v.State.ToString(), v.Online,
                 s.Publication.Codes.CodeOf(v.LastConfirmed.CellIdx), v.LastConfirmed.Layer, v.Load == LoadState.Loaded, v.RouteId, v.RequestId, v.ManualRequired, v.StateDetail)).ToList();
-            var jobs = s.Jobs?.All().Where(j => InMemoryJobStore.IsActive(j.Status) || j.Status == JobStatus.New)
+            var jobs = s.Jobs?.All().Where(j => JobRules.IsActive(j.Status) || j.Status == JobStatus.New)
                 .OrderBy(j => j.JobId, StringComparer.Ordinal)
                 .Select(j => new KernelJobStatus(j.JobId, j.Kind.ToString(), j.Status.ToString(), j.ClaimedBy, j.Segment, j.Priority)).ToList() ?? new List<KernelJobStatus>();
             var alarms = (s.Coordinator?.AlarmsSnapshot() ?? Array.Empty<string>()).TakeLast(20)

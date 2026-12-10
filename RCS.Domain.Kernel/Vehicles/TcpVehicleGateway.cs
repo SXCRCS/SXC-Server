@@ -1,3 +1,8 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Runtime;
 using System.Collections.Concurrent;
 using System.Threading.Channels;
 
@@ -85,6 +90,14 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
         long now = Environment.TickCount64, last = Interlocked.Read(ref box.LastDepthWarn);
         if (now - last < 10000 || Interlocked.CompareExchange(ref box.LastDepthWarn, now, last) != last) return;
         Log(rmsId, $"邮箱积压 {depth} 项（阈值 {limit}），内核处理跟不上上报，检查写库 / 发帧耗时");
+    }
+
+    /// <summary>
+    /// 上行入口（生产快路）：连接层收帧后直接将原始报文投进该车邮箱，由该车邮箱线程调用 Codec.Decode → OnStatusAsync，
+    /// 消除每帧建 Scope / CommandBus 与 JObject 往返转换；未登记的车、网关已关闭时静默丢弃。
+    /// </summary>
+    public void PostRawFrame(int rmsId, byte[] frame) {
+        if (_exec.TryGetValue(rmsId, out var e)) Post(rmsId, () => e.OnFrameAsync(frame));
     }
 
     /// <summary>

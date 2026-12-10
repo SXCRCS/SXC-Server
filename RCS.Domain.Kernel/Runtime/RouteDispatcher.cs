@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -36,22 +40,22 @@ internal sealed class RouteDispatcher
     private readonly VehicleLifecycle _life;
     private readonly ExecutionTracker _exec;
 
-    public RouteDispatcher(SiteMap map, KernelConfig cfg, IClock clock, IVehicleCommandPort cmd, IKernelStore store, Dictionary<int, VehicleRuntime> vehicles, ReservationTable table, ResourceLedger ledger, DistanceCache dist, PathPlanner planner, SiteState state, SiteTicks ticks, KernelIo io, KernelJournal journal, VehicleFlags flags, LeaseService leases, GoodsState goods, PermitService permits, RequestTracker requests, RouteLifecycle routes, VehicleLifecycle life, ExecutionTracker exec)
+    public RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, LeaseService leases, GoodsState goods, PermitService permits, RequestTracker requests, RouteLifecycle routes, VehicleLifecycle life, ExecutionTracker exec)
     {
-        _map = map;
-        _cfg = cfg;
-        _clock = clock;
-        _cmd = cmd;
-        _store = store;
-        _vehicles = vehicles;
-        _table = table;
-        _ledger = ledger;
-        _dist = dist;
-        _planner = planner;
-        _state = state;
-        _ticks = ticks;
-        _io = io;
-        _journal = journal;
+        _map = ctx.Map;
+        _cfg = ctx.Cfg;
+        _clock = ctx.Clock;
+        _cmd = ctx.Cmd;
+        _store = ctx.Store;
+        _vehicles = ctx.Vehicles;
+        _table = ctx.Table;
+        _ledger = ctx.Ledger;
+        _dist = ctx.Dist;
+        _planner = ctx.Planner;
+        _state = ctx.State;
+        _ticks = ctx.Ticks;
+        _io = ctx.Io;
+        _journal = ctx.Journal;
         _flags = flags;
         _leases = leases;
         _goods = goods;

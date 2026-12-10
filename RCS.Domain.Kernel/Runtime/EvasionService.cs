@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -25,20 +29,20 @@ internal sealed class EvasionService
     private readonly RequestTracker _requests;
     private readonly RouteDispatcher _dispatch;
 
-    public EvasionService(SiteMap map, KernelConfig cfg, IClock clock, Dictionary<int, VehicleRuntime> vehicles, ResourceCatalog catalog, ResourceLedger ledger, DistanceCache dist, IEvasionScorer evasionScorer, EvasionConfig evasionCfg, IReadOnlySet<int> keyCells, SiteTicks ticks, KernelJournal journal, RequestTracker requests, RouteDispatcher dispatch)
+    public EvasionService(RuntimeContext ctx, RequestTracker requests, RouteDispatcher dispatch)
     {
-        _map = map;
-        _cfg = cfg;
-        _clock = clock;
-        _vehicles = vehicles;
-        _catalog = catalog;
-        _ledger = ledger;
-        _dist = dist;
-        _evasionScorer = evasionScorer;
-        _evasionCfg = evasionCfg;
-        _keyCells = keyCells;
-        _ticks = ticks;
-        _journal = journal;
+        _map = ctx.Map;
+        _cfg = ctx.Cfg;
+        _clock = ctx.Clock;
+        _vehicles = ctx.Vehicles;
+        _catalog = ctx.Catalog;
+        _ledger = ctx.Ledger;
+        _dist = ctx.Dist;
+        _evasionScorer = ctx.EvasionScorer;
+        _evasionCfg = ctx.EvasionCfg;
+        _keyCells = ctx.KeyCells;
+        _ticks = ctx.Ticks;
+        _journal = ctx.Journal;
         _requests = requests;
         _dispatch = dispatch;
     }

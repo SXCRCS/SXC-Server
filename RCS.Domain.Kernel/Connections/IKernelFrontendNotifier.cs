@@ -1,3 +1,5 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
 namespace Kean.Domain.Kernel.Connections;
 
 /// <summary>

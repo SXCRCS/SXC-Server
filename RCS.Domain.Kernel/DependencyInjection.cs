@@ -1,4 +1,15 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Services;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+using Kean.Domain.Kernel.Vehicles;
+using Kean.Domain.Kernel.Legacy;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Kean.Domain.Kernel
@@ -23,8 +34,8 @@ namespace Kean.Domain.Kernel
             // shk：宿主层配置默认值；E-1 改为 TryAdd：Startup 先按 appsettings 的 Kernel 节注册绑定好的实例，这里只在没注册时兜底（默认 Mode=Off，主程序行为不变）【迁移方案§2.3.12 E-1】
             services.TryAddSingleton(new KernelOptions());
 
-            // shk：旧调度作业门控（宿主作业经 Domain.Shared 接口调用；只有 Active 挂载时跳过）【迁移方案§2.3.12 E-3】
-            services.AddSingleton<Shared.ILegacyJobGate, Legacy.LegacyJobGate>();
+            // 车辆实时上行反馈（进程级单例，经 Domain.Shared 供连接层无锁直投各车邮箱）
+            services.AddSingleton<Shared.IKernelVehicleFeed, Services.KernelVehicleFeed>();
 
             // shk：旧人工入口转调内核（旧处理器经 Domain.Shared 接口调用；Active 才转调）；命令总线是 Scoped，所以按 Scoped 注册【迁移方案§2.3.12 E-4】
             services.AddScoped<Shared.IKernelManualPort, Legacy.KernelManualPort>();
@@ -37,6 +48,11 @@ namespace Kean.Domain.Kernel
             services.AddScoped<Services.PersistentDeviceTaskStore>();
             services.AddScoped<Services.PersistentJobStore>();
             services.AddScoped<Services.KernelSessionStores>();
+
+            // 策略工厂（可通过 DI 覆盖派车 / 充电策略）与会话装配 / 旧字典配置适配
+            services.TryAddSingleton<Strategies.IKernelPolicyFactory, Strategies.DefaultKernelPolicyFactory>();
+            services.AddScoped<Legacy.ILegacyDictConfigAdapter, Legacy.LegacyDictConfigAdapter>();
+            services.AddScoped<Services.IKernelSessionFactory, Services.KernelSessionFactory>();
 
             // 无会话状态的端口实现（Singleton）：仓储是 Scoped，经构造注入的 IBackgroundWorkUnit<仓储> 每次调用开一个短作用域和事务
             services.AddSingleton<Runtime.IBusinessTaskPort, Services.BusinessTaskService>();

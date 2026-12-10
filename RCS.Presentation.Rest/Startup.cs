@@ -10,12 +10,12 @@ using System;
 namespace Kean.Presentation.Rest
 {
     /// <summary>
-    /// Ó¦ÓÃ³ÌĞòÆô¶¯Àà
+    /// åº”ç”¨ç¨‹åºå¯åŠ¨ç±»
     /// </summary>
     public class Startup(IConfiguration configuration)
     {
         /// <summary>
-        /// ÒÀÀµ×¢Èë
+        /// ä¾èµ–æ³¨å…¥
         /// </summary>
         private static IServiceCollection DependencyInject(IServiceCollection services) => services
             .Add<Infrastructure.Connection.DependencyInjection>()
@@ -27,7 +27,7 @@ namespace Kean.Presentation.Rest
             .Add<Domain.App.DependencyInjection>()
             .Add<Domain.Basic.DependencyInjection>()
             .Add<Domain.Device.DependencyInjection>()
-            // shk£ºµ÷¶ÈÄÚºËÁìÓò£¨ÃüÁî / ´¦ÀíÆ÷¡¢KernelHost£©£»Kernel:Mode = Off Ê±Ö»×¢²á²»Æô¶¯¡¾Ç¨ÒÆ·½°¸¡ì2.3.12 E-1¡¿
+            // shkï¼šè°ƒåº¦å†…æ ¸é¢†åŸŸï¼ˆå‘½ä»¤ / å¤„ç†å™¨ã€KernelHostï¼‰ï¼›Kernel:Mode = Off æ—¶åªæ³¨å†Œä¸å¯åŠ¨ã€è¿ç§»æ–¹æ¡ˆÂ§2.3.12 E-1ã€‘
             .Add<Domain.Kernel.DependencyInjection>()
             .Add<Domain.Identity.DependencyInjection>()
             .Add<Domain.Interface.DependencyInjection>()
@@ -37,13 +37,13 @@ namespace Kean.Presentation.Rest
             .Add<Application.Utilities.DependencyInjection>();
 
         /// <summary>
-        /// ½«·şÎñÌí¼Óµ½ÈİÆ÷
+        /// å°†æœåŠ¡æ·»åŠ åˆ°å®¹å™¨
         /// </summary>
         public void ConfigureServices(IServiceCollection services) =>
             DependencyInject(services
-                // shk£ºÏÈ°´ appsettings µÄ Kernel ½Ú×¢²á°ó¶¨ºÃµÄÄÚºËÅäÖÃ£¨ÄÚºËÁìÓòÓë²Ö´¢ÀïµÄ TryAdd Ä¬ÈÏÖµ¾Í²»»áÉúĞ§£©¡¾Ç¨ÒÆ·½°¸¡ì2.3.12 E-1¡¿
+                // shkï¼šå…ˆæŒ‰ appsettings çš„ Kernel èŠ‚æ³¨å†Œç»‘å®šå¥½çš„å†…æ ¸é…ç½®ï¼ˆå†…æ ¸é¢†åŸŸä¸ä»“å‚¨é‡Œçš„ TryAdd é»˜è®¤å€¼å°±ä¸ä¼šç”Ÿæ•ˆï¼‰ã€è¿ç§»æ–¹æ¡ˆÂ§2.3.12 E-1ã€‘
                 .AddSingleton(configuration.GetSection("Kernel").Get<Domain.Kernel.KernelOptions>() ?? new Domain.Kernel.KernelOptions())
-                .AddSingleton(configuration.GetSection("Kernel:Galaxis").Get<Domain.Device.Vehicles.Galaxis.GalaxisOptions>() ?? new Domain.Device.Vehicles.Galaxis.GalaxisOptions())
+                .AddSingleton(configuration.GetSection("Kernel:Galaxis").Get<Infrastructure.Connection.Kernel.Galaxis.GalaxisOptions>() ?? new Infrastructure.Connection.Kernel.Galaxis.GalaxisOptions())
                 .AddSwaggerGen(options =>
                 {
                     options.OperationFilter<SwaggerFilter>();
@@ -64,13 +64,13 @@ namespace Kean.Presentation.Rest
                 .AddBackground(options =>
                 {
                     options.Host<InitDictdateBackground>();
-                    // ´©Ëó°å TCP Í¨Ñ¶ºóÌ¨£ºÁ¬½Ó¹éÔ­³ÌĞò£¨½¨Á¢ / ½ÓÊÕ / ACK / ¹Ø±Õ£©£¬ÄÚºËÖ»¾­ TcpVehicleGateway Èë¶Ó£»Kernel:Mode = Off Ê±²»´ò¿ª£¬±£³ÖÇ¨ÒÆÇ°ĞĞÎª¡£ĞëÅÅÔÚ KernelBackground Ö®Ç°£¬ÄÚºËÆô¶¯Ê±»áĞ£ÑéÁ´Â·ÒÑÔÚ¼àÌı
+                    // ç©¿æ¢­æ¿ TCP é€šè®¯åå°ï¼šè¿æ¥å½’åŸç¨‹åºï¼ˆå»ºç«‹ / æ¥æ”¶ / ACK / å…³é—­ï¼‰ï¼Œå†…æ ¸åªç» TcpVehicleGateway å…¥é˜Ÿï¼›Kernel:Mode = Off æ—¶ä¸æ‰“å¼€ï¼Œä¿æŒè¿ç§»å‰è¡Œä¸ºã€‚é¡»æ’åœ¨ KernelBackground ä¹‹å‰ï¼Œå†…æ ¸å¯åŠ¨æ—¶ä¼šæ ¡éªŒé“¾è·¯å·²åœ¨ç›‘å¬
                     options.Host<GalaxisTcpBackground>();
-                    // µ÷¶ÈÄÚºËºóÌ¨£¨Mode = Off Ö±½Ó·µ»Ø£©
+                    // è°ƒåº¦å†…æ ¸åå°ï¼ˆMode = Off ç›´æ¥è¿”å›ï¼‰
                     options.Host<KernelBackground>();
-                    ////ÊäËÍ»ú
+                    ////è¾“é€æœº
                     //options.Host<SiemensPlcBackground>();
-                    //1021 ³µ LJ3
+                    //1021 è½¦ LJ3
                     options.Host<SiemensPlcVehical1Background>();
                     //22
                     options.Host<SiemensPlcVehical2Background>();
@@ -109,42 +109,13 @@ namespace Kean.Presentation.Rest
                 })
                 .AddHangfire(options =>
                 {
-                    //ok »ñÈ¡IOC 100%  LJ3 ²ğ·ÖÈÎÎñ
+                    //ok è·å–IOC 100%  LJ3 æ‹†åˆ†ä»»åŠ¡
                     options.RecurringJobs.Add<Jobs.InstructionGenerateJob>();
 
-                    //1.»ñÈ¡ IO_CONTROL  µ½  T_DEVICE_TASK Ö±½Ó²ğ·Ö³ÉÖ¸Áî
+                    //1.è·å– IO_CONTROL  åˆ°  T_DEVICE_TASK ç›´æ¥æ‹†åˆ†æˆæŒ‡ä»¤
                     options.RecurringJobs.Add<Jobs.AutoGetManageTaskJob>();
 
-                    ////Éú³ÉÆäËûÂ·¾¶µÄ·½·¨ ok
-                    options.RecurringJobs.Add<Jobs.AutoCheckOtherRouteTaskJob>();
-                    options.RecurringJobs.Add<Jobs.AutoChangeLayerTaskJob>();
-
-
-
-                    //////ok  ×Ô¶¯³äµç LJ3 ²âÊÔ
-                    options.RecurringJobs.Add<Jobs.AutoBatteyTaskJob>();
-
-
-                    //////ok lj3 ²âÊÔ20260523
-                    options.RecurringJobs.Add<Jobs.AutoFinishInstructionTaskJob>();
-                    ////lj3 ²âÊÔ 20260523
-                    options.RecurringJobs.Add<Jobs.AutoFinishRmsTaskJob>();
-
-
-
-                    //////ok  
-                    options.RecurringJobs.Add<Jobs.AutoDealSelectRmsTaskJob>();
-                    ////ok
-                    options.RecurringJobs.Add<Jobs.RmsUpToGetGoodsTaskJob>();
-                    options.RecurringJobs.Add<Jobs.AutoCheckDeathLockJob>();
-
-
-                    //////ok  lj3 ²âÊÔ20260523
-                    options.RecurringJobs.Add<Jobs.RmsTaskScheduleJob>();
-                    //////ok lj3 ²âÊÔ 20260523
-                    options.RecurringJobs.Add<Jobs.RmsInstructionsScheduleJob>();
-
-                    //////Send Conveyor ok  100% lJ3²âÊÔ
+                    //////Send Conveyor ok  100% lJ3æµ‹è¯•
                     options.RecurringJobs.Add<Jobs.InstructionSendJob>();
                     ////okLJ3
                     options.RecurringJobs.Add<Jobs.InstructionCompleteJob>();
@@ -153,11 +124,11 @@ namespace Kean.Presentation.Rest
 
 
 
-                    ////////°²È«ÃÅ;
+                    ////////å®‰å…¨é—¨;
                     //options.RecurringJobs.Add<Jobs.AutoSafeDoorJob>();
 
 
-                    //////·ÇĞÂËÉWMS ´¦Àí½Ó¿ÚÓÃ
+                    //////éæ–°æ¾WMS å¤„ç†æ¥å£ç”¨
                     //options.RecurringJobs.Add<Jobs.WcsApplyJob>();
                     //options.RecurringJobs.Add<Jobs.WcsReportStatus>();
                     //options.RecurringJobs.Add<Jobs.InFirstMyAmJob>();
@@ -179,7 +150,7 @@ namespace Kean.Presentation.Rest
             .Startup();
 
         /// <summary>
-        /// ÅäÖÃ HTTP ÇëÇó¹ÜµÀ
+        /// é…ç½® HTTP è¯·æ±‚ç®¡é“
         /// </summary>
         public void Configure(IApplicationBuilder app) => app
             .UseHangfire()

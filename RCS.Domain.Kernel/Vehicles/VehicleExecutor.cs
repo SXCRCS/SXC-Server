@@ -1,3 +1,8 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Runtime;
 namespace Kean.Domain.Kernel.Vehicles;
 
 /// <summary>shk：执行器的宿主（网关）：提供依赖、把工作投回本车邮箱、对外发事件【迁移方案§2.3.11 第二节】</summary>

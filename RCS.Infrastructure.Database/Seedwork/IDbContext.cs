@@ -1,4 +1,5 @@
-﻿using System.Data;
+﻿using System.Collections.Generic;
+using System.Data;
 using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Database
@@ -28,6 +29,21 @@ namespace Kean.Infrastructure.Database
         /// </summary>
         /// <param name="sequenceName">序列名称</param>
         Task<long> NextSequenceAsync(string sequenceName);
+
+        /// <summary>
+        /// 原子预取一段连续序列号，返回首个值（区间为 [first, first + count - 1]）
+        /// </summary>
+        Task<long> NextSequenceRangeAsync(string sequenceName, int count);
+
+        /// <summary>
+        /// 在当前连接 / 事务上执行参数化 SQL（返回受影响行数）
+        /// </summary>
+        Task<int> ExecuteAsync(string sql, object param = null);
+
+        /// <summary>
+        /// 在当前连接 / 事务上执行参数化 SQL 查询
+        /// </summary>
+        Task<IEnumerable<TRow>> QueryAsync<TRow>(string sql, object param = null);
 
         /// <summary>
         /// 指定对象目标

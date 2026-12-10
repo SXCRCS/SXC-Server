@@ -1,6 +1,9 @@
 using Kean.Application.Command.Interfaces;
+using Kean.Application.Command.ViewModels;
 using Kean.Domain;
 using Kean.Domain.Kernel.Commands;
+using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -11,41 +14,51 @@ namespace Kean.Application.Command.Implements
     /// </summary>
     public sealed class KernelService(
         ICommandBus commandBus,                 // 命令总线
+        INotification notification,             // 总线通知
         Domain.Kernel.KernelHost host           // shk：内核持有者（状态查询只读当前会话）【迁移方案§2.3.12 E-4】
     ) : IKernelService
     {
         /*
          * 实现 Kean.Application.Command.Interfaces.IKernelService.Start 方法
          */
-        public async Task<(bool Started, string Reason)> Start(CancellationToken cancellationToken = default)
+        public async Task<(bool Started, string Reason, Failure Failure)> Start(CancellationToken cancellationToken = default)
         {
             var command = new StartKernelCommand();
             await commandBus.Execute(command, cancellationToken);
-            return (command.Started, command.Reason);
+            return (command.Started, command.Reason, notification.FirstOrDefault());
         }
 
         /*
          * 实现 Kean.Application.Command.Interfaces.IKernelService.Stop 方法
          */
-        public async Task<bool> Stop(CancellationToken cancellationToken = default)
+        public async Task<(bool Stopped, Failure Failure)> Stop(CancellationToken cancellationToken = default)
         {
             var command = new StopKernelCommand();
             await commandBus.Execute(command, cancellationToken);
-            return command.Stopped;
+            return (command.Stopped, notification.FirstOrDefault());
         }
 
         /*
          * 实现 Kean.Application.Command.Interfaces.IKernelService.Manual 方法
          */
-        public async Task<(bool Done, string Message, System.Guid OperationId)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId)
+        public async Task<(bool Done, string Message, Guid OperationId, Failure Failure)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId)
         {
-            if (!System.Enum.TryParse<KernelManualAction>(action, true, out var a)) return (false, $"不支持的内核人工动作 {action}", System.Guid.Empty);
+            if (!Enum.TryParse<KernelManualAction>(action, true, out var a))
+            {
+                return (false, $"不支持的内核人工动作 {action}", Guid.Empty, new Failure
+                {
+                    ErrorCode = nameof(ErrorCode.Unprocessable),
+                    ErrorMessage = Domain.Kernel.ErrorEnum.参数不合法,
+                    PropertyName = nameof(action),
+                    AttemptedValue = action
+                });
+            }
             var command = new KernelManualCommand
             {
                 Action = a, Vehicle = vehicle, Cell = cell, JobId = jobId, BackMm = backMm, Immediate = immediate, Reason = reason, Operator = operatorId ?? "",
             };
             await commandBus.Execute(command);
-            return (command.Done, command.Message ?? "", command.OperationId);
+            return (command.Done, command.Message ?? "", command.OperationId, notification.FirstOrDefault());
         }
 
         /*

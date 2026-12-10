@@ -1,4 +1,13 @@
-﻿// shk：迁自 kernel-demo Scheduling.Strategies/StrategyContracts.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Strategies.Dispatch;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Rules;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+using Kean.Domain.Kernel.Strategies.Trial;
+// shk：迁自 kernel-demo Scheduling.Strategies/StrategyContracts.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 
 namespace Kean.Domain.Kernel.Strategies;
 

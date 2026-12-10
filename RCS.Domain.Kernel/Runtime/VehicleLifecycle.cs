@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 using static Kean.Domain.Kernel.Enums.VehicleLife;
 
@@ -30,19 +34,19 @@ internal sealed class VehicleLifecycle
     private readonly RequestTracker _requests;
     private readonly RouteLifecycle _routes;
 
-    public VehicleLifecycle(KernelConfig cfg, IClock clock, IVehicleCommandPort cmd, SiteMap map, Dictionary<int, VehicleRuntime> vehicles, ReservationTable table, ResourceLedger ledger, SiteState state, SiteTicks ticks, KernelIo io, KernelJournal journal, VehicleFlags flags, LeaseService leases, PermitService permits, RequestTracker requests, RouteLifecycle routes)
+    public VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, LeaseService leases, PermitService permits, RequestTracker requests, RouteLifecycle routes)
     {
-        _cfg = cfg;
-        _clock = clock;
-        _cmd = cmd;
-        _map = map;
-        _vehicles = vehicles;
-        _table = table;
-        _ledger = ledger;
-        _state = state;
-        _ticks = ticks;
-        _io = io;
-        _journal = journal;
+        _cfg = ctx.Cfg;
+        _clock = ctx.Clock;
+        _cmd = ctx.Cmd;
+        _map = ctx.Map;
+        _vehicles = ctx.Vehicles;
+        _table = ctx.Table;
+        _ledger = ctx.Ledger;
+        _state = ctx.State;
+        _ticks = ctx.Ticks;
+        _io = ctx.Io;
+        _journal = ctx.Journal;
         _flags = flags;
         _leases = leases;
         _permits = permits;

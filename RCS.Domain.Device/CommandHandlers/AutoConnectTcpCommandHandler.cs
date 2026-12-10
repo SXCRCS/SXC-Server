@@ -5,6 +5,7 @@ using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
 using Kean.Domain.Device.States;
+using Kean.Domain.Shared;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json.Linq;
@@ -31,7 +32,8 @@ namespace Kean.Domain.Device.CommandHandlers
         ICommandBus commandBus,                     // 命令总线
         ISocketConnection socketConnection,         // 监控连接
         IWcsDevieRepository wcsDevieRepository,     // 设备仓库
-        CGetInfo cGetInfo                           // 设备内存状态
+        CGetInfo cGetInfo,                          // 设备内存状态
+        IKernelVehicleFeed kernelFeed               // 调度内核上行反馈（进程级单例，只入队不阻塞）
     ) : CommandHandler<AutoConnectTcpCommand>
     {
         /// <summary>
@@ -62,7 +64,11 @@ namespace Kean.Domain.Device.CommandHandlers
                         {
                             logger.LogError(DomainParameter.LogEventId, ex, "推送穿梭板【{Device}】离线状态失败。", de);
                         }
-                        // 离线也交给 AutoReceiveTcpCommand：内核立即判离线（与该车状态帧同在消费循环上，顺序不乱）。
+                        // 离线直接推给内核（与状态帧同在消费循环上，顺序不乱），并触发状态变化命令
+                        if (int.TryParse(de, out var rmsId))
+                        {
+                            kernelFeed.PostOffline(rmsId);
+                        }
                         await ExecuteReceive(de, offline, changed: true);
                     }
                 };
@@ -106,8 +112,17 @@ namespace Kean.Domain.Device.CommandHandlers
                         }
                     }
 
-                    // 每帧执行：Handler 里内核推送每帧都要（只入队不等），原业务按 Changed 过滤。
-                    await ExecuteReceive(de, data, changed);
+                    // 1. 快路直投调度内核（单例路由器 → 该车邮箱，不建 Scope / 不走 MediatR / 不经 JObject 二次转换）
+                    if (int.TryParse(de, out var rmsId))
+                    {
+                        kernelFeed.PostRawFrame(rmsId, da);
+                    }
+
+                    // 2. 仅状态真正变化时才建 Scope 走命令总线处理业务日志 / 事件
+                    if (changed)
+                    {
+                        await ExecuteReceive(de, data, changed: true);
+                    }
 
                     // 应答已在上面发出，不再交给连接层回写。
                     return null;

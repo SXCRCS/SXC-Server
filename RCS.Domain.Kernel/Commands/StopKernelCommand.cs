@@ -1,3 +1,6 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Runtime;
 namespace Kean.Domain.Kernel.Commands
 {
     /// <summary>
@@ -8,5 +11,9 @@ namespace Kean.Domain.Kernel.Commands
         /// <summary>shk：本次是否真的停了一个会话</summary>
         [Output]
         public bool Stopped { get; private set; }
+
+        /// <summary>命令日志</summary>
+        CommandLogger ICommand.Log() =>
+            new(DomainParameter.LogEventId, "停止调度内核。");
     }
 }

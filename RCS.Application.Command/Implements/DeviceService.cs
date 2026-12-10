@@ -27,18 +27,6 @@ namespace Kean.Application.Command.Implements
             return commandBus.Execute(new InitDictDataRepCommand()); 
         }
 
-
-
-        /*
-       * 实现 RmsTask 方法的job
-       * 
-       */
-        public async System.Threading.Tasks.Task RmsTaskSchedule()
-        {
-            var command = new RmsTaskScheduleCommand();
-            await commandBus.Execute(command);
-        }
-
         /// <summary>
         /// 禁用单车
         /// </summary>
@@ -89,104 +77,12 @@ namespace Kean.Application.Command.Implements
 
         }
 
-
-        /// <summary>
-        /// 自动换层
-        /// </summary>
-        /// <returns></returns>
-        public async System.Threading.Tasks.Task TaskAutoChangeLayerTask()
-        {
-
-            var command = new AutoChangeLayerTaskCommand();
-            await commandBus.Execute(command);
-
-        }
-
-
-        public async System.Threading.Tasks.Task TaskAutoCheckOtherRoute()
-        {
-            var command = new AutoCheckOtherRouteCommand();
-            await commandBus.Execute(command);
-        }
-
-
-
-        /// <summary>
-        /// 自动充电
-        /// </summary>
-        /// <returns></returns>
-        public async System.Threading.Tasks.Task AutoBatteyTask()
-        {
-            var command = new AutoBatteyCommand();
-            await commandBus.Execute(command);
-        }
-
-
         public async System.Threading.Tasks.Task AutoSafeDoorTask()
         {
             var command = new AutoSafeDoorCommand();
             await commandBus.Execute(command);
 
         }
-
-
-
-
-
-
-        public async System.Threading.Tasks.Task RmsUpToGetGoodsTask()
-        {
-
-            var command = new RmsUpToGetGoodsCommand();
-            await commandBus.Execute(command);
-
-        }
-
-
-
-
-
-        /// <summary>
-        /// 自动完成小任务
-        /// </summary>
-        /// <returns></returns>
-
-        public async System.Threading.Tasks.Task AutoFinishInstructionTask()
-        {
-            var command = new AutoFinishRmsinstructionsCommand();
-            await commandBus.Execute(command);
-
-        }
-
-        public async System.Threading.Tasks.Task AutoFinishRmsTask()
-        {
-
-
-            var command = new AutoFinishRmsTaskCommand();
-            await commandBus.Execute(command);
-        }
-
-
-        public async System.Threading.Tasks.Task AutoDealSelectRmsTask()
-        {
-
-            var command = new AutoDealSelectRmsCommand();
-            await commandBus.Execute(command);
-        }
-
-
-
-
-        /// <summary>
-        /// 处理死锁
-        /// </summary>
-        /// <returns></returns>
-        public async System.Threading.Tasks.Task AutoChechDeathLockTask()
-        {
-            var command = new AutoCheckDeathLockCommand();
-            await commandBus.Execute(command);
-        }
-
 
         /// <summary>
         /// 自动申请空托盘 给WMS
@@ -262,21 +158,6 @@ namespace Kean.Application.Command.Implements
             await commandBus.Execute(command);
             return command.ReturnForbidden;
         }
-
-
-
-        /// <summary>
-        /// 指令相关   发送任务处理部分 瞎几把发的  简易版本
-        /// </summary>
-        /// <returns></returns>
-        public async System.Threading.Tasks.Task RmsInstructionsSchedule()
-        {
-            var command = new RmsInstructionsScheduleCommand();
-            await commandBus.Execute(command);
-        }
-
-
-
 
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.AcceptConnection 方法

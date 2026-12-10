@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Strategies;
 namespace Kean.Domain.Kernel.Models;
 
 /// <summary>yzc: 作业记录（可变状态只在存储锁内修改；对外只给不可变拷贝）。</summary>
