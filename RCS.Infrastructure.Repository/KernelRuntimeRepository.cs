@@ -1,0 +1,330 @@
+﻿using AutoMapper;
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Infrastructure.Database;
+using Kean.Infrastructure.Database.Repository.Default;
+using Kean.Infrastructure.Database.Repository.Default.Entities;
+using Microsoft.Extensions.Logging;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+
+namespace Kean.Infrastructure.Repository
+{
+    /// <summary>
+    /// 调度内核运行态仓库（site_runtime / tick_epoch / vehicle_runtime / route / route_step / vehicle_intent / lease / kernel_operation）
+    /// </summary>
+    public class KernelRuntimeRepository(
+        IMapper mapper,     // 模型映射
+        IDefaultDb database, // 默认数据库
+        ILogger<KernelRuntimeRepository> logger
+    ) : Domain.Kernel.Repositories.IKernelRuntimeRepository
+    {
+        public async Task<SiteRuntimeModel> GetSiteRuntimeForUpdateAsync(string siteId, bool holdLock = false)
+        {
+            var row = await database.From<site_runtime>()
+                .Lock(holdLock ? Lock.UHoldLock : Lock.Ulock)
+                .Where(s => s.site_id == siteId)
+                .Single()
+                .ConfigureAwait(false);
+            return mapper.Map<SiteRuntimeModel>(row.AsUtc());
+        }
+
+        public async Task InsertSiteRuntimeAsync(SiteRuntimeModel model)
+        {
+            logger.LogDebug("插入场地运行态 {SiteId}", model.site_id);
+            await database.From<site_runtime>()
+                .Add(mapper.Map<site_runtime>(model))
+                .ConfigureAwait(false);
+        }
+
+        public async Task UpdateSiteRuntimeAsync(SiteRuntimeModel model)
+        {
+            await database.From<site_runtime>()
+                .Update(mapper.Map<site_runtime>(model))
+                .ConfigureAwait(false);
+        }
+
+        public async Task UpdateActiveEpochAsync(string siteId, long epochId)
+        {
+            await database.From<site_runtime>()
+                .Where(s => s.site_id == siteId)
+                .Update(new { active_epoch_id = epochId })
+                .ConfigureAwait(false);
+        }
+
+        public async Task CloseOpenEpochsAsync(string siteId, DateTime endedAtUtc)
+        {
+            await database.From<tick_epoch>()
+                .Where(e => e.site_id == siteId && e.ended_at_utc == null)
+                .Update(new { ended_at_utc = endedAtUtc })
+                .ConfigureAwait(false);
+        }
+
+        public async Task<long> InsertTickEpochAsync(TickEpochModel model)
+        {
+            var id = await database.From<tick_epoch>().Add(mapper.Map<tick_epoch>(model)).ConfigureAwait(false);
+            return Convert.ToInt64(id);
+        }
+
+        public async Task DeleteOrphanRoutesAsync(string siteId)
+        {
+            var vehicles = await database.From<vehicle_runtime>()
+                .Lock(Lock.Ulock)
+                .Where(v => v.site_id == siteId)
+                .Select()
+                .ConfigureAwait(false);
+            var keep = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var v in vehicles)
+            {
+                if (!string.IsNullOrEmpty(v.current_route_id)) keep.Add(v.current_route_id);
+                if (!string.IsNullOrEmpty(v.residual_route_id)) keep.Add(v.residual_route_id);
+            }
+
+            var routes = await database.From<route>()
+                .Where(r => r.site_id == siteId)
+                .Select()
+                .ConfigureAwait(false);
+            var orphans = routes
+                .Select(r => r.route_id)
+                .Where(id => !string.IsNullOrEmpty(id) && !keep.Contains(id))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (orphans.Count == 0) return;
+
+            await database.From<route_step>()
+                .Where(st => st.site_id == siteId && orphans.Contains(st.route_id))
+                .Delete()
+                .ConfigureAwait(false);
+            await database.From<route>()
+                .Where(r => r.site_id == siteId && orphans.Contains(r.route_id))
+                .Delete()
+                .ConfigureAwait(false);
+        }
+
+        public async Task<VehicleRuntimeModel> GetVehicleForUpdateAsync(string siteId, int rmsId)
+        {
+            var row = await database.From<vehicle_runtime>()
+                .Lock(Lock.Ulock)
+                .Where(v => v.site_id == siteId && v.rms_id == rmsId)
+                .Single()
+                .ConfigureAwait(false);
+            return mapper.Map<VehicleRuntimeModel>(row.AsUtc());
+        }
+
+        public async Task<VehicleRuntimeModel> GetVehicleAsync(string siteId, int rmsId)
+        {
+            var row = await database.From<vehicle_runtime>()
+                .Where(v => v.site_id == siteId && v.rms_id == rmsId)
+                .Single()
+                .ConfigureAwait(false);
+            return mapper.Map<VehicleRuntimeModel>(row.AsUtc());
+        }
+
+        public async Task InsertVehicleAsync(VehicleRuntimeModel model)
+        {
+            await database.From<vehicle_runtime>()
+                .Add(mapper.Map<vehicle_runtime>(model))
+                .ConfigureAwait(false);
+        }
+
+        public async Task UpdateVehicleAsync(VehicleRuntimeModel model)
+        {
+            await database.From<vehicle_runtime>()
+                .Update(mapper.Map<vehicle_runtime>(model))
+                .ConfigureAwait(false);
+        }
+
+        public async Task<bool> RouteExistsForUpdateAsync(string siteId, string routeId)
+        {
+            var row = await database.From<route>()
+                .Lock(Lock.UHoldLock)
+                .Where(r => r.site_id == siteId && r.route_id == routeId)
+                .Single()
+                .ConfigureAwait(false);
+            return row != null;
+        }
+
+        public async Task InsertRouteAsync(RouteModel route, IReadOnlyList<RouteStepModel> steps)
+        {
+            await database.From<route>().Add(mapper.Map<route>(route)).ConfigureAwait(false);
+            if (steps.Count > 0)
+            {
+                await database.From<route_step>().AddRange(mapper.Map<List<route_step>>(steps)).ConfigureAwait(false);
+            }
+        }
+
+        public async Task<VehicleIntentModel> GetActiveIntentForUpdateAsync(string siteId, int rmsId, string intentKind)
+        {
+            var row = await database.From<vehicle_intent>()
+                .Lock(Lock.Ulock)
+                .Where(i => i.site_id == siteId && i.rms_id == rmsId && i.intent_kind == intentKind && i.state == "Active")
+                .Single()
+                .ConfigureAwait(false);
+            return mapper.Map<VehicleIntentModel>(row.AsUtc());
+        }
+
+        public async Task UpdateIntentStateAsync(Guid intentId, string toState, long newVersion, DateTime updatedAtUtc)
+        {
+            await database.From<vehicle_intent>()
+                .Where(i => i.intent_id == intentId)
+                .Update(new { state = toState, version = newVersion, updated_at_utc = updatedAtUtc })
+                .ConfigureAwait(false);
+        }
+
+        public async Task InsertIntentAsync(VehicleIntentModel model)
+        {
+            await database.From<vehicle_intent>()
+                .Add(mapper.Map<vehicle_intent>(model))
+                .ConfigureAwait(false);
+        }
+
+        public async Task DeleteUnreferencedRoutesAsync(string siteId, IReadOnlyList<string> candidateRouteIds)
+        {
+            if (candidateRouteIds.Count == 0) return;
+
+            var vehicles = await database.From<vehicle_runtime>()
+                .Lock(Lock.Ulock)
+                .Where(v => v.site_id == siteId)
+                .Select()
+                .ConfigureAwait(false);
+            var used = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var v in vehicles)
+            {
+                if (!string.IsNullOrEmpty(v.current_route_id)) used.Add(v.current_route_id);
+                if (!string.IsNullOrEmpty(v.residual_route_id)) used.Add(v.residual_route_id);
+            }
+
+            var drop = candidateRouteIds
+                .Where(id => !string.IsNullOrEmpty(id))
+                .Distinct(StringComparer.Ordinal)
+                .Where(id => !used.Contains(id))
+                .ToList();
+            if (drop.Count == 0) return;
+
+            await database.From<route_step>()
+                .Where(st => st.site_id == siteId && drop.Contains(st.route_id))
+                .Delete()
+                .ConfigureAwait(false);
+            await database.From<route>()
+                .Where(r => r.site_id == siteId && drop.Contains(r.route_id))
+                .Delete()
+                .ConfigureAwait(false);
+        }
+
+        public async Task<KernelOperationModel> GetOperationAsync(string siteId, Guid operationId)
+        {
+            var row = await database.From<kernel_operation>()
+                .Where(o => o.site_id == siteId && o.operation_id == operationId)
+                .Single()
+                .ConfigureAwait(false);
+            return mapper.Map<KernelOperationModel>(row.AsUtc());
+        }
+
+        public async Task InsertOperationAsync(KernelOperationModel model)
+        {
+            await database.From<kernel_operation>()
+                .Add(mapper.Map<kernel_operation>(model))
+                .ConfigureAwait(false);
+        }
+
+        public async Task<LeaseModel> GetLeaseForUpdateAsync(Guid leaseId)
+        {
+            var row = await database.From<lease>()
+                .Lock(Lock.Ulock)
+                .Where(l => l.lease_id == leaseId)
+                .Single()
+                .ConfigureAwait(false);
+            return mapper.Map<LeaseModel>(row.AsUtc());
+        }
+
+        public async Task InsertLeaseAsync(LeaseModel model)
+        {
+            await database.From<lease>()
+                .Add(mapper.Map<lease>(model))
+                .ConfigureAwait(false);
+        }
+
+        public async Task UpdateLeaseAsync(LeaseModel model)
+        {
+            await database.From<lease>()
+                .Update(
+                    mapper.Map<lease>(model),
+                    nameof(lease.site_id),
+                    nameof(lease.build_id),
+                    nameof(lease.layer),
+                    nameof(lease.resource_kind),
+                    nameof(lease.resource_id),
+                    nameof(lease.acquired_at_utc),
+                    nameof(lease.release_op_id))
+                .ConfigureAwait(false);
+        }
+
+        public Task<long> NextRouteSeqAsync()
+        {
+            return database.NextSequenceAsync("kernel_route_seq");
+        }
+
+        public async Task<KernelRawSnapshotData> LoadRawSnapshotAsync(string siteId)
+        {
+            var vehicles = (await database.From<vehicle_runtime>()
+                .Lock(Lock.Slock)
+                .Where(v => v.site_id == siteId)
+                .OrderBy(v => v.rms_id, Order.Ascending)
+                .Select()
+                .ConfigureAwait(false)).ToList();
+
+            var intents = (await database.From<vehicle_intent>()
+                .Lock(Lock.Slock)
+                .Where(i => i.site_id == siteId && i.state == "Active")
+                .Select()
+                .ConfigureAwait(false)).ToList();
+
+            byte releasedByte = (byte)LeaseStatus.Released;
+            var leases = (await database.From<lease>()
+                .Lock(Lock.Slock)
+                .Where(l => l.site_id == siteId && l.status != releasedByte)
+                .Select()
+                .ConfigureAwait(false)).ToList();
+
+            var routeIdSet = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var v in vehicles)
+            {
+                if (!string.IsNullOrEmpty(v.current_route_id)) routeIdSet.Add(v.current_route_id);
+                if (!string.IsNullOrEmpty(v.residual_route_id)) routeIdSet.Add(v.residual_route_id);
+            }
+
+            List<route> routes;
+            List<route_step> steps;
+            var routeIds = routeIdSet.ToList();
+            if (routeIds.Count > 0)
+            {
+                routes = (await database.From<route>()
+                    .Lock(Lock.Slock)
+                    .Where(r => r.site_id == siteId && routeIds.Contains(r.route_id))
+                    .Select()
+                    .ConfigureAwait(false)).ToList();
+
+                steps = (await database.From<route_step>()
+                    .Lock(Lock.Slock)
+                    .Where(st => st.site_id == siteId && routeIds.Contains(st.route_id))
+                    .OrderBy(st => st.step, Order.Ascending)
+                    .Select()
+                    .ConfigureAwait(false)).ToList();
+            }
+            else
+            {
+                routes = [];
+                steps = [];
+            }
+
+            return new KernelRawSnapshotData(
+                mapper.Map<List<VehicleRuntimeModel>>(vehicles.AsUtc()),
+                mapper.Map<List<RouteModel>>(routes.AsUtc()),
+                mapper.Map<List<RouteStepModel>>(steps.AsUtc()),
+                mapper.Map<List<VehicleIntentModel>>(intents.AsUtc()),
+                mapper.Map<List<LeaseModel>>(leases.AsUtc()));
+        }
+    }
+}

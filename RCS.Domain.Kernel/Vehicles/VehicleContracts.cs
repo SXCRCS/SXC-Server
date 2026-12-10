@@ -67,11 +67,18 @@ public interface IVehicleCodec {
 }
 
 /// <summary>
-/// shk：提升机乘梯端口（线 D 只留接口，由线 E 的提升机适配器实现；用户确认 D-8）。提升机不是 TCP 协议（走原来的 OPC UA，复用现有 ElevatorDriver），本接口与协议无关，TCP 网关不碰提升机通信（2026-12-07 用户明确）。
-/// shk：RideAsync 返回 true = 车已随提升机到达目标层、可以发"设置坐标"；false / 异常 = 乘梯失败。未接入（网关里为 null）时换层段报失败并告警【迁移方案§2.3.11 D-8】
+/// shk：提升机乘梯端口（线 D 只留接口，由线 E 的提升机适配器实现；用户确认 D-8）。提升机不是 TCP 协议（走原来的 OPC UA，复用现有 ElevatorDriver），本接口与协议无关，
+/// shk：TCP 网关不碰提升机通信（2026-12-07 用户明确，2026-12-10 再次确认）。一次换层 = 进梯许可 → 车驶入梯格 → 乘梯 → 发"设置坐标" → 车驶出 → 出梯完成，
+/// shk：门控与旧程序一致（进车：层到位、梯内无货、允许进车；出车：层到位、允许出车；车离开后写出车完成）。层号 = 内核地图层号；liftId = Kernel:Map:Lifts 的 Id。
+/// shk：未接入（网关里为 null）时换层段报失败并告警【迁移方案§2.3.11 D-8；TCP车辆链路补齐方案 L1】
 /// </summary>
 public interface ILiftPort {
-    Task<bool> RideAsync(int rmsId, int liftId, int fromCell, int toCell, CancellationToken ct = default);
+    /// <summary>shk：进梯许可：叫梯到 layer 并等进车门控满足；true = 车可以驶入梯格，false / 异常 = 不能进（换层失败）；ct 取消 = 超时</summary>
+    Task<bool> RequestEntryAsync(int rmsId, int liftId, int layer, CancellationToken ct = default);
+    /// <summary>shk：乘梯：车已停在梯内 → 送到 toLayer 并等出车门控满足；true = 可以发"设置坐标"、车可驶出，false / 异常 = 乘梯失败；ct 取消 = 超时</summary>
+    Task<bool> RideAsync(int rmsId, int liftId, int fromLayer, int toLayer, CancellationToken ct = default);
+    /// <summary>shk：出梯完成：车已驶离梯格并停稳（或拿到许可后没进梯就放弃）→ 通知提升机（旧程序写出车完成 Flag6）并释放；失败只记日志</summary>
+    Task ExitDoneAsync(int rmsId, int liftId, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -100,4 +107,10 @@ public sealed class VehicleGatewayOptions {
     public bool Shadow { get; set; }
     /// <summary>shk：单车邮箱积压告警阈值（项）：内核处理（写库 / 发帧）跟不上上报时告警，10 秒内同车只告警一次；0 = 不告警</summary>
     public int MailboxWarnDepth { get; set; } = 50;
+    /// <summary>shk：T6 无进展超时（毫秒）：任务已回执（Accepted）后车不动、不在任务中、也不报完成，超过这么久报故障、任务标结果不明交人工；0 = 不检查</summary>
+    public int NoProgressMs { get; set; } = 60000;
+    /// <summary>shk：L2 进梯许可最长等待（毫秒）：叫梯 + 等进车门控；超时本条路线按换层失败结束；0 = 不限时</summary>
+    public int LiftEntryTimeoutMs { get; set; } = 120000;
+    /// <summary>shk：L2 乘梯最长等待（毫秒）：送到目标层 + 等出车门控；超时按乘梯失败进停车流程（车在梯内，提升机保持占用）；0 = 不限时</summary>
+    public int LiftRideTimeoutMs { get; set; } = 180000;
 }

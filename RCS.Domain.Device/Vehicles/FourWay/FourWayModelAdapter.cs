@@ -74,15 +74,16 @@ public sealed class FourWayModelAdapter : IVehicleAdapter {
     public VehicleKind Kind => VehicleKind.FourWay;
     public RoutingMode Routing => RoutingMode.FollowsPrescribedRoute;
     // yzc: UpdateKUn 硬件硬约束：车一次只能接收一段任务，上一段完成才收下一段 → 不支持 SegmentQueue（不能预走下一段）。
-    // yzc: 支持倒车，不支持急停（取消只能走完已许可段）。
-    public DeviceCapabilities Devices { get; init; } = DeviceCapabilities.ReverseTravel;   // yzc: 【章节8.3-Shk-车辆状态机】E-10：可由宿主 / 验收覆盖（如声明 AsyncInvalidateAck）
+    // yzc: 支持倒车，不支持急停（取消只能走完已许可段；Galaxis 车不支持 taskType 9，用户确认 2026-12-10）。
+    // shk：T3：声明 AsyncInvalidateAck——作废全部命令要等车走完手上这段、停稳后由网关发确认事件，内核收到确认才提交人工登记（不再"调用返回即确认"）
+    public DeviceCapabilities Devices { get; init; } = DeviceCapabilities.ReverseTravel | DeviceCapabilities.AsyncInvalidateAck;   // yzc: 【章节8.3-Shk-车辆状态机】E-10：可由宿主 / 验收覆盖（如声明 AsyncInvalidateAck）
     public PositionReportingCapability PositionReporting { get; init; }   // yzc: 【章节6.3-Shk-位置事件】可由宿主 / 验收覆盖（声明序号、设备时间、停稳即就位）
     public HeightProfile HeightProfile { get; } = new HeightProfile(HeightProfileMode.None);
 
-    // yzc: 四个方向：Main 轴 x 变，Cross 轴 y 变
-    private static readonly (int dx, int dy, TravelAxis axis)[] Directions = {
-        (-1, 0, TravelAxis.Main), (1, 0, TravelAxis.Main),
-        (0, -1, TravelAxis.Cross), (0, 1, TravelAxis.Cross),
+    // yzc: 四个方向：Main 轴 x 变，Cross 轴 y 变；与 EdgeMask 出边位一一对应
+    private static readonly (int dx, int dy, TravelAxis axis, EdgeMask edge)[] Directions = {
+        (-1, 0, TravelAxis.Main, EdgeMask.L), (1, 0, TravelAxis.Main, EdgeMask.R),
+        (0, -1, TravelAxis.Cross, EdgeMask.U), (0, 1, TravelAxis.Cross, EdgeMask.D),
     };
 
     /// <summary>yzc: 展开所有合法移动邻居（不含 Wait，Wait 由内核生成）；同轴直行，换轴转向。</summary>
@@ -93,13 +94,14 @@ public sealed class FourWayModelAdapter : IVehicleAdapter {
         int y = local / map.Width;
         var src = map.Cells[pose.CellIdx];
 
-        foreach (var (dx, dy, newAxis) in Directions) {
+        foreach (var (dx, dy, newAxis, edge) in Directions) {
+            if ((src.AllowedOut & edge) == 0) continue;
             int nx = x + dx, ny = y + dy;
             // yzc: 修正旧版只判下界的隐患：同时检查右 / 下边界，避免行尾换行串格
             if (nx < 0 || ny < 0 || nx >= map.Width || ny >= map.Height) continue;
             int nextIdx = layerBase + ny * map.Width + nx;
             var dst = map.Cells[nextIdx];
-            if (!IsMoveAllowed(src, dst, newAxis, ctx.Load)) continue;   // yzc: 载货补全：按本车载货判通行
+            if (!CanEnterCell(dst, ctx.Load)) continue;
 
             var kind = pose.Axis == newAxis ? MoveKind.MoveStraight : MoveKind.Turn90;
             yield return new MoveOption(new Pose(pose.Layer, nextIdx, newAxis), new MoveAction(kind, pose.Axis, newAxis));
@@ -143,28 +145,11 @@ public sealed class FourWayModelAdapter : IVehicleAdapter {
     private static int LayerIndex(SiteMap map, int layer) => map.Layers is { Count: > 0 } ls ? IndexOf(ls, layer) : 0;
     private static int IndexOf(IReadOnlyList<int> ls, int v) { for (int i = 0; i < ls.Count; i++) if (ls[i] == v) return i; return 0; }
 
-    /// <summary>
-    /// yzc: 通行规则：1) 源格是货位只能沿 Cross 轴出；2) Wall 禁止；3) Road 四向可进；
-    /// yzc: 4) Lane 有默认轴则按轴进，无则四向；5) 货位只能沿 Cross 轴进；6) 出入口按四向处理；
-    /// yzc: 7) 载货补全：载货车不得驶入场地配置的载货禁入格（CellMeta.LoadedNoEntry）。
-    /// </summary>
-    private static bool IsMoveAllowed(CellMeta src, CellMeta dst, TravelAxis moveAxis, LoadState load) {
-        if (dst.Type == CellType.Wall) return false;
-        // yzc: 货位 / 充电位内不能横向行驶，只能沿 Cross 轴进出
-        if (src.Type is CellType.Cell or CellType.Charger && moveAxis != TravelAxis.Cross) return false;
-        return CanEnterCell(dst, moveAxis, load);
-    }
-
-    // yzc: 目标格静态可入规则（Expand 与 CanEnterPose 共用，保证一致）
-    private static bool CanEnterCell(CellMeta dst, TravelAxis axis, LoadState load) => (load != LoadState.Loaded || !dst.LoadedNoEntry) && dst.Type switch {
-        CellType.Road => true,
-        CellType.Lane => dst.DefaultAxis is null || dst.DefaultAxis.Value == axis,
-        CellType.Cell => axis == TravelAxis.Cross,
-        CellType.Charger => axis == TravelAxis.Cross,   // yzc: 充电位按货位规则：只能沿 Cross 轴进
-        CellType.Inbound => true,
-        CellType.Outbound => true,
-        _ => false,
-    };
+    // yzc: 目标格静态可入规则（只受 Wall、载货禁入、空载禁入约束；方向通行由 src.AllowedOut 决定）
+    private static bool CanEnterCell(CellMeta dst, LoadState load) =>
+        dst.Type != CellType.Wall
+        && (load != LoadState.Loaded || !dst.LoadedNoEntry)
+        && (load != LoadState.Empty || !dst.EmptyNoEntry);
 
     /// <summary>
     /// yzc: 唯一耗时来源（方案 §5.1）：直行 = 基础 + 起步加速 + 停车减速；
@@ -194,11 +179,10 @@ public sealed class FourWayModelAdapter : IVehicleAdapter {
         return TimeSpan.FromSeconds(sec * ctx.TimingMultiplier);
     }
 
-    /// <summary>yzc: 静态可入性（不看他车）：与 Expand 的目标格规则一致；载货补全：载货车不得进入载货禁入格。</summary>
+    /// <summary>yzc: 静态可入性（不看他车）：与 Expand 的目标格规则一致；载货 / 空载禁入同步约束。</summary>
     public bool CanEnterPose(SiteMap map, Pose pose, TravelAxis enterAxis, LoadState load) {
         if (pose.CellIdx < 0 || pose.CellIdx >= map.Cells.Count) return false;
-        var dst = map.Cells[pose.CellIdx];
-        return dst.Type != CellType.Wall && CanEnterCell(dst, enterAxis, load);
+        return CanEnterCell(map.Cells[pose.CellIdx], load);
     }
 
     /// <summary>yzc: 运动占格：直行 / 转向占 {起点, 终点}，其他动作只占起点格（方案 §5.4）。</summary>

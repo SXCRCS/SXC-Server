@@ -26,7 +26,7 @@ public static class SiteMapBuilder
 
     /// <summary>
     /// 转换与校验（纯函数）。校验不通过抛 InvalidOperationException，不发布：
-    /// ① 方向码推出的可通行边必须与车型规则推出的边逐条一致；② 提升机口不能是充电位；③ 提升机至少服务两层且各层出入口存在；④ 提升机编号不重复
+    /// ① 方向码有向出边指向越界或禁用格时自动剔除并记告警；② 提升机口不能是充电位；③ 提升机至少服务两层且各层出入口存在；④ 提升机编号不重复
     /// </summary>
     public static Built Build(IReadOnlyList<KernelWcsCellModel> cells, IReadOnlyList<KernelDictModel> dicts, SiteMapOptions opt, IVehicleAdapter model) =>
         // shk：坐标任一为空的格不入图，类型为空按停用格，子轨标记保留 NULL；作用逻辑：与重构前仓储直读 SQL 的语义一致【内核集成开发规格§1】
@@ -65,7 +65,7 @@ public static class SiteMapBuilder
 
         var metas = new CellMeta[size * layers.Count];
         for (int i = 0; i < metas.Length; i++)
-            metas[i] = new CellMeta(i, i % size % w, i % size / w, CellType.Wall);
+            metas[i] = new CellMeta(i, i % size % w, i % size / w, CellType.Wall, EdgeMask.None);
 
         foreach (var r in cellRows)
         {
@@ -75,11 +75,13 @@ public static class SiteMapBuilder
                 r.X,
                 r.Y,
                 (CellType)r.CellType,
-                r.DefaultAxis is byte a ? (TravelAxis)a : null,
+                (EdgeMask)r.AllowedOut,
                 r.ScarcityWeight,
                 r.NoStop,
                 r.LoadedNoEntry,
-                r.LoadedNoStop);
+                r.LoadedNoStop,
+                r.EmptyNoEntry,
+                NormGroup(r.GroupCode));
         }
 
         var lanes = laneRows
@@ -162,39 +164,59 @@ public static class SiteMapBuilder
         var chargers = FromDicts(opt.ChargerDicts, "充电位");
         var loadedNoEntry = FromDicts(opt.LoadedNoEntryDicts, "载货禁入");
         var loadedNoStop = FromDicts(opt.LoadedNoStopDicts, "载货禁停");
+        var emptyNoEntry = FromDicts(opt.EmptyNoEntryDicts, "空载禁入");
 
         // 格类型
         CellType TypeOf(WcsCellRowView c)
         {
             if (c.Type == opt.DisabledCellType) return CellType.Wall;
             if (c.Type == opt.StorageCellType)
-            {
-                if (c.Dir == "RLUD") return CellType.Road;
                 return chargers.Contains(c) ? CellType.Charger : CellType.Cell;
-            }
             if (c.Type == opt.TrackCellType)
-                return c.Fork == opt.SubTrackFork && !c.Dir.Contains('L') && !c.Dir.Contains('R') ? CellType.Lane : CellType.Road;
+                return CellType.Road;
             warnings.Add($"格 {c.Code} 的 cell_type {c.Type} 不在配置里，按禁用处理");
             return CellType.Wall;
         }
-        foreach (var c in chargers.Where(c => c.Type != opt.StorageCellType || c.Dir == "RLUD"))
+        foreach (var c in chargers.Where(c => c.Type != opt.StorageCellType))
             warnings.Add($"充电位 {c.Code} 不是货位型格，未转为充电位");
 
         var metas = new CellMeta[size * layers.Count];
         for (int k = 0; k < layers.Count; k++)
             for (int y = 0; y < h; y++)
                 for (int x = 0; x < w; x++)
-                    metas[k * size + y * w + x] = new CellMeta(k * size + y * w + x, x, y, CellType.Wall);
+                    metas[k * size + y * w + x] = new CellMeta(k * size + y * w + x, x, y, CellType.Wall, EdgeMask.None);
 
-        var types = new Dictionary<WcsCellRowView, CellType>();
+        var types = new Dictionary<WcsCellRowView, CellType>(cells.Count);
+        foreach (var c in cells)
+            types[c] = TypeOf(c);
+
+        _ = model;
+        (int dx, int dy, EdgeMask bit, string label)[] edgeChecks =
+        {
+            (0, -1, EdgeMask.U, "U"), (0, 1, EdgeMask.D, "D"), (-1, 0, EdgeMask.L, "L"), (1, 0, EdgeMask.R, "R")
+        };
+
         var rows = new List<SiteCellModel>();
         foreach (var c in cells)
         {
-            var t = TypeOf(c);
-            types[c] = t;
+            var t = types[c];
             int g = G(c.Z, c.X, c.Y);
-            TravelAxis? axis = t switch { CellType.Wall => null, CellType.Road => TravelAxis.Main, _ => TravelAxis.Cross };
-            metas[g] = new CellMeta(g, c.X - 1, c.Y - 1, t, axis, 1.0, noStop.Contains(c), loadedNoEntry.Contains(c), loadedNoStop.Contains(c));
+            var edges = t == CellType.Wall ? EdgeMask.None : ParseEdges(c.Dir);
+            if (t != CellType.Wall)
+            {
+                foreach (var (dx, dy, bit, label) in edgeChecks)
+                {
+                    if ((edges & bit) == 0) continue;
+                    if (!byPos.TryGetValue((c.Z, c.X + dx, c.Y + dy), out var n) || types[n] == CellType.Wall)
+                    {
+                        edges &= ~bit;
+                        warnings.Add($"格 {c.Code} 的方向 {label} 指向越界或禁用格，已剔除该无效出边");
+                    }
+                }
+            }
+            var grp = NormGroup(c.Group);
+            bool ene = emptyNoEntry.Contains(c);
+            metas[g] = new CellMeta(g, c.X - 1, c.Y - 1, t, edges, 1.0, noStop.Contains(c), loadedNoEntry.Contains(c), loadedNoStop.Contains(c), ene, grp);
             rows.Add(new SiteCellModel
             {
                 Layer = c.Z,
@@ -203,13 +225,14 @@ public static class SiteMapBuilder
                 Y = c.Y - 1,
                 CellCode = c.Code.Length > 32 ? c.Code[..32] : c.Code,
                 CellType = (byte)t,
-                DefaultAxis = axis is TravelAxis a ? (byte)a : null,
+                AllowedOut = (byte)edges,
                 ScarcityWeight = 1.0,
                 NoStop = noStop.Contains(c),
                 KeyCell = keyCells.Contains(c),
-                GroupCode = c.Group is { Length: > 32 } gc ? gc[..32] : c.Group,
+                GroupCode = grp,
                 LoadedNoEntry = loadedNoEntry.Contains(c),
                 LoadedNoStop = loadedNoStop.Contains(c),
+                EmptyNoEntry = ene,
             });
         }
 
@@ -257,7 +280,7 @@ public static class SiteMapBuilder
                 ParamsJson = null,
             });
 
-        // 巷道：每层每列连续的货位 / 子轨 / 充电位竖段；两头都接 Road = 普通巷道，只一头接 Road = 尽头巷道，都不接的不建
+        // 巷道：每层每列连续的货位 / 纵向子轨 / 充电位竖段；两头都接横向主轨 = 普通巷道，只一头接 = 尽头巷道，都不接的不建
         var lanes = new List<(Lane, List<int>)>();
         int laneId = 0;
         for (int k = 0; k < layers.Count; k++)
@@ -266,12 +289,24 @@ public static class SiteMapBuilder
                 int y = 0;
                 while (y < h)
                 {
-                    bool InRun(int yy) => yy >= 0 && yy < h && metas[k * size + yy * w + x].Type is CellType.Cell or CellType.Lane or CellType.Charger;
+                    bool InRun(int yy)
+                    {
+                        if (yy < 0 || yy >= h) return false;
+                        var m = metas[k * size + yy * w + x];
+                        if (m.Type == CellType.Wall) return false;
+                        return m.Type is CellType.Cell or CellType.Charger
+                            || (m.Type == CellType.Road && (m.AllowedOut & EdgeMask.Vertical) != 0 && (m.AllowedOut & EdgeMask.Horizontal) == 0);
+                    }
+                    bool IsHorizontalRoad(int yy)
+                    {
+                        if (yy < 0 || yy >= h) return false;
+                        var m = metas[k * size + yy * w + x];
+                        return m.Type == CellType.Road && (m.AllowedOut & EdgeMask.Horizontal) != 0;
+                    }
                     if (!InRun(y)) { y++; continue; }
                     int y0 = y;
                     while (InRun(y + 1)) y++;
-                    int ends = (y0 > 0 && metas[k * size + (y0 - 1) * w + x].Type == CellType.Road ? 1 : 0)
-                             + (y < h - 1 && metas[k * size + (y + 1) * w + x].Type == CellType.Road ? 1 : 0);
+                    int ends = (IsHorizontalRoad(y0 - 1) ? 1 : 0) + (IsHorizontalRoad(y + 1) ? 1 : 0);
                     if (ends > 0)
                     {
                         var local = Enumerable.Range(y0, y - y0 + 1).Select(yy => yy * w + x).ToList();
@@ -294,32 +329,12 @@ public static class SiteMapBuilder
             Facilities: lifts,
             Layers: layers);
 
-        // 校验①：库里方向码推出的边 = 车型规则推出的边（不经提升机），逐格逐方向；车型由调用方经 IVehicleModelProvider 给出（2026-12-09 不再在内核里 new 具体车型）
-        var mismatch = new List<string>();
-        (int dx, int dy, char d, char r)[] dirs = { (0, -1, 'U', 'D'), (0, 1, 'D', 'U'), (-1, 0, 'L', 'R'), (1, 0, 'R', 'L') };
-        foreach (var c in cells.Where(c => types[c] != CellType.Wall))
-        {
-            int g = G(c.Z, c.X, c.Y);
-            var kernel = new HashSet<int>();
-            foreach (TravelAxis axis in Enum.GetValues<TravelAxis>())
-                foreach (var o in model.Expand(map, new Pose(c.Z, g, axis), new MotionContext(axis, HeightState.Low, LoadState.Empty, true)))
-                    if (o.Action.Kind != MoveKind.ChangeLayer) kernel.Add(o.Next.CellIdx);
-            foreach (var (dx, dy, d, r) in dirs)
-            {
-                if (!byPos.TryGetValue((c.Z, c.X + dx, c.Y + dy), out var n)) continue;
-                bool db = types[n] != CellType.Wall && c.Dir.Contains(d) && n.Dir.Contains(r);
-                if (db != kernel.Contains(G(n.Z, n.X, n.Y))) mismatch.Add($"{c.Code}→{n.Code}（库{(db ? "通" : "不通")}，车型规则{(db ? "不通" : "通")}）");
-            }
-        }
-        if (mismatch.Count > 0)
-            throw new InvalidOperationException($"方向码与车型规则不一致 {mismatch.Count} 处，拒绝发布：{string.Join("；", mismatch.Take(20))}");
-
         string layersJson = JsonSerializer.Serialize(layers);
         string rulesJson = JsonSerializer.Serialize(new
         {
             options = opt,
             dicts = opt.NoStopDicts.Concat(opt.KeyCellDicts).Concat(opt.ChargerDicts).Concat(opt.LoadedNoEntryDicts).Concat(opt.LoadedNoStopDicts)
-                    .Concat(opt.PolicyDicts).Distinct().Where(dictByCode.ContainsKey).ToDictionary(n => n, n => dictByCode[n]),
+                    .Concat(opt.EmptyNoEntryDicts).Concat(opt.PolicyDicts).Distinct().Where(dictByCode.ContainsKey).ToDictionary(n => n, n => dictByCode[n]),
         });
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
         {
@@ -335,11 +350,12 @@ public static class SiteMapBuilder
                             cell_idx = r.CellIdx,
                             cell_code = r.CellCode,
                             cell_type = r.CellType,
-                            default_axis = r.DefaultAxis,
+                            allowed_out = r.AllowedOut,
                             no_stop = r.NoStop,
                             key_cell = r.KeyCell,
                             loaded_no_entry = r.LoadedNoEntry,
                             loaded_no_stop = r.LoadedNoStop,
+                            empty_no_entry = r.EmptyNoEntry,
                             group_code = r.GroupCode,
                         }),
             lanes = lanes.Select(l => new { l.Item1.LaneId, l.Item1.Layer, l.Item1.DeadEnd, l.Item2 }),
@@ -355,5 +371,23 @@ public static class SiteMapBuilder
         })));
         var codes = cells.Where(c => c.Code.Length > 0).Select(c => (c.Code, G(c.Z, c.X, c.Y))).ToList();
         return new Built(map, codes, rows, lanes, resources, layersJson, rulesJson, hash, warnings);
+    }
+
+    private static EdgeMask ParseEdges(string dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir)) return EdgeMask.None;
+        EdgeMask mask = EdgeMask.None;
+        if (dir.Contains('R', StringComparison.OrdinalIgnoreCase)) mask |= EdgeMask.R;
+        if (dir.Contains('L', StringComparison.OrdinalIgnoreCase)) mask |= EdgeMask.L;
+        if (dir.Contains('U', StringComparison.OrdinalIgnoreCase)) mask |= EdgeMask.U;
+        if (dir.Contains('D', StringComparison.OrdinalIgnoreCase)) mask |= EdgeMask.D;
+        return mask;
+    }
+
+    private static string? NormGroup(string? group)
+    {
+        if (string.IsNullOrWhiteSpace(group)) return null;
+        var trimmed = group.Trim();
+        return trimmed.Length > 32 ? trimmed[..32] : trimmed;
     }
 }

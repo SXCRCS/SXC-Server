@@ -18,12 +18,11 @@ namespace Kean.Domain.Kernel.CommandHandlers
         KernelHost host,                             // 内核持有者（单例）
         KernelOptions options,                       // Kernel 配置
         ISiteMapService maps,                        // 地图发布 / 加载
-        IKernelStore store,                          // 内核真源存储
-        IDeviceTaskStore deviceTasks,                // 设备任务台账
+        IScopeFactory<Services.KernelSessionStores> storeScopes,  // 会话存储（内核真源、设备任务台账、作业库；每次启动一个作用域）
         IKernelAuditSink audit,                      // 审计 / 告警外发
         IVehicleLinkProvider links,                  // 车辆链路提供者（Domain.Device 实现）
         IVehicleModelProvider vehicleModels,         // 车型提供者：车型适配 + 帧编解码（Domain.Device 实现，2026-12-09 迁出内核）
-        IPersistentJobStore jobs,                    // 作业库（Active 用，E-2 的 KernelJobRepository）
+        ILiftPortProvider liftPorts,                 // shk：提升机乘梯端口提供者（Domain.Device 实现，复用原提升机驱动与 OPC UA 连接）【TCP车辆链路补齐方案 L3】
         IBusinessTaskPort business,                  // shk：业务桥接端口（Active 的业务桥接用，rms_tasks / 货位 / IO_CONTROL / T_DEVICE_TASK）【迁移方案§2.3.12 E-3】
         IKernelProjectionSink projection             // shk：投影输出（rms_vehicles / 锁格 / vehicle_occupancy / 推前端）【迁移方案§2.3.12 E-4】
     ) : CommandHandler<StartKernelCommand>
@@ -39,46 +38,56 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 return;
             }
             var mode = command.Mode ?? options.Mode;
-            // shk：已在运行：幂等返回（宿主重试 / 人工重复启动都不建第二个写者）
-            if (host.Session != null)
-            {
-                Output(nameof(command.Started), true);
-                Output(nameof(command.Reason), "内核已在运行");
-                return;
-            }
-            if (mode == KernelMode.Off)
-            {
-                Output(nameof(command.Reason), "Kernel:Mode = Off，不启动内核");
-                return;
-            }
-
-            var cleanup = new Stack<Func<ValueTask>>();
+            // shk：启停串行：先取 KernelHost 的启停闸，再查是否已在运行。作用逻辑：组装里会取写权（库里令牌加一），两次并发启动若都去取，
+            // shk：后取的一方会把先挂载那一方的令牌顶掉、让它被围栏拒写；串行后第二次启动取到闸时已能看到挂载的会话，直接幂等返回，只有一个会取写权【TCP车辆链路补齐方案 T7】
+            await host.LifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var session = await BuildAsync(mode, command.Operator, cleanup, cancellationToken).ConfigureAwait(false);
-                if (!host.Attach(session))
+                // shk：已在运行：幂等返回（宿主重试 / 人工重复启动都不建第二个写者）
+                if (host.Session != null)
                 {
-                    // shk：并发启动被别的调用抢先挂载：本次建的会话整体回收
-                    await session.DisposeAsync().ConfigureAwait(false);
+                    Output(nameof(command.Started), true);
                     Output(nameof(command.Reason), "内核已在运行");
+                    return;
                 }
-                else
+                if (mode == KernelMode.Off)
                 {
-                    logger.LogInformation(DomainParameter.LogEventId, "内核已启动：场地 {Site}，模式 {Mode}，地图版本 {Build}，链路车数 {Count}。",
-                        options.SiteId, mode, session.Publication.BuildId, session.Link.DeviceNos.Count);
+                    Output(nameof(command.Reason), "Kernel:Mode = Off，不启动内核");
+                    return;
                 }
-                Output(nameof(command.Started), true);
+
+                var cleanup = new Stack<Func<ValueTask>>();
+                try
+                {
+                    var session = await BuildAsync(mode, command.Operator, cleanup, cancellationToken).ConfigureAwait(false);
+                    if (!host.Attach(session))
+                    {
+                        // shk：兜底：有调用绕过启停闸抢先挂载时，本次建的会话整体回收
+                        await session.DisposeAsync().ConfigureAwait(false);
+                        Output(nameof(command.Reason), "内核已在运行");
+                    }
+                    else
+                    {
+                        logger.LogInformation(DomainParameter.LogEventId, "内核已启动：场地 {Site}，模式 {Mode}，地图版本 {Build}，链路车数 {Count}。",
+                            options.SiteId, mode, session.Publication.BuildId, session.Link.DeviceNos.Count);
+                    }
+                    Output(nameof(command.Started), true);
+                }
+                catch (Exception ex)
+                {
+                    // shk：逆序回收已建对象（链路、网关、内核），每步单独容错
+                    while (cleanup.Count > 0)
+                    {
+                        try { await cleanup.Pop()().ConfigureAwait(false); }
+                        catch (Exception e) { logger.LogWarning(DomainParameter.LogEventId, e, "内核启动失败后的回收出错。"); }
+                    }
+                    logger.LogError(DomainParameter.LogEventId, ex, "内核启动失败（场地 {Site}，模式 {Mode}），本次不挂载，旧系统不受影响。", options.SiteId, mode);
+                    Output(nameof(command.Reason), $"内核启动失败：{ex.GetBaseException().Message}");
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                // shk：逆序回收已建对象（链路、网关、内核），每步单独容错
-                while (cleanup.Count > 0)
-                {
-                    try { await cleanup.Pop()().ConfigureAwait(false); }
-                    catch (Exception e) { logger.LogWarning(DomainParameter.LogEventId, e, "内核启动失败后的回收出错。"); }
-                }
-                logger.LogError(DomainParameter.LogEventId, ex, "内核启动失败（场地 {Site}，模式 {Mode}），本次不挂载，旧系统不受影响。", options.SiteId, mode);
-                Output(nameof(command.Reason), $"内核启动失败：{ex.GetBaseException().Message}");
+                host.LifecycleGate.Release();
             }
         }
 
@@ -94,9 +103,12 @@ namespace Kean.Domain.Kernel.CommandHandlers
             // shk：③ 生产配置：宿主异步模式（单写者线程不等外部）、必须注入存储、设备 / 落库限时取 Kernel 配置
             var map = pub.Map with { Config = KernelConfig.ForProduction(pub.Map.Config, options.DevicePortTimeoutMs, options.StoreTimeoutMs) };
 
-            // shk：② 存储绑定地图几何与版本（内核恢复读库前必须绑定）
-            foreach (var s in new object[] { store, deviceTasks, audit, jobs }.OfType<IMapBoundStore>().Distinct())
-                s.BindMap(map, pub.BuildId, pub.ConfigVersion);
+            // shk：② 存储绑定地图几何与版本（内核恢复读库前必须绑定）。本会话开一个作用域取自己的一套存储——
+            // shk：写权令牌、地图、拍号换算、作业缓存都只属于本会话，内核重启后旧会话迟到的写按旧令牌被围栏拒绝，不借用新会话的绑定【TCP车辆链路补齐方案 T7】
+            var storeScope = storeScopes.Create();
+            cleanup.Push(() => { storeScope.Dispose(); return ValueTask.CompletedTask; });
+            var stores = storeScope.Service;
+            stores.Bind(map, pub.BuildId, pub.ConfigVersion);
 
             // shk：④ 车辆链路（只建不开）；关闭方法先入栈，后面任一步失败都能断开
             var link = await links.CreateAsync(ct).ConfigureAwait(false);
@@ -120,32 +132,44 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 AckTimeoutMs = g.AckTimeoutMs, MaxResend = g.MaxResend, OfflineMs = g.OfflineMs, SettleFrames = g.SettleFrames,
                 StopEvidenceTimeoutMs = g.StopEvidenceTimeoutMs, PermitRetryMs = g.PermitRetryMs, TelemetryPeriodMs = g.TelemetryPeriodMs,
                 MaxSegmentCells = g.MaxSegmentCells, TimerMs = g.TimerMs, Shadow = mode == KernelMode.Shadow,
+                MailboxWarnDepth = g.MailboxWarnDepth, NoProgressMs = g.NoProgressMs,
+                LiftEntryTimeoutMs = g.LiftEntryTimeoutMs, LiftRideTimeoutMs = g.LiftRideTimeoutMs,
             };
             var model = vehicleModels.CreateAdapter();   // shk：车型耗时先用默认值，待现场标定（§2.3.9 C-6）
             var clock = new MonotonicClock();
-            var gateway = new TcpVehicleGateway(map, model, codec, link.Link, deviceTasks, clock, gwOptions, lift: null,
+            // shk：提升机乘梯端口（L3）：按 Kernel:Map:Lifts 建；没配或一台都接不上 = null（换层段报 LiftUnavailable，派车不允许跨层）
+            var lift = await liftPorts.CreateAsync(options.Map.Lifts, ct).ConfigureAwait(false);
+            if (lift == null && options.Map.Lifts.Count > 0)
+                logger.LogWarning(DomainParameter.LogEventId, "配置了 {Count} 台提升机，但一台都没接上（检查 Kernel:Map:Lifts 的 DeviceId 与 WCS_DEVICE），本次不允许换层。", options.Map.Lifts.Count);
+            var gateway = new TcpVehicleGateway(map, model, codec, link.Link, stores.DeviceTasks, clock, gwOptions, lift: lift,
                 log: s => logger.LogInformation(DomainParameter.LogEventId, "车辆网关：{Message}", s));
             cleanup.Push(async () => await gateway.DisposeAsync().ConfigureAwait(false));
             foreach (var rms in link.DeviceNos.Keys) gateway.AddVehicle(rms);
 
             // shk：⑦ 内核：网关既是下发端口也是上报端口；审计 / 告警外发到 kernel_audit、vehicle_alarm
-            var runtime = new SiteRuntime(map, new IVehicleAdapter[] { model }, gateway, gateway, clock, store, auditSink: audit);
+            var runtime = new SiteRuntime(map, new IVehicleAdapter[] { model }, gateway, gateway, clock, stores.Store, auditSink: audit);
             cleanup.Push(() => { runtime.Dispose(); return ValueTask.CompletedTask; });
             gateway.AttachPermitPort(runtime.PermitPort);
 
             // shk：⑧ 恢复：内核先取写权（令牌加一，旧实例迟到写一律被拒）并从库重建；网关再取回活动设备任务等第一帧对账
             await runtime.RecoverAsync().ConfigureAwait(false);
+            var loadedCodes = await maps.LoadLoadedCellsAsync().ConfigureAwait(false);
+            var loadedCells = new List<int>(loadedCodes.Count);
+            foreach (var code in loadedCodes)
+                if (pub.Codes.TryGetCell(code, out int cellIdx)) loadedCells.Add(cellIdx);
+            await runtime.SetInitialGoodsStateAsync(loadedCells).ConfigureAwait(false);
+            logger.LogInformation(DomainParameter.LogEventId, "内核货位有货态初始化完成：同步有货格 {Count} 个（源库命中 {Total} 个）。", loadedCells.Count, loadedCodes.Count);
             int adopted = await gateway.RecoverAsync().ConfigureAwait(false);
             var known = runtime.Query().Vehicles.Select(v => v.RmsId).ToHashSet();
             logger.LogInformation(DomainParameter.LogEventId, "内核恢复完成：库里车辆 {Vehicles} 台，取回活动设备任务 {Tasks} 条。", known.Count, adopted);
             foreach (var rms in known.Where(r => !link.DeviceNos.ContainsKey(r)))
                 logger.LogWarning(DomainParameter.LogEventId, "库里的车 {Rms} 不在当前链路配置里（WCS_DEVICE 未配或已删除），它不会再有上报。", rms);
 
-            var session = new KernelSession(mode, pub, runtime, gateway, link, clock,
+            var session = new KernelSession(mode, pub, runtime, gateway, link, clock, storeScope,
                 log: s => logger.LogWarning(DomainParameter.LogEventId, "{Message}", s));
 
             // shk：Active：组装派车执行器（作业库、快照、移动网关、派车 / 充电策略）；Shadow 不建，只观察【迁移方案§2.3.12 E-3】
-            if (mode == KernelMode.Active) await BuildDispatchAsync(session, map, model, clock, gateway).ConfigureAwait(false);
+            if (mode == KernelMode.Active) await BuildDispatchAsync(session, map, model, clock, gateway, stores.Jobs).ConfigureAwait(false);
 
             // shk：投影：订阅快照推送与遥测，独立循环合并写旧表（Shadow 只写 rms_vehicles）【迁移方案§2.3.12 E-4】
             if (options.Projection.Enabled) AttachProjection(session);
@@ -167,35 +191,46 @@ namespace Kean.Domain.Kernel.CommandHandlers
         /// shk：⑤ 业务桥接（rms_tasks ⇄ 作业库，原地取放经网关）挂到会话，由宿主的桥接循环驱动。
         /// shk：执行器首拍会自己先做重启对账（Recover），所以这里不另调
         /// </summary>
-        private async Task BuildDispatchAsync(KernelSession session, SiteMap map, IVehicleAdapter model, IClock clock, TcpVehicleGateway gateway)
+        /// <param name="sessionJobs">本会话的作业库实例（拍号换算与缓存只属于本会话）【TCP车辆链路补齐方案 T7】</param>
+        private async Task BuildDispatchAsync(KernelSession session, SiteMap map, IVehicleAdapter model, IClock clock, TcpVehicleGateway gateway, IPersistentJobStore sessionJobs)
         {
             var runtime = session.Runtime;
-            jobs.BindClock(runtime.UtcOfTick, runtime.TickOfUtc);
-            int loaded = jobs.Load();
+            sessionJobs.BindClock(runtime.UtcOfTick, runtime.TickOfUtc);
+            int loaded = sessionJobs.Load();
             var telemetry = new TelemetryStore();
             long seq = 0;
             gateway.Telemetry += e => telemetry.Report(e.RmsId, e.BatteryPercent, clock.UtcNow, Interlocked.Increment(ref seq));
             // shk：充电配置与充电位（地图上的充电格，桩名 = 格码）【迁移方案§2.3.12 E-3】
             var baseCfg = StrategyConfig.Default(Math.Max(1, session.Publication.ConfigVersion));
             var charging = await ChargingConfigAsync(baseCfg.Charging).ConfigureAwait(false);
-            var cfg = (baseCfg with { Charging = charging }).Validate();
+            // shk：L5：换层开关不单独配置——提升机乘梯端口接上了就允许跨层派车 / 充电，接不上就不允许（与 LiftUnavailable 一致）【TCP车辆链路补齐方案 L5】
+            // shk：【TCP车辆链路补齐方案 L6】层均衡不单独设开关：与换层开关一致；参数读旧字典，自由避让点解析成各层停车格
+            var layer = await LayerConfigAsync(baseCfg.Layer with { AllowChangeLayer = gateway.Lift != null, LayerRebalanceEnabled = gateway.Lift != null },
+                map, session.Publication.Codes).ConfigureAwait(false);
+            var cfg = (baseCfg with { Charging = charging, Layer = layer }).Validate();
             var chargers = ChargersOf(map, session.Publication.Codes);
             if (charging.Enabled && chargers.Count == 0)
                 logger.LogWarning(DomainParameter.LogEventId, "内核充电已启用，但地图上没有充电格（Kernel:Map:ChargerDicts 未配或字典为空），车不会被派去充电。");
-            var builder = new StrategySnapshotBuilder(options.SiteId, runtime, map, () => cfg, jobs, telemetry,
+            var builder = new StrategySnapshotBuilder(options.SiteId, runtime, map, () => cfg, sessionJobs, telemetry,
                 session.Link.DeviceNos.Keys.Select(r => new VehicleProfile(r)), chargers, () => clock.UtcNow, runtime.UtcOfTick(0));
             var moves = new KernelMoveGateway(runtime, map, () => cfg.Version, builder.GenerationOf);
             var models = new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model };
-            var coordinator = new DispatchCoordinator(options.SiteId, cfg, map, models, jobs, moves, builder,
+            var coordinator = new DispatchCoordinator(options.SiteId, cfg, map, models, sessionJobs, moves, builder,
                 new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => clock.UtcNow);
             // shk：⑤ 业务桥接：原地取放走网关原地服务；车况取内核快照；告警写日志【迁移方案§2.3.12 E-3】
-            var bridge = new Legacy.BusinessBridge(map, session.Publication.Codes, business, jobs, coordinator, moves,
+            var bridge = new Legacy.BusinessBridge(map, session.Publication.Codes, business, sessionJobs, coordinator, moves,
                 (rms, kind) => gateway.ServiceAsync(rms, kind), () => runtime.Query().Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,
                 info: s => logger.LogInformation(DomainParameter.LogEventId, "业务桥接：{Message}", s),
-                warn: s => logger.LogWarning(DomainParameter.LogEventId, "业务桥接：{Message}", s));
-            session.AttachDispatch(coordinator, jobs, moves, bridge, cfg, chargers);
+                warn: s => logger.LogWarning(DomainParameter.LogEventId, "业务桥接：{Message}", s),
+                onGoodsChanged: (cell, hasGoods) => runtime.SetGoodsStateAsync(cell, hasGoods));
+            session.AttachDispatch(coordinator, sessionJobs, moves, bridge, cfg, chargers);
             logger.LogInformation(DomainParameter.LogEventId, "派车执行器已组装：加载未结束作业 {Jobs} 条（策略配置版本 {Version}，充电 {Charging}，触发 {Low}% / 结束 {Full}%，充电位 {Chargers} 个）。",
                 loaded, cfg.Version, cfg.Charging.Enabled ? "开" : "关", cfg.Charging.ChargeThreshold, cfg.Charging.ResumeThreshold, chargers.Count);
+            // shk：【TCP车辆链路补齐方案 L6】层均衡启用情况
+            if (cfg.Layer.LayerRebalanceEnabled)
+                logger.LogInformation(DomainParameter.LogEventId, "层均衡已启用：评估周期 {Period} 秒，防抖 {Debounce} 秒，允许换层电量 {Soc}，允许换层任务数 {Limit}，有避让点的层 {Layers} 个。",
+                    cfg.Layer.EvalPeriodSeconds, cfg.Layer.DebounceSeconds, cfg.Layer.AllowChangeLayerSoc?.ToString() ?? "未配", cfg.Layer.AllowChangeLayerTaskLimit?.ToString() ?? "未配",
+                    cfg.Layer.FreeParkingCells?.Count ?? 0);
         }
 
         /// <summary>
@@ -217,6 +252,79 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 Enabled = c.Enabled, ChargeThreshold = threshold, ResumeThreshold = c.ResumeThreshold, MaxQueueLength = c.MaxQueueLength,
                 EffectiveCapacityWh = c.EffectiveCapacityWh, ReserveWh = c.ReserveWh, SafetyFactor = c.SafetyFactor,
                 MaxTelemetryAgeSec = c.MaxTelemetryAgeSec, CooldownTicks = c.CooldownTicks,
+            };
+        }
+
+        /// <summary>
+        /// shk：【TCP车辆链路补齐方案 L6】层均衡参数：读旧字典（键名以旧 AutoChangeLayerTaskCommandHandler 为准），解析失败用旧代码缺省并记 Warning；
+        /// shk：【TCP车辆链路补齐方案 L6】"允许换层电量" / "允许换层"没有缺省，取不到则留空（层均衡不选车并告警）；
+        /// shk：【TCP车辆链路补齐方案 L6】停车格 = 旧字典"X层自由避让点"（X = 一 / 二 / 三…，分号分隔的格码）解析成全局格，只收本层的格；某层没有就不向该层调车
+        /// </summary>
+        private async Task<LayerConfig> LayerConfigAsync(LayerConfig baseline, SiteMap map, CellCodeIndex codes)
+        {
+            if (!baseline.LayerRebalanceEnabled) return baseline;
+            var layers = map.Layers is { Count: > 0 } ls ? ls.ToList() : new List<int> { map.Layer };
+            string? ParkKey(int ly) => ly is >= 1 and <= 10 ? "一二三四五六七八九十"[ly - 1] + "层自由避让点" : null;
+            var keys = new List<string>
+            {
+                "允许换层电量", "允许换层", "MaxVehiclesPerLayerInScarce", "HighLoadThreshold", "LowLoadThreshold", "MaxVehiclesPerLayer",
+                "CriticalTaskThreshold", "MinIdleVehiclesOnTaskLayer", "PeakTaskLimit", "reservedVehicleLayer",
+            };
+            foreach (var ly in layers) if (ParkKey(ly) is { } pk) keys.Add(pk);
+            var dict = await maps.LoadDictAsync(keys).ConfigureAwait(false);
+            string? Raw(string key) => dict.TryGetValue(key, out var rv) && !string.IsNullOrWhiteSpace(rv) ? rv.Trim() : null;
+            int PosInt(string key, int def)
+            {
+                if (int.TryParse(Raw(key), out var n) && n > 0) return n;
+                logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 {Key} 没有有效值，按缺省 {Default}。", key, def);
+                return def;
+            }
+            double PosDouble(string key, double def)
+            {
+                if (double.TryParse(Raw(key), out var d) && d > 0) return d;
+                logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 {Key} 没有有效值，按缺省 {Default}。", key, def);
+                return def;
+            }
+            double? soc = null;
+            if (double.TryParse(Raw("允许换层电量"), out var socV) && socV >= 0 && socV <= 100) soc = socV;
+            else logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 允许换层电量 没有有效值（0~100），层均衡不选车，请先配置。");
+            int? limit = null;
+            if (int.TryParse(Raw("允许换层"), out var limitV) && limitV >= 0) limit = limitV;
+            else logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 允许换层 没有有效值，层均衡不选车，请先配置。");
+            var reserved = (Raw("reservedVehicleLayer") ?? "").Split(new[] { ';', ',', '；', '，' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(x => int.TryParse(x, out var rn) ? rn : 0).Where(x => x > 0).Distinct().ToList();
+            if (reserved.Count == 0) logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 reservedVehicleLayer 没有有效值，保留车层按第 1 层。");
+            var parking = new Dictionary<int, IReadOnlyList<int>>();
+            foreach (var ly in layers)
+            {
+                if (ParkKey(ly) is not { } key)
+                {
+                    logger.LogWarning(DomainParameter.LogEventId, "层均衡：第 {Layer} 层没有对应的自由避让点字典名，不向该层调车。", ly);
+                    continue;
+                }
+                var cells = new List<int>();
+                int unknown = 0;
+                foreach (var code in (Raw(key) ?? "").Split(new[] { ';', ',', '；', '，', '\r', '\n', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (codes.TryGetCell(code, out int cell) && map.LayerOf(cell) == ly) { if (!cells.Contains(cell)) cells.Add(cell); }
+                    else unknown++;
+                }
+                if (unknown > 0) logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 {Key} 有 {Count} 个格码不在第 {Layer} 层地图上，已忽略。", key, unknown, ly);
+                if (cells.Count == 0) logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 {Key} 没有可用的格，层均衡不会向第 {Layer} 层调车。", key, ly);
+                else parking[ly] = cells;
+            }
+            return baseline with
+            {
+                AllowChangeLayerSoc = soc, AllowChangeLayerTaskLimit = limit,
+                MaxVehiclesPerLayerInScarce = PosInt("MaxVehiclesPerLayerInScarce", baseline.MaxVehiclesPerLayerInScarce),
+                HighLoadThreshold = PosDouble("HighLoadThreshold", baseline.HighLoadThreshold),
+                LowLoadThreshold = PosDouble("LowLoadThreshold", baseline.LowLoadThreshold),
+                MaxVehiclesPerLayer = PosInt("MaxVehiclesPerLayer", baseline.MaxVehiclesPerLayer),
+                CriticalTaskThreshold = PosInt("CriticalTaskThreshold", baseline.CriticalTaskThreshold),
+                MinIdleVehiclesOnTaskLayer = PosInt("MinIdleVehiclesOnTaskLayer", baseline.MinIdleVehiclesOnTaskLayer),
+                PeakTaskLimit = PosInt("PeakTaskLimit", baseline.PeakTaskLimit),
+                ReservedLayers = reserved.Count > 0 ? reserved : null,
+                FreeParkingCells = parking,
             };
         }
 

@@ -5,8 +5,22 @@ namespace Kean.Domain.Kernel.Enums;
 // yzc: 以后加多层、取放货、提升机时不再改契约。删除了 SuspendReason（由 VehicleState 取代，T4）。
 
 /// <summary>格子类型（简化版）</summary>
-// yzc: Charger = 充电位（按货位规则走：只能沿 Cross 轴进出；可当终点、可停，不是禁停格）
-public enum CellType { Wall, Road, Lane, Cell, Inbound, Outbound, Charger }
+// yzc: Charger = 充电位（可当终点、可停，不是禁停格；可通行方向由 AllowedOut 决定）
+public enum CellType { Wall, Road, Cell, Inbound, Outbound, Charger }
+
+/// <summary>有向出边掩码（4 位，与旧版 MapEdgeDirect / WCS_CELL.GroupDirection 位值一致）</summary>
+[Flags]
+public enum EdgeMask : byte
+{
+    None = 0,
+    R = 1,
+    L = 2,
+    U = 4,
+    D = 8,
+    Horizontal = R | L,
+    Vertical = U | D,
+    All = R | L | U | D,
+}
 
 /// <summary>行走轴：Main（主轨道方向）/ Cross（与主轨道正交）</summary>
 public enum TravelAxis { Main, Cross }

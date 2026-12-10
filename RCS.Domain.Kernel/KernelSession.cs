@@ -9,12 +9,14 @@ namespace Kean.Domain.Kernel
     public sealed class KernelSession : IAsyncDisposable
     {
         private readonly Action<string>? _log;
+        private readonly IDisposable _storeScope;
         private int _disposed;
 
         /// <summary>shk：由 StartKernelCommandHandler 构造；调用方负责在构造后再打开链路</summary>
         internal KernelSession(KernelMode mode, SitePublication publication, SiteRuntime runtime, TcpVehicleGateway gateway,
-                               VehicleLinkSession link, IClock clock, Action<string>? log)
+                               VehicleLinkSession link, IClock clock, IDisposable storeScope, Action<string>? log)
         {
+            _storeScope = storeScope;
             Mode = mode;
             Publication = publication;
             Runtime = runtime;
@@ -127,6 +129,7 @@ namespace Kean.Domain.Kernel
             try { await Gateway.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"关闭车辆网关失败：{ex.Message}"); }
             try { await Link.CloseAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"关闭车辆链路失败：{ex.Message}"); }
             try { Runtime.Dispose(); } catch (Exception ex) { _log?.Invoke($"停止内核失败：{ex.Message}"); }
+            try { _storeScope.Dispose(); } catch (Exception ex) { _log?.Invoke($"释放存储作用域失败：{ex.Message}"); }
         }
     }
 }

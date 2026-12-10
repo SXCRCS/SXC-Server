@@ -97,4 +97,146 @@ namespace Kean.Domain
         public void ExecuteSync(Func<IServiceProvider, Task> work, bool replayable = false) =>
             Task.Run(() => Execute(work, replayable)).GetAwaiter().GetResult();
     }
+
+    /// <summary>
+    /// 带仓储的工作单元（Scoped）
+    /// </summary>
+    public sealed class WorkUnit<TRepository>(
+        IWorkUnit workUnit,         // 工作单元（事务）
+        TRepository repository      // 仓储（与事务同一作用域）
+    ) : IWorkUnit<TRepository>
+    {
+        /*
+         * 实现接口 Kean.Domain.IWorkUnit<TRepository>.Execute
+         */
+        public Task<T> Execute<T>(Func<TRepository, Task<T>> work, bool replayable = false, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(work);
+            return workUnit.Execute(_ => work(repository), replayable, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// 带两个仓储的工作单元（Scoped）
+    /// </summary>
+    public sealed class WorkUnit<TFirst, TSecond>(
+        IWorkUnit workUnit,         // 工作单元（事务）
+        TFirst first,               // 仓储一
+        TSecond second              // 仓储二
+    ) : IWorkUnit<TFirst, TSecond>
+    {
+        /*
+         * 实现接口 Kean.Domain.IWorkUnit<TFirst, TSecond>.Execute
+         */
+        public Task<T> Execute<T>(Func<TFirst, TSecond, Task<T>> work, bool replayable = false, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(work);
+            return workUnit.Execute(_ => work(first, second), replayable, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// 带仓储的后台工作单元（Singleton）
+    /// </summary>
+    public sealed class BackgroundWorkUnit<TRepository>(
+        IScopeFactory<IWorkUnit<TRepository>> scopes    // 每次调用新建一个作用域
+    ) : IBackgroundWorkUnit<TRepository>
+    {
+        /*
+         * 实现接口 Kean.Domain.IBackgroundWorkUnit<TRepository>.Execute
+         */
+        public async Task<T> Execute<T>(Func<TRepository, Task<T>> work, bool replayable = false, CancellationToken cancellationToken = default)
+        {
+            using var scoped = scopes.Create();
+            return await scoped.Service.Execute(work, replayable, cancellationToken).ConfigureAwait(false);
+        }
+
+        /*
+         * 实现接口 Kean.Domain.IBackgroundWorkUnit<TRepository>.Execute
+         */
+        public Task Execute(Func<TRepository, Task> work, bool replayable = false, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(work);
+            return Execute<bool>(async repository =>
+            {
+                await work(repository).ConfigureAwait(false);
+                return true;
+            }, replayable, cancellationToken);
+        }
+
+        /*
+         * 实现接口 Kean.Domain.IBackgroundWorkUnit<TRepository>.ExecuteSync
+         * 放到线程池跑再同步等，避免在有同步上下文的调用方上死锁
+         */
+        public T ExecuteSync<T>(Func<TRepository, Task<T>> work, bool replayable = false) =>
+            Task.Run(() => Execute(work, replayable)).GetAwaiter().GetResult();
+
+        /*
+         * 实现接口 Kean.Domain.IBackgroundWorkUnit<TRepository>.ExecuteSync
+         */
+        public void ExecuteSync(Func<TRepository, Task> work, bool replayable = false) =>
+            Task.Run(() => Execute(work, replayable)).GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// 带两个仓储的后台工作单元（Singleton）
+    /// </summary>
+    public sealed class BackgroundWorkUnit<TFirst, TSecond>(
+        IScopeFactory<IWorkUnit<TFirst, TSecond>> scopes    // 每次调用新建一个作用域
+    ) : IBackgroundWorkUnit<TFirst, TSecond>
+    {
+        /*
+         * 实现接口 Kean.Domain.IBackgroundWorkUnit<TFirst, TSecond>.Execute
+         */
+        public async Task<T> Execute<T>(Func<TFirst, TSecond, Task<T>> work, bool replayable = false, CancellationToken cancellationToken = default)
+        {
+            using var scoped = scopes.Create();
+            return await scoped.Service.Execute(work, replayable, cancellationToken).ConfigureAwait(false);
+        }
+
+        /*
+         * 实现接口 Kean.Domain.IBackgroundWorkUnit<TFirst, TSecond>.Execute
+         */
+        public Task Execute(Func<TFirst, TSecond, Task> work, bool replayable = false, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(work);
+            return Execute<bool>(async (first, second) =>
+            {
+                await work(first, second).ConfigureAwait(false);
+                return true;
+            }, replayable, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// 作用域工厂（Singleton）：整个框架里只有这里（与 EventBus 一样属于基础设施）从容器取服务
+    /// </summary>
+    public sealed class ScopeFactory<TService>(
+        IServiceScopeFactory scopeFactory   // 作用域工厂
+    ) : IScopeFactory<TService>
+    {
+        /*
+         * 实现接口 Kean.Domain.IScopeFactory<TService>.Create
+         */
+        public IScoped<TService> Create()
+        {
+            var scope = scopeFactory.CreateScope();
+            try
+            {
+                return new Scoped(scope, scope.ServiceProvider.GetRequiredService<TService>());
+            }
+            catch
+            {
+                scope.Dispose();
+                throw;
+            }
+        }
+
+        private sealed class Scoped(IServiceScope scope, TService service) : IScoped<TService>
+        {
+            public TService Service => service;
+
+            public void Dispose() => scope.Dispose();
+        }
+    }
 }

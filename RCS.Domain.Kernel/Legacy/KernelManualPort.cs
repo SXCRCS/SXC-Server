@@ -15,6 +15,8 @@ namespace Kean.Domain.Kernel.Legacy
          */
         public bool IsActive => host.IsActive;
 
+        public bool IsRunning => host.Session != null;
+
         /*
          * 实现 Kean.Domain.Shared.IKernelManualPort.Manages 方法
          */

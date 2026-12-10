@@ -23,7 +23,10 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     private long _taskId;
     private int _pending;
     private ISegmentPermitPort? _permits;
-    private bool _disposed;
+    private volatile bool _disposed;
+    // shk：【TCP车辆链路补齐方案 T7/C3】网关交出去、尚未完成的原地服务 TCS；关闭时统一以失败收尾，避免等待者永远挂起（不改执行器，由网关自己登记 / 移除）
+    private readonly ConcurrentDictionary<TaskCompletionSource<VehicleServiceResult>, byte> _services = new();
+    private readonly object _addLock = new();
 
     public TcpVehicleGateway(SiteMap map, IVehicleAdapter model, IVehicleCodec codec, IVehicleLink link, IDeviceTaskStore store,
                              IClock clock, VehicleGatewayOptions? options = null, ILiftPort? lift = null, Action<string>? log = null)
@@ -49,11 +52,28 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     long IExecutorHost.NextTaskId() => Interlocked.Increment(ref _taskId);
 
     /// <summary>shk：投一项工作到该车邮箱（首次投递时启动该车处理循环）</summary>
-    public void Post(int rmsId, Func<Task> work) {
-        if (_disposed || !_boxes.TryGetValue(rmsId, out var box)) return;
+    public void Post(int rmsId, Func<Task> work) => TryPost(rmsId, work, out _);
+
+    /// <summary>
+    /// shk：【TCP车辆链路补齐方案 T7/C3】投递并返回是否入队；被拒时给出原因（网关已关闭 / 车未登记 / 邮箱已关闭）。
+    /// shk：内部定时、上报类投递仍走 Post（拒投静默丢弃）；端口调用走 PostPort，把拒投显式化
+    /// </summary>
+    private bool TryPost(int rmsId, Func<Task> work, out string reason) {
+        reason = "";
+        if (_disposed) { reason = "网关已关闭"; return false; }
+        if (!_boxes.TryGetValue(rmsId, out var box)) { reason = "车未登记"; return false; }
         Interlocked.Increment(ref _pending);
-        if (!box.Queue.Writer.TryWrite(work)) { Interlocked.Decrement(ref _pending); return; }
+        if (!box.Queue.Writer.TryWrite(work)) { Interlocked.Decrement(ref _pending); reason = "网关已关闭（邮箱已停止接收）"; return false; }
         WarnIfBacklogged(rmsId, box);
+        return true;
+    }
+
+    /// <summary>shk：【TCP车辆链路补齐方案 T7/C3】端口入口统一投递：车未登记 / 网关已关闭时返回已出错的 Task（InvalidOperationException），不再静默当成功</summary>
+    private Task PostPort(int rmsId, string what, Func<VehicleExecutor, Func<Task>> make) {
+        if (_disposed) return Task.FromException(new InvalidOperationException($"车 {rmsId} {what}被拒：网关已关闭"));
+        if (!_exec.TryGetValue(rmsId, out var e)) { Log(rmsId, $"未登记的车，{what}被拒"); return Task.FromException(new InvalidOperationException($"车 {rmsId} {what}被拒：车未登记到网关")); }
+        if (!TryPost(rmsId, make(e), out var reason)) return Task.FromException(new InvalidOperationException($"车 {rmsId} {what}被拒：{reason}"));
+        return Task.CompletedTask;
     }
 
     // shk：邮箱积压告警：只告警不丢弃（停稳证据要数连续帧、任务回执可能只在某一帧出现，丢帧会漏判）；10 秒内同车只告警一次
@@ -99,10 +119,15 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
 
     /// <summary>shk：登记一台车（内核车号）；重复登记忽略</summary>
     public void AddVehicle(int rmsId) {
-        var box = new Mailbox();
-        if (!_boxes.TryAdd(rmsId, box)) return;
-        _exec[rmsId] = new VehicleExecutor(rmsId, this);
-        box.Loop = Task.Run(() => RunAsync(rmsId, box));
+        // shk：【TCP车辆链路补齐方案 T7/C3】登记原子化：加锁、先建好执行器与邮箱，再依次登记；端口与定时读取处用 TryGetValue，窗口内取不到只当未登记 / 跳过
+        lock (_addLock) {
+            if (_disposed || _boxes.ContainsKey(rmsId)) return;
+            var box = new Mailbox();
+            var exec = new VehicleExecutor(rmsId, this);
+            _exec[rmsId] = exec;
+            _boxes[rmsId] = box;
+            box.Loop = Task.Run(() => RunAsync(rmsId, box));
+        }
     }
 
     /// <summary>shk：重新通告某车（内核刚登记它之后调用）：投进该车邮箱，下一帧重发上线、位置、遥测；未登记的车忽略【迁移方案§2.3.12 E-1】</summary>
@@ -114,9 +139,14 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     /// shk：原地取 / 放货（顶升 / 放下），业务桥接在段完成后调用；投进该车邮箱执行，返回车的完成结果（条件不满足立即返回原因）【迁移方案§2.3.12 E-3】
     /// </summary>
     public Task<VehicleServiceResult> ServiceAsync(int rmsId, MoveKind kind) {
+        if (_disposed) return Task.FromResult(new VehicleServiceResult(false, "网关已关闭"));
         if (!_exec.TryGetValue(rmsId, out var e)) return Task.FromResult(new VehicleServiceResult(false, $"车 {rmsId} 未登记到网关"));
         var tcs = new TaskCompletionSource<VehicleServiceResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Post(rmsId, () => e.StartServiceAsync(kind, tcs));
+        // shk：【TCP车辆链路补齐方案 T7/C3】登记 TCS，完成后移除；关闭时未完成的统一以失败收尾
+        _services[tcs] = 0;
+        _ = tcs.Task.ContinueWith(done => _services.TryRemove(tcs, out _), TaskScheduler.Default);
+        if (_disposed) { tcs.TrySetResult(new VehicleServiceResult(false, "网关已关闭")); return tcs.Task; }
+        if (!TryPost(rmsId, () => e.StartServiceAsync(kind, tcs), out var reason)) tcs.TrySetResult(new VehicleServiceResult(false, $"车 {rmsId} 服务被拒：{reason}"));
         return tcs.Task;
     }
 
@@ -141,7 +171,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     private void TickAll() {
         foreach (var (rms, box) in _boxes) {
             if (Interlocked.Exchange(ref box.TickQueued, 1) == 1) continue;   // shk：上一拍还没处理完不再堆积
-            var e = _exec[rms];
+            if (!_exec.TryGetValue(rms, out var e)) { Interlocked.Exchange(ref box.TickQueued, 0); continue; }   // shk：【TCP车辆链路补齐方案 T7/C3】登记窗口内取不到执行器就跳过本拍
             Post(rms, async () => { Interlocked.Exchange(ref box.TickQueued, 0); await e.OnTickAsync().ConfigureAwait(false); });
         }
     }
@@ -165,34 +195,28 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     public async Task SendSelfRecoverAsync(int rmsId, int backMm) {
         if (!_exec.TryGetValue(rmsId, out var e)) throw new KeyNotFoundException($"网关没有车 {rmsId}");
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Post(rmsId, async () => {
+        // shk：【TCP车辆链路补齐方案 T7/C3】被拒时直接抛（否则 done 永远不完成）
+        if (!TryPost(rmsId, async () => {
             try { await e.SendSelfRecoverAsync(backMm).ConfigureAwait(false); done.TrySetResult(); }
             catch (Exception ex) { done.TrySetException(ex); }
-        });
+        }, out var reason)) throw new InvalidOperationException($"车 {rmsId} 自恢复被拒：{reason}");
         await done.Task.ConfigureAwait(false);
     }
 
     // ---------- IVehicleCommandPort（只入邮箱就返回，C-1）----------
 
-    public Task DispatchRouteAsync(int rmsId, Route route, CancellationToken ct = default) {
-        if (_exec.TryGetValue(rmsId, out var e)) Post(rmsId, () => e.OnRouteAsync(route)); else Log(rmsId, $"未登记的车，路线 {route.RouteId} 丢弃");
-        return Task.CompletedTask;
-    }
+    // shk：【TCP车辆链路补齐方案 T7/C3】以下端口：车未登记 / 网关已关闭时返回已出错的 Task（InvalidOperationException），符合"拒投应及时以异常结束"的契约
+    public Task DispatchRouteAsync(int rmsId, Route route, CancellationToken ct = default)
+        => PostPort(rmsId, $"路线 {route.RouteId} 下发", e => () => e.OnRouteAsync(route));
 
-    public Task CancelRouteAsync(int rmsId, CancelMode mode, CancellationToken ct = default) {
-        if (_exec.TryGetValue(rmsId, out var e)) Post(rmsId, () => e.OnCancelAsync(mode));
-        return Task.CompletedTask;
-    }
+    public Task CancelRouteAsync(int rmsId, CancelMode mode, CancellationToken ct = default)
+        => PostPort(rmsId, "取消路线", e => () => e.OnCancelAsync(mode));
 
-    public Task RequestStatusReportAsync(int rmsId, CancellationToken ct = default) {
-        if (_exec.TryGetValue(rmsId, out var e)) Post(rmsId, e.OnStatusReportRequestAsync);
-        return Task.CompletedTask;
-    }
+    public Task RequestStatusReportAsync(int rmsId, CancellationToken ct = default)
+        => PostPort(rmsId, "状态补报请求", e => e.OnStatusReportRequestAsync);
 
-    public Task InvalidateCommandsAsync(int rmsId, string requestId, CancellationToken ct = default) {
-        if (_exec.TryGetValue(rmsId, out var e)) Post(rmsId, () => e.OnInvalidateAsync(requestId));
-        return Task.CompletedTask;
-    }
+    public Task InvalidateCommandsAsync(int rmsId, string requestId, CancellationToken ct = default)
+        => PostPort(rmsId, "作废命令", e => () => e.OnInvalidateAsync(requestId));
 
     // ---------- IVehicleEventPort ----------
 
@@ -204,8 +228,12 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     public event Action<VehicleTelemetry>? Telemetry;
     public event Action<VehicleCommandsInvalidated>? CommandsInvalidated;
 
+    // shk：【TCP车辆链路补齐方案 T7/C3】逐订阅者隔离：一个订阅者抛异常只记日志，不影响后面的订阅者
     private void Raise<T>(Action<T>? h, T e, int rmsId) {
-        try { h?.Invoke(e); } catch (Exception ex) { Log(rmsId, $"事件订阅者异常（已忽略）：{ex.Message}"); }
+        if (h == null) return;
+        foreach (var d in h.GetInvocationList()) {
+            try { ((Action<T>)d)(e); } catch (Exception ex) { Log(rmsId, $"事件订阅者异常（已忽略）：{ex.Message}"); }
+        }
     }
 
     void IExecutorHost.RaisePosition(VehiclePositionEvent e) => Raise(PositionChanged, e, e.RmsId);
@@ -221,6 +249,18 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
         _disposed = true;
         if (_timer != null) await _timer.DisposeAsync().ConfigureAwait(false);
         foreach (var b in _boxes.Values) b.Queue.Writer.TryComplete();
-        try { await Task.WhenAll(_boxes.Values.Select(b => b.Loop)).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
+        try { await Task.WhenAll(_boxes.Values.Select(b => b.Loop)).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
+        catch (Exception ex) {
+            // shk：【TCP车辆链路补齐方案 T7/C3】排空超时 / 异常要明确记日志（含仍未完成的车与项数），不再吞掉
+            foreach (var (rms, b) in _boxes) {
+                int left = b.Queue.Reader.Count;
+                if (!b.Loop.IsCompleted || left > 0) Log(rms, $"网关关闭：5 秒内未排空（{ex.GetType().Name}），邮箱剩余 {left} 项、处理循环{(b.Loop.IsCompleted ? "已结束" : "仍在运行")}，总未完成 {Volatile.Read(ref _pending)} 项");
+            }
+        }
+        // shk：【TCP车辆链路补齐方案 T7/C3】网关交出去、尚未完成的原地服务统一以失败收尾
+        int failed = 0;
+        foreach (var tcs in _services.Keys)
+            if (tcs.TrySetResult(new VehicleServiceResult(false, "网关已关闭"))) failed++;
+        if (failed > 0) _log?.Invoke($"[网关] 关闭时有 {failed} 个未完成的原地服务以失败收尾");
     }
 }

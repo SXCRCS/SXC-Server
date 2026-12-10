@@ -58,13 +58,15 @@ public record CellMeta(
     int CellIdx,
     int X, int Y,
     CellType Type,
-    TravelAxis? DefaultAxis = null,
+    EdgeMask AllowedOut = EdgeMask.All,
     double ScarcityWeight = 1.0,
     bool NoStop = false,
     // yzc: 载货规则（场地配置，不按格类型写死）：LoadedNoEntry = 载货车不得驶入（如净空不够、货位有货顶不进）；
     // yzc: LoadedNoStop = 载货车可以经过但不得停（段尾 / 临时退让停点都不行）。空车不受影响
     bool LoadedNoEntry = false,
-    bool LoadedNoStop = false);
+    bool LoadedNoStop = false,
+    bool EmptyNoEntry = false,
+    string? GroupCode = null);
 
 // yzc: 巷道（方案 §8.12，T8）：格序列按正向排列；DeadEnd = 尽头巷道（同一口进出），执行期独占
 public record Lane(

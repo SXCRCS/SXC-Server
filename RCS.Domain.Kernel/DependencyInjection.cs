@@ -1,4 +1,4 @@
-using Microsoft.Extensions.DependencyInjection;
+﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Kean.Domain.Kernel
@@ -29,8 +29,20 @@ namespace Kean.Domain.Kernel
             // shk：旧人工入口转调内核（旧处理器经 Domain.Shared 接口调用；Active 才转调）；命令总线是 Scoped，所以按 Scoped 注册【迁移方案§2.3.12 E-4】
             services.AddScoped<Shared.IKernelManualPort, Legacy.KernelManualPort>();
 
-            // 内核持久化端口（IKernelStore / IJobStore / IDeviceTaskStore / IBusinessTaskPort / 投影 / 审计 / 人工操作 / 地图服务）的实现
-            // 在 RCS.Infrastructure.Repository/Kernel/Persistence，由 Infrastructure.Repository 的 DependencyInjection 注册（2026-12-09 DDD 重构迁出领域层）
+            // 场地地图服务：构造注入 Repositories.ISiteMapRepository，随命令作用域（Scoped）
+            services.AddScoped<Runtime.ISiteMapService, Services.SiteMapService>();
+
+            // 会话级存储（Scoped）：每次启动内核开一个作用域，三个存储同生命周期、共用写权令牌，随会话释放
+            services.AddScoped<Services.PersistentKernelStore>();
+            services.AddScoped<Services.PersistentDeviceTaskStore>();
+            services.AddScoped<Services.PersistentJobStore>();
+            services.AddScoped<Services.KernelSessionStores>();
+
+            // 无会话状态的端口实现（Singleton）：仓储是 Scoped，经构造注入的 IBackgroundWorkUnit<仓储> 每次调用开一个短作用域和事务
+            services.AddSingleton<Runtime.IBusinessTaskPort, Services.BusinessTaskService>();
+            services.AddSingleton<Runtime.IKernelProjectionSink, Services.PersistentProjectionSink>();
+            services.AddSingleton<Runtime.IKernelAuditSink, Services.PersistentKernelAuditSink>();
+            services.AddSingleton<Runtime.IKernelUserOpLog, Services.PersistentUserOpLog>();
         }
     }
 }

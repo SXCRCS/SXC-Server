@@ -31,6 +31,24 @@ namespace Kean.Infrastructure.Connection
         private const int BufferCapacity = 100;
 
         /// <summary>
+        /// 【TCP车辆链路补齐方案 C1】监听打开失败后的后台重试间隔（毫秒）：端口被占用等情况下每 5 秒重试一次，直到成功或 Close
+        /// </summary>
+        private const int OpenRetryIntervalMs = 5000;
+        /// <summary>
+        /// 【TCP车辆链路补齐方案 C1】重试期间每失败多少次再记一次 Warning（首次失败走 Error，其余按此间隔记，避免刷屏）
+        /// </summary>
+        private const int OpenRetryLogEvery = 12;
+        /// <summary>
+        /// 【TCP车辆链路补齐方案 C2】车辆静默超时（毫秒）：已在线的车超过该时长没有新帧，按半开连接处理，走离线通知。
+        /// 本类没有现成的离线时长配置，取 3000，与内核 Kernel:Gateway:OfflineMs 默认值一致（车约 0.5 秒发一帧）
+        /// </summary>
+        private const int SilentTimeoutMs = 3000;
+        /// <summary>
+        /// 【TCP车辆链路补齐方案 C4】连续多少帧都被判为 seq 回退时，认定车已重启，以新帧 seq 重置基准
+        /// </summary>
+        private const int SeqRegressRebaseCount = 3;
+
+        /// <summary>
         /// 生命周期锁  考虑点是open() 和 close() 同一时刻只允许一个线程进入
         /// 举例 正在open 进行到listen  这时候close  =》实际得消费线程是另一个线程这货来了 发现 server== null 了这server 就占了端口关不掉成了孤儿 哈哈哈
         /// </summary>
@@ -74,6 +92,11 @@ namespace Kean.Infrastructure.Connection
         /// 非 null = 服务器在跑（Open 的防重入闸门靠它）；Close() 或打开失败时置回 null。
         /// </summary>
         private TcpServer _server;
+        /// <summary>
+        /// 【TCP车辆链路补齐方案 C1】监听是否真正成功：打开成功置真；打开失败（后台重试期间）、Close 置假。
+        /// 重试期间 _server 仍保留（Close 靠它停止重试并释放），所以 IsListening 不能再只看 _server。读写均在 _lifecycle 锁内。
+        /// </summary>
+        private bool _listening;
 
         /*
          * 实现 Kean.Domain.Device.Connections.GalaxisTcpConnection.Open 方法
@@ -83,7 +106,7 @@ namespace Kean.Infrastructure.Connection
         /// </summary>
         public override bool IsListening
         {
-            get { lock (_lifecycle) return _server != null; }
+            get { lock (_lifecycle) return _server != null && _listening; }   // 【TCP车辆链路补齐方案 C1】重试期间 _server 非空但未监听
         }
 
         public override Task Open()
@@ -114,7 +137,8 @@ namespace Kean.Infrastructure.Connection
                 server.Framing = FrameFormat.Galaxis;
                 //下面就是做事件登记注册了
                 server.OpenSuccess += (_, _) => logger.LogInformation(DomainParameter.LogEventId, "穿梭板 TCP 服务已启动。");
-                server.OpenFail += (_, e) => logger.LogError(DomainParameter.LogEventId, e.Exception, "穿梭板 TCP 服务启动失败。");
+                // 【TCP车辆链路补齐方案 C1】失败日志统一由 OpenServer / 重试循环按节流规则记录，这里降为 Debug，避免每 5 秒重试都刷 Error
+                server.OpenFail += (_, e) => logger.LogDebug(DomainParameter.LogEventId, e.Exception, "穿梭板 TCP 服务启动失败。");
                 //在TcpServer 里面open() 开启的invoke
                 server.ClientConnected += (_, e) =>
                 {
@@ -146,6 +170,7 @@ namespace Kean.Infrastructure.Connection
                 server.ClientDisconnected += (_, e) => HandleDisconnect(e.Socket);
 
                 _server = server;
+                _listening = false;
                 _consumersCts = new CancellationTokenSource();
                 var token = _consumersCts.Token;
                 foreach (var deviceId in _buffers.Keys)
@@ -169,6 +194,7 @@ namespace Kean.Infrastructure.Connection
             {
                 server = _server;
                 _server = null;
+                _listening = false;
             }
             if (server == null)
             {
@@ -196,7 +222,11 @@ namespace Kean.Infrastructure.Connection
                 if (socket != null)
                 {
                     _deviceBySocket.TryRemove(socket, out _);
-                    await NotifyOffline(pair.Key);
+                    // 【TCP车辆链路补齐方案 C2】静默超时已通知过离线的车不再重复通知
+                    if (!pair.Value.IsSilent)
+                    {
+                        await NotifyOffline(pair.Key);
+                    }
                 }
             }
             server.Dispose();
@@ -327,31 +357,95 @@ namespace Kean.Infrastructure.Connection
         }
 
         /*
-         * 打开服务端，端口绑定失败只记日志
+         * 打开服务端，端口绑定失败只记日志，并在后台按固定间隔重试直到成功
+         * 【TCP车辆链路补齐方案 C1】原先失败后 _server 置空、消费循环全部退出，进程不重启就再也不监听；
+         * 现在失败时保留 _server 与各车消费循环，仅 _listening 为假，由 RetryOpenServer 重试，Close 时取消令牌停止重试。
+         * 注意：本方法在 Open 的 _lifecycle 锁内同步执行到第一个 await，此时 _consumersCts 正是本次 Open 创建的
          */
         private async Task OpenServer(TcpServer server)
         {
+            var token = _consumersCts.Token;
             try
             {
                 await server.Open();
+                MarkListening(server);
             }
             catch (Exception ex)
             {
-                logger.LogError(DomainParameter.LogEventId, ex, "穿梭板 TCP 服务打开失败。");
-                lock (_lifecycle)
+                logger.LogError(DomainParameter.LogEventId, ex, "穿梭板 TCP 服务打开失败，{Seconds} 秒后后台重试。", OpenRetryIntervalMs / 1000);
+                _ = Task.Run(() => RetryOpenServer(server, token));
+            }
+        }
+
+        /*
+         * 【TCP车辆链路补齐方案 C1】登记监听成功；若期间已被 Close（_server 不再是它），则把刚打开的监听关掉，防止孤儿占端口
+         */
+        private void MarkListening(TcpServer server)
+        {
+            bool current;
+            lock (_lifecycle)
+            {
+                current = ReferenceEquals(_server, server);
+                if (current)
                 {
-                    if (ReferenceEquals(_server, server))
+                    _listening = true;
+                }
+            }
+            if (!current)
+            {
+                try
+                {
+                    server.Close().GetAwaiter().GetResult();
+                }
+                catch (Exception)
+                {
+                }
+                server.Dispose();
+            }
+        }
+
+        /*
+         * 【TCP车辆链路补齐方案 C1】后台重试打开监听：每 OpenRetryIntervalMs 重试一次（TcpServer.Open 可重复调用，会自行换新监听 Socket），
+         * 首次失败已由 OpenServer 记 Error，之后每 OpenRetryLogEvery 次失败记一条 Warning；成功或 Close（令牌取消 / _server 被摘除）后退出
+         */
+        private async Task RetryOpenServer(TcpServer server, CancellationToken token)
+        {
+            int failures = 1;   // OpenServer 里的首次失败
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    await Task.Delay(OpenRetryIntervalMs, token);
+                    lock (_lifecycle)
                     {
-                        _server = null;
+                        if (!ReferenceEquals(_server, server))
+                        {
+                            return;     // 已 Close（或已换成新一轮 Open）
+                        }
+                    }
+                    try
+                    {
+                        await server.Open();
+                        logger.LogInformation(DomainParameter.LogEventId, "穿梭板 TCP 服务重试打开成功（共失败 {Failures} 次）。", failures);
+                        MarkListening(server);
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        failures++;
+                        if (failures % OpenRetryLogEvery == 0)
+                        {
+                            logger.LogWarning(DomainParameter.LogEventId, ex, "穿梭板 TCP 服务仍无法监听，已重试 {Failures} 次，继续重试。", failures);
+                        }
                     }
                 }
-                foreach (var buffer in _buffers.Values)
-                {
-                    // 给队列盖个"到此为止"的章：之后 TryWrite 返回 false，消费循环读完剩余后退出
-                    buffer.Writer.TryComplete();
-                }
-                _consumersCts?.Cancel();
-                server.Dispose();
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(DomainParameter.LogEventId, ex, "穿梭板 TCP 服务重试循环异常退出。");
             }
         }
 
@@ -385,11 +479,17 @@ namespace Kean.Infrastructure.Connection
             // ★③ 序号校验：frame[4] = 报文序号（1 字节 0~255 循环）
             //    重复/回退的帧直接丢，不入队（Consume 不用白处理）
             int seq = frame[4];
-            if (!state.AcceptSeq(socket, seq, out int gap))
+            if (!state.AcceptSeq(socket, seq, out int gap, out bool rebased))
             {
                 logger.LogWarning(DomainParameter.LogEventId,
                     "穿梭板【{Device}】报文序号重复/回退（seq={Seq}），丢弃。", deviceId, seq);
                 return;                          // ← 不入队，直接结束
+            }
+            if (rebased)
+            {
+                // 【TCP车辆链路补齐方案 C4】连续多帧回退：车重启但沿用同一连接，以新帧 seq 重置基准并接受
+                logger.LogWarning(DomainParameter.LogEventId,
+                    "穿梭板【{Device}】报文序号连续 {Count} 帧回退，判定车已重启，以 seq={Seq} 重置基准并接受。", deviceId, SeqRegressRebaseCount, seq);
             }
             if (gap > 0)
             {
@@ -438,6 +538,11 @@ namespace Kean.Infrastructure.Connection
             }
 
             logger.LogInformation(DomainParameter.LogEventId, "穿梭板【{Device}】断开：{Endpoint}。", deviceId, SafeEndpoint(socket));
+            if (state.IsSilent)
+            {
+                // 【TCP车辆链路补齐方案 C2】静默超时已通知过离线，断开时不再重复通知
+                return;
+            }
             if (!TryEnqueue(buffer, null))
             {
                 // 队列已满或已关闭：离线状态不能丢，绕过队列直接通知监控。
@@ -460,8 +565,34 @@ namespace Kean.Infrastructure.Connection
         {
             try
             {
-                await foreach (var frame in _buffers[deviceId].Reader.ReadAllAsync(cancellationToken))
+                var reader = _buffers[deviceId].Reader;
+                var state = _connections[deviceId];
+                while (true)
                 {
+                    if (!reader.TryRead(out var frame))
+                    {
+                        // 【TCP车辆链路补齐方案 C2】队列空时带静默超时等下一帧：超时只通知离线，不关 socket、不解绑车，车再来帧按正常路径恢复在线
+                        using var silentCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        silentCts.CancelAfter(SilentTimeoutMs);
+                        try
+                        {
+                            if (!await reader.WaitToReadAsync(silentCts.Token))
+                            {
+                                break;      // 队列已关闭且读完（Close）
+                            }
+                        }
+                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            // 静默超时：同一段静默只通知一次，Close 之后不再触发
+                            if (state.TryMarkSilent(SilentTimeoutMs) && !cancellationToken.IsCancellationRequested)
+                            {
+                                logger.LogWarning(DomainParameter.LogEventId, "穿梭板【{Device}】超过 {Ms} 毫秒无新帧，按半开连接处理，通知离线。", deviceId, SilentTimeoutMs);
+                                await NotifyOffline(deviceId);
+                            }
+                        }
+                        continue;
+                    }
+
                     // 监控推送单独容错，不能让监控异常阻断后面的业务处理和心跳回包。
                     await PushData(deviceId, frame);
 
@@ -554,6 +685,42 @@ namespace Kean.Infrastructure.Connection
             // ===== 新增：报文序号校验状态（每车一份）=====
             private int _lastSeq = -1;        // 上一次接受的 seq；-1 = 还没收到过
             private Socket _seqSocket;        // 这个 seq 属于哪条连接（换连接即复位）
+            private int _regressCount;        // 【TCP车辆链路补齐方案 C4】连续被判回退的帧数（接受前进帧即清零）
+
+            // 【TCP车辆链路补齐方案 C2】静默超时状态（lock(this) 保护）
+            private long _lastRecvTick;       // 最近一帧到达的 Environment.TickCount64；0 = 还没收到过（不算在线）
+            private bool _silent;             // 本段静默是否已通知过离线（新帧到达即清除）
+
+            /// <summary>
+            /// 【TCP车辆链路补齐方案 C2】本段静默是否已通知过离线
+            /// </summary>
+            public bool IsSilent
+            {
+                get
+                {
+                    lock (this)
+                    {
+                        return _silent;
+                    }
+                }
+            }
+
+            /// <summary>
+            /// 【TCP车辆链路补齐方案 C2】静默超时判定：车已在线（收到过帧且连接仍在）、距最近一帧不少于 timeoutMs、且本段静默尚未通知，
+            /// 满足则标记已通知并返回 true（调用方负责通知离线）；不关 socket、不动连接绑定
+            /// </summary>
+            public bool TryMarkSilent(int timeoutMs)
+            {
+                lock (this)
+                {
+                    if (_silent || _socket == null || _lastRecvTick == 0 || Environment.TickCount64 - _lastRecvTick < timeoutMs)
+                    {
+                        return false;
+                    }
+                    _silent = true;
+                    return true;
+                }
+            }
 
             /// <summary>
             /// 串行化同一连接的发送，避免两个应答在 socket 上交错
@@ -595,15 +762,17 @@ namespace Kean.Infrastructure.Connection
             ///   换连接（重连）→ 自动复位，接受第一条
             /// </summary>
             /// <param name="gapCount">返回中间缺了几帧（0 = 连续）</param>
-            public bool AcceptSeq(Socket socket, int seq, out int gapCount)
+            public bool AcceptSeq(Socket socket, int seq, out int gapCount, out bool rebased)
             {
                 lock (this)
                 {
+                    rebased = false;
                     if (!ReferenceEquals(_seqSocket, socket))
                     {
                         // 新连接 = 新的一轮序号，复位（重连后 seq 从 0 重新开始）
                         _seqSocket = socket;
                         _lastSeq = -1;
+                        _regressCount = 0;
                     }
 
                     gapCount = 0;
@@ -616,12 +785,26 @@ namespace Kean.Infrastructure.Connection
                     if (_lastSeq >= 0)
                     {
                         int diff = (seq - _lastSeq + 256) % 256;
-                        if (diff == 0 || diff >= 128)
+                        if (diff == 0)
                         {
-                            return false;          // 重复 / 回退 → 调用方丢弃
+                            return false;          // 重复 → 调用方丢弃
+                        }
+                        if (diff >= 128)
+                        {
+                            // 【TCP车辆链路补齐方案 C4】回退：连续 SeqRegressRebaseCount 帧都回退，说明车重启但沿用同一连接，
+                            // 以新帧 seq 重置基准并接受，否则会连续丢约 64 秒；未达次数仍丢弃
+                            if (++_regressCount < SeqRegressRebaseCount)
+                            {
+                                return false;      // 回退 → 调用方丢弃
+                            }
+                            _regressCount = 0;
+                            _lastSeq = seq;
+                            rebased = true;
+                            return true;
                         }
                         gapCount = diff - 1;       // 跳号：缺了几帧
                     }
+                    _regressCount = 0;
 
                     _lastSeq = seq;
                     return true;
@@ -638,6 +821,8 @@ namespace Kean.Infrastructure.Connection
                 {
                     var previous = _socket;
                     _socket = socket;
+                    _lastRecvTick = Environment.TickCount64;   // 【TCP车辆链路补齐方案 C2】新帧到达：刷新静默计时，清除"已通知离线"标记
+                    _silent = false;
                     _lastFrame = (byte[])frame.Clone();
                     return previous;
                 }

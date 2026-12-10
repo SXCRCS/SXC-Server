@@ -55,7 +55,31 @@ public sealed record ChargingConfig(
     public PowerTable EffectivePower => Power ?? new PowerTable();
 }
 
-public sealed record LayerConfig(bool AllowChangeLayer = false, long CrossLayerPreferencePenalty = 0, bool LayerRebalanceEnabled = false);
+// shk：【TCP车辆链路补齐方案 L6】层均衡参数（旧 AutoChangeLayerTask 的字典参数，默认值 = 旧代码字典缺省；StartKernel 的 BuildDispatchAsync 读旧字典填入）。
+// shk：【TCP车辆链路补齐方案 L6】LayerRebalanceEnabled 不单独配置：与 AllowChangeLayer 一致（提升机端口接上才启用）。
+public sealed record LayerConfig(
+    bool AllowChangeLayer = false,
+    long CrossLayerPreferencePenalty = 0,
+    bool LayerRebalanceEnabled = false,
+    double? AllowChangeLayerSoc = null,        // shk：旧字典"允许换层电量"（%）：空闲车电量需大于它才能被调；无缺省，取不到则层均衡不选车并告警
+    int? AllowChangeLayerTaskLimit = null,     // shk：旧字典"允许换层"：本层任务数 ≤ 它才算有空闲车 / 才能当源层；无缺省，取不到则层均衡不选车并告警
+    int MaxVehiclesPerLayerInScarce = 2,       // shk：旧字典 MaxVehiclesPerLayerInScarce：非紧张层的单层车数上限
+    double HighLoadThreshold = 1.5,            // shk：旧字典 HighLoadThreshold：负载率（任务数 / 空闲车数）高于它视为缺车
+    double LowLoadThreshold = 0.8,             // shk：旧字典 LowLoadThreshold：负载率低于它的层可当源层
+    int MaxVehiclesPerLayer = 3,               // shk：旧字典 MaxVehiclesPerLayer：紧张层的单层车数上限
+    int CriticalTaskThreshold = 10,            // shk：旧字典 CriticalTaskThreshold：任务数超过它视为缺车 / 紧张
+    int MinIdleVehiclesOnTaskLayer = 1,        // shk：旧字典 MinIdleVehiclesOnTaskLayer：有任务的层至少保留的车数
+    int PeakTaskLimit = 10,                    // shk：旧字典 PeakTaskLimit：任务数达到它为最高优先级
+    IReadOnlyList<int>? ReservedLayers = null, // shk：旧字典 reservedVehicleLayer（保留车层，分号分隔）；null / 空 = 第 1 层
+    int SourceIdleVehicleThreshold = 4,        // shk：旧代码硬编码 4：非保留层当源层要求空闲车 > 它；零车层兜底时要求非保留层总车数 > 它
+    int ReservedLayerKeepVehicles = 4,         // shk：旧代码硬编码 4：保留层调出车后至少留下的车数
+    int DebounceSeconds = 180,                 // shk：防抖：目标层 / 源层状态连续满这么久才生效（旧代码 3 分钟，存 D 盘文件；这里改内存）
+    int EvalPeriodSeconds = 60,                // shk：评估周期（旧 AutoChangeLayerTaskJob 每分钟一次）
+    IReadOnlyDictionary<int, IReadOnlyList<int>>? FreeParkingCells = null)   // shk：层号 → 该层自由避让点（全局格号），层均衡的停车格；StartKernel 由旧字典"X层自由避让点"解析
+{
+    /// <summary>shk：【TCP车辆链路补齐方案 L6】保留车层（未配置按旧代码默认第 1 层）</summary>
+    public IReadOnlyList<int> EffectiveReservedLayers => ReservedLayers is { Count: > 0 } r ? r : new[] { 1 };
+}
 
 public enum DeadlockLevel3Mode { RequestBusiness, AutoCancelRoute, Disabled }
 
@@ -98,6 +122,14 @@ public sealed record StrategyConfig(
             Require(c.EffectiveCapacityWh > 0 && c.ReserveWh >= 0, "容量/保底非法");
             Require(c.ChargerReachCongestionFactor >= 1, "到桩估算系数必须 ≥1");
             Require(c.MaxQueueLength >= 0 && c.MaxQueueWaitSec >= 0, "排队上界非法");
+        }
+        // shk：【TCP车辆链路补齐方案 L6】层均衡参数校验（仅启用时）
+        var l = Layer;
+        if (l.LayerRebalanceEnabled)
+        {
+            Require(l.HighLoadThreshold > 0 && l.LowLoadThreshold > 0, "层均衡负载阈值必须 >0");
+            Require(l.MaxVehiclesPerLayer > 0 && l.MaxVehiclesPerLayerInScarce > 0 && l.MinIdleVehiclesOnTaskLayer >= 0 && l.CriticalTaskThreshold >= 0 && l.PeakTaskLimit > 0, "层均衡车数 / 任务数参数非法");
+            Require(l.SourceIdleVehicleThreshold >= 0 && l.ReservedLayerKeepVehicles >= 0 && l.DebounceSeconds >= 0 && l.EvalPeriodSeconds >= 1, "层均衡门槛 / 防抖 / 评估周期非法");
         }
         Require(Deadlock.TotalWaitLimitTicks > 0 && Deadlock.BusinessReceiptTimeoutTicks > 0, "死锁期限必须 >0");
         return this;

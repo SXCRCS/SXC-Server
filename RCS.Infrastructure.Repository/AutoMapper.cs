@@ -1,6 +1,7 @@
 ﻿using AutoMapper;
 using Kean.Domain;
 using Kean.Domain.Device.Models;
+using Kean.Domain.Kernel.Models;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Kean.Infrastructure.Database.Repository.Wms.Entities;
 using Kean.Infrastructure.Utilities;
@@ -18,7 +19,7 @@ namespace Kean.Infrastructure.Repository
     /// <summary>
     /// 模型映射配置
     /// </summary>
-    public sealed partial class AutoMapper : Profile
+    public sealed class AutoMapper : Profile
     {
         /// <summary>
         /// 初始化 Kean.Application.Repository.AutoMapper 类的新实例
@@ -435,7 +436,143 @@ namespace Kean.Infrastructure.Repository
 
 
 
-            ConfigureKernelMappings();
+            // ===== 内核（RCS.Domain.Kernel）模型映射 =====
+            // 1. WCS_CELL（可空只读实体）-> KernelWcsCellModel
+            // shk：源实体改为 KernelWcsCellSource，NULL 原样带到领域模型；作用逻辑：公共实体 WCS_CELL 为非空 int，读 NULL 会变 0【内核集成开发规格§1】
+            CreateMap<KernelWcsCellSource, KernelWcsCellModel>()
+                .ForMember(model => model.CellCode, options => options.MapFrom(entity => entity.cell_code))
+                .ForMember(model => model.FZ, options => options.MapFrom(entity => entity.f_z))
+                .ForMember(model => model.FX, options => options.MapFrom(entity => entity.f_x))
+                .ForMember(model => model.FY, options => options.MapFrom(entity => entity.f_y))
+                .ForMember(model => model.CellType, options => options.MapFrom(entity => entity.cell_type))
+                .ForMember(model => model.DoubleFork, options => options.MapFrom(entity => entity.double_fork))
+                .ForMember(model => model.GroupDirection, options => options.MapFrom(entity => entity.GroupDirection))
+                .ForMember(model => model.GroupCell, options => options.MapFrom(entity => entity.group_cell))
+                .ForMember(model => model.XSeer, options => options.MapFrom(entity => entity.x_seer))
+                .ForMember(model => model.YSeer, options => options.MapFrom(entity => entity.y_seer))
+                .ForMember(model => model.IsDelete, options => options.MapFrom(entity => entity.is_delete))
+                .ForMember(model => model.CellStatus, options => options.MapFrom(entity => entity.cell_status))
+                .ForMember(model => model.CellCodeRms, options => options.MapFrom(entity => entity.cell_code_rms));
+
+            // 2. sys_dict_data -> KernelDictModel
+            CreateMap<sys_dict_data, KernelDictModel>()
+                .ForMember(model => model.Code, options => options.MapFrom(entity => entity.code))
+                .ForMember(model => model.Value, options => options.MapFrom(entity => entity.value));
+
+            // 3. site_config <-> SiteConfigModel
+            CreateMap<SiteConfigModel, site_config>()
+                .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
+                .ForMember(entity => entity.config_version, options => options.MapFrom(model => model.ConfigVersion))
+                .ForMember(entity => entity.build_id, options => options.MapFrom(model => model.BuildId))
+                .ForMember(entity => entity.schema_version, options => options.MapFrom(model => model.SchemaVersion))
+                .ForMember(entity => entity.width, options => options.MapFrom(model => model.Width))
+                .ForMember(entity => entity.height, options => options.MapFrom(model => model.Height))
+                .ForMember(entity => entity.tick_ms, options => options.MapFrom(model => model.TickMs))
+                .ForMember(entity => entity.kernel_params_json, options => options.MapFrom(model => model.KernelParamsJson))
+                .ForMember(entity => entity.evasion_params_json, options => options.MapFrom(model => model.EvasionParamsJson))
+                .ForMember(entity => entity.layers_json, options => options.MapFrom(model => model.LayersJson))
+                .ForMember(entity => entity.site_rules_json, options => options.MapFrom(model => model.SiteRulesJson))
+                .ForMember(entity => entity.content_hash, options => options.MapFrom(model => model.ContentHash))
+                .ForMember(entity => entity.published_at_utc, options => options.MapFrom(model => model.PublishedAtUtc))
+                .ForMember(entity => entity.created_by, options => options.MapFrom(model => model.CreatedBy))
+                .ReverseMap()
+                .ForMember(model => model.PublishedAtUtc, options => options.MapFrom(entity => Utc(entity.published_at_utc)));
+
+            // 4. cell <-> SiteCellModel
+            CreateMap<SiteCellModel, cell>()
+                .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
+                .ForMember(entity => entity.build_id, options => options.MapFrom(model => model.BuildId))
+                .ForMember(entity => entity.layer, options => options.MapFrom(model => model.Layer))
+                .ForMember(entity => entity.cell_idx, options => options.MapFrom(model => model.CellIdx))
+                .ForMember(entity => entity.x, options => options.MapFrom(model => model.X))
+                .ForMember(entity => entity.y, options => options.MapFrom(model => model.Y))
+                .ForMember(entity => entity.cell_code, options => options.MapFrom(model => model.CellCode))
+                .ForMember(entity => entity.cell_type, options => options.MapFrom(model => model.CellType))
+                .ForMember(entity => entity.default_axis, options => options.Ignore())
+                .ForMember(entity => entity.allowed_out, options => options.MapFrom(model => model.AllowedOut))
+                .ForMember(entity => entity.scarcity_weight, options => options.MapFrom(model => model.ScarcityWeight))
+                .ForMember(entity => entity.no_stop, options => options.MapFrom(model => model.NoStop))
+                .ForMember(entity => entity.key_cell, options => options.MapFrom(model => model.KeyCell))
+                .ForMember(entity => entity.group_code, options => options.MapFrom(model => model.GroupCode))
+                .ForMember(entity => entity.loaded_no_entry, options => options.MapFrom(model => model.LoadedNoEntry))
+                .ForMember(entity => entity.loaded_no_stop, options => options.MapFrom(model => model.LoadedNoStop))
+                .ForMember(entity => entity.empty_no_entry, options => options.MapFrom(model => model.EmptyNoEntry))
+                .ReverseMap();
+
+            // 5. lane <-> SiteLaneModel
+            CreateMap<SiteLaneModel, lane>()
+                .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
+                .ForMember(entity => entity.build_id, options => options.MapFrom(model => model.BuildId))
+                .ForMember(entity => entity.layer, options => options.MapFrom(model => model.Layer))
+                .ForMember(entity => entity.lane_id, options => options.MapFrom(model => model.LaneId))
+                .ForMember(entity => entity.axis, options => options.MapFrom(model => model.Axis))
+                .ForMember(entity => entity.allowed_directions, options => options.MapFrom(model => model.AllowedDirections))
+                .ForMember(entity => entity.dead_end, options => options.MapFrom(model => model.DeadEnd))
+                .ReverseMap();
+
+            // 6. lane_cell <-> SiteLaneCellModel
+            CreateMap<SiteLaneCellModel, lane_cell>()
+                .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
+                .ForMember(entity => entity.build_id, options => options.MapFrom(model => model.BuildId))
+                .ForMember(entity => entity.layer, options => options.MapFrom(model => model.Layer))
+                .ForMember(entity => entity.lane_id, options => options.MapFrom(model => model.LaneId))
+                .ForMember(entity => entity.seq, options => options.MapFrom(model => model.Seq))
+                .ForMember(entity => entity.cell_idx, options => options.MapFrom(model => model.CellIdx))
+                .ReverseMap();
+
+            // 7. resource_definition <-> SiteResourceModel
+            CreateMap<SiteResourceModel, resource_definition>()
+                .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
+                .ForMember(entity => entity.build_id, options => options.MapFrom(model => model.BuildId))
+                .ForMember(entity => entity.layer, options => options.MapFrom(model => model.Layer))
+                .ForMember(entity => entity.resource_id, options => options.MapFrom(model => model.ResourceId))
+                .ForMember(entity => entity.resource_kind, options => options.MapFrom(model => model.ResourceKind))
+                .ForMember(entity => entity.name, options => options.MapFrom(model => model.Name))
+                .ForMember(entity => entity.policy, options => options.MapFrom(model => model.Policy))
+                .ForMember(entity => entity.capacity, options => options.MapFrom(model => model.Capacity))
+                .ForMember(entity => entity.cells_json, options => options.MapFrom(model => model.CellsJson))
+                .ForMember(entity => entity.params_json, options => options.MapFrom(model => model.ParamsJson))
+                .ReverseMap();
+
+            // 8～18、20～23：内核行模型 ⇄ 实体的映射已删除（2026-12-09 合并两层映射，持久化直接使用实体；
+            // 原映射经对拍证明是逐字段改名 + 读库标 UTC，见 outputs/ddd-evaluation/mapping-table.tsv 与 KernelEntityUtc）
+
+            // 内核持久化表 <-> 模型（Kean.Domain.Kernel.Models.*Model，字段与实体同名，按名映射；读库时间先经 KernelEntityUtc.AsUtc 标 UTC 再映射）
+            CreateMap<DeviceTaskModel, device_task>().ReverseMap();
+            CreateMap<KernelJobModel, kernel_job>().ReverseMap();
+            CreateMap<OutboxMsgModel, outbox_msg>().ReverseMap();
+            CreateMap<KernelAuditModel, kernel_audit>().ReverseMap();
+            CreateMap<VehicleAlarmModel, vehicle_alarm>().ReverseMap();
+            CreateMap<SysLogModel, T_SYS_LOG>().ReverseMap();
+            CreateMap<VehicleOccupancyModel, vehicle_occupancy>().ReverseMap();
+            CreateMap<SiteRuntimeModel, site_runtime>().ReverseMap();
+            CreateMap<TickEpochModel, tick_epoch>().ReverseMap();
+            CreateMap<VehicleRuntimeModel, vehicle_runtime>().ReverseMap();
+            CreateMap<RouteModel, route>().ReverseMap();
+            CreateMap<RouteStepModel, route_step>().ReverseMap();
+            CreateMap<VehicleIntentModel, vehicle_intent>().ReverseMap();
+            CreateMap<KernelOperationModel, kernel_operation>().ReverseMap();
+            CreateMap<LeaseModel, lease>().ReverseMap();
+            CreateMap<WcsUserOpModel, wcs_user_op>().ReverseMap();
+
+            // 19. rms_tasks -> BusinessTask
+            CreateMap<rms_tasks, BusinessTask>()
+                .ConstructUsing(entity => new BusinessTask(
+                    entity.Task_no,
+                    entity.Relative_task_no,
+                    entity.task_kind,
+                    entity.status,
+                    entity.Start_cell == null ? "" : entity.Start_cell.Trim(),
+                    entity.End_Cell == null ? "" : entity.End_Cell.Trim(),
+                    entity.pallet_barcode,
+                    entity.task_level,
+                    entity.create_time,
+                    entity.Rms_Id,
+                    string.IsNullOrWhiteSpace(entity.job_id) ? null : entity.job_id.Trim()))
+                .ForAllMembers(options => options.Ignore());
         }
+
+        /// <summary>读库时间标为 UTC（内核时间字段按 UTC 存）</summary>
+        private static DateTime Utc(DateTime d) => DateTime.SpecifyKind(d, DateTimeKind.Utc);
     }
 }

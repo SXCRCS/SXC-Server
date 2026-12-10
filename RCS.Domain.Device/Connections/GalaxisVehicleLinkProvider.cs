@@ -1,7 +1,6 @@
 using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
 using Kean.Domain.Kernel.Vehicles;
-using Microsoft.Extensions.DependencyInjection;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -25,11 +24,11 @@ namespace Kean.Domain.Device.Connections
         private readonly Func<Task<IEnumerable<WCSDEVICE>>> _loadDevices;
 
         /// <summary>shk：容器构造：设备从 WCS_DEVICE 读（仓储是 Scoped，每次加载开一个作用域）</summary>
-        public GalaxisVehicleLinkProvider(GalaxisTcpConnection connection, IServiceScopeFactory scopes)
+        public GalaxisVehicleLinkProvider(GalaxisTcpConnection connection, IScopeFactory<IWcsDevieRepository> repositories)
             : this(connection, async () =>
             {
-                using var scope = scopes.CreateScope();
-                return (await scope.ServiceProvider.GetRequiredService<IWcsDevieRepository>().GetDevices().ConfigureAwait(false)).ToList();
+                using var scoped = repositories.Create();
+                return (await scoped.Service.GetDevices().ConfigureAwait(false)).ToList();
             })
         {
         }

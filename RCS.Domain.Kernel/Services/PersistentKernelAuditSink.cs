@@ -1,0 +1,89 @@
+﻿using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Repositories;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Services;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel;
+using Kean.Domain.Shared;
+using Kean.Domain;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+using System.Threading.Tasks;
+using System.Threading;
+using System;
+using static Kean.Domain.Kernel.Services.KernelPersistenceConverter;
+
+namespace Kean.Domain.Kernel.Services
+{
+    /// <summary>
+    /// 内核审计与告警持久化服务（IKernelAuditSink）：
+    /// 将审计事件写入 kernel_audit（幂等 operation_id），告警写入 vehicle_alarm 并按 WriteSysLog 同步写 T_SYS_LOG。
+    /// </summary>
+    public sealed class PersistentKernelAuditSink(IBackgroundWorkUnit<IKernelAuditRepository> uow, KernelOptions options) : IKernelAuditSink
+    {
+        private readonly string _site = options.SiteId;
+
+        /// <summary>告警是否同时写 T_SYS_LOG（默认写，全部级别）</summary>
+        public bool WriteSysLog { get; set; } = true;
+
+        public void WriteAudit(KernelAuditEvent e) => uow.ExecuteSync(async repo =>
+        {
+            string kind = Trunc(e.GetType().Name, 32);
+            long token = await repo.GetFencingTokenAsync(_site).ConfigureAwait(false);
+            var opId = AuditOperationId(_site, token, e.Seq);
+            if (await repo.AuditExistsForUpdateAsync(_site, opId, kind).ConfigureAwait(false)) return;
+            await repo.InsertAuditAsync(new KernelAuditModel
+            {
+                audit_id = Guid.NewGuid(),
+                site_id = _site,
+                operation_id = opId,
+                user_op_id = null,
+                actor = "kernel",
+                kind = kind,
+                before_json = "{}",
+                after_json = JsonSerializer.Serialize(e, e.GetType()),
+                at_utc = e.Utc,
+            }).ConfigureAwait(false);
+        });
+
+        /// <summary>审计操作号：SHA-256("audit|场地|写权令牌|审计序号") 的前 16 字节</summary>
+        public static Guid AuditOperationId(string site, long token, long seq) =>
+            new(Sha256($"audit|{site}|{token}|{seq}").AsSpan(0, 16));
+
+        public void WriteAlarm(Alarm a) => uow.ExecuteSync(async repo =>
+        {
+            string msg = a.Message.Length > 500 ? a.Message[..500] : a.Message;
+            await repo.InsertAlarmAsync(new VehicleAlarmModel
+            {
+                alarm_id = Guid.NewGuid(),
+                site_id = _site,
+                rms_id = a.RmsId,
+                level = a.Level.ToString(),
+                kind = Trunc(a.Kind.ToString(), 32),
+                message = msg,
+                at_utc = a.UtcAt,
+                version = 1,
+                updated_at_utc = a.UtcAt,
+            }).ConfigureAwait(false);
+
+            if (!WriteSysLog) return;
+            var localNow = DateTime.Now;
+            await repo.InsertSysLogAsync(new SysLogModel
+            {
+                LOG_TIME = a.UtcAt.ToLocalTime(),
+                LOG_MSG = Trunc($"内核{a.Level}:{a.Kind}", 50),
+                LOG_USER = null,
+                LOG_IP = null,
+                LOG_REQ = Trunc($"kernel/alarm/{_site}/{a.RmsId?.ToString() ?? "-"}", 100),
+                LOG_DATA = a.Message,
+                CREATE_TIME = localNow,
+                UPDATE_TIME = localNow,
+            }).ConfigureAwait(false);
+        });
+
+        private static string Trunc(string s, int n) => s.Length > n ? s[..n] : s;
+    }
+}

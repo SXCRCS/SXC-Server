@@ -1,0 +1,32 @@
+﻿using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Services;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel;
+using Kean.Domain.Shared;
+using Kean.Domain;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Threading;
+using System;
+
+namespace Kean.Domain.Kernel.Repositories
+{
+    /// <summary>内核作业与出箱持久化仓储接口（对应 kernel_job / outbox_msg）</summary>
+    public interface IKernelJobRepository
+    {
+        Task<List<KernelJobModel>> GetActiveJobsAsync(string siteId);
+        Task<List<OutboxMsgModel>> GetPendingOutboxAsync(string siteId);
+        Task<long> GetMaxOutboxSeqAsync(string siteId);
+        Task<KernelJobModel?> GetJobForUpdateAsync(string siteId, string jobId);
+        Task InsertJobAsync(KernelJobModel model);
+        Task OverwriteFinishedJobAsync(KernelJobModel model);
+        Task<bool> TryUpdateJobVersionAsync(KernelJobModel model, long expectedVersion);
+        Task InsertOutboxAsync(OutboxMsgModel model);
+        Task InsertOutboxBatchAsync(IReadOnlyList<OutboxMsgModel> models);
+        Task MarkOutboxPublishedAsync(string siteId, IReadOnlyList<Guid> outboxIds, DateTime publishedAtUtc);
+    }
+}

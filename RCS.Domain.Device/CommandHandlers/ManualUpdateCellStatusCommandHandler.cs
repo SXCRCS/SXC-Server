@@ -19,7 +19,8 @@ namespace Kean.Domain.Device.CommandHandlers
     public sealed class ManualUpdateCellStatusCommandHandler(
         ILogger<ManualUpdateCellStatusCommandHandler> logger,     // 日志
         ICellCommonRepository cellCommonRepository,
-        ISocketConnection socketConnection
+        ISocketConnection socketConnection,
+        IKernelManualPort kernelManual
     ) : CommandHandler<ManualUpdateCellStatusCommand>
     {
         /// <summary>
@@ -42,6 +43,12 @@ namespace Kean.Domain.Device.CommandHandlers
                     {
 
                         await socketConnection.Broadcast(command.Id, new JObject() { ["loaded"] = intCellStatus, ["state"] = "offline" });
+                        if (kernelManual.IsRunning)
+                        {
+                            var (done, msg) = await kernelManual.Execute("SetCellGoods", null, command.Id, intCellStatus.ToString(), "manual");
+                            if (!done)
+                                logger.LogWarning(1, "同步货位有货态到内核未生效（货位 {Cell}，状态 {Status}）：{Message}", command.Id, intCellStatus, msg);
+                        }
                     }
                 }
                 else

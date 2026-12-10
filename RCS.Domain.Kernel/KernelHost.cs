@@ -11,6 +11,12 @@ namespace Kean.Domain.Kernel
         private readonly object _sync = new();
         private KernelSession? _session;
 
+        /// <summary>
+        /// shk：启停闸：StartKernel（组装 + 取写权 + 挂载）与 StopKernel（卸载 + 回收）都先取它、串行执行。作用逻辑：组装里会取写权（库里令牌加一），
+        /// shk：并发启动若都去取，后取的一方会把先挂载那一方的令牌顶掉、让它被围栏拒写；停止与启动交错也可能卸下刚组装一半的会话【TCP车辆链路补齐方案 T7】
+        /// </summary>
+        public SemaphoreSlim LifecycleGate { get; } = new(1, 1);
+
         /// <summary>shk：当前会话（未启动为 null）</summary>
         public KernelSession? Session { get { lock (_sync) return _session; } }
 

@@ -63,6 +63,11 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         public bool? is_delete { get; set; }
 
         /// <summary>
+        /// 货位状态（1 = 有货）
+        /// </summary>
+        public int? cell_status { get; set; }
+
+        /// <summary>
         /// RMS 格码
         /// </summary>
         public string cell_code_rms { get; set; }
