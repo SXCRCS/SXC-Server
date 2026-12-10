@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -25,24 +29,27 @@ internal sealed class PermitService
     private readonly LeaseService _leases;
     private readonly GoodsState _goods;
     private readonly List<PermitPush> _pushes;
+    // 单写者线程复用缓冲，减少 EvaluatePermit 高频调用时的临时集合分配
+    private readonly List<OtherOcc> _othersBuf = new();
+    private readonly List<ResourceClaim> _pendingBuf = new();
 
-    public PermitService(KernelConfig cfg, IClock clock, SiteMap map, Dictionary<int, VehicleRuntime> vehicles, ReservationTable table, ResourceLedger ledger, IKernelStore store, SiteState state, SiteTicks ticks, KernelIo io, KernelJournal journal, VehicleFlags flags, LeaseService leases, GoodsState goods, List<PermitPush> pushes)
+    public PermitService(RuntimeContext ctx, VehicleFlags flags, LeaseService leases, GoodsState goods)
     {
-        _cfg = cfg;
-        _clock = clock;
-        _map = map;
-        _vehicles = vehicles;
-        _table = table;
-        _ledger = ledger;
-        _store = store;
-        _state = state;
-        _ticks = ticks;
-        _io = io;
-        _journal = journal;
+        _cfg = ctx.Cfg;
+        _clock = ctx.Clock;
+        _map = ctx.Map;
+        _vehicles = ctx.Vehicles;
+        _table = ctx.Table;
+        _ledger = ctx.Ledger;
+        _store = ctx.Store;
+        _state = ctx.State;
+        _ticks = ctx.Ticks;
+        _io = ctx.Io;
+        _journal = ctx.Journal;
         _flags = flags;
         _leases = leases;
         _goods = goods;
-        _pushes = pushes;
+        _pushes = ctx.Pushes;
     }
 
     /// <summary>
@@ -70,8 +77,12 @@ internal sealed class PermitService
         if (!ComputeRange(v, r, toStep, out int from, out int to)) return new SegmentPermitResult.Grant(g);
 
         // ---------- D. 逐格判（短路链，挡住就停，不能跳过它批后面）----------
-        var others = _vehicles.Values.Where(u => u.RmsId != v.RmsId).Select(u => new OtherOcc(u, u.OccupiedCells())).ToList();
-        var pending = new List<ResourceClaim>();   // yzc: 【章节8.1-Shk-资源类型】本次签发需要的账本资源（巷道 + 设施），只试算，签发时一次 TryAcquire
+        _othersBuf.Clear();
+        foreach (var u in _vehicles.Values)
+            if (u.RmsId != v.RmsId) _othersBuf.Add(new OtherOcc(u, u.OccupiedCells()));
+        var others = _othersBuf;
+        _pendingBuf.Clear();
+        var pending = _pendingBuf;   // yzc: 【章节8.1-Shk-资源类型】本次签发需要的账本资源（巷道 + 设施），只试算，签发时一次 TryAcquire
         var myOcc = v.OccupiedCells();
         PermitBlocker? blocker = null;
         int lastStop = -1;                                   // yzc: 段许可更新 最近一个合法停点

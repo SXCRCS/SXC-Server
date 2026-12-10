@@ -1,4 +1,14 @@
-﻿// shk：迁自 kernel-demo Scheduling.Strategies/Execution/DispatchCoordinator.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies.Execution，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Dispatch;
+using Kean.Domain.Kernel.Strategies.Rules;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+using Kean.Domain.Kernel.Strategies.Trial;
+// shk：迁自 kernel-demo Scheduling.Strategies/Execution/DispatchCoordinator.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies.Execution，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 // shk：原 using Scheduling.Strategies.Dispatch 已由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】（原注释：   // yzc: 【章节9.2】死锁级3 自动取消的决策号沿用 InputHasher（与 DefaultDeadlockPolicy 同一算法））
 
 namespace Kean.Domain.Kernel.Strategies.Execution;
@@ -420,7 +430,7 @@ public sealed class DispatchCoordinator
     /// </summary>
     private void Reconcile(int now)
     {
-        var active = _store.All().Where(j => InMemoryJobStore.IsActive(j.Status) && j.RequestId is not null).ToList();
+        var active = _store.All().Where(j => JobRules.IsActive(j.Status) && j.RequestId is not null).ToList();
         var states = _gateway.QueryRequests(active.Where(j => j.Status != JobStatus.Closing).Select(j => j.RequestId!));
         string Why(string rid, RequestState st) => _gateway.DescribeRequest(rid) is { } d ? $"{st}：{d}" : st.ToString();
         foreach (var j in active)
@@ -525,7 +535,7 @@ public sealed class DispatchCoordinator
     private IReadOnlyList<string> RecoverCore(int now)
     {
         var notes = new List<string>();
-        var jobs = _store.All().Where(j => InMemoryJobStore.IsActive(j.Status) && j.RequestId is not null).ToList();
+        var jobs = _store.All().Where(j => JobRules.IsActive(j.Status) && j.RequestId is not null).ToList();
         foreach (var j in jobs)
         {
             var st = _gateway.QueryRequest(j.RequestId!);
@@ -553,7 +563,7 @@ public sealed class DispatchCoordinator
             }
         }
         // ---- 孤儿：内核活跃请求无对应活动认领 ----
-        var activeReq = _store.All().Where(j => InMemoryJobStore.IsActive(j.Status) && j.RequestId is not null)
+        var activeReq = _store.All().Where(j => JobRules.IsActive(j.Status) && j.RequestId is not null)
             .ToDictionary(j => j.RequestId!, j => j.ClaimedBy, StringComparer.Ordinal);
         foreach (var v in _builder.Build().Vehicles)
         {
@@ -693,7 +703,7 @@ public sealed class DispatchCoordinator
     /// </summary>
     private CycleMember DeadlockMemberOf(VehicleView v)
     {
-        var j = _store.All().FirstOrDefault(x => x.ClaimedBy == v.RmsId && InMemoryJobStore.IsActive(x.Status));
+        var j = _store.All().FirstOrDefault(x => x.ClaimedBy == v.RmsId && JobRules.IsActive(x.Status));
         if (j is null) return new CycleMember(v.RmsId, new OrderKey(int.MinValue, DateTime.MaxValue, v.RmsId), null, v.RequestId, 0, false, false, false);
         return new CycleMember(v.RmsId, new OrderKey(j.Priority, j.OrderTimeUtc, v.RmsId), j.JobId, j.RequestId, j.ClaimVersion, j.Abortable,
             j.Segment == 2 || j.Status == JobStatus.PickedUp, j.Status == JobStatus.InService);
@@ -707,7 +717,7 @@ public sealed class DispatchCoordinator
     private SubmitOutcome ConfirmPickupCore(string jobId, int now)
     {
         var j = _store.Get(jobId) ?? throw new ArgumentException(jobId);
-        string rid = InMemoryJobStore.RequestIdOf(_siteId, jobId, 2, j.ClaimVersion);
+        string rid = JobRules.RequestIdOf(_siteId, jobId, 2, j.ClaimVersion);
         if (!_store.Transition(jobId, j.ClaimVersion, JobStatus.Dispatched, JobStatus.PickedUp, now, x => { x.Segment = 2; x.RequestId = rid; }))
             return new SubmitOutcome(SubmitStatus.Rejected, $"状态不符：{j.Status}");
         var snap = Build();
@@ -774,7 +784,7 @@ public sealed class DispatchCoordinator
 
     private void EndCharging(int rms, int now, List<string> notes)
     {
-        var j = _store.All().FirstOrDefault(x => x.ClaimedBy == rms && x.Kind == IntentKind.Charging && InMemoryJobStore.IsActive(x.Status));
+        var j = _store.All().FirstOrDefault(x => x.ClaimedBy == rms && x.Kind == IntentKind.Charging && JobRules.IsActive(x.Status));
         if (j is null) return;
         // yzc: 充电结束：业务完成 + 关闭认领；充电位按"车已离开"证据释放（快照中物理占用者即视为占桩）
         if (_store.Complete(j.JobId, j.ClaimVersion, now)) _gateway.CloseClaim(_siteId, j.JobId, j.ClaimVersion);
@@ -806,7 +816,7 @@ public sealed class DispatchCoordinator
         if (!_recovered) return;   // 重启对账完成前不派
         var snap = Build();
         if (snap.RunState != SiteRunState.Running) return;
-        bool inFlight = _store.All().Any(j => IsLayerJob(j) && InMemoryJobStore.IsActive(j.Status));
+        bool inFlight = _store.All().Any(j => IsLayerJob(j) && JobRules.IsActive(j.Status));
         var res = _layer.Advise(snap, _layerMemory, inFlight);
         foreach (var w in res.Warnings) Alarms.Add($"[{snap.NowTick}] 层均衡：{w}");
         if (res.Advice is not { } a) return;

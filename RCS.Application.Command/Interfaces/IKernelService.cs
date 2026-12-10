@@ -1,3 +1,5 @@
+using Kean.Application.Command.ViewModels;
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -9,20 +11,20 @@ namespace Kean.Application.Command.Interfaces
     public interface IKernelService
     {
         /// <summary>
-        /// shk：按 Kernel 配置启动内核；返回 (是否在运行, 未启动原因)。Off / 配置不支持 / 组装失败都不抛异常，只给原因
+        /// shk：按 Kernel 配置启动内核；返回 (是否在运行, 说明, 失败通知)。Off / 配置不支持 / 组装失败通过 Failure 返回错误码
         /// </summary>
-        Task<(bool Started, string Reason)> Start(CancellationToken cancellationToken = default);
+        Task<(bool Started, string Reason, Failure Failure)> Start(CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// shk：停止内核（未启动时直接返回 false）
+        /// shk：停止内核（未启动时通过 Failure 返回错误码）
         /// </summary>
-        Task<bool> Stop(CancellationToken cancellationToken = default);
+        Task<(bool Stopped, Failure Failure)> Stop(CancellationToken cancellationToken = default);
 
         /// <summary>
         /// shk：内核人工命令（action 取 Disable / Enable / Reset / CancelRoute / SelfRecover / QuarantineCell / ReleaseCell / RegisterPosition / Move / CancelJob / ClearOrphan / PauseDispatch / ResumeDispatch）；
-        /// shk：返回 (是否执行, 说明, 操作号)。只在内核 Active 时执行【迁移方案§2.3.12 E-4】
+        /// shk：返回 (是否执行, 说明, 操作号, 失败通知)。只在内核 Active 时执行【迁移方案§2.3.12 E-4】
         /// </summary>
-        Task<(bool Done, string Message, System.Guid OperationId)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId);
+        Task<(bool Done, string Message, Guid OperationId, Failure Failure)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId);
 
         /// <summary>
         /// shk：内核状态（模式、链路是否在监听、车辆、活动作业、派车是否暂停、孤儿、最近告警、投影错误）【迁移方案§2.3.12 E-4】

@@ -16,11 +16,6 @@
 		<PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" />
 	</ItemGroup>
 
-	<!-- shk：线 D：Galaxis 告警码表（由《报警详细描述.xlsx》生成，D-10）作为嵌入资源，随程序集发布【迁移方案§2.3.11 D-10】 -->
-	<ItemGroup>
-		<EmbeddedResource Include="Vehicles\Galaxis\GalaxisFaultCodes.json" />
-	</ItemGroup>
-
 	<!-- shk：只引用 Seedwork（命令 / 事件基类、AddDomain）与 Shared；不引用 Infrastructure.Database，内核逻辑可脱离数据库做回归【迁移方案§2.3.3】 -->
 	<ItemGroup>
 		<ProjectReference Include="..\RCS.Domain.Seedwork\RCS.Domain.Seedwork.csproj" />

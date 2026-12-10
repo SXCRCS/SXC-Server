@@ -1,3 +1,14 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Services;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+using Kean.Domain.Kernel.Vehicles;
+using Kean.Domain.Kernel.Legacy;
 namespace Kean.Domain.Kernel
 {
     /// <summary>
@@ -15,12 +26,6 @@ namespace Kean.Domain.Kernel
     /// 内核配置（对应 appsettings 的 Kernel 节，绑定在线 E 的宿主里做）
     /// shk：只放宿主层参数；内核算法参数仍在 KernelConfig（地图 site_config 发布），生产统一取 KernelConfig.ForProduction【迁移方案§2.3.3 / §3.5】
     /// </summary>
-    /// <summary>shk：旧作业门控配置；SkipWhenActive 为空 = 用内置默认列表（配置绑定对列表是追加，所以默认值不放在初始值里）【迁移方案§2.3.12 E-3】</summary>
-    public sealed class LegacyJobsOptions
-    {
-        public List<string>? SkipWhenActive { get; set; }
-    }
-
     /// <summary>
     /// shk：Active 的充电策略配置（Kernel:Charging 节）：充电位取地图里的充电格（Kernel:Map:ChargerDicts，即旧字典 AllChargingPositions），桩名 = 格码、进桩方向 Cross；
     /// shk：作用逻辑：Active 下旧 AutoBattey 被门控跳过，由内核充电策略接管（用户 2026-12-08 确认 E-3 一并做）。阈值按旧行为取默认：
@@ -117,11 +122,6 @@ namespace Kean.Domain.Kernel
 
         /// <summary>shk：自动登记新车：库里没有、但链路里有的车，收到第一条有效位置时按车自报的格登记进内核；作用逻辑：首次上线不用逐台人工登记，位置以车载码板为准（false = 只能人工登记）【迁移方案§2.3.12 E-1】</summary>
         public bool AutoRegisterVehicles { get; set; } = true;
-
-        /// <summary>
-        /// shk：Active 时在入口跳过的旧作业（作业类名，Kernel:LegacyJobs:SkipWhenActive）；不配 = 内置默认（面向车的 10 个作业，见 LegacyJobGate.DefaultSkipWhenActive）【迁移方案§2.3.12 E-3】
-        /// </summary>
-        public LegacyJobsOptions LegacyJobs { get; set; } = new();
 
         /// <summary>shk：Active 的充电策略配置（Kernel:Charging 节）【迁移方案§2.3.12 E-3】</summary>
         public ChargingOptions Charging { get; set; } = new();

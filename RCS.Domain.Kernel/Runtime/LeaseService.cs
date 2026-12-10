@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -20,18 +24,18 @@ internal sealed class LeaseService
     private readonly KernelIo _io;
     private readonly KernelJournal _journal;
 
-    public LeaseService(ResourceCatalog catalog, ResourceLedger ledger, LaneIndex lanes, ZoneIndex zones, IKernelStore store, IClock clock, Dictionary<int, VehicleRuntime> vehicles, SiteState state, KernelIo io, KernelJournal journal)
+    public LeaseService(RuntimeContext ctx)
     {
-        _catalog = catalog;
-        _ledger = ledger;
-        _lanes = lanes;
-        _zones = zones;
-        _store = store;
-        _clock = clock;
-        _vehicles = vehicles;
-        _state = state;
-        _io = io;
-        _journal = journal;
+        _catalog = ctx.Catalog;
+        _ledger = ctx.Ledger;
+        _lanes = ctx.Lanes;
+        _zones = ctx.Zones;
+        _store = ctx.Store;
+        _clock = ctx.Clock;
+        _vehicles = ctx.Vehicles;
+        _state = ctx.State;
+        _io = ctx.Io;
+        _journal = ctx.Journal;
     }
 
     /// <summary>

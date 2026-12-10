@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -38,18 +42,18 @@ internal sealed class LivenessMonitor
     /// <summary>上次重试排队请求时的场地变化版本号（原 SiteRuntime._retriedVersion）</summary>
     public long RetriedVersion = -1;
 
-    public LivenessMonitor(SiteMap map, KernelConfig cfg, IVehicleCommandPort cmd, Dictionary<int, VehicleRuntime> vehicles, ReservationTable table, CycleRegistry cycleRegistry, SiteState state, SiteTicks ticks, KernelIo io, KernelJournal journal, VehicleFlags flags, LeaseService leases, PermitService permits, RequestTracker requests, RouteLifecycle routes, VehicleLifecycle life, ExecutionTracker exec, RouteDispatcher dispatch, EvasionService evasion, List<PermitPush> pushes)
+    public LivenessMonitor(RuntimeContext ctx, VehicleFlags flags, LeaseService leases, PermitService permits, RequestTracker requests, RouteLifecycle routes, VehicleLifecycle life, ExecutionTracker exec, RouteDispatcher dispatch, EvasionService evasion)
     {
-        _map = map;
-        _cfg = cfg;
-        _cmd = cmd;
-        _vehicles = vehicles;
-        _table = table;
-        _cycleRegistry = cycleRegistry;
-        _state = state;
-        _ticks = ticks;
-        _io = io;
-        _journal = journal;
+        _map = ctx.Map;
+        _cfg = ctx.Cfg;
+        _cmd = ctx.Cmd;
+        _vehicles = ctx.Vehicles;
+        _table = ctx.Table;
+        _cycleRegistry = ctx.CycleRegistry;
+        _state = ctx.State;
+        _ticks = ctx.Ticks;
+        _io = ctx.Io;
+        _journal = ctx.Journal;
         _flags = flags;
         _leases = leases;
         _permits = permits;
@@ -59,7 +63,7 @@ internal sealed class LivenessMonitor
         _exec = exec;
         _dispatch = dispatch;
         _evasion = evasion;
-        _pushes = pushes;
+        _pushes = ctx.Pushes;
     }
 
     /// <summary>

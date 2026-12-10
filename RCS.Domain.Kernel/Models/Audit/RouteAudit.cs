@@ -1,4 +1,7 @@
-﻿// shk：迁自 kernel-demo Scheduling.Contracts/RouteAudit.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Models，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Adapters;
+// shk：迁自 kernel-demo Scheduling.Contracts/RouteAudit.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Models，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 namespace Kean.Domain.Kernel.Models;
 
 // yzc: 【章节10-Shk-指令与任务状态机】E-11 路线状态的结构化审计 = 对外的"指令进度事件"（设计方案 v0.7E §10）：

@@ -1,4 +1,7 @@
-﻿using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Repositories;
@@ -19,13 +22,14 @@ namespace Kean.Domain.Kernel.Services
 {
     /// <summary>
     /// 调度内核作业库的写穿存储服务（IPersistentJobStore + IJobStore + IMapBoundStore）：
-    /// 复用 InMemoryJobStore 的锁内判定与状态迁移语义，每次变更同步写穿至构造注入的 IKernelJobRepository（事务走 CommandBus）。Scoped：一次内核会话一个实例。
+    /// 基于 JobStateMachine 的校验 / 状态迁移语义写穿至 IKernelJobRepository；
+    /// 读路径（All / Get / PortRemaining）读取已提交的不可变快照，完全无锁且不被 DB I/O 阻塞。Scoped：一次内核会话一个实例。
     /// </summary>
     public sealed class PersistentJobStore(IBackgroundWorkUnit<IKernelJobRepository> uow, KernelOptions options) : IPersistentJobStore, IMapBoundStore
     {
         private readonly string _site = options.SiteId;
         private readonly object _tx = new();
-        private InMemoryJobStore _mem = new(options.SiteId);
+        private JobStateMachine _mem = new(options.SiteId);
         private readonly List<(Guid Id, OutboxEvent Event)> _pending = new();
         private long _outboxSeq;
         private Func<int, DateTime>? _utcOfTick;
@@ -66,8 +70,9 @@ namespace Kean.Domain.Kernel.Services
                     outbox = await repo.GetPendingOutboxAsync(_site).ConfigureAwait(false);
                     maxSeq = await repo.GetMaxOutboxSeqAsync(_site).ConfigureAwait(false);
                 });
-                var mem = new InMemoryJobStore(_site);
+                var mem = new JobStateMachine(_site);
                 foreach (var r in rows) mem.Restore(FromRow(r));
+                mem.PublishSnapshot();
                 _mem = mem;
                 _pending.Clear();
                 foreach (var o in outbox) _pending.Add((o.outbox_id, FromOutbox(o)));
@@ -76,22 +81,22 @@ namespace Kean.Domain.Kernel.Services
             }
         }
 
-        // ==================== 读（内存镜像） ====================
+        // ==================== 读（无锁不可变快照，不被 DB 写穿阻塞） ====================
 
-        public IReadOnlyList<JobRecord> All() { lock (_tx) return _mem.All(); }
+        public IReadOnlyList<JobRecord> All() => _mem.AllSnapshot();
 
-        public JobRecord? Get(string jobId) { lock (_tx) return _mem.Get(jobId); }
+        public JobRecord? Get(string jobId) => _mem.GetSnapshot(jobId);
 
-        public IReadOnlyDictionary<string, int> PortRemaining() { lock (_tx) return _mem.PortRemaining(); }
+        public IReadOnlyDictionary<string, int> PortRemaining() => _mem.PortRemainingSnapshot();
 
-        // ==================== 写（写穿） ====================
+        // ==================== 写（写穿：DB 成功后再发布只读快照，避免脏读） ====================
 
         public void Add(JobRecord job)
         {
             lock (_tx)
             {
                 _mem.Add(job);
-                var after = _mem.Get(job.JobId)!;
+                var after = _mem.GetWorking(job.JobId)!;
                 try
                 {
                     var now = DateTime.UtcNow;
@@ -112,6 +117,7 @@ namespace Kean.Domain.Kernel.Services
                             throw new InvalidOperationException($"作业 {after.JobId} 在库里已存在且未结束（{status}）");
                         }
                     });
+                    _mem.PublishSnapshot();
                 }
                 catch
                 {
@@ -125,7 +131,7 @@ namespace Kean.Domain.Kernel.Services
         {
             lock (_tx)
             {
-                var before = _mem.Get(jobId);
+                var before = _mem.GetWorking(jobId);
                 var r = _mem.TryClaim(jobId, expectedVersion, rmsId, nowTick);
                 if (!r.Success || before == null) return r;
                 var err = Commit(before);
@@ -137,7 +143,7 @@ namespace Kean.Domain.Kernel.Services
         {
             lock (_tx)
             {
-                var before = _mem.Get(jobId);
+                var before = _mem.GetWorking(jobId);
                 return before != null && _mem.Transition(jobId, claimVersion, from, to, nowTick, mutate) && Commit(before) == null;
             }
         }
@@ -146,7 +152,7 @@ namespace Kean.Domain.Kernel.Services
         {
             lock (_tx)
             {
-                var before = _mem.Get(jobId);
+                var before = _mem.GetWorking(jobId);
                 return before != null && _mem.ReleaseToPool(jobId, claimVersion, nowTick, reason) && Commit(before) == null;
             }
         }
@@ -155,7 +161,7 @@ namespace Kean.Domain.Kernel.Services
         {
             lock (_tx)
             {
-                var before = _mem.Get(jobId);
+                var before = _mem.GetWorking(jobId);
                 return before != null && _mem.Complete(jobId, claimVersion, nowTick) && Commit(before) == null;
             }
         }
@@ -200,7 +206,7 @@ namespace Kean.Domain.Kernel.Services
         private string? Commit(JobRecord before)
         {
             var events = _mem.DrainOutbox();
-            var after = _mem.Get(before.JobId)!;
+            var after = _mem.GetWorking(before.JobId)!;
             var ids = events.Select(_ => Guid.NewGuid()).ToList();
             long seq = _outboxSeq;
             try
@@ -225,6 +231,7 @@ namespace Kean.Domain.Kernel.Services
             }
             _outboxSeq = seq + events.Count;
             for (int i = 0; i < events.Count; i++) _pending.Add((ids[i], events[i]));
+            _mem.PublishSnapshot();
             return null;
         }
 
@@ -243,7 +250,7 @@ namespace Kean.Domain.Kernel.Services
             job_id = j.JobId,
             kind = j.Kind.ToString(),
             status = j.Status.ToString(),
-            active = InMemoryJobStore.IsActive(j.Status),
+            active = JobRules.IsActive(j.Status),
             priority = j.Priority,
             order_time_utc = DateTime.SpecifyKind(j.OrderTimeUtc, DateTimeKind.Utc),
             pickup_layer = j.Pickup.Layer,

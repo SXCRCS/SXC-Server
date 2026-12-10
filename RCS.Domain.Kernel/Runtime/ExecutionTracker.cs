@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -28,16 +32,16 @@ internal sealed class ExecutionTracker
     private readonly RouteLifecycle _routes;
     private readonly VehicleLifecycle _life;
 
-    public ExecutionTracker(KernelConfig cfg, IVehicleCommandPort cmd, Dictionary<int, VehicleRuntime> vehicles, ReservationTable table, SiteState state, SiteTicks ticks, KernelIo io, KernelJournal journal, VehicleFlags flags, LeaseService leases, PermitService permits, RequestTracker requests, RouteLifecycle routes, VehicleLifecycle life)
+    public ExecutionTracker(RuntimeContext ctx, VehicleFlags flags, LeaseService leases, PermitService permits, RequestTracker requests, RouteLifecycle routes, VehicleLifecycle life)
     {
-        _cfg = cfg;
-        _cmd = cmd;
-        _vehicles = vehicles;
-        _table = table;
-        _state = state;
-        _ticks = ticks;
-        _io = io;
-        _journal = journal;
+        _cfg = ctx.Cfg;
+        _cmd = ctx.Cmd;
+        _vehicles = ctx.Vehicles;
+        _table = ctx.Table;
+        _state = ctx.State;
+        _ticks = ctx.Ticks;
+        _io = ctx.Io;
+        _journal = ctx.Journal;
         _flags = flags;
         _leases = leases;
         _permits = permits;

@@ -1,0 +1,230 @@
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Legacy;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+using Kean.Domain.Kernel.Vehicles;
+using Microsoft.Extensions.Logging;
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Kean.Domain.Kernel.Services;
+
+/// <summary>
+/// 内核运行会话装配工厂契约：将复杂的会话对象图构建、逆序失败清理、派车执行器 / 投影 / 自动登记接线从 StartKernelCommandHandler 中抽离。
+/// </summary>
+public interface IKernelSessionFactory
+{
+    Task<KernelSession> BuildAsync(KernelMode mode, string operatorId, CancellationToken ct);
+}
+
+/// <summary>
+/// 内核运行会话装配工厂实现。
+/// </summary>
+public sealed class KernelSessionFactory(
+    ILogger<KernelSessionFactory> logger,
+    KernelOptions options,
+    ISiteMapService maps,
+    IScopeFactory<KernelSessionStores> storeScopes,
+    IKernelAuditSink audit,
+    IVehicleLinkProvider links,
+    IVehicleModelProvider vehicleModels,
+    ILiftPortProvider liftPorts,
+    IBusinessTaskPort business,
+    IKernelProjectionSink projection,
+    IKernelPolicyFactory policies,
+    ILegacyDictConfigAdapter legacyDictConfig
+) : IKernelSessionFactory
+{
+    public async Task<KernelSession> BuildAsync(KernelMode mode, string operatorId, CancellationToken ct)
+    {
+        var cleanup = new Stack<Func<ValueTask>>();
+        try
+        {
+            return await BuildCoreAsync(mode, operatorId, cleanup, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            while (cleanup.Count > 0)
+            {
+                try { await cleanup.Pop()().ConfigureAwait(false); }
+                catch (Exception e) { logger.LogWarning(DomainParameter.LogEventId, e, "内核启动失败后的回收出错。"); }
+            }
+            throw;
+        }
+    }
+
+    private async Task<KernelSession> BuildCoreAsync(KernelMode mode, string op, Stack<Func<ValueTask>> cleanup, CancellationToken ct)
+    {
+        var pub = await maps.PublishAsync(options.Map, op).ConfigureAwait(false);
+        foreach (var w in pub.Warnings) logger.LogWarning(DomainParameter.LogEventId, "地图发布告警：{Warning}", w);
+
+        var map = pub.Map with { Config = KernelConfig.ForProduction(pub.Map.Config, options.DevicePortTimeoutMs, options.StoreTimeoutMs) };
+
+        var storeScope = storeScopes.Create();
+        cleanup.Push(() => { storeScope.Dispose(); return ValueTask.CompletedTask; });
+        var stores = storeScope.Service;
+        stores.Bind(map, pub.BuildId, pub.ConfigVersion);
+
+        var link = await links.CreateAsync(ct).ConfigureAwait(false);
+        cleanup.Push(async () => await link.CloseAsync().ConfigureAwait(false));
+
+        var seerByCode = await maps.LoadSeerAsync().ConfigureAwait(false);
+        var seer = new Dictionary<int, CellSeer>();
+        int seerMissing = 0;
+        foreach (var (code, v) in seerByCode)
+        {
+            if (pub.Codes.TryGetCell(code, out int cell)) seer[cell] = v; else seerMissing++;
+        }
+        if (seerMissing > 0) logger.LogWarning(DomainParameter.LogEventId, "WCS_CELL 有 {Count} 个格码不在已发布地图上，其实测坐标忽略。", seerMissing);
+        var codec = vehicleModels.CreateCodec(map, link.DeviceNos, seer);
+
+        var g = options.Gateway;
+        var gwOptions = new VehicleGatewayOptions
+        {
+            AckTimeoutMs = g.AckTimeoutMs, MaxResend = g.MaxResend, OfflineMs = g.OfflineMs, SettleFrames = g.SettleFrames,
+            StopEvidenceTimeoutMs = g.StopEvidenceTimeoutMs, PermitRetryMs = g.PermitRetryMs, TelemetryPeriodMs = g.TelemetryPeriodMs,
+            MaxSegmentCells = g.MaxSegmentCells, TimerMs = g.TimerMs, Shadow = mode == KernelMode.Shadow,
+            MailboxWarnDepth = g.MailboxWarnDepth, NoProgressMs = g.NoProgressMs,
+            LiftEntryTimeoutMs = g.LiftEntryTimeoutMs, LiftRideTimeoutMs = g.LiftRideTimeoutMs,
+        };
+        var model = vehicleModels.CreateAdapter();
+        var clock = new MonotonicClock();
+        var lift = await liftPorts.CreateAsync(options.Map.Lifts, ct).ConfigureAwait(false);
+        if (lift == null && options.Map.Lifts.Count > 0)
+            logger.LogWarning(DomainParameter.LogEventId, "配置了 {Count} 台提升机，但一台都没接上（检查 Kernel:Map:Lifts 的 DeviceId 与 WCS_DEVICE），本次不允许换层。", options.Map.Lifts.Count);
+        var gateway = new TcpVehicleGateway(map, model, codec, link.Link, stores.DeviceTasks, clock, gwOptions, lift: lift,
+            log: s => logger.LogInformation(DomainParameter.LogEventId, "车辆网关：{Message}", s));
+        cleanup.Push(async () => await gateway.DisposeAsync().ConfigureAwait(false));
+        foreach (var rms in link.DeviceNos.Keys) gateway.AddVehicle(rms);
+
+        var runtime = new SiteRuntime(map, new IVehicleAdapter[] { model }, gateway, gateway, clock, stores.Store, auditSink: audit);
+        cleanup.Push(() => { runtime.Dispose(); return ValueTask.CompletedTask; });
+        gateway.AttachPermitPort(runtime.PermitPort);
+
+        await runtime.RecoverAsync().ConfigureAwait(false);
+        var loadedCodes = await maps.LoadLoadedCellsAsync().ConfigureAwait(false);
+        var loadedCells = new List<int>(loadedCodes.Count);
+        foreach (var code in loadedCodes)
+            if (pub.Codes.TryGetCell(code, out int cellIdx)) loadedCells.Add(cellIdx);
+        await runtime.SetInitialGoodsStateAsync(loadedCells).ConfigureAwait(false);
+        logger.LogInformation(DomainParameter.LogEventId, "内核货位有货态初始化完成：同步有货格 {Count} 个（源库命中 {Total} 个）。", loadedCells.Count, loadedCodes.Count);
+        int adopted = await gateway.RecoverAsync().ConfigureAwait(false);
+        var known = runtime.Query().Vehicles.Select(v => v.RmsId).ToHashSet();
+        logger.LogInformation(DomainParameter.LogEventId, "内核恢复完成：库里车辆 {Vehicles} 台，取回活动设备任务 {Tasks} 条。", known.Count, adopted);
+        foreach (var rms in known.Where(r => !link.DeviceNos.ContainsKey(r)))
+            logger.LogWarning(DomainParameter.LogEventId, "库里的车 {Rms} 不在当前链路配置里（WCS_DEVICE 未配或已删除），它不会再有上报。", rms);
+
+        var session = new KernelSession(mode, pub, runtime, gateway, link, clock, storeScope,
+            log: s => logger.LogWarning(DomainParameter.LogEventId, "{Message}", s));
+
+        if (mode == KernelMode.Active) await BuildDispatchAsync(session, map, model, clock, gateway, stores.Jobs).ConfigureAwait(false);
+        if (options.Projection.Enabled) AttachProjection(session);
+        if (options.AutoRegisterVehicles) HookAutoRegister(session, model.ModelId, known);
+
+        await link.OpenAsync().ConfigureAwait(false);
+        return session;
+    }
+
+    private async Task BuildDispatchAsync(KernelSession session, SiteMap map, IVehicleAdapter model, IClock clock, TcpVehicleGateway gateway, IPersistentJobStore sessionJobs)
+    {
+        var runtime = session.Runtime;
+        sessionJobs.BindClock(runtime.UtcOfTick, runtime.TickOfUtc);
+        int loaded = sessionJobs.Load();
+        var telemetry = new TelemetryStore();
+        long seq = 0;
+        gateway.Telemetry += e => telemetry.Report(e.RmsId, e.BatteryPercent, clock.UtcNow, Interlocked.Increment(ref seq));
+
+        var baseCfg = StrategyConfig.Default(Math.Max(1, session.Publication.ConfigVersion));
+        var charging = await legacyDictConfig.BuildChargingConfigAsync(baseCfg.Charging).ConfigureAwait(false);
+        var layer = await legacyDictConfig.BuildLayerConfigAsync(
+            baseCfg.Layer with { AllowChangeLayer = gateway.Lift != null, LayerRebalanceEnabled = gateway.Lift != null },
+            map, session.Publication.Codes).ConfigureAwait(false);
+        var cfg = (baseCfg with { Charging = charging, Layer = layer }).Validate();
+        var chargers = ChargersOf(map, session.Publication.Codes);
+        if (charging.Enabled && chargers.Count == 0)
+            logger.LogWarning(DomainParameter.LogEventId, "内核充电已启用，但地图上没有充电格（Kernel:Map:ChargerDicts 未配或字典为空），车不会被派去充电。");
+
+        var builder = new StrategySnapshotBuilder(options.SiteId, runtime, map, () => cfg, sessionJobs, telemetry,
+            session.Link.DeviceNos.Keys.Select(r => new VehicleProfile(r)), chargers, () => clock.UtcNow, runtime.UtcOfTick(0));
+        var moves = new KernelMoveGateway(runtime, map, () => cfg.Version, builder.GenerationOf);
+        var models = new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model };
+        var coordinator = new DispatchCoordinator(options.SiteId, cfg, map, models, sessionJobs, moves, builder,
+            policies.CreateDispatchPolicy(cfg), policies.CreateChargingPolicy(cfg), () => clock.UtcNow);
+
+        var bridge = new BusinessBridge(map, session.Publication.Codes, business, sessionJobs, coordinator, moves,
+            (rms, kind) => gateway.ServiceAsync(rms, kind), () => runtime.Query().Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,
+            info: s => logger.LogInformation(DomainParameter.LogEventId, "业务桥接：{Message}", s),
+            warn: s => logger.LogWarning(DomainParameter.LogEventId, "业务桥接：{Message}", s),
+            onGoodsChanged: (cell, hasGoods) => runtime.SetGoodsStateAsync(cell, hasGoods));
+        session.AttachDispatch(coordinator, sessionJobs, moves, bridge, cfg, chargers);
+
+        logger.LogInformation(DomainParameter.LogEventId, "派车执行器已组装：加载未结束作业 {Jobs} 条（策略配置版本 {Version}，充电 {Charging}，触发 {Low}% / 结束 {Full}%，充电位 {Chargers} 个）。",
+            loaded, cfg.Version, cfg.Charging.Enabled ? "开" : "关", cfg.Charging.ChargeThreshold, cfg.Charging.ResumeThreshold, chargers.Count);
+        if (cfg.Layer.LayerRebalanceEnabled)
+            logger.LogInformation(DomainParameter.LogEventId, "层均衡已启用：评估周期 {Period} 秒，防抖 {Debounce} 秒，允许换层电量 {Soc}，允许换层任务数 {Limit}，有避让点的层 {Layers} 个。",
+                cfg.Layer.EvalPeriodSeconds, cfg.Layer.DebounceSeconds, cfg.Layer.AllowChangeLayerSoc?.ToString() ?? "未配", cfg.Layer.AllowChangeLayerTaskLimit?.ToString() ?? "未配",
+                cfg.Layer.FreeParkingCells?.Count ?? 0);
+    }
+
+    public static IReadOnlyList<ChargerConfig> ChargersOf(SiteMap map, CellCodeIndex codes) =>
+        map.Cells.Where(c => c.Type == CellType.Charger)
+            .Select(c => new ChargerConfig(codes.CodeOf(c.CellIdx) ?? $"CH-{c.CellIdx}", map.LayerOf(c.CellIdx), c.CellIdx, TravelAxis.Cross))
+            .ToList();
+
+    private void AttachProjection(KernelSession session)
+    {
+        var writer = new ProjectionWriter(options.SiteId, session.Publication, session.Mode, projection,
+            rms => session.Gateway.View(rms)?.LastTaskNo ?? 0,
+            () =>
+            {
+                if (session.Jobs == null) return null;
+                HashSet<int>? set = null;
+                foreach (var j in session.Jobs.All())
+                {
+                    if (j.Kind == IntentKind.Charging && j.Status == JobStatus.InService && j.ClaimedBy is int r)
+                        (set ??= new HashSet<int>()).Add(r);
+                }
+                return set;
+            },
+            options.Projection.PeriodMs,
+            warn: s => logger.LogWarning(DomainParameter.LogEventId, "{Message}", s));
+        session.Runtime.SnapshotPublished += writer.OnSnapshot;
+        session.Gateway.Telemetry += writer.OnTelemetry;
+        session.AttachProjection(writer);
+        writer.Start();
+    }
+
+    private void HookAutoRegister(KernelSession session, string modelId, HashSet<int> known)
+    {
+        var pending = new ConcurrentDictionary<int, byte>();
+        foreach (var rms in known) pending[rms] = 1;
+        session.Gateway.PositionChanged += e =>
+        {
+            if (!e.Confirmed || !session.Link.DeviceNos.ContainsKey(e.RmsId) || !pending.TryAdd(e.RmsId, 1)) return;
+            session.Runtime.RegisterVehicleAsync(e.RmsId, modelId, e.Pose).ContinueWith(t =>
+            {
+                if (t.IsFaulted)
+                {
+                    pending.TryRemove(e.RmsId, out _);
+                    logger.LogWarning(DomainParameter.LogEventId, t.Exception?.GetBaseException(), "自动登记车 {Rms} 失败，下一条位置重试。", e.RmsId);
+                }
+                else
+                {
+                    session.Gateway.Reannounce(e.RmsId);
+                    Interlocked.Increment(ref session._autoRegistered);
+                    logger.LogInformation(DomainParameter.LogEventId, "自动登记车 {Rms}：{Code}（全局格 {Cell}）。",
+                        e.RmsId, session.Publication.Codes.CodeOf(e.Pose.CellIdx) ?? "?", e.Pose.CellIdx);
+                }
+            }, TaskScheduler.Default);
+        };
+    }
+}

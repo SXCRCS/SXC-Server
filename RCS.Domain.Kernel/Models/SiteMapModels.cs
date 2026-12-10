@@ -1,3 +1,6 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Adapters;
 namespace Kean.Domain.Kernel.Models;
 
 /// <summary>shk：一个格的实测坐标（毫米，WCS_CELL.x_seer / y_seer；0 = 未测，由距离表插值兜底）【迁移方案§2.3.11 D-6】</summary>

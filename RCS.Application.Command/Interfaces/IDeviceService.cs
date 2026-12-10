@@ -70,9 +70,6 @@ namespace Kean.Application.Command.Interfaces
         /// </summary>
         System.Threading.Tasks.Task CompleteInstruction();
 
-
-        System.Threading.Tasks.Task RmsTaskSchedule();
-
         /// <summary>
         /// 禁用单车
         /// </summary>
@@ -97,62 +94,11 @@ namespace Kean.Application.Command.Interfaces
         /// <returns></returns>
         Task<Failure> ManualRmsTaskStep(long id, int vehicles,int status,int taskKind);
 
-
-        /// <summary>
-        /// 自动换层
-        /// </summary>
-        /// <returns></returns>
-        System.Threading.Tasks.Task TaskAutoChangeLayerTask();
-
-
-        /// <summary>
-        /// 故障处理导致路径被堵住 重新算路
-        /// </summary>
-        /// <returns></returns>
-        System.Threading.Tasks.Task TaskAutoCheckOtherRoute();
-
-
-        /// <summary>
-        /// Update  KUn 4.0  自动充电
-        /// </summary>
-        /// <returns></returns>
-        System.Threading.Tasks.Task AutoBatteyTask();
-
-
         /// <summary>
         /// 安全门
         /// </summary>
         /// <returns></returns>
         System.Threading.Tasks.Task AutoSafeDoorTask();
-
-
-        System.Threading.Tasks.Task RmsUpToGetGoodsTask();
-
-       /// <summary>
-       /// 自动完成小任务
-       /// </summary>
-       /// <returns></returns>
-        System.Threading.Tasks.Task AutoFinishInstructionTask();
-
-        /// <summary>
-        /// 自动完成大任务四向车
-        /// </summary>
-        /// <returns></returns>
-        System.Threading.Tasks.Task AutoFinishRmsTask();
-
-
-        /// <summary>
-        /// 四向车选车
-        /// </summary>
-        /// <returns></returns>
-        System.Threading.Tasks.Task AutoDealSelectRmsTask();
-
-
-        /// <summary>
-        /// 处理死锁
-        /// </summary>
-        /// <returns></returns>
-        System.Threading.Tasks.Task AutoChechDeathLockTask();
 
         /// <summary>
         /// 自动申请空托盘
@@ -191,10 +137,6 @@ namespace Kean.Application.Command.Interfaces
         /// <returns></returns>
         Task<bool> ManualForbiddenVehicles(bool loaded);
 
-
-
-
-        System.Threading.Tasks.Task RmsInstructionsSchedule();
         /// <summary>
         /// 手动指令
         /// </summary>

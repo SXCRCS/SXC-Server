@@ -1,4 +1,12 @@
-﻿// 迁移期旧系统桥接（防腐层）：只为对接旧表 / 旧作业 / 旧人工入口而存在；旧系统下线后整个 Legacy 目录删除（2026-12-09 DDD 重构集中到此）
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+// 迁移期旧系统桥接（防腐层）：只为对接旧表 / 旧作业 / 旧人工入口而存在；旧系统下线后整个 Legacy 目录删除（2026-12-09 DDD 重构集中到此）
 namespace Kean.Domain.Kernel.Legacy;
 
 /// <summary>
@@ -14,7 +22,7 @@ public sealed class ProjectionWriter : IAsyncDisposable
     private readonly bool _active;
     private readonly IKernelProjectionSink _sink;
     private readonly Func<int, int> _taskNoOf;
-    private readonly Func<int, bool> _chargingOf;
+    private readonly Func<IReadOnlySet<int>?> _chargingVehiclesOf;
     private readonly int _periodMs;
     private readonly Action<string> _warn;
     private readonly object _sync = new();
@@ -27,13 +35,24 @@ public sealed class ProjectionWriter : IAsyncDisposable
     private int _writes;
     private string? _lastError;
 
-    /// <summary>shk：构造（由 StartKernel 组装）：taskNoOf = 车载任务号、chargingOf = 是否在桩充电【迁移方案§2.3.12 E-4】</summary>
+    /// <summary>shk：构造（由 KernelSessionFactory 组装）：taskNoOf = 车载任务号、chargingVehiclesOf = 批量获取当前在桩充电车号集合（每批只取一次，避免 O(V*J) 锁复制）</summary>
     public ProjectionWriter(string siteId, SitePublication publication, KernelMode mode, IKernelProjectionSink sink,
-                            Func<int, int> taskNoOf, Func<int, bool> chargingOf, int periodMs, Action<string>? warn = null)
+                            Func<int, int> taskNoOf, Func<IReadOnlySet<int>?> chargingVehiclesOf, int periodMs, Action<string>? warn = null)
     {
         _siteId = siteId; _pub = publication; _active = mode == KernelMode.Active; _sink = sink;
-        _taskNoOf = taskNoOf; _chargingOf = chargingOf; _periodMs = Math.Max(50, periodMs); _warn = warn ?? (_ => { });
+        _taskNoOf = taskNoOf; _chargingVehiclesOf = chargingVehiclesOf; _periodMs = Math.Max(50, periodMs); _warn = warn ?? (_ => { });
     }
+
+    /// <summary>兼容旧签名：单车回调版本</summary>
+    public ProjectionWriter(string siteId, SitePublication publication, KernelMode mode, IKernelProjectionSink sink,
+                            Func<int, int> taskNoOf, Func<int, bool> chargingOf, int periodMs, Action<string>? warn = null)
+        : this(siteId, publication, mode, sink, taskNoOf,
+            () => null, periodMs, warn)
+    {
+        _legacyChargingOf = chargingOf;
+    }
+
+    private readonly Func<int, bool>? _legacyChargingOf;
 
     /// <summary>shk：累计写出的车次（诊断 / 验收用）</summary>
     public int Writes => Volatile.Read(ref _writes);
@@ -75,10 +94,12 @@ public sealed class ProjectionWriter : IAsyncDisposable
         Dictionary<int, int> battery;
         lock (_sync) { snap = _latest; battery = new Dictionary<int, int>(_battery); }
         if (snap is null) return 0;
+        var chargingSet = _legacyChargingOf == null ? _chargingVehiclesOf() : null;
         var changed = new List<(VehicleProjection P, string Sig)>();
         foreach (var v in snap.Vehicles)
         {
-            var p = Project(v, battery.TryGetValue(v.RmsId, out var b) ? b : null);
+            bool charging = _legacyChargingOf != null ? _legacyChargingOf(v.RmsId) : chargingSet?.Contains(v.RmsId) == true;
+            var p = Project(v, battery.TryGetValue(v.RmsId, out var b) ? b : null, charging);
             string sig = Signature(p);
             lock (_sync) if (_written.TryGetValue(v.RmsId, out var old) && old == sig) continue;
             changed.Add((p, sig));
@@ -110,10 +131,12 @@ public sealed class ProjectionWriter : IAsyncDisposable
     /// shk：按旧语义换算一台车（用户 2026-12-08 确认）：rms_status 空闲 1 / 作业 2 / 故障、维护、离线 30；hand_status 维护 0 其余 1；
     /// shk：前端 state：离线 Offline、故障 / 维护 Error、在桩充电 Charging、作业 Running、其余 Idle【迁移方案§2.3.12 E-4】
     /// </summary>
-    public VehicleProjection Project(VehicleView v, int? battery)
+    public VehicleProjection Project(VehicleView v, int? battery) =>
+        Project(v, battery, _legacyChargingOf != null ? _legacyChargingOf(v.RmsId) : _chargingVehiclesOf()?.Contains(v.RmsId) == true);
+
+    public VehicleProjection Project(VehicleView v, int? battery, bool charging)
     {
         var map = _pub.Map;
-        bool charging = _chargingOf(v.RmsId);
         bool down = !v.Online || v.State is VehicleState.Fault or VehicleState.Maintenance or VehicleState.Offline;
         int status = down ? 30 : v.State == VehicleState.Working ? 2 : 1;
         string front = !v.Online || v.State == VehicleState.Offline ? "Offline"

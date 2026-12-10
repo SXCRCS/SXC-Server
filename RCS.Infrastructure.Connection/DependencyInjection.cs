@@ -1,4 +1,5 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Kean.Infrastructure.Connection
 {
@@ -36,6 +37,13 @@ namespace Kean.Infrastructure.Connection
             services.AddSingleton<Domain.Device.Connections.SiemensPlcVehical17Connection, SiemensPlcVehical17Connection>();
             services.AddSingleton<Domain.Device.Connections.SiemensPlcVehical18Connection, SiemensPlcVehical18Connection>();
             services.AddSingleton<Domain.Device.Connections.GalaxisTcpConnection, GalaxisTcpConnection>();
+
+            // 调度内核设备/提升机/前端适配实现（自 Domain.Device 迁入基础设施连接层，彻底切断 Domain.Device → Domain.Kernel 引用）
+            services.TryAddSingleton(new Kernel.Galaxis.GalaxisOptions());
+            services.AddSingleton<Domain.Kernel.Vehicles.IVehicleLinkProvider, Kernel.GalaxisVehicleLinkProvider>();
+            services.AddSingleton<Domain.Kernel.Vehicles.IVehicleModelProvider, Kernel.GalaxisFourWayModelProvider>();
+            services.AddSingleton<Domain.Kernel.Vehicles.ILiftPortProvider, Kernel.ElevatorLiftPortProvider>();
+            services.AddSingleton<Domain.Kernel.Connections.IKernelFrontendNotifier, Kernel.KernelFrontendNotifier>();
         }
     }
 }

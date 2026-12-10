@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Runtime;
 namespace Kean.Domain.Kernel.Vehicles;
 
 // shk：线 D 车辆网关的协议无关契约：链路（收发帧）、车型编解码（帧 ↔ 规范化状态 / 命令）、提升机乘梯端口、网关参数。

@@ -6,14 +6,12 @@
     <members>
         <member name="T:Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground">
             <summary>
-            GALAXIS 穿梭板 TCP 通讯后台：连接归原程序，内核只经 TcpVehicleGateway 入队、启动时校验链路在监听。
-            Kernel:Mode = Off 时不打开（穿梭板只由内核调度，旧调度不支持 Galaxis 协议），保持迁移前行为。
+            GALAXIS 穿梭板 TCP 通讯后台：连接归原程序，内核启用时打开监听；完全经应用层接口驱动，不直接引用 Domain.Kernel，且通过 IScopeFactory 安全调用 Scoped 服务。
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground.#ctor(Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground},Kean.Domain.Kernel.KernelOptions,Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground.#ctor(Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Backgrounds.GalaxisTcpBackground},Kean.Application.Command.Interfaces.IKernelRuntimeDriver,Kean.Domain.IScopeFactory{Kean.Application.Command.Interfaces.IDeviceService})">
             <summary>
-            GALAXIS 穿梭板 TCP 通讯后台：连接归原程序，内核只经 TcpVehicleGateway 入队、启动时校验链路在监听。
-            Kernel:Mode = Off 时不打开（穿梭板只由内核调度，旧调度不支持 Galaxis 协议），保持迁移前行为。
+            GALAXIS 穿梭板 TCP 通讯后台：连接归原程序，内核启用时打开监听；完全经应用层接口驱动，不直接引用 Domain.Kernel，且通过 IScopeFactory 安全调用 Scoped 服务。
             </summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Backgrounds.InitDictdateBackground">
@@ -28,23 +26,13 @@
         </member>
         <member name="T:Kean.Presentation.Rest.Backgrounds.KernelBackground">
             <summary>
-            shk：调度内核后台（常驻单实例，C-4）：Kernel:Mode = Off 直接返回，主程序行为与迁移前一致；
-            shk：否则经 IKernelService 启动内核（失败按 StartRetrySec 重试，期间内核不挂载、旧系统不受影响），再用 PeriodicTimer 按 Kernel:TickMs 驱动内核定时拍；
-            shk：关停时先停定时、再停内核（网关 → 链路 → 内核）。不用 Hangfire 驱动：内核拍必须是单实例、不重入、不被清空的常驻循环【迁移方案§2.3.12 E-1 / §3.5】
+            调度内核后台（常驻单实例）：完全经应用层接口 IKernelService / IKernelRuntimeDriver 驱动，不直接引用 Domain.Kernel 内部对象。
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Backgrounds.KernelBackground.#ctor(Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Backgrounds.KernelBackground},Kean.Domain.Kernel.KernelOptions,Kean.Domain.Kernel.KernelHost,Kean.Domain.IScopeFactory{Kean.Application.Command.Interfaces.IKernelService})">
+        <member name="M:Kean.Presentation.Rest.Backgrounds.KernelBackground.#ctor(Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Backgrounds.KernelBackground},Kean.Application.Command.Interfaces.IKernelRuntimeDriver,Kean.Domain.IScopeFactory{Kean.Application.Command.Interfaces.IKernelService})">
             <summary>
-            shk：调度内核后台（常驻单实例，C-4）：Kernel:Mode = Off 直接返回，主程序行为与迁移前一致；
-            shk：否则经 IKernelService 启动内核（失败按 StartRetrySec 重试，期间内核不挂载、旧系统不受影响），再用 PeriodicTimer 按 Kernel:TickMs 驱动内核定时拍；
-            shk：关停时先停定时、再停内核（网关 → 链路 → 内核）。不用 Hangfire 驱动：内核拍必须是单实例、不重入、不被清空的常驻循环【迁移方案§2.3.12 E-1 / §3.5】
+            调度内核后台（常驻单实例）：完全经应用层接口 IKernelService / IKernelRuntimeDriver 驱动，不直接引用 Domain.Kernel 内部对象。
             </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Backgrounds.KernelBackground.ExecutorLoopAsync(System.Threading.CancellationToken)">
-            <summary>shk：执行器循环：按 Kernel:Bridge:TickMs 调当前会话的执行器拍（派车执行器 Tick + 业务桥接；会话为空 / 非 Active 时空转）；任何异常不冒出【迁移方案§2.3.12 E-3】</summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Backgrounds.KernelBackground.Call``1(System.Func{Kean.Application.Command.Interfaces.IKernelService,System.Threading.Tasks.Task{``0}})">
-            <summary>shk：在独立作用域里调应用服务（不把 Scoped 服务注入单例后台）</summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Backgrounds.SiemensPlcBackground">
             <summary>
@@ -367,6 +355,16 @@
             导出接口列表
             </summary>
             <response code="200">成功</response>
+        </member>
+        <member name="T:Kean.Presentation.Rest.Controllers.KernelController">
+            <summary>
+            调度内核运维与查询接口（严格经应用层命令服务 / 查询服务调用，不直接依赖 Domain.Kernel 内部对象）
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.KernelController.#ctor(Kean.Application.Command.Interfaces.IKernelService,Kean.Application.Query.Interfaces.IKernelQueryService)">
+            <summary>
+            调度内核运维与查询接口（严格经应用层命令服务 / 查询服务调用，不直接依赖 Domain.Kernel 内部对象）
+            </summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Controllers.LogsController">
             <summary>
@@ -999,56 +997,6 @@
             Update KUn 3.0 
             </summary>
         </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.AutoBatteyTaskJob">
-            <summary>
-            自动换层
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoBatteyTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
-            <summary>
-            自动换层
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.AutoChangeLayerTaskJob">
-            <summary>
-            自动换层
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoChangeLayerTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
-            <summary>
-            自动换层
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.AutoCheckDeathLockJob">
-            <summary>
-            自动换层
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoCheckDeathLockJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
-            <summary>
-            自动换层
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.AutoCheckOtherRouteTaskJob">
-            <summary>
-            自动更换路径
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoCheckOtherRouteTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
-            <summary>
-            自动更换路径
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.AutoDealSelectRmsTaskJob">
-            <summary>
-            四向车小任务完成
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoDealSelectRmsTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
-            <summary>
-            四向车小任务完成
-            </summary>
-        </member>
         <member name="T:Kean.Presentation.Rest.Jobs.AutoEmptyApplyTaskJob">
             <summary>
             自动换层
@@ -1057,26 +1005,6 @@
         <member name="M:Kean.Presentation.Rest.Jobs.AutoEmptyApplyTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
             <summary>
             自动换层
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.AutoFinishInstructionTaskJob">
-            <summary>
-            四向车小任务完成
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoFinishInstructionTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Jobs.RmsInstructionsScheduleJob},Kean.Domain.Shared.ILegacyJobGate)">
-            <summary>
-            四向车小任务完成
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.AutoFinishRmsTaskJob">
-            <summary>
-            四向车小任务完成
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.AutoFinishRmsTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Jobs.AutoFinishRmsTaskJob},Kean.Domain.Shared.ILegacyJobGate)">
-            <summary>
-            四向车小任务完成
             </summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Jobs.AutoGetManageTaskJob">
@@ -1127,46 +1055,6 @@
         <member name="M:Kean.Presentation.Rest.Jobs.InstructionSendJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
             <summary>
             设备指令发送作业 输送线发送
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.RmsInstructionsScheduleJob">
-            <summary>
-            设备指令发送作业
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.RmsInstructionsScheduleJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Jobs.RmsInstructionsScheduleJob},Kean.Domain.Shared.ILegacyJobGate)">
-            <summary>
-            设备指令发送作业
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.RmsTaskScheduleJob">
-            <summary>
-            设备指令发送作业
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.RmsTaskScheduleJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
-            <summary>
-            设备指令发送作业
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.RmsUpToGetGoodsTaskJob">
-            <summary>
-            自动换层
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.RmsUpToGetGoodsTaskJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Domain.Shared.ILegacyJobGate)">
-            <summary>
-            自动换层
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.WcsTaskWriteGate">
-            <summary>
-            Update KUn 109.0: 写任务互斥门闩（发送优先 / 完成可跳过），降低跨 Job 同秒死锁
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.WcsTaskWriteGate.TryEnterAsync(System.TimeSpan)">
-            <summary>
-            尝试进入写任务临界区；超时返回 false（由调用方决定跳过本轮）
             </summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Program">

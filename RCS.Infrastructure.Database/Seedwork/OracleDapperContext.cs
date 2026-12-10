@@ -2,6 +2,7 @@
 using Oracle.ManagedDataAccess.Client;
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Data;
 using System.Linq;
 using System.Threading.Tasks;
@@ -35,6 +36,22 @@ namespace Kean.Infrastructure.Database
             }
             return Connection.ExecuteScalarAsync<long>($"SELECT \"{sequenceName}\".NEXTVAL FROM DUAL", null, Transaction, CommandTimeout);
         }
+
+        public async Task<long> NextSequenceRangeAsync(string sequenceName, int count)
+        {
+            long first = await NextSequenceAsync(sequenceName).ConfigureAwait(false);
+            for (int i = 1; i < count; i++)
+            {
+                await NextSequenceAsync(sequenceName).ConfigureAwait(false);
+            }
+            return first;
+        }
+
+        public Task<int> ExecuteAsync(string sql, object param = null) =>
+            Connection.ExecuteAsync(sql, param, Transaction, CommandTimeout);
+
+        public Task<IEnumerable<TRow>> QueryAsync<TRow>(string sql, object param = null) =>
+            Connection.QueryAsync<TRow>(sql, param, Transaction, CommandTimeout);
 
         public ISchema<T> From<T>()
              where T : IEntity 

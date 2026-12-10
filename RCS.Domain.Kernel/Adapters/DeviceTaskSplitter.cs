@@ -1,4 +1,7 @@
-﻿// shk：迁自 kernel-demo Scheduling.Adapters/DeviceTasks.cs（第 68-101 行）（693e0a4），命名空间改为 Kean.Domain.Kernel.Adapters，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Runtime;
+// shk：迁自 kernel-demo Scheduling.Adapters/DeviceTasks.cs（第 68-101 行）（693e0a4），命名空间改为 Kean.Domain.Kernel.Adapters，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 namespace Kean.Domain.Kernel.Adapters;
 
 /// <summary>yzc: 段许可更新：按"只能走直线"切设备任务的纯函数（无状态，便于单测）</summary>

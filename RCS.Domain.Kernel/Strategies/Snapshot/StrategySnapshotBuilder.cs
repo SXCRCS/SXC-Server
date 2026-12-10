@@ -1,4 +1,13 @@
-﻿// shk：迁自 kernel-demo Scheduling.Strategies/Snapshot/StrategySnapshotBuilder.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies.Snapshot，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Dispatch;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Rules;
+using Kean.Domain.Kernel.Strategies.Trial;
+// shk：迁自 kernel-demo Scheduling.Strategies/Snapshot/StrategySnapshotBuilder.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies.Snapshot，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 
 namespace Kean.Domain.Kernel.Strategies.Snapshot;
 
@@ -118,7 +127,7 @@ public sealed class StrategySnapshotBuilder
         var cfg = _config();
         int now = ks.NowTick;
         var jobs = _store.All();
-        var activeByVehicle = jobs.Where(j => InMemoryJobStore.IsActive(j.Status) && j.ClaimedBy is not null)
+        var activeByVehicle = jobs.Where(j => JobRules.IsActive(j.Status) && j.ClaimedBy is not null)
             .GroupBy(j => j.ClaimedBy!.Value).ToDictionary(g => g.Key, g => g.First());
         var routes = ks.Routes.ToDictionary(r => r.Route.RouteId, r => r);
 
@@ -217,13 +226,13 @@ public sealed class StrategySnapshotBuilder
         {
             int? physical = ks.Vehicles.FirstOrDefault(v => v.LastConfirmed.Layer == ch.Layer
                 && (v.LastConfirmed.CellIdx == ch.CellIdx || v.OccupiedCells.Contains(ch.CellIdx)))?.RmsId;
-            var claimers = jobs.Where(j => j.Kind == IntentKind.Charging && j.ChargerCode == ch.Code && InMemoryJobStore.IsActive(j.Status) && j.ClaimedBy != physical)
+            var claimers = jobs.Where(j => j.Kind == IntentKind.Charging && j.ChargerCode == ch.Code && JobRules.IsActive(j.Status) && j.ClaimedBy != physical)
                 .OrderBy(j => j.ClaimVersion).ThenBy(j => j.JobId, StringComparer.Ordinal).Select(j => j.ClaimedBy!.Value).ToList();
             int? occupant = physical ?? (claimers.Count > 0 ? claimers[0] : null);
             int queue = physical is null ? Math.Max(0, claimers.Count - 1) : claimers.Count;
             // yzc: 评审修正：物理占位车没有本桩的活动充电认领 → 停占（不会自己离开），供 ChargerReach.Usable 判不可用
             bool parked = physical is int pr && !jobs.Any(j => j.Kind == IntentKind.Charging && j.ChargerCode == ch.Code
-                                                               && j.ClaimedBy == pr && InMemoryJobStore.IsActive(j.Status));
+                                                               && j.ClaimedBy == pr && JobRules.IsActive(j.Status));
             chargers.Add(new ChargerView(ch.Code, ch.Layer, ch.CellIdx, ch.EntryAxis, !UnhealthyChargers.Contains(ch.Code), occupant, queue, parked));
         }
 
@@ -239,7 +248,7 @@ public sealed class StrategySnapshotBuilder
                 occupants.Add(new LaneOccupant(v.RmsId, ord, IsDrivingOut(ks, v, lane)));
             }
             // yzc: 【章节12-Shk-策略模块】LaneLoad = 目标巷道当前作业车数（活动认领、非排队）+ 排队数（Queued）
-            var laneJobs = jobs.Where(j => j.Kind == IntentKind.Transport && InMemoryJobStore.IsActive(j.Status) && j.Lane?.LaneId == lane.LaneId).ToList();
+            var laneJobs = jobs.Where(j => j.Kind == IntentKind.Transport && JobRules.IsActive(j.Status) && j.Lane?.LaneId == lane.LaneId).ToList();
             int queued = laneJobs.Count(j => j.Status == JobStatus.Queued);
             int active = laneJobs.Where(j => j.Status != JobStatus.Queued && j.ClaimedBy is not null).Select(j => j.ClaimedBy!.Value).Distinct().Count();
             lanes.Add(new LaneView(lane.LaneId, lane.Cells.Count, active, queued, occupants));

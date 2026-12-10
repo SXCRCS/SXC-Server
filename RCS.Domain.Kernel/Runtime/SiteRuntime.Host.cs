@@ -1,4 +1,8 @@
-﻿// shk：迁自 kernel-demo Scheduling.Kernel/SiteRuntime.Host.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Runtime；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+// shk：迁自 kernel-demo Scheduling.Kernel/SiteRuntime.Host.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Runtime；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 // 2026-12-09 DDD 重构：通道 / 发布任务、写权令牌、限时等待三块基础设施机制分别抽到 HostOutbox / WriterFence / BoundedWait，
 // 本文件只保留 SiteRuntime 内部调用的同名薄封装（其他 partial 的调用点不变），逻辑不变。
 namespace Kean.Domain.Kernel.Runtime;

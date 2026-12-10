@@ -16,11 +16,16 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<EmbeddedResource Include="Kernel\Galaxis\GalaxisFaultCodes.json" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<ProjectReference Include="..\RCS.Domain.App\RCS.Domain.App.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Basic\RCS.Domain.Basic.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Device\RCS.Domain.Device.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Identity\RCS.Domain.Identity.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Interface\RCS.Domain.Interface.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Kernel\RCS.Domain.Kernel.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Message\RCS.Domain.Message.csproj" />
 		<ProjectReference Include="..\RCS.Domain.Seedwork\RCS.Domain.Seedwork.csproj" />
 		<ProjectReference Include="..\RCS.Infrastructure.Database\RCS.Infrastructure.Database.csproj" />

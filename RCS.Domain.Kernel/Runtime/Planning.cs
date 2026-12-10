@@ -1,8 +1,12 @@
-﻿// shk：迁自 kernel-demo Scheduling.Kernel/Planning.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Runtime，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+// shk：迁自 kernel-demo Scheduling.Kernel/Planning.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Runtime，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 // yzc: 编排层 #26/#27/#29 验收：PlannerP1Tests 要直接调用规划器、构造规划视图做穷举对照，因此把内部类型开放给验收程序集（只影响可见性，不影响行为）
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 [assembly: InternalsVisibleTo("Scheduling.AcceptanceTests")]
 
 namespace Kean.Domain.Kernel.Runtime;
@@ -24,7 +28,7 @@ internal sealed class DistanceCache {
     // yzc: 编排层 #29：纯网格图的缓存键车型标识（避让评分用，与任何真实 ModelId 都不会相同）
     private const string GridModelKey = "";
     private readonly int _capacity;
-    private readonly Dictionary<(long, int, string, int), int[]> _cache = new();
+    private readonly Dictionary<(long, int, string, int), (int[] Dist, LinkedListNode<(long, int, string, int)> Node)> _cache = new();
     private readonly LinkedList<(long, int, string, int)> _lru = new();
     // yzc: 编排层 #29：前驱表（反向邻接）按 (BuildId, 层号, ModelId) 只建一次，之后每个终点只做一次 O(边数) 的 BFS
     private readonly Dictionary<(long, int, string), int[][]> _preds = new();
@@ -51,14 +55,24 @@ internal sealed class DistanceCache {
     /// shk：现在锁只保护字典与 LRU 的读写。两个线程同时未命中同一键会各算一次（结果相同，纯函数），后到的直接用先入缓存的那份【迁移方案§5-C-12】
     /// </summary>
     private int[] GetCore((long, int, string, int) key, Func<int[]> build) {
-        lock (_sync) {   // yzc: 【章节13-编排层】并行算路共享缓存：查 / 建 / 淘汰整体互斥
-            if (_cache.TryGetValue(key, out var hit)) { _lru.Remove(key); _lru.AddFirst(key); return hit; }
+        lock (_sync) {   // yzc: 【章节13-编排层】并行算路共享缓存：O(1) 节点摘插 LRU，消除锁内线性扫描
+            if (_cache.TryGetValue(key, out var hit)) {
+                if (hit.Node != _lru.First) { _lru.Remove(hit.Node); _lru.AddFirst(hit.Node); }
+                return hit.Dist;
+            }
         }
         var d = build();   // shk：锁外计算（内部 Preds 用自己的锁）【迁移方案§5-C-12】
         lock (_sync) {
-            if (_cache.TryGetValue(key, out var raced)) { _lru.Remove(key); _lru.AddFirst(key); return raced; }   // shk：并发未命中，已有线程先入缓存
-            _cache[key] = d; _lru.AddFirst(key);
-            if (_cache.Count > _capacity) { var old = _lru.Last!.Value; _lru.RemoveLast(); _cache.Remove(old); }
+            if (_cache.TryGetValue(key, out var raced)) {
+                if (raced.Node != _lru.First) { _lru.Remove(raced.Node); _lru.AddFirst(raced.Node); }
+                return raced.Dist;
+            }
+            var node = _lru.AddFirst(key);
+            _cache[key] = (d, node);
+            if (_cache.Count > _capacity && _lru.Last is { } tail) {
+                _lru.RemoveLast();
+                _cache.Remove(tail.Value);
+            }
             return d;
         }
     }

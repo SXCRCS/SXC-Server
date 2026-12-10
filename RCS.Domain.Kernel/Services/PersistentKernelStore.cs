@@ -1,4 +1,7 @@
-﻿using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Snapshot;
+using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Repositories;
@@ -8,6 +11,7 @@ using Kean.Domain.Kernel.Strategies;
 using Kean.Domain.Kernel;
 using Kean.Domain.Shared;
 using Kean.Domain;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
@@ -26,6 +30,18 @@ namespace Kean.Domain.Kernel.Services
     {
         private readonly string _site = options.SiteId;
         private long _token;
+
+        // 会话级路线序号号段预取（Hi-Lo）：每次原子向 SQL Server 预取 100 个单调序号，将路线取号打库次数压低 99%
+        private const int RouteSeqBlockSize = 100;
+        private readonly SemaphoreSlim _seqGate = new(1, 1);
+        private long _seqNext;
+        private long _seqEnd;
+
+        // 会话级写剪枝缓存（仅在事务提交成功后更新，异常时按车失效，重启建新会话自动清零）：
+        // 路线一旦落库即不可变，缓存已入库 route_id 避免高频 CommitGrant/SaveProgress 重复 SELECT route；
+        // 缓存上次已同步的 Pending/Continuation 意图模型，未变更时跳过 2 次 SELECT active intent。
+        private readonly ConcurrentDictionary<string, byte> _knownRoutes = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<int, (VehicleIntentModel? Pending, VehicleIntentModel? Continuation)> _syncedIntents = new();
 
         public SiteMap? Map { get; private set; }
         public long BuildId { get; private set; }
@@ -155,30 +171,94 @@ namespace Kean.Domain.Kernel.Services
         // ==================== 车辆写 ====================
 
         public Task SaveVehicleAsync(VehicleWrite write) =>
-            Enqueue(write.RmsId, () => Tx(repo => WriteVehicle(repo, write.Snapshot, write.Op, 0, write.DeleteRouteIds)));
+            Enqueue(write.RmsId, () => RunVehicleWriteTx(write.Snapshot, write.Op, 0, write.DeleteRouteIds));
 
         public Task CommitRouteGroupAsync(RouteCommitGroup g) =>
-            Enqueue(g.RmsId, () => Tx(async repo =>
+            Enqueue(g.RmsId, async () =>
             {
-                var curRow = await repo.GetVehicleForUpdateAsync(_site, g.RmsId).ConfigureAwait(false);
-                long? cur = curRow?.commit_version;
-                if (cur is long cv && g.CommitVersion <= cv)
+                WriteCacheDelta? delta = null;
+                try
                 {
-                    if (g.Op != null && await ReceiptExists(repo, g.Op).ConfigureAwait(false)) return;
-                    throw new InvalidOperationException($"车{g.RmsId} 写组提交版本 {g.CommitVersion} 不大于库里的 {cv}，拒绝");
+                    await Tx(async repo =>
+                    {
+                        var curRow = await repo.GetVehicleForUpdateAsync(_site, g.RmsId).ConfigureAwait(false);
+                        long? cur = curRow?.commit_version;
+                        if (cur is long cv && g.CommitVersion <= cv)
+                        {
+                            if (g.Op != null && await ReceiptExists(repo, g.Op).ConfigureAwait(false)) return;
+                            throw new InvalidOperationException($"车{g.RmsId} 写组提交版本 {g.CommitVersion} 不大于库里的 {cv}，拒绝");
+                        }
+                        delta = await WriteVehicle(repo, g.Snapshot, g.Op, g.CommitVersion, g.DeleteRouteId is { } d ? new[] { d } : null).ConfigureAwait(false);
+                    }).ConfigureAwait(false);
+                    ApplyWriteCacheDelta(delta);
                 }
-                await WriteVehicle(repo, g.Snapshot, g.Op, g.CommitVersion, g.DeleteRouteId is { } d ? new[] { d } : null).ConfigureAwait(false);
-            }));
+                catch
+                {
+                    _syncedIntents.TryRemove(g.RmsId, out _);
+                    throw;
+                }
+            });
 
         public Task CommitGrantAsync(GrantCommitGroup g) =>
-            Enqueue(g.RmsId, () => Tx(async repo =>
+            Enqueue(g.RmsId, async () =>
             {
-                var now = DateTime.UtcNow;
-                await WriteVehicle(repo, g.Snapshot, g.Op, g.GrantedStep, null).ConfigureAwait(false);
-                foreach (var l in g.Acquired) await UpsertLease(repo, l, now).ConfigureAwait(false);
-            }));
+                WriteCacheDelta? delta = null;
+                try
+                {
+                    await Tx(async repo =>
+                    {
+                        var now = DateTime.UtcNow;
+                        delta = await WriteVehicle(repo, g.Snapshot, g.Op, g.GrantedStep, null).ConfigureAwait(false);
+                        foreach (var l in g.Acquired) await UpsertLease(repo, l, now).ConfigureAwait(false);
+                    }).ConfigureAwait(false);
+                    ApplyWriteCacheDelta(delta);
+                }
+                catch
+                {
+                    _syncedIntents.TryRemove(g.RmsId, out _);
+                    throw;
+                }
+            });
 
-        private async Task WriteVehicle(IKernelRuntimeRepository repo, VehicleSnapshot s, KernelOperation? op, long opVersion, IReadOnlyList<string>? deleteRouteIds)
+        private async Task RunVehicleWriteTx(VehicleSnapshot s, KernelOperation? op, long opVersion, IReadOnlyList<string>? deleteRouteIds)
+        {
+            WriteCacheDelta? delta = null;
+            try
+            {
+                await Tx(async repo =>
+                {
+                    delta = await WriteVehicle(repo, s, op, opVersion, deleteRouteIds).ConfigureAwait(false);
+                }).ConfigureAwait(false);
+                ApplyWriteCacheDelta(delta);
+            }
+            catch
+            {
+                _syncedIntents.TryRemove(s.RmsId, out _);
+                throw;
+            }
+        }
+
+        private sealed record WriteCacheDelta(
+            int RmsId,
+            List<string>? AddedRoutes,
+            List<string>? DroppedRoutes,
+            VehicleIntentModel? Pending,
+            VehicleIntentModel? Continuation);
+
+        private void ApplyWriteCacheDelta(WriteCacheDelta? delta)
+        {
+            if (delta == null) return;
+            if (delta.AddedRoutes != null)
+                foreach (var r in delta.AddedRoutes) _knownRoutes[r] = 1;
+            if (delta.DroppedRoutes != null)
+                foreach (var r in delta.DroppedRoutes) _knownRoutes.TryRemove(r, out _);
+            _syncedIntents[delta.RmsId] = (delta.Pending, delta.Continuation);
+        }
+
+        private static bool SameCachedIntent(VehicleIntentModel? a, VehicleIntentModel? b) =>
+            a == null && b == null || (a != null && b != null && SameIntent(a, b));
+
+        private async Task<WriteCacheDelta?> WriteVehicle(IKernelRuntimeRepository repo, VehicleSnapshot s, KernelOperation? op, long opVersion, IReadOnlyList<string>? deleteRouteIds)
         {
             var now = DateTime.UtcNow;
             var cur = await repo.GetVehicleForUpdateAsync(_site, s.RmsId).ConfigureAwait(false);
@@ -186,11 +266,15 @@ namespace Kean.Domain.Kernel.Services
             {
                 if (s.Version == cur.version && s.LastOperationId != cur.last_operation_id)
                     throw new InvalidOperationException($"车{s.RmsId} 快照版本 {s.Version} 与库里相同但内容不同（操作号不同），拒绝");
-                return;
+                return null;
             }
 
+            List<string>? addedRoutes = null;
             foreach (var r in new[] { s.Route, s.Residual?.Route }.Where(x => x != null))
-                await EnsureRoute(repo, s, r!, now).ConfigureAwait(false);
+            {
+                if (await EnsureRoute(repo, s, r!, now).ConfigureAwait(false))
+                    (addedRoutes ??= new List<string>(2)).Add(r!.RouteId);
+            }
 
             var row = ToRow(_site, s, now, Map);
             if (cur == null)
@@ -199,8 +283,13 @@ namespace Kean.Domain.Kernel.Services
                 await repo.UpdateVehicleAsync(row).ConfigureAwait(false);
 
             var geo = new CellGeo(Map, s.LastConfirmed.Layer);
-            await SyncIntent(repo, s, PendingKind, s.Pending == null ? null : ToIntentRow(_site, s.RmsId, geo, s.Pending), now).ConfigureAwait(false);
-            await SyncIntent(repo, s, ContinuationKind, s.Continuation == null ? null : ToIntentRow(_site, s.RmsId, geo, s.Continuation), now).ConfigureAwait(false);
+            var wantPending = s.Pending == null ? null : ToIntentRow(_site, s.RmsId, geo, s.Pending);
+            var wantCont = s.Continuation == null ? null : ToIntentRow(_site, s.RmsId, geo, s.Continuation);
+            bool hasCachedIntent = _syncedIntents.TryGetValue(s.RmsId, out var prevIntent);
+            if (!hasCachedIntent || !SameCachedIntent(prevIntent.Pending, wantPending))
+                await SyncIntent(repo, s, PendingKind, wantPending, now).ConfigureAwait(false);
+            if (!hasCachedIntent || !SameCachedIntent(prevIntent.Continuation, wantCont))
+                await SyncIntent(repo, s, ContinuationKind, wantCont, now).ConfigureAwait(false);
 
             var keep = new HashSet<string>(new[] { s.Route?.RouteId, s.Residual?.Route.RouteId }.Where(x => x != null)!);
             var drop = new[] { cur?.current_route_id, cur?.residual_route_id }.Concat(deleteRouteIds ?? Array.Empty<string>())
@@ -212,13 +301,16 @@ namespace Kean.Domain.Kernel.Services
                 await repo.DeleteUnreferencedRoutesAsync(_site, drop).ConfigureAwait(false);
 
             if (op != null) await WriteReceipt(repo, op, opVersion, s.Version).ConfigureAwait(false);
+            return new WriteCacheDelta(s.RmsId, addedRoutes, drop.Count > 0 ? drop : null, wantPending, wantCont);
         }
 
-        private async Task EnsureRoute(IKernelRuntimeRepository repo, VehicleSnapshot s, Route r, DateTime now)
+        private async Task<bool> EnsureRoute(IKernelRuntimeRepository repo, VehicleSnapshot s, Route r, DateTime now)
         {
-            if (await repo.RouteExistsForUpdateAsync(_site, r.RouteId).ConfigureAwait(false)) return;
+            if (_knownRoutes.ContainsKey(r.RouteId)) return false;
+            if (await repo.RouteExistsForUpdateAsync(_site, r.RouteId).ConfigureAwait(false)) return true;
             var steps = ToStepRows(_site, r, Map);
             await repo.InsertRouteAsync(ToRouteRow(_site, BuildId, ConfigVersion, s, r, steps, now, Map), steps).ConfigureAwait(false);
+            return true;
         }
 
         private async Task SyncIntent(IKernelRuntimeRepository repo, VehicleSnapshot s, string kind, VehicleIntentModel? want, DateTime now)
@@ -286,8 +378,22 @@ namespace Kean.Domain.Kernel.Services
 
         // ==================== 读与序列 ====================
 
-        public Task<long> NextRouteSeqAsync() =>
-            Tx(repo => repo.NextRouteSeqAsync(), fence: false);
+        public async Task<long> NextRouteSeqAsync()
+        {
+            await _seqGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_seqNext < _seqEnd) return _seqNext++;
+                long first = await Tx(repo => repo.NextRouteSeqRangeAsync(RouteSeqBlockSize), fence: false).ConfigureAwait(false);
+                _seqNext = first + 1;
+                _seqEnd = first + RouteSeqBlockSize;
+                return first;
+            }
+            finally
+            {
+                _seqGate.Release();
+            }
+        }
 
         public Task<long> GetCommitVersionAsync(int rmsId) =>
             Tx(async repo => (await repo.GetVehicleAsync(_site, rmsId).ConfigureAwait(false))?.commit_version ?? 0L, fence: false);
@@ -303,6 +409,15 @@ namespace Kean.Domain.Kernel.Services
             Tx(async repo =>
             {
                 var raw = await repo.LoadRawSnapshotAsync(_site).ConfigureAwait(false);
+                _knownRoutes.Clear();
+                foreach (var r in raw.Routes) _knownRoutes[r.route_id] = 1;
+                _syncedIntents.Clear();
+                foreach (var v in raw.Vehicles)
+                {
+                    var pRow = raw.Intents.FirstOrDefault(i => i.rms_id == v.rms_id && i.intent_kind == PendingKind);
+                    var cRow = raw.Intents.FirstOrDefault(i => i.rms_id == v.rms_id && i.intent_kind == ContinuationKind);
+                    _syncedIntents[v.rms_id] = (pRow, cRow);
+                }
                 var steps = raw.Steps.ToLookup(x => x.route_id);
                 var routeMap = raw.Routes.ToDictionary(r => r.route_id, r => FromRouteRows(r, steps[r.route_id].ToList(), Map));
                 var leases = raw.Leases.Select(x => FromLeaseRow(x, Map)).ToList();

@@ -5,7 +5,6 @@
 using Kean.Application.Command.Interfaces;
 using Kean.Application.Command.ViewModels;
 using Kean.Domain;
-using Kean.Domain.Device.algorithmKUn;
 using Kean.Domain.Device.Commands;
 using Kean.Domain.Device.Models;
 using Kean.Infrastructure.Utilities;

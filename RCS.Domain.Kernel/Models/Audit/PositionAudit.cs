@@ -1,4 +1,7 @@
-﻿// shk：迁自 kernel-demo Scheduling.Contracts/PositionAudit.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Models，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Adapters;
+// shk：迁自 kernel-demo Scheduling.Contracts/PositionAudit.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Models，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 namespace Kean.Domain.Kernel.Models;
 
 // yzc: 【章节6.3-Shk-位置事件】§6.3 位置事件契约第二轮（E-9）：排序键、排序基准与位置事件结构化审计。

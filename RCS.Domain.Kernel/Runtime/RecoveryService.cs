@@ -1,3 +1,7 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -31,21 +35,21 @@ internal sealed class RecoveryService
     /// <summary>本次重建开始的拍（原 SiteRuntime._recoveryStartTick），ResetAll 清零</summary>
     public int RecoveryStartTick;
 
-    public RecoveryService(KernelConfig cfg, IClock clock, IVehicleCommandPort cmd, Dictionary<string, IVehicleAdapter> models, IKernelStore store, Dictionary<int, VehicleRuntime> vehicles, ReservationTable table, ResourceLedger ledger, CycleRegistry cycleRegistry, SiteState state, SiteTicks ticks, KernelIo io, KernelJournal journal, LeaseService leases, VehicleLifecycle life, LivenessMonitor liveness)
+    public RecoveryService(RuntimeContext ctx, LeaseService leases, VehicleLifecycle life, LivenessMonitor liveness)
     {
-        _cfg = cfg;
-        _clock = clock;
-        _cmd = cmd;
-        _models = models;
-        _store = store;
-        _vehicles = vehicles;
-        _table = table;
-        _ledger = ledger;
-        _cycleRegistry = cycleRegistry;
-        _state = state;
-        _ticks = ticks;
-        _io = io;
-        _journal = journal;
+        _cfg = ctx.Cfg;
+        _clock = ctx.Clock;
+        _cmd = ctx.Cmd;
+        _models = ctx.Models;
+        _store = ctx.Store;
+        _vehicles = ctx.Vehicles;
+        _table = ctx.Table;
+        _ledger = ctx.Ledger;
+        _cycleRegistry = ctx.CycleRegistry;
+        _state = ctx.State;
+        _ticks = ctx.Ticks;
+        _io = ctx.Io;
+        _journal = ctx.Journal;
         _leases = leases;
         _life = life;
         _liveness = liveness;

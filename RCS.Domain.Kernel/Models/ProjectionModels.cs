@@ -1,3 +1,6 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Adapters;
 namespace Kean.Domain.Kernel.Models;
 
 /// <summary>

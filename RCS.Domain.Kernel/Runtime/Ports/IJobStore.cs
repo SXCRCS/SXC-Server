@@ -1,3 +1,11 @@
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Strategies;
+using System;
+using System.Collections.Generic;
+
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>作业存储端口</summary>

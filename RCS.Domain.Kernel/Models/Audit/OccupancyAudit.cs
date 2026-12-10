@@ -1,4 +1,7 @@
-﻿// shk：迁自 kernel-demo Scheduling.Contracts/OccupancyAudit.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Models，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Adapters;
+// shk：迁自 kernel-demo Scheduling.Contracts/OccupancyAudit.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Models，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 namespace Kean.Domain.Kernel.Models;
 
 // yzc: 【章节8.4-Shk-执行期占用】内核结构化审计事件（设计方案 v0.7E §8.4 收回规则、§10 路线状态迁移、§9.4 收尾滞留；

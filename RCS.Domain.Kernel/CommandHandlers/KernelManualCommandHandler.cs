@@ -1,3 +1,9 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Services;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Execution;
 using Kean.Domain.Kernel.Commands;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
@@ -7,30 +13,54 @@ namespace Kean.Domain.Kernel.CommandHandlers
     /// <summary>
     /// shk：内核人工命令处理程序：常规人工命令只在内核以 Active 挂载时执行（Off / Shadow 拒绝，Shadow 只观察）；SetCellGoods 在 Active / Shadow 均放行以同步内存有货态（经 Reason 传 "1"/"0"）。
     /// shk：按动作调内核人工入口（ManualAsync）、移车入口（SubmitMoveAsync）、网关自恢复、派车执行器（CancelJob / ClearOrphan / 暂停派车）与货位有货同步；
-    /// shk：结果写命令输出，每次（含被拒）写一条 wcs_user_op（写记录失败只记日志，不影响已执行的动作）【迁移方案§2.3.12 E-4】
+    /// shk：结果写命令输出，预期内拒绝走 commandBus.Notify，每次（含被拒）写一条 wcs_user_op（写记录失败只记日志，不影响已执行的动作）【迁移方案§2.3.12 E-4】
     /// </summary>
     public sealed class KernelManualCommandHandler(
         ILogger<KernelManualCommandHandler> logger,  // 日志
+        ICommandBus commandBus,                      // 命令总线
         KernelHost host,                             // 内核持有者（单例）
         KernelOptions options,                       // Kernel 配置（场地号）
         IKernelUserOpLog userOps                     // 人工操作记录（wcs_user_op）
     ) : CommandHandler<KernelManualCommand>
     {
+        private readonly record struct ManualOutcome(
+            bool Done,
+            string Message,
+            string? Property = null,
+            string? ErrorEnumCode = null,
+            object? AttemptedValue = null,
+            string? ErrorCodeName = null)
+        {
+            public static ManualOutcome Ok(string message) => new(true, message);
+
+            public static ManualOutcome Reject(
+                string property,
+                string errorEnum,
+                object? attempted,
+                string message,
+                string? errorCode = nameof(ErrorCode.Unprocessable)) =>
+                new(false, message, property, errorEnum, attempted, errorCode);
+        }
+
         /// <summary>
         /// 处理程序
         /// </summary>
         public override async Task Handle(KernelManualCommand command, CancellationToken cancellationToken)
         {
+            if (command.ValidationResult is { IsValid: false })
+            {
+                await commandBus.Notify(command.ValidationResult, cancellationToken: cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             var opId = Guid.NewGuid();
             var requested = DateTime.UtcNow;
-            (bool done, string message) r;
-            try { r = await ExecuteAsync(command).ConfigureAwait(false); }
-            catch (Exception ex) { r = (false, $"执行失败：{ex.GetBaseException().Message}"); }
-            Output(nameof(command.Done), r.done);
-            Output(nameof(command.Message), r.message);
+            var r = await ExecuteAsync(command).ConfigureAwait(false);
+            Output(nameof(command.Done), r.Done);
+            Output(nameof(command.Message), r.Message);
             Output(nameof(command.OperationId), opId);
             logger.LogInformation(DomainParameter.LogEventId, "内核人工命令 {Action}（车 {Vehicle}、格 {Cell}、作业 {Job}，操作人 {Operator}）：{Result} {Message}",
-                command.Action, command.Vehicle, command.Cell, command.JobId, command.Operator, r.done ? "已执行" : "被拒", r.message);
+                command.Action, command.Vehicle, command.Cell, command.JobId, command.Operator, r.Done ? "已执行" : "被拒", r.Message);
             try
             {
                 var (targetType, targetId) = command.Action switch
@@ -43,24 +73,32 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 string evidence = JsonSerializer.Serialize(new
                 {
                     action = command.Action.ToString(), vehicle = command.Vehicle, cell = command.Cell, jobId = command.JobId, backMm = command.BackMm,
-                    immediate = command.Immediate, done = r.done, message = r.message,
+                    immediate = command.Immediate, done = r.Done, message = r.Message,
                 });
                 await userOps.AppendAsync(new KernelUserOp(opId, options.SiteId, command.Action.ToString(), targetType, targetId,
-                    string.IsNullOrWhiteSpace(command.Operator) ? "unknown" : command.Operator, command.Reason ?? "", evidence, r.done ? "Done" : "Rejected", requested)).ConfigureAwait(false);
+                    string.IsNullOrWhiteSpace(command.Operator) ? "unknown" : command.Operator, command.Reason ?? "", evidence, r.Done ? "Done" : "Rejected", requested)).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 logger.LogWarning(DomainParameter.LogEventId, ex, "写人工操作记录 wcs_user_op 失败（动作已按结果执行）。");
             }
+
+            if (!r.Done)
+            {
+                await commandBus.Notify(r.Property!, r.ErrorEnumCode!, r.AttemptedValue, r.ErrorCodeName,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
         }
 
-        /// <summary>shk：按动作执行；返回（是否执行, 说明）【迁移方案§2.3.12 E-4】</summary>
-        private async Task<(bool, string)> ExecuteAsync(KernelManualCommand c)
+        /// <summary>shk：按动作执行；返回执行结果（含拒绝时的 Notify 元数据）【迁移方案§2.3.12 E-4】</summary>
+        private async Task<ManualOutcome> ExecuteAsync(KernelManualCommand c)
         {
             var s = host.Session;
-            if (s == null) return (false, "内核未运行");
+            if (s == null)
+                return ManualOutcome.Reject(nameof(KernelManualCommand), ErrorEnum.内核未启动, c.Action, "内核未运行", nameof(ErrorCode.Precondition));
             if (s.Mode != KernelMode.Active && c.Action != KernelManualAction.SetCellGoods)
-                return (false, $"内核为 {s.Mode} 模式（只观察），不接受人工命令");
+                return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.内核模式不允许, $"{s.Mode}：{c.Action}",
+                    $"内核为 {s.Mode} 模式（只观察），不接受人工命令", nameof(ErrorCode.Precondition));
             var rt = s.Runtime;
             string op = string.IsNullOrWhiteSpace(c.Operator) ? "unknown" : c.Operator;
             string reason = string.IsNullOrWhiteSpace(c.Reason) ? $"人工 {c.Action}（{op}）" : c.Reason!;
@@ -70,91 +108,124 @@ namespace Kean.Domain.Kernel.CommandHandlers
             VehicleView? v = null;
             if (needVehicle)
             {
-                if (c.Vehicle is not int id) return (false, "车号不允许空");
+                if (c.Vehicle is not int id)
+                    return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.车辆不允许空, c.Vehicle, "车号不允许空");
                 v = rt.Query().Vehicles.FirstOrDefault(x => x.RmsId == id);
-                if (v == null) return (false, $"车 {id} 未在内核登记");
+                if (v == null)
+                    return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.车辆未登记, id, $"车 {id} 未在内核登记", nameof(ErrorCode.Gone));
             }
             int rms = c.Vehicle ?? 0;
 
             switch (c.Action)
             {
                 case KernelManualAction.Disable:
-                    return Result(await rt.ManualAsync(new ManualCommand.EnterMaintenance(rms, reason, op)).ConfigureAwait(false));
+                    return Result(await rt.ManualAsync(new ManualCommand.EnterMaintenance(rms, reason, op)).ConfigureAwait(false), nameof(c.Vehicle), rms);
                 case KernelManualAction.Enable:
-                    if (v!.State is not (VehicleState.Fault or VehicleState.Maintenance)) return (true, $"车 {rms} 当前 {v.State}，无需启用");
-                    return Result(await rt.ManualAsync(new ManualCommand.ExitMaintenance(rms, op)).ConfigureAwait(false));
+                    if (v!.State is not (VehicleState.Fault or VehicleState.Maintenance))
+                        return ManualOutcome.Ok($"车 {rms} 当前 {v.State}，无需启用");
+                    return Result(await rt.ManualAsync(new ManualCommand.ExitMaintenance(rms, op)).ConfigureAwait(false), nameof(c.Vehicle), rms);
                 case KernelManualAction.Reset:
                 {
                     var a = await rt.ManualAsync(new ManualCommand.ResumeRequest(rms)).ConfigureAwait(false);
-                    if (!a.Accepted) return Result(a);
-                    if (v!.State is not (VehicleState.Fault or VehicleState.Maintenance)) return (true, "已恢复请求（清待人工）");
+                    if (!a.Accepted) return Result(a, nameof(c.Vehicle), rms);
+                    if (v!.State is not (VehicleState.Fault or VehicleState.Maintenance))
+                        return ManualOutcome.Ok("已恢复请求（清待人工）");
                     var b = await rt.ManualAsync(new ManualCommand.ExitMaintenance(rms, op)).ConfigureAwait(false);
-                    return b.Accepted ? (true, "已恢复请求并退出维护（车转定位中，报位自洽后恢复调度）") : Result(b);
+                    return b.Accepted
+                        ? ManualOutcome.Ok("已恢复请求并退出维护（车转定位中，报位自洽后恢复调度）")
+                        : Result(b, nameof(c.Vehicle), rms);
                 }
                 case KernelManualAction.CancelRoute:
-                    return Result(await rt.ManualAsync(new ManualCommand.CancelRoute(rms, c.Immediate ? CancelMode.Immediate : CancelMode.FinishCurrentSegment)).ConfigureAwait(false));
+                    return Result(await rt.ManualAsync(new ManualCommand.CancelRoute(rms, c.Immediate ? CancelMode.Immediate : CancelMode.FinishCurrentSegment)).ConfigureAwait(false),
+                        nameof(c.Vehicle), rms);
                 case KernelManualAction.SelfRecover:
-                    if (c.BackMm is not int mm || mm <= 0) return (false, "自恢复须人工填写回退距离（毫米，大于 0）");
+                    if (c.BackMm is not int mm || mm <= 0)
+                        return ManualOutcome.Reject(nameof(c.BackMm), ErrorEnum.参数不合法, c.BackMm, "自恢复须人工填写回退距离（毫米，大于 0）");
                     await s.Gateway.SendSelfRecoverAsync(rms, mm).ConfigureAwait(false);
-                    return (true, $"已下发自恢复（回退 {mm} mm）");
+                    return ManualOutcome.Ok($"已下发自恢复（回退 {mm} mm）");
                 case KernelManualAction.QuarantineCell:
                 {
-                    if (!TryCell(s, c.Cell, out int cell, out var why)) return (false, why);
-                    return Result(await rt.ManualAsync(new ManualCommand.QuarantineCell(cell, reason)).ConfigureAwait(false));
+                    if (!TryCell(s, c.Cell, out int cell, out var why))
+                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, c.Cell, why);
+                    return Result(await rt.ManualAsync(new ManualCommand.QuarantineCell(cell, reason)).ConfigureAwait(false), nameof(c.Cell), c.Cell);
                 }
                 case KernelManualAction.ReleaseCell:
                 {
-                    if (!TryCell(s, c.Cell, out int cell, out var why)) return (false, why);
-                    return Result(await rt.ManualAsync(new ManualCommand.ReleaseQuarantine(cell)).ConfigureAwait(false));
+                    if (!TryCell(s, c.Cell, out int cell, out var why))
+                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, c.Cell, why);
+                    return Result(await rt.ManualAsync(new ManualCommand.ReleaseQuarantine(cell)).ConfigureAwait(false), nameof(c.Cell), c.Cell);
                 }
                 case KernelManualAction.RegisterPosition:
                 {
-                    if (!TryCell(s, c.Cell, out int cell, out var why)) return (false, why);
-                    return Result(await rt.ManualAsync(new ManualCommand.RegisterPosition(rms, cell, op)).ConfigureAwait(false));
+                    if (!TryCell(s, c.Cell, out int cell, out var why))
+                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, c.Cell, why);
+                    return Result(await rt.ManualAsync(new ManualCommand.RegisterPosition(rms, cell, op)).ConfigureAwait(false), nameof(c.Cell), c.Cell);
                 }
                 case KernelManualAction.Move:
                 {
-                    if (!TryCell(s, c.Cell, out int cell, out var why)) return (false, why);
+                    if (!TryCell(s, c.Cell, out int cell, out var why))
+                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, c.Cell, why);
                     // shk：车有作业认领时不许人工移车（先取消作业），避免与派车执行器抢车
-                    var claimed = s.Jobs?.All().FirstOrDefault(j => j.ClaimedBy == rms && InMemoryJobStore.IsActive(j.Status));
-                    if (claimed != null) return (false, $"车 {rms} 有作业 {claimed.JobId}（{claimed.Status}），请先取消作业再移车");
+                    var claimed = s.Jobs?.All().FirstOrDefault(j => j.ClaimedBy == rms && JobRules.IsActive(j.Status));
+                    if (claimed != null)
+                    {
+                        var msg = $"车 {rms} 有作业 {claimed.JobId}（{claimed.Status}），请先取消作业再移车";
+                        return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, $"{rms}：作业 {claimed.JobId}（{claimed.Status}）", msg, nameof(ErrorCode.Conflict));
+                    }
                     var m = await rt.SubmitMoveAsync(rms, cell, requestId: $"MAN-{rms}-{Guid.NewGuid():N}").ConfigureAwait(false);
-                    if (!m.Accepted) return (false, $"内核拒绝移车：{m.FailReason} {m.Message}".Trim());
-                    return (true, m.Queued ? $"已受理（排队中）：{m.Message}" : $"已下发移车到 {c.Cell}");
+                    if (!m.Accepted)
+                    {
+                        var msg = $"内核拒绝移车：{m.FailReason} {m.Message}".Trim();
+                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.内核拒绝, msg, msg);
+                    }
+                    return ManualOutcome.Ok(m.Queued ? $"已受理（排队中）：{m.Message}" : $"已下发移车到 {c.Cell}");
                 }
                 case KernelManualAction.CancelJob:
                 {
-                    if (s.Coordinator == null) return (false, "派车执行器未运行");
-                    if (string.IsNullOrWhiteSpace(c.JobId)) return (false, "作业号不允许空");
+                    if (s.Coordinator == null)
+                        return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, "派车执行器未运行", nameof(ErrorCode.Precondition));
+                    if (string.IsNullOrWhiteSpace(c.JobId))
+                        return ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.请求号不允许空, c.JobId, "作业号不允许空");
                     var res = s.Coordinator.CancelJob(c.JobId!, s.NowTick, false, reason);
-                    return (res.State != CancelJobState.Rejected, $"{res.State}：{res.Reason}");
+                    return res.State != CancelJobState.Rejected
+                        ? ManualOutcome.Ok($"{res.State}：{res.Reason}")
+                        : ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.内核拒绝, $"{c.JobId}：{res.Reason}", $"{res.State}：{res.Reason}");
                 }
                 case KernelManualAction.ClearOrphan:
-                    if (s.Coordinator == null) return (false, "派车执行器未运行");
+                    if (s.Coordinator == null)
+                        return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, "派车执行器未运行", nameof(ErrorCode.Precondition));
                     s.Coordinator.ClearOrphan(rms);
-                    return (true, $"已清除车 {rms} 的孤儿标记");
+                    return ManualOutcome.Ok($"已清除车 {rms} 的孤儿标记");
                 case KernelManualAction.PauseDispatch:
                 case KernelManualAction.ResumeDispatch:
-                    if (s.Coordinator == null) return (false, "派车执行器未运行");
+                    if (s.Coordinator == null)
+                        return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, "派车执行器未运行", nameof(ErrorCode.Precondition));
                     s.Coordinator.DispatchPaused = c.Action == KernelManualAction.PauseDispatch;
-                    return (true, s.Coordinator.DispatchPaused ? "已暂停派新作业（在途作业照常完成）" : "已恢复派新作业");
+                    return ManualOutcome.Ok(s.Coordinator.DispatchPaused ? "已暂停派新作业（在途作业照常完成）" : "已恢复派新作业");
                 case KernelManualAction.SetCellGoods:
                 {
-                    if (!TryCell(s, c.Cell, out int cell, out var why)) return (false, why);
+                    if (!TryCell(s, c.Cell, out int cell, out var why))
+                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, c.Cell, why);
                     string raw = (c.Reason ?? "").Trim();
                     bool hasGoods;
                     if (raw == "1" || raw.Equals("true", StringComparison.OrdinalIgnoreCase)) hasGoods = true;
                     else if (raw == "0" || raw.Equals("false", StringComparison.OrdinalIgnoreCase)) hasGoods = false;
-                    else return (false, $"无效的有货状态值 {c.Reason}");
+                    else return ManualOutcome.Reject(nameof(c.Reason), ErrorEnum.参数不合法, c.Reason, $"无效的有货状态值 {c.Reason}");
                     await rt.SetGoodsStateAsync(cell, hasGoods).ConfigureAwait(false);
-                    return (true, $"已同步格 {c.Cell} 有货状态为 {(hasGoods ? "有货" : "无货")}");
+                    return ManualOutcome.Ok($"已同步格 {c.Cell} 有货状态为 {(hasGoods ? "有货" : "无货")}");
                 }
                 default:
-                    return (false, $"不支持的人工动作 {c.Action}");
+                    return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.参数不合法, c.Action, $"不支持的人工动作 {c.Action}");
             }
         }
 
-        private static (bool, string) Result(ManualResult r) => (r.Accepted, string.IsNullOrWhiteSpace(r.Message) ? r.Outcome.ToString() : r.Message);
+        private static ManualOutcome Result(ManualResult r, string property, object? attempted)
+        {
+            string msg = string.IsNullOrWhiteSpace(r.Message) ? r.Outcome.ToString() : r.Message;
+            return r.Accepted
+                ? ManualOutcome.Ok(msg)
+                : ManualOutcome.Reject(property, ErrorEnum.内核拒绝, $"{attempted}：{msg}", msg);
+        }
 
         /// <summary>shk：格码 → 全局格号（不在已发布地图上的格码拒绝）</summary>
         private static bool TryCell(KernelSession s, string? code, out int cell, out string why)

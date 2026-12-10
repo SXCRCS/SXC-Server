@@ -42,6 +42,26 @@ namespace Kean.Infrastructure.Database
             return await ExecuteScalarAsync<long>($"SELECT NEXT VALUE FOR [dbo].[{sequenceName}]", null, Transaction).ConfigureAwait(false);
         }
 
+        public async Task<long> NextSequenceRangeAsync(string sequenceName, int count)
+        {
+            if (string.IsNullOrWhiteSpace(sequenceName) || !sequenceName.All(c => char.IsLetterOrDigit(c) || c == '_'))
+            {
+                throw new ArgumentException("Invalid sequence name.", nameof(sequenceName));
+            }
+            if (count <= 1)
+            {
+                return await NextSequenceAsync(sequenceName).ConfigureAwait(false);
+            }
+            var sql = $"DECLARE @first sql_variant; EXEC sys.sp_sequence_get_range @sequence_name = N'dbo.{sequenceName}', @range_size = @count, @range_first_value = @first OUTPUT; SELECT CAST(@first AS BIGINT);";
+            return await ExecuteScalarAsync<long>(sql, new { count = (long)count }, Transaction).ConfigureAwait(false);
+        }
+
+        public Task<int> ExecuteAsync(string sql, object param = null) =>
+            ExecuteAsync(sql, param, Transaction);
+
+        public Task<IEnumerable<TRow>> QueryAsync<TRow>(string sql, object param = null) =>
+            QueryAsync<TRow>(sql, param, Transaction);
+
         internal Task<int> ExecuteAsync(string sql, object param = null, IDbTransaction transaction = null) =>
             Connection.ExecuteAsync(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
 

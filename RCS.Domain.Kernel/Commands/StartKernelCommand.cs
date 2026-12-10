@@ -1,3 +1,6 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Runtime;
 using FluentValidation;
 
 namespace Kean.Domain.Kernel.Commands
@@ -27,5 +30,9 @@ namespace Kean.Domain.Kernel.Commands
         {
             RuleFor(r => r.Operator).NotEmpty().WithMessage(ErrorEnum.启动者不允许空);
         }
+
+        /// <summary>命令日志</summary>
+        CommandLogger ICommand.Log() =>
+            new(DomainParameter.LogEventId, "启动调度内核，模式【{Mode}】，启动者【{Operator}】。", Mode, Operator);
     }
 }

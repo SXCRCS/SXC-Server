@@ -1,4 +1,6 @@
-﻿// shk：迁自 kernel-demo Scheduling.Contracts/IVehicleAdapter.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Connections，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+// shk：迁自 kernel-demo Scheduling.Contracts/IVehicleAdapter.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Connections，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 namespace Kean.Domain.Kernel.Connections;
 
 /// <summary>

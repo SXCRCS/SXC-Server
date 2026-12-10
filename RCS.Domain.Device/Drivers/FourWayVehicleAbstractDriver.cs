@@ -18,8 +18,6 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using static Kean.Domain.Device.Commands.AutoGenerateCommand;
-using static Kean.Domain.Device.Commands.AutoGenerateFourCommand;
-using static Kean.Domain.Device.Commands.RmsInstructionsScheduleCommand;
 
 namespace Kean.Domain.Device.Drivers
 {
@@ -28,6 +26,60 @@ namespace Kean.Domain.Device.Drivers
     /// </summary>
     public abstract class FourWayVehicleAbstractDriver : IDriver
     {
+        public struct CreateMessage
+        {
+            public int TaskNo;
+            public string PalletBarcode;
+            public int TaskKind;
+            public KeyValuePair<string, string> Original;
+            public KeyValuePair<string, string> Destination;
+            public int relControlID;
+            public string startGroup;
+            public int priority;
+        }
+
+        public struct SendRCSTaskMessage
+        {
+            public int startFlag;
+            public int taskNo;
+            public int CommandType;
+            public int TaskID;
+            public int TaskIDSend;
+            public int FromDevice;
+            public int FromBay;
+            public int FromRow;
+            public int FromTier;
+            public int ToDevice;
+            public int ToBay;
+            public int ToRow;
+            public int ToTier;
+            public string PalletID;
+            public int Point_Count;
+            public int[] Offset;
+            public int MaxSpeed;
+            public int MaxAcc;
+            public int MaxDcc;
+            public int CTN_Weight;
+            public int intRmsNo;
+            public string strStartCellSend;
+            public string strEndCellSend;
+            public string intStartCell_code_rmsSend;
+            public int strStartindexSend;
+            public string intEndCell_Code_rmsSend;
+            public string strEndindexSend;
+            public bool ifNeedReversing;
+            public int intCurDirectionValue;
+            public int intifEdge;
+            public int intDevice_command_index;
+            public int startIsMu;
+            public int endIsMu;
+            public int intxSeerStar;
+            public int intySeerStar;
+            public int intxSeerEnd;
+            public int intySeerEnd;
+            public int intDoorOpen;
+        }
+
         private static ConcurrentDictionary<string, IDictionary<string, Models.WCSDEVICE>> _stations = new(); // 接驳站台
 
         protected readonly IServiceProvider _serviceProvider; // 服务供应商
