@@ -26,7 +26,8 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     private bool _disposed;
 
     public TcpVehicleGateway(SiteMap map, IVehicleAdapter model, IVehicleCodec codec, IVehicleLink link, IDeviceTaskStore store,
-                             IClock clock, VehicleGatewayOptions? options = null, ILiftPort? lift = null, Action<string>? log = null) {
+                             IClock clock, VehicleGatewayOptions? options = null, ILiftPort? lift = null, Action<string>? log = null)
+    {
         Map = map; Model = model; Codec = codec; Link = link; Store = store; Clock = clock; Options = options ?? new(); Lift = lift; _log = log;
         // shk：设备任务号：毫秒时间戳 × 1000 起步、进程内递增；重启后从新的时间戳起，不与库里旧号冲突（库里 task_id 是主键）
         _taskId = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond * 1000;
