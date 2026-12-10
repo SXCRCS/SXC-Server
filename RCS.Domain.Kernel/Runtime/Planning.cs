@@ -80,12 +80,15 @@ internal sealed class DistanceCache {
         var lists = new List<int>[n];
         for (int i = 0; i < n; i++) lists[i] = new List<int>(4);
         int[] dx = { 1, -1, 0, 0 }, dy = { 0, 0, 1, -1 };
+        EdgeMask[] dir = { EdgeMask.R, EdgeMask.L, EdgeMask.D, EdgeMask.U };
         for (int c = 0; c < n; c++) {
             if (map.Cells[c].Type == CellType.Wall) continue;
             if (model == null) {
-                // shk：纯网格跳数只在同一层内（避让评分用，不经提升机）：按本层坐标算邻居【迁移方案§2.3.10】
+                // shk：纯网格跳数只在同一层内（避让评分用，不经提升机）：按本层坐标与 AllowedOut 有向出边算邻居【迁移方案§2.3.10】
                 int lc = map.LocalOf(c), lb = c - lc, x = lc % w, y = lc / w;
+                var allowed = map.Cells[c].AllowedOut;
                 for (int k = 0; k < 4; k++) {
+                    if ((allowed & dir[k]) == 0) continue;
                     int nx = x + dx[k], ny = y + dy[k];
                     if (nx < 0 || ny < 0 || nx >= w || ny >= map.Height) continue;
                     int nb = lb + ny * w + nx;

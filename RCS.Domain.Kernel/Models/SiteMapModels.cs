@@ -37,13 +37,13 @@ public sealed class CellCodeIndex
 /// </summary>
 public sealed class SiteMapOptions
 {
-    /// <summary>shk：货位的 cell_type（转为内核 Cell：只能沿 Y 向进出、穿行）</summary>
+    /// <summary>shk：货位的 cell_type（转为内核 Cell，方向由 WCS_CELL.GroupDirection 有向出边决定）</summary>
     public int StorageCellType { get; set; } = 1;
-    /// <summary>shk：轨道的 cell_type（母轨 / 子轨）</summary>
+    /// <summary>shk：轨道的 cell_type（母轨 / 子轨，均映射为内核 Road，由 AllowedOut 区分连通方向）</summary>
     public int TrackCellType { get; set; } = 10;
     /// <summary>shk：禁用格的 cell_type（转为 Wall）</summary>
     public int DisabledCellType { get; set; } = -1;
-    /// <summary>shk：子轨的 double_fork 值（子轨且方向码不含 L/R → 内核 Lane，Y 向）</summary>
+    /// <summary>shk：子轨的 double_fork 值（保留配置兼容字段）</summary>
     public int SubTrackFork { get; set; } = 1;
 
     /// <summary>shk：禁停格来源字典（不能作段尾 / 临时停点；任务终点不受影响）</summary>
@@ -52,9 +52,10 @@ public sealed class SiteMapOptions
     public List<string> KeyCellDicts { get; set; } = new();
     /// <summary>shk：充电位来源字典</summary>
     public List<string> ChargerDicts { get; set; } = new();
-    /// <summary>shk：载货禁入 / 载货禁停来源字典（可空）</summary>
+    /// <summary>shk：载货禁入 / 载货禁停 / 空载禁入来源字典（可空）</summary>
     public List<string> LoadedNoEntryDicts { get; set; } = new();
     public List<string> LoadedNoStopDicts { get; set; } = new();
+    public List<string> EmptyNoEntryDicts { get; set; } = new() { "空载不能通行", "空载轨道的其他车也不能通行" };
     /// <summary>shk：原样存进 site_config 的其它字典（避让点、安全区、阈值等，线 E 绑定到策略）</summary>
     public List<string> PolicyDicts { get; set; } = new();
 
@@ -79,6 +80,8 @@ public sealed class LiftOptions
     public double SecPerLayer { get; set; }
     public double FixedSec { get; set; }
     public bool CarriesLoaded { get; set; }
+    /// <summary>shk：L4：提升机的设备号 = 原程序提升机设备的 DEVICE_ID（T_DEVICE_MAIN，如 15001；旧 OPC UA 连接的设备字典按它取），提升机适配器按它找原驱动和连接；0 = 未配，这台提升机不能乘梯【TCP车辆链路补齐方案 L4】</summary>
+    public int DeviceId { get; set; }
 }
 
 /// <summary>
@@ -98,6 +101,7 @@ public sealed class KernelWcsCellModel
     public int? XSeer { get; set; }
     public int? YSeer { get; set; }
     public bool? IsDelete { get; set; }
+    public int? CellStatus { get; set; }
     public string? CellCodeRms { get; set; }
 }
 
@@ -138,13 +142,14 @@ public sealed class SiteCellModel
     public int Y { get; set; }
     public string CellCode { get; set; } = "";
     public byte CellType { get; set; }
-    public byte? DefaultAxis { get; set; }
+    public byte AllowedOut { get; set; } = (byte)Enums.EdgeMask.All;
     public double ScarcityWeight { get; set; }
     public bool NoStop { get; set; }
     public bool KeyCell { get; set; }
     public string? GroupCode { get; set; }
     public bool LoadedNoEntry { get; set; }
     public bool LoadedNoStop { get; set; }
+    public bool EmptyNoEntry { get; set; }
 }
 
 /// <summary>发布后的巷道领域模型（映射 lane）</summary>

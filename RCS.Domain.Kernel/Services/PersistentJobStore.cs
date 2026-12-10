@@ -1,0 +1,337 @@
+﻿using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Repositories;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Services;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel;
+using Kean.Domain.Shared;
+using Kean.Domain;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+using System.Threading.Tasks;
+using System.Threading;
+using System;
+
+namespace Kean.Domain.Kernel.Services
+{
+    /// <summary>
+    /// 调度内核作业库的写穿存储服务（IPersistentJobStore + IJobStore + IMapBoundStore）：
+    /// 复用 InMemoryJobStore 的锁内判定与状态迁移语义，每次变更同步写穿至构造注入的 IKernelJobRepository（事务走 CommandBus）。Scoped：一次内核会话一个实例。
+    /// </summary>
+    public sealed class PersistentJobStore(IBackgroundWorkUnit<IKernelJobRepository> uow, KernelOptions options) : IPersistentJobStore, IMapBoundStore
+    {
+        private readonly string _site = options.SiteId;
+        private readonly object _tx = new();
+        private InMemoryJobStore _mem = new(options.SiteId);
+        private readonly List<(Guid Id, OutboxEvent Event)> _pending = new();
+        private long _outboxSeq;
+        private Func<int, DateTime>? _utcOfTick;
+        private Func<DateTime, int>? _tickOfUtc;
+
+        public SiteMap? Map { get; private set; }
+
+        /// <summary>shk：绑定本会话的地图，只能绑一次；地图、拍号换算、内存作业缓存与出箱都只属于本会话【TCP车辆链路补齐方案 T7】</summary>
+        public void Bind(SiteMap map, long buildId, long configVersion)
+        {
+            if (Map != null) throw new InvalidOperationException("作业库已绑定过会话，不能重复绑定");
+            Map = map;
+        }
+
+        public void BindClock(Func<int, DateTime> utcOfTick, Func<DateTime, int> tickOfUtc)
+        {
+            _utcOfTick = utcOfTick ?? throw new ArgumentNullException(nameof(utcOfTick));
+            _tickOfUtc = tickOfUtc ?? throw new ArgumentNullException(nameof(tickOfUtc));
+        }
+
+        private DateTime Utc(int tick) => (_utcOfTick ?? throw new InvalidOperationException("作业库未绑定拍号换算（BindClock）"))(tick);
+        private DateTime? Utc(int? tick) => tick is int t ? Utc(t) : null;
+        private int Tick(DateTime utc) => (_tickOfUtc ?? throw new InvalidOperationException("作业库未绑定拍号换算（BindClock）"))(DateTime.SpecifyKind(utc, DateTimeKind.Utc));
+        private int? Tick(DateTime? utc) => utc is DateTime u ? Tick(u) : null;
+
+        // ==================== 加载 ====================
+
+        public int Load()
+        {
+            lock (_tx)
+            {
+                List<KernelJobModel> rows = null!;
+                List<OutboxMsgModel> outbox = null!;
+                long maxSeq = 0;
+                uow.ExecuteSync(async repo =>
+                {
+                    rows = await repo.GetActiveJobsAsync(_site).ConfigureAwait(false);
+                    outbox = await repo.GetPendingOutboxAsync(_site).ConfigureAwait(false);
+                    maxSeq = await repo.GetMaxOutboxSeqAsync(_site).ConfigureAwait(false);
+                });
+                var mem = new InMemoryJobStore(_site);
+                foreach (var r in rows) mem.Restore(FromRow(r));
+                _mem = mem;
+                _pending.Clear();
+                foreach (var o in outbox) _pending.Add((o.outbox_id, FromOutbox(o)));
+                _outboxSeq = maxSeq;
+                return rows.Count;
+            }
+        }
+
+        // ==================== 读（内存镜像） ====================
+
+        public IReadOnlyList<JobRecord> All() { lock (_tx) return _mem.All(); }
+
+        public JobRecord? Get(string jobId) { lock (_tx) return _mem.Get(jobId); }
+
+        public IReadOnlyDictionary<string, int> PortRemaining() { lock (_tx) return _mem.PortRemaining(); }
+
+        // ==================== 写（写穿） ====================
+
+        public void Add(JobRecord job)
+        {
+            lock (_tx)
+            {
+                _mem.Add(job);
+                var after = _mem.Get(job.JobId)!;
+                try
+                {
+                    var now = DateTime.UtcNow;
+                    var row = ToRow(after, now);
+                    uow.ExecuteSync(async repo =>
+                    {
+                        var status = (await repo.GetJobForUpdateAsync(_site, after.JobId).ConfigureAwait(false))?.status;
+                        if (status == null)
+                        {
+                            await repo.InsertJobAsync(row).ConfigureAwait(false);
+                        }
+                        else if (status is "Completed" or "Cancelled")
+                        {
+                            await repo.OverwriteFinishedJobAsync(row).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            throw new InvalidOperationException($"作业 {after.JobId} 在库里已存在且未结束（{status}）");
+                        }
+                    });
+                }
+                catch
+                {
+                    _mem.Remove(job.JobId);
+                    throw;
+                }
+            }
+        }
+
+        public ClaimResult TryClaim(string jobId, long expectedVersion, int rmsId, int nowTick)
+        {
+            lock (_tx)
+            {
+                var before = _mem.Get(jobId);
+                var r = _mem.TryClaim(jobId, expectedVersion, rmsId, nowTick);
+                if (!r.Success || before == null) return r;
+                var err = Commit(before);
+                return err == null ? r : new ClaimResult(false, $"认领落库失败：{err}");
+            }
+        }
+
+        public bool Transition(string jobId, long claimVersion, JobStatus from, JobStatus to, int nowTick, Action<JobRecord>? mutate = null)
+        {
+            lock (_tx)
+            {
+                var before = _mem.Get(jobId);
+                return before != null && _mem.Transition(jobId, claimVersion, from, to, nowTick, mutate) && Commit(before) == null;
+            }
+        }
+
+        public bool ReleaseToPool(string jobId, long claimVersion, int nowTick, string reason)
+        {
+            lock (_tx)
+            {
+                var before = _mem.Get(jobId);
+                return before != null && _mem.ReleaseToPool(jobId, claimVersion, nowTick, reason) && Commit(before) == null;
+            }
+        }
+
+        public bool Complete(string jobId, long claimVersion, int nowTick)
+        {
+            lock (_tx)
+            {
+                var before = _mem.Get(jobId);
+                return before != null && _mem.Complete(jobId, claimVersion, nowTick) && Commit(before) == null;
+            }
+        }
+
+        public void AppendOutbox(OutboxEvent e)
+        {
+            lock (_tx)
+            {
+                var id = Guid.NewGuid();
+                long seq = _outboxSeq + 1;
+                var now = DateTime.UtcNow;
+                var row = ToOutboxRow(id, seq, e, now);
+                uow.ExecuteSync(repo => repo.InsertOutboxAsync(row));
+                _outboxSeq = seq;
+                _pending.Add((id, e));
+            }
+        }
+
+        public IReadOnlyList<OutboxEvent> DrainOutbox()
+        {
+            lock (_tx)
+            {
+                if (_pending.Count == 0) return Array.Empty<OutboxEvent>();
+                var ids = _pending.Select(p => p.Id).ToList();
+                try
+                {
+                    var now = DateTime.UtcNow;
+                    uow.ExecuteSync(repo => repo.MarkOutboxPublishedAsync(_site, ids, now));
+                }
+                catch
+                {
+                    return Array.Empty<OutboxEvent>();
+                }
+                var r = _pending.Select(p => p.Event).ToList();
+                _pending.Clear();
+                return r;
+            }
+        }
+
+        // ==================== 提交 / 回滚 ====================
+
+        private string? Commit(JobRecord before)
+        {
+            var events = _mem.DrainOutbox();
+            var after = _mem.Get(before.JobId)!;
+            var ids = events.Select(_ => Guid.NewGuid()).ToList();
+            long seq = _outboxSeq;
+            try
+            {
+                var now = DateTime.UtcNow;
+                var row = ToRow(after, now);
+                var outboxes = new List<OutboxMsgModel>(events.Count);
+                for (int i = 0; i < events.Count; i++)
+                    outboxes.Add(ToOutboxRow(ids[i], seq + i + 1, events[i], now));
+                uow.ExecuteSync(async repo =>
+                {
+                    bool ok = await repo.TryUpdateJobVersionAsync(row, before.Version).ConfigureAwait(false);
+                    if (!ok) throw new InvalidOperationException($"作业 {before.JobId} 库里版本已不是 {before.Version}（并发写或库被改动）");
+                    if (outboxes.Count > 0)
+                        await repo.InsertOutboxBatchAsync(outboxes).ConfigureAwait(false);
+                });
+            }
+            catch (Exception ex)
+            {
+                _mem.Restore(before);
+                return ex.GetBaseException().Message;
+            }
+            _outboxSeq = seq + events.Count;
+            for (int i = 0; i < events.Count; i++) _pending.Add((ids[i], events[i]));
+            return null;
+        }
+
+        // ==================== 行映射 ====================
+
+        private int Local(int cell) => Map?.LocalOf(cell) ?? cell;
+        private int Global(int layer, int local) => Map?.GlobalOf(layer, local) ?? local;
+
+        private static string? Axes(IReadOnlyList<TravelAxis>? axes) => axes == null ? null : string.Join(",", axes.Select(a => ((int)a).ToString()));
+        private static IReadOnlyList<TravelAxis>? Axes(string? s) =>
+            string.IsNullOrEmpty(s) ? null : s.Split(',').Select(x => (TravelAxis)int.Parse(x)).ToArray();
+
+        private KernelJobModel ToRow(JobRecord j, DateTime now) => new KernelJobModel()
+        {
+            site_id = _site,
+            job_id = j.JobId,
+            kind = j.Kind.ToString(),
+            status = j.Status.ToString(),
+            active = InMemoryJobStore.IsActive(j.Status),
+            priority = j.Priority,
+            order_time_utc = DateTime.SpecifyKind(j.OrderTimeUtc, DateTimeKind.Utc),
+            pickup_layer = j.Pickup.Layer,
+            pickup_cell_idx = Local(j.Pickup.CellIdx),
+            pickup_axes = Axes(j.Pickup.AllowedAxes),
+            dropoff_layer = j.Dropoff.Layer,
+            dropoff_cell_idx = Local(j.Dropoff.CellIdx),
+            dropoff_axes = Axes(j.Dropoff.AllowedAxes),
+            requirement_json = JsonSerializer.Serialize(j.Requirement ?? new JobRequirement()),
+            service_point_key = j.ServicePointKey,
+            port_key = j.PortKey,
+            lane_json = j.Lane == null ? null : JsonSerializer.Serialize(j.Lane),
+            charger_code = j.ChargerCode,
+            abortable = j.Abortable,
+            preconditions_met = j.PreconditionsMet,
+            deadline_utc = Utc(j.DeadlineTick),
+            job_version = j.Version,
+            claim_version = j.ClaimVersion,
+            segment = j.Segment,
+            claimed_by = j.ClaimedBy,
+            request_id = j.RequestId,
+            status_since_utc = Utc(j.StatusSinceTick),
+            queued_since_utc = Utc(j.QueuedSinceTick),
+            unknown_since_utc = Utc(j.UnknownSinceTick),
+            lost_since_utc = Utc(j.LostSinceTick),
+            created_at_utc = now,
+            updated_at_utc = now,
+        };
+
+        private OutboxMsgModel ToOutboxRow(Guid id, long seq, OutboxEvent e, DateTime now) => new OutboxMsgModel()
+        {
+            outbox_id = id,
+            site_id = _site,
+            aggregate_type = "Job",
+            aggregate_id = e.JobId,
+            event_type = e.Kind,
+            payload_json = JsonSerializer.Serialize(new { e.ClaimVersion, e.RmsId, e.RequestId, e.Detail }),
+            seq = seq,
+            created_at_utc = now,
+            published_at_utc = null,
+            next_retry_utc = null,
+            retry_count = 0,
+            version = 1,
+            updated_at_utc = now,
+        };
+
+        private JobRecord FromRow(KernelJobModel r)
+        {
+            var def = new JobRecord
+            {
+                JobId = r.job_id,
+                Kind = Enum.Parse<IntentKind>(r.kind),
+                Pickup = new PoseGoal(r.pickup_layer, Global(r.pickup_layer, r.pickup_cell_idx), Axes(r.pickup_axes)),
+                Dropoff = new PoseGoal(r.dropoff_layer, Global(r.dropoff_layer, r.dropoff_cell_idx), Axes(r.dropoff_axes)),
+                Priority = r.priority,
+                OrderTimeUtc = DateTime.SpecifyKind(r.order_time_utc, DateTimeKind.Utc),
+                DeadlineTick = Tick(r.deadline_utc),
+                Requirement = JsonSerializer.Deserialize<JobRequirement>(r.requirement_json) ?? new JobRequirement(),
+                ServicePointKey = r.service_point_key,
+                PortKey = r.port_key,
+                Lane = string.IsNullOrEmpty(r.lane_json) ? null : JsonSerializer.Deserialize<JobLaneRef>(r.lane_json),
+                ChargerCode = r.charger_code,
+                Abortable = r.abortable,
+                PreconditionsMet = r.preconditions_met,
+            };
+            return JobRecord.Rehydrate(
+                def,
+                Enum.Parse<JobStatus>(r.status),
+                r.job_version,
+                r.claim_version,
+                r.segment,
+                r.claimed_by,
+                r.request_id,
+                Tick(r.status_since_utc) ?? 0,
+                Tick(r.queued_since_utc),
+                Tick(r.unknown_since_utc),
+                Tick(r.lost_since_utc));
+        }
+
+        private static OutboxEvent FromOutbox(OutboxMsgModel o)
+        {
+            using var doc = JsonDocument.Parse(o.payload_json);
+            var p = doc.RootElement;
+            long cv = p.TryGetProperty("ClaimVersion", out var a) ? a.GetInt64() : 0;
+            int? rms = p.TryGetProperty("RmsId", out var b) && b.ValueKind == JsonValueKind.Number ? b.GetInt32() : null;
+            string? req = p.TryGetProperty("RequestId", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+            string detail = p.TryGetProperty("Detail", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() ?? "" : "";
+            return new OutboxEvent(o.event_type, o.aggregate_id, cv, rms, req, detail);
+        }
+    }
+}

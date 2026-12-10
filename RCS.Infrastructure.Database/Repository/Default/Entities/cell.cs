@@ -87,5 +87,15 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// </summary>
         public bool loaded_no_stop { get; set; }
 
+        /// <summary>
+        /// 允许出边掩码（1=R, 2=L, 4=U, 8=D, 15=All）
+        /// </summary>
+        public byte allowed_out { get; set; } = 15;
+
+        /// <summary>
+        /// 空载禁入
+        /// </summary>
+        public bool empty_no_entry { get; set; }
+
     }
 }

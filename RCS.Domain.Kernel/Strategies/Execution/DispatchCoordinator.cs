@@ -51,6 +51,12 @@ public sealed class DispatchCoordinator
     private readonly DeadlockSupervisor _deadlock;
     private readonly Dictionary<string, string> _deadlockCancels = new(StringComparer.Ordinal);
 
+    // shk：【TCP车辆链路补齐方案 L6】层均衡：策略 + 防抖记忆（内存）+ 作业号序号 + 下次评估时刻（评估周期 EvalPeriodSeconds，按壁钟 UTC，与快照取数时钟同源）
+    private readonly ILayerRebalancePolicy _layer;
+    private readonly LayerRebalanceMemory _layerMemory = new();
+    private long _layerSeq;
+    private DateTime _layerNextEvalUtc = DateTime.MinValue;
+
     public List<string> Alarms { get; } = new();
     /// <summary>yzc: 【章节9.2】死锁监督器（诊断 / 验收用：环阶段、内核已升级指纹、级4 告警）</summary>
     public DeadlockSupervisor Deadlock => _deadlock;
@@ -62,11 +68,13 @@ public sealed class DispatchCoordinator
 
     public DispatchCoordinator(string siteId, StrategyConfig cfg, SiteMap map, IReadOnlyDictionary<string, IVehicleAdapter> models,
         IJobStore store, IMoveGateway gateway, StrategySnapshotBuilder builder, IDispatchPolicy dispatch, IChargingPolicy charging, Func<DateTime> nowUtc,
-        IDeadlockPolicy? deadlockPolicy = null)   // yzc: 【章节9.2】可选死锁策略（默认 DefaultDeadlockPolicy），放在末尾不影响现有构造调用
+        IDeadlockPolicy? deadlockPolicy = null,   // yzc: 【章节9.2】可选死锁策略（默认 DefaultDeadlockPolicy），放在末尾不影响现有构造调用
+        ILayerRebalancePolicy? layerRebalance = null)   // shk：【TCP车辆链路补齐方案 L6】可选层均衡策略（默认 DefaultLayerRebalancePolicy），放在末尾不影响现有构造调用
     {
         _siteId = siteId; _cfg = cfg.Validate(); _map = map; _models = models; _store = store; _gateway = gateway;
         _builder = builder; _dispatch = dispatch; _charging = charging; _nowUtc = nowUtc;
         _deadlock = new DeadlockSupervisor(deadlockPolicy ?? new DefaultDeadlockPolicy(_cfg), map);   // yzc: 【章节9.2】级3 / 级4 监督器随执行器创建
+        _layer = layerRebalance ?? new DefaultLayerRebalancePolicy(_cfg, map);   // shk：【TCP车辆链路补齐方案 L6】层均衡策略随执行器创建
     }
 
     /// <summary>yzc: 触发置脏（作业到达、车转 Idle、认领释放、桩/口状态变化），合并为每 DispatchEveryTicks 至多一轮。</summary>
@@ -199,7 +207,8 @@ public sealed class DispatchCoordinator
         return string.Join(",", jobs) + "|" + string.Join(",", StrategySnapshotBuilder.IdleVehicleIds(ks));
     }
 
-    public ITrialPlanner PlannerFor(StrategySnapshot snap) => new SnapshotTrialPlanner(_map, _models, snap, _cfg.Charging.EffectivePower);
+    // shk：传入策略配置，试算才按 AllowChangeLayer 做跨层估算（本层 → 梯口 + 乘梯 + 目标层梯口 → 终点）【TCP车辆链路补齐方案 L5】
+    public ITrialPlanner PlannerFor(StrategySnapshot snap) => new SnapshotTrialPlanner(_map, _models, snap, _cfg.Charging.EffectivePower, _cfg);
 
     /// <summary>yzc: 每拍调用（宿主在 kernel.Pump() 之后）：先对账/收尾，再按节拍跑派车轮。</summary>
     private RoundReport? TickCore(int nowTick)
@@ -214,10 +223,16 @@ public sealed class DispatchCoordinator
         string sig = WorkSignature(_builder.Capture());   // yzc: 【章节12-Shk-策略模块】对账之后取一次数（对账可能已改变内核状态）
         if (sig != _lastWorkSig) { _lastWorkSig = sig; _dirty = true; }
         if (_paused) return null;   // shk：暂停派新作业：不跑派车轮（脏标记保留，恢复后立即补一轮）【迁移方案§2.3.12 E-4】
-        if (!_dirty || nowTick - _lastRoundTick < _cfg.Dispatch.DispatchEveryTicks) return null;
-        _lastRoundTick = nowTick;
-        var report = RunRound();
-        Reports.Add(report);
+        RoundReport? report = null;
+        bool ran = false;
+        if (_dirty && nowTick - _lastRoundTick >= _cfg.Dispatch.DispatchEveryTicks)
+        {
+            _lastRoundTick = nowTick;
+            report = RunRound();
+            Reports.Add(report);
+            ran = true;
+        }
+        RebalanceLayers(nowTick, ran);   // shk：【TCP车辆链路补齐方案 L6】层均衡放在派车轮之后：真实作业先挑车，层均衡只用本拍之后仍然空闲的车
         return report;
     }
 
@@ -765,6 +780,82 @@ public sealed class DispatchCoordinator
         if (_store.Complete(j.JobId, j.ClaimVersion, now)) _gateway.CloseClaim(_siteId, j.JobId, j.ClaimVersion);
         notes.Add($"车{rms} 充电结束（{j.JobId}）");
         _dirty = true;
+    }
+
+    #endregion
+
+    #region 【TCP车辆链路补齐方案 L6】层均衡（旧 AutoChangeLayerTask 的内核版）
+
+    // shk：【TCP车辆链路补齐方案 L6】作业号前缀：层均衡意图 = IntentKind.Relocation + "LYR-" 前缀（与业务作业 RMS-、充电 CHG- 区分；业务桥接只认 RMS- / 充电，会跳过它）
+    private const string LayerJobPrefix = "LYR-";
+    private static bool IsLayerJob(JobRecord j) => j.Kind == IntentKind.Relocation && j.JobId.StartsWith(LayerJobPrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// shk：【TCP车辆链路补齐方案 L6】每拍调用（派车轮之后）：① 先收尾已到位的层均衡作业；② 每 EvalPeriodSeconds 评估一次，策略给出至多 1 台车就按充电同样的"建意图作业 → 认领 → 经 KernelMoveGateway 提交"发出。
+    /// shk：【TCP车辆链路补齐方案 L6】与真实作业不冲突：认领后该车 ActiveClaimJobId 非空，派车策略不再选它；意图来源 LayerRebalance 优先级最低，由 IntentArbiter 在"仍然空闲的车"里裁决；
+    /// shk：【TCP车辆链路补齐方案 L6】一次只换一台：已有层均衡作业在途（活动认领未结束）时策略整轮跳过。dirty 且本拍没跑派车轮时让位（避免抢在待派作业之前挑走空闲车）。
+    /// </summary>
+    private void RebalanceLayers(int nowTick, bool roundRan)
+    {
+        if (!_cfg.Layer.LayerRebalanceEnabled) return;
+        FinishLayerMoves(nowTick);
+        if (_dirty && !roundRan) return;
+        var nowUtc = _nowUtc();
+        if (nowUtc < _layerNextEvalUtc) return;
+        _layerNextEvalUtc = nowUtc.AddSeconds(Math.Max(1, _cfg.Layer.EvalPeriodSeconds));
+        if (!_recovered) return;   // 重启对账完成前不派
+        var snap = Build();
+        if (snap.RunState != SiteRunState.Running) return;
+        bool inFlight = _store.All().Any(j => IsLayerJob(j) && InMemoryJobStore.IsActive(j.Status));
+        var res = _layer.Advise(snap, _layerMemory, inFlight);
+        foreach (var w in res.Warnings) Alarms.Add($"[{snap.NowTick}] 层均衡：{w}");
+        if (res.Advice is not { } a) return;
+        var locked = snap.Vehicles.Where(v => v.ActiveClaimJobId is not null || v.RouteId is not null || v.Blocks != VehicleBlock.None)
+            .Select(v => v.RmsId).ToHashSet();
+        var win = IntentArbiter.Arbitrate(new[] { new IntentCandidate(a.RmsId, IntentSource.LayerRebalance, $"{a.FromLayer}>{a.ToLayer}", $"LYR@{snap.NowTick}") }, locked);
+        if (win.Count == 0) return;
+        StartLayerRebalance(snap, a);
+    }
+
+    /// <summary>shk：【TCP车辆链路补齐方案 L6】发出层均衡移动：建意图作业 → 条件认领 → 经 KernelMoveGateway 提交（Purpose = LayerRebalance，跨层路线由内核运行时规划经提升机完成）；被拒则关闭认领作废</summary>
+    private void StartLayerRebalance(StrategySnapshot snap, LayerRebalanceAdvice a)
+    {
+        var v = snap.Vehicles.First(x => x.RmsId == a.RmsId);
+        string jobId = $"{LayerJobPrefix}{a.RmsId}-{snap.NowTick}-{++_layerSeq}";
+        _store.Add(new JobRecord
+        {
+            JobId = jobId, Kind = IntentKind.Relocation, Pickup = a.Goal, Dropoff = a.Goal,
+            Priority = -1, OrderTimeUtc = _nowUtc(), Abortable = true,   // shk：Priority = -1：与真实作业抢路时最后让路
+        });
+        var claim = _store.TryClaim(jobId, 1, a.RmsId, snap.NowTick);
+        if (!claim.Success)
+        {
+            _store.Transition(jobId, 0, JobStatus.New, JobStatus.Cancelled, snap.NowTick);   // 认领失败：把刚建的意图作废，不留 New 状态的孤儿记录
+            Alarms.Add($"[{snap.NowTick}] 层均衡：车{a.RmsId} 认领失败：{claim.Reason}");
+            return;
+        }
+        var job = _store.Get(jobId)!;
+        var req = new MoveRequest(_siteId, claim.RequestId!, a.RmsId, jobId, 1, job.Pickup, job.Priority, job.OrderTimeUtc, DispatchPurpose.LayerRebalance,
+            job.Abortable, claim.ClaimVersion, snap.BuildId, snap.ConfigVersion, v.Generation, new RemainingIntentSpec(null, null, "层均衡"));
+        var o = Submit(req, snap.NowTick);
+        if (o.Status == SubmitStatus.Rejected) CloseAndRelease(jobId, claim.ClaimVersion, snap.NowTick, "层均衡提交被拒：" + o.Reason);
+        Alarms.Add($"[{snap.NowTick}] 层均衡：车{a.RmsId} 第 {a.FromLayer} 层 → 第 {a.ToLayer} 层（停车格 {a.Goal.CellIdx}）{a.Reason}：{o.Status}{(o.Status == SubmitStatus.Rejected ? " " + o.Reason : "")}");
+    }
+
+    /// <summary>shk：【TCP车辆链路补齐方案 L6】到位收尾：已下发的层均衡请求在内核侧完成（车到停车格）→ 作业完成 + 关闭认领；被拒 / 失败 / 排队超时由 Reconcile 统一收尾（移位意图不回池，作废）</summary>
+    private void FinishLayerMoves(int now)
+    {
+        var moving = _store.All().Where(j => IsLayerJob(j) && j.Status == JobStatus.Dispatched && j.RequestId is not null).ToList();
+        if (moving.Count == 0) return;
+        var states = _gateway.QueryRequests(moving.Select(j => j.RequestId!));
+        foreach (var j in moving)
+        {
+            if (!states.TryGetValue(j.RequestId!, out var st) || st != RequestState.Completed) continue;
+            if (!_store.Complete(j.JobId, j.ClaimVersion, now)) continue;
+            _gateway.CloseClaim(_siteId, j.JobId, j.ClaimVersion);
+            Alarms.Add($"[{now}] 层均衡：车{j.ClaimedBy} 已到位（{j.JobId}，停车格 {j.Pickup.CellIdx}）");
+            _dirty = true;
+        }
     }
 
     #endregion

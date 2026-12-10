@@ -22,7 +22,7 @@ public sealed class GalaxisOptions {
     public int OffsetX { get; set; }
     public int OffsetY { get; set; }
     public int OffsetZ { get; set; }
-    /// <summary>shk：终点是货位（内核 Cell / Lane）时的站点类型：0 货位孔定位 / 6 货位定位板（默认 0）</summary>
+    /// <summary>shk：终点是货位（内核 Cell）时的站点类型：0 货位孔定位 / 6 货位定位板（默认 0）</summary>
     public byte StorageNodeType { get; set; } = GalaxisCodec.NodeTypes.Normal;
     /// <summary>shk：终点是提升机成员格时的站点类型：2 层间线（等待位）/ 3 提升机（默认 3）</summary>
     public byte LiftNodeType { get; set; } = GalaxisCodec.NodeTypes.Lift;
@@ -105,26 +105,30 @@ public sealed class GalaxisWireMap {
         return _map.GlobalOf(fz, (fy - 1) * _map.Width + (fx - 1));
     }
 
-    /// <summary>shk：终点站点类型：充电位 → 5；提升机成员格 → LiftNodeType；货位（Cell / Lane）→ StorageNodeType；母轨交叉点 → CrossingNodeType；其它 0</summary>
+    /// <summary>shk：终点站点类型：充电位 → 5；提升机成员格 → LiftNodeType；货位（Cell）→ StorageNodeType；母轨交叉点 → CrossingNodeType；其它 0</summary>
     public byte EndNodeType(int cell) {
         var m = _map.Cells[cell];
         if (m.Type == CellType.Charger) return _opt.ChargerNodeType;
         if (_liftCells.Contains(cell)) return _opt.LiftNodeType;
-        if (m.Type is CellType.Cell or CellType.Lane) return _opt.StorageNodeType;
+        if (m.Type == CellType.Cell) return _opt.StorageNodeType;
         if (m.Type == CellType.Road && IsCrossing(cell)) return _opt.CrossingNodeType;
         return GalaxisCodec.NodeTypes.Normal;
     }
 
-    // shk：交叉点 = X 向与 Y 向都有可走邻格（非 Wall）的格——车在这里换向，终点要按转弯板定位
+    // shk：交叉点 = X 向与 Y 向都有合法连边（出边或邻格入边）的格——单向 T 型汇入也在此换向，终点按转弯板定位
     private bool IsCrossing(int cell) {
         var m = _map.Cells[cell];
-        bool Open(int dx, int dy) {
-            int x = m.X + dx, y = m.Y + dy;
-            if (x < 0 || y < 0 || x >= _map.Width || y >= _map.Height) return false;
-            int g = cell - _map.LocalOf(cell) + y * _map.Width + x;
-            return _map.Cells[g].Type != CellType.Wall;
+        var e = m.AllowedOut;
+        bool HasIn(int dx, int dy, EdgeMask inBit) {
+            int nx = m.X + dx, ny = m.Y + dy;
+            if (nx < 0 || ny < 0 || nx >= _map.Width || ny >= _map.Height) return false;
+            int nb = cell - _map.LocalOf(cell) + ny * _map.Width + nx;
+            var nm = _map.Cells[nb];
+            return nm.Type != CellType.Wall && (nm.AllowedOut & inBit) != 0;
         }
-        return (Open(1, 0) || Open(-1, 0)) && (Open(0, 1) || Open(0, -1));
+        bool hasH = (e & EdgeMask.Horizontal) != 0 || HasIn(-1, 0, EdgeMask.R) || HasIn(1, 0, EdgeMask.L);
+        bool hasV = (e & EdgeMask.Vertical) != 0 || HasIn(0, -1, EdgeMask.D) || HasIn(0, 1, EdgeMask.U);
+        return hasH && hasV;
     }
 
     /// <summary>

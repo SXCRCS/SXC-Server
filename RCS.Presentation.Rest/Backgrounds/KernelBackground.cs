@@ -1,6 +1,6 @@
 using Kean.Application.Command.Interfaces;
+using Kean.Domain;
 using Kean.Domain.Kernel;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System;
@@ -18,7 +18,7 @@ namespace Kean.Presentation.Rest.Backgrounds
         ILogger<KernelBackground> logger,   // 日志
         KernelOptions options,              // Kernel 配置
         KernelHost host,                    // 内核持有者
-        IServiceScopeFactory scopes         // 作用域工厂（应用服务是 Scoped，每次调用开一个作用域）
+        IScopeFactory<IKernelService> services  // 应用服务是 Scoped，每次调用开一个作用域
     ) : BackgroundService
     {
         /*
@@ -109,8 +109,8 @@ namespace Kean.Presentation.Rest.Backgrounds
         /// <summary>shk：在独立作用域里调应用服务（不把 Scoped 服务注入单例后台）</summary>
         private async Task<T> Call<T>(Func<IKernelService, Task<T>> body)
         {
-            using var scope = scopes.CreateScope();
-            return await body(scope.ServiceProvider.GetRequiredService<IKernelService>());
+            using var scoped = services.Create();
+            return await body(scoped.Service);
         }
     }
 }

@@ -22,6 +22,7 @@ namespace Kean.Domain.Kernel.Commands
         ClearOrphan,
         PauseDispatch,
         ResumeDispatch,
+        SetCellGoods,
     }
 
     /// <summary>

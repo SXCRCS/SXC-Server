@@ -16,11 +16,20 @@ namespace Kean.Domain.Kernel.CommandHandlers
         /// </summary>
         public override async Task Handle(StopKernelCommand command, CancellationToken cancellationToken)
         {
-            var session = host.Detach();
-            if (session == null) return;
-            await session.DisposeAsync().ConfigureAwait(false);
-            logger.LogInformation(DomainParameter.LogEventId, "内核已停止（模式 {Mode}）。", session.Mode);
-            Output(nameof(command.Stopped), true);
+            // shk：与 StartKernel 共用启停闸：启动组装中不卸载，回收完之前不开始下一次启动【TCP车辆链路补齐方案 T7】
+            await host.LifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var session = host.Detach();
+                if (session == null) return;
+                await session.DisposeAsync().ConfigureAwait(false);
+                logger.LogInformation(DomainParameter.LogEventId, "内核已停止（模式 {Mode}）。", session.Mode);
+                Output(nameof(command.Stopped), true);
+            }
+            finally
+            {
+                host.LifecycleGate.Release();
+            }
         }
     }
 }

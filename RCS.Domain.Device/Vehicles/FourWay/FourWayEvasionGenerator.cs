@@ -78,12 +78,13 @@ public static class FourWayEvasionGenerator {
         if (cell == req.SelfPose.CellIdx || cell == req.ConflictCell || cell == req.GoalCell) return false;
         var meta = map.Cells[cell];
         if (meta.NoStop || req.KeyCells.Contains(cell)) return false;
-        if (req.Load == LoadState.Loaded && meta.LoadedNoStop) return false;   // yzc: 载货补全：载货车不停载货禁停格
+        if (req.Load == LoadState.Loaded && (meta.LoadedNoEntry || meta.LoadedNoStop)) return false;   // yzc: 载货补全：载货车不停载货禁入/禁停格
+        if (req.Load == LoadState.Empty && meta.EmptyNoEntry) return false;
         if (req.OccupiedByOthers.Contains(cell) || req.AvoidCells.Contains(cell)) return false;
         // yzc: 【章节12-Shk-策略模块】策略规格 C5 / ST-19：充电位只允许 Charging 末步，专用避让区配置里即便误含充电位也不当退让停点
         if (preferred.Contains(cell)) return meta.Type is not (CellType.Wall or CellType.Charger);
         return meta.Type switch {
-            CellType.Road or CellType.Lane => true,
+            CellType.Road => true,
             CellType.Cell => req.Config.AllowStorageCells,
             _ => false,
         };

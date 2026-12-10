@@ -1,6 +1,7 @@
 ﻿using Kean.Domain.Device.CommandHandlers;
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
+using Kean.Domain.Device.Vehicles.Galaxis;
 using Kean.Infrastructure.Utilities;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json.Linq;
@@ -130,9 +131,20 @@ namespace Kean.Domain.Device.Drivers
         }
 
         /*
-         * 穿梭板下发帧的字段映射尚未确定，显式拒绝旧四向车协议的 110 字节输出，避免误发。
+         * 【TCP车辆链路补齐方案 §5】实现 Kean.Domain.Device.Drivers.IDriver.EncodeOutput(int, object) 方法
+         * 驱动只组帧：data 必须是内核按地图换算好的 GalaxisCodec.Command，这里按 Galaxis 协议组成任务帧（不碰业务和地图）。
+         * 其他类型显式拒绝，避免落到旧四向车协议的输出。
          */
         public override Task<byte[]> EncodeOutput(int device, object data) =>
-            throw new NotSupportedException("穿梭板 TCP 暂未实现任务下发。");
+            data is GalaxisCodec.Command cmd
+                ? Task.FromResult(GalaxisCodec.EncodeCommand(cmd))
+                : throw new NotSupportedException("Galaxis 驱动只接受内核换算好的 GalaxisCodec.Command。");
+
+        /*
+         * 【TCP车辆链路补齐方案 §5】实现 Kean.Domain.Device.Drivers.IDriver.EncodeOutput(Device, Instruction, InstructionHeader) 方法
+         * Galaxis 车由内核下发，旧指令（Instruct/Reset/Clear/Acknowledge 等）一律拒绝，不再落到基类的 20 字节旧协议。
+         */
+        public override Task<byte[]> EncodeOutput(Models.Device device, Instruction instruction, InstructionHeader header) =>
+            throw new NotSupportedException("Galaxis 车由内核下发，不支持旧指令（Instruct/Reset/Clear/Acknowledge 等）。");
     }
 }

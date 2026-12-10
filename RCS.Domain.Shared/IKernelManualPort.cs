@@ -11,6 +11,9 @@ namespace Kean.Domain.Shared
         /// <summary>shk：内核是否以 Active 挂载（Off / Shadow / 未启动为 false，旧入口照旧）</summary>
         bool IsActive { get; }
 
+        /// <summary>内核会话是否已启动（Active 或 Shadow 均为 true，用于同步货位有货态等只读/内存同步）</summary>
+        bool IsRunning => IsActive;
+
         /// <summary>shk：该车是否由内核管理（Active 且在内核的车辆链路里）；PLC 四向车等旧车返回 false，旧入口照旧</summary>
         bool Manages(int vehicle);
 

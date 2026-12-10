@@ -18,4 +18,8 @@ public interface ISiteMapService
     /// <summary>读旧字典（sys_dict_data）里指定键的当前值</summary>
     Task<IReadOnlyDictionary<string, string>> LoadDictAsync(IEnumerable<string> codes) =>
         Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
+
+    /// <summary>读业务库 WCS_CELL 中当前有货（cell_status == 1）的格码列表</summary>
+    Task<IReadOnlyList<string>> LoadLoadedCellsAsync() =>
+        Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
 }

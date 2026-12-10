@@ -10,6 +10,15 @@ public interface IVehicleLinkProvider {
 }
 
 /// <summary>
+/// shk：提升机乘梯端口提供者：按内核提升机配置（Kernel:Map:Lifts）建 ILiftPort，交给内核启动组装；作用逻辑同 IVehicleLinkProvider：内核领域不引用 Domain.Device，
+/// shk：由 Domain.Device 实现（复用原提升机驱动与 OPC UA 连接）并在其 DependencyInjection 注册【TCP车辆链路补齐方案 L3】
+/// </summary>
+public interface ILiftPortProvider {
+    /// <summary>shk：没配提升机、或配置的提升机设备都找不到时返回 null（含换层段的路线报 LiftUnavailable）</summary>
+    Task<ILiftPort?> CreateAsync(IReadOnlyList<Models.LiftOptions> lifts, CancellationToken ct = default);
+}
+
+/// <summary>
 /// shk：一次链路会话：链路 + 车号表 + 打开 / 关闭方法；作用逻辑：组装方只依赖这几个成员，协议与连接细节留在提供者里【迁移方案§2.3.12 E-1】
 /// </summary>
 public sealed class VehicleLinkSession {

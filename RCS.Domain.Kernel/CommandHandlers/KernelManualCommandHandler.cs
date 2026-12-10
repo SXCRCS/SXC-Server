@@ -5,8 +5,9 @@ using System.Text.Json;
 namespace Kean.Domain.Kernel.CommandHandlers
 {
     /// <summary>
-    /// shk：内核人工命令处理程序：只在内核以 Active 挂载时执行（Off / Shadow 拒绝，Shadow 只观察）；按动作调内核人工入口（ManualAsync）、移车入口（SubmitMoveAsync）、
-    /// shk：网关自恢复、派车执行器（CancelJob / ClearOrphan / 暂停派车）；结果写命令输出，每次（含被拒）写一条 wcs_user_op（写记录失败只记日志，不影响已执行的动作）【迁移方案§2.3.12 E-4】
+    /// shk：内核人工命令处理程序：常规人工命令只在内核以 Active 挂载时执行（Off / Shadow 拒绝，Shadow 只观察）；SetCellGoods 在 Active / Shadow 均放行以同步内存有货态（经 Reason 传 "1"/"0"）。
+    /// shk：按动作调内核人工入口（ManualAsync）、移车入口（SubmitMoveAsync）、网关自恢复、派车执行器（CancelJob / ClearOrphan / 暂停派车）与货位有货同步；
+    /// shk：结果写命令输出，每次（含被拒）写一条 wcs_user_op（写记录失败只记日志，不影响已执行的动作）【迁移方案§2.3.12 E-4】
     /// </summary>
     public sealed class KernelManualCommandHandler(
         ILogger<KernelManualCommandHandler> logger,  // 日志
@@ -34,7 +35,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
             {
                 var (targetType, targetId) = command.Action switch
                 {
-                    KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell => ("cell", command.Cell ?? ""),
+                    KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.SetCellGoods => ("cell", command.Cell ?? ""),
                     KernelManualAction.CancelJob => ("job", command.JobId ?? ""),
                     KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch => ("site", options.SiteId),
                     _ => ("vehicle", command.Vehicle?.ToString() ?? ""),
@@ -58,13 +59,14 @@ namespace Kean.Domain.Kernel.CommandHandlers
         {
             var s = host.Session;
             if (s == null) return (false, "内核未运行");
-            if (s.Mode != KernelMode.Active) return (false, $"内核为 {s.Mode} 模式（只观察），不接受人工命令");
+            if (s.Mode != KernelMode.Active && c.Action != KernelManualAction.SetCellGoods)
+                return (false, $"内核为 {s.Mode} 模式（只观察），不接受人工命令");
             var rt = s.Runtime;
             string op = string.IsNullOrWhiteSpace(c.Operator) ? "unknown" : c.Operator;
             string reason = string.IsNullOrWhiteSpace(c.Reason) ? $"人工 {c.Action}（{op}）" : c.Reason!;
 
-            bool needVehicle = c.Action is not (KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.CancelJob
-                or KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch);
+            bool needVehicle = c.Action is not (KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.SetCellGoods
+                or KernelManualAction.CancelJob or KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch);
             VehicleView? v = null;
             if (needVehicle)
             {
@@ -136,6 +138,17 @@ namespace Kean.Domain.Kernel.CommandHandlers
                     if (s.Coordinator == null) return (false, "派车执行器未运行");
                     s.Coordinator.DispatchPaused = c.Action == KernelManualAction.PauseDispatch;
                     return (true, s.Coordinator.DispatchPaused ? "已暂停派新作业（在途作业照常完成）" : "已恢复派新作业");
+                case KernelManualAction.SetCellGoods:
+                {
+                    if (!TryCell(s, c.Cell, out int cell, out var why)) return (false, why);
+                    string raw = (c.Reason ?? "").Trim();
+                    bool hasGoods;
+                    if (raw == "1" || raw.Equals("true", StringComparison.OrdinalIgnoreCase)) hasGoods = true;
+                    else if (raw == "0" || raw.Equals("false", StringComparison.OrdinalIgnoreCase)) hasGoods = false;
+                    else return (false, $"无效的有货状态值 {c.Reason}");
+                    await rt.SetGoodsStateAsync(cell, hasGoods).ConfigureAwait(false);
+                    return (true, $"已同步格 {c.Cell} 有货状态为 {(hasGoods ? "有货" : "无货")}");
+                }
                 default:
                     return (false, $"不支持的人工动作 {c.Action}");
             }

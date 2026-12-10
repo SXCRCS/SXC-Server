@@ -43,19 +43,23 @@ public sealed class BusinessBridge
     private readonly Dictionary<string, (MoveKind Kind, Task<VehicleServiceResult> Task)> _svc = new(StringComparer.Ordinal);   // shk：在途原地服务（作业号#段 → 动作 + 结果；按段区分，取货的结果不会被当成放货）
     private readonly Dictionary<string, DateTime> _retryAt = new(StringComparer.Ordinal);                                        // shk：原地服务失败后的重试时刻（作业号#段）
     private readonly HashSet<string> _serviceDone = new(StringComparer.Ordinal);    // shk：本进程内已成功的原地服务（作业号#段），防止回写失败重试时重复顶升 / 放下
+    private readonly HashSet<long> _started = new();                              // 【TCP车辆链路补齐方案 §6】已回告“任务开始”的业务任务号（本进程去重；跨重启由仓储 start_time 条件写入去重）
     private readonly HashSet<string> _dropWritten = new(StringComparer.Ordinal);    // shk：放货回写（货位 / IO_CONTROL）已成功的作业，收尾失败重试时不再重复通知 WMS
     private readonly Dictionary<string, DateTime> _warned = new(StringComparer.Ordinal);
     private readonly List<string> _events = new();
+    private readonly Func<int, bool, Task>? _onGoodsChanged;
 
     /// <summary>shk：构造：依赖都由 StartKernel 的 Active 组装传入（网关原地服务、内核快照、执行器、作业库、移动网关）【迁移方案§2.3.12 E-3】</summary>
     public BusinessBridge(SiteMap map, CellCodeIndex codes, IBusinessTaskPort repo, IJobStore jobs, DispatchCoordinator coordinator, IMoveGateway moves,
                           Func<int, MoveKind, Task<VehicleServiceResult>> service, Func<IReadOnlyList<VehicleView>> vehicles,
-                          Func<int> nowTick, Func<DateTime> utcNow, BridgeOptions options, Action<string>? info = null, Action<string>? warn = null)
+                          Func<int> nowTick, Func<DateTime> utcNow, BridgeOptions options, Action<string>? info = null, Action<string>? warn = null,
+                          Func<int, bool, Task>? onGoodsChanged = null)
     {
         _map = map; _codes = codes; _repo = repo; _jobs = jobs; _coordinator = coordinator; _moves = moves;
         _service = service; _vehicles = vehicles; _nowTick = nowTick; _utcNow = utcNow; _opt = options;
         _info = info ?? (_ => { });
         _warn = warn ?? (_ => { });
+        _onGoodsChanged = onGoodsChanged;
     }
 
     /// <summary>shk：作业号 ↔ Task_no</summary>
@@ -250,6 +254,12 @@ public sealed class BusinessBridge
                     r = r with { Status = w, RmsId = w == 0 ? 0 : rms };
                     Remember(r);
                 }
+                // 【TCP车辆链路补齐方案 §6】首段（取货腿）开始执行：写 rms_tasks.start_time 并回告 WMS VehicleExecute（等价旧 AutoReceiveFourEventHandler_Status 首条指令开始）；每任务只触发一次，失败下一轮重试
+                if (j.Status == JobStatus.Dispatched && j.Segment == 1 && rms > 0 && !_started.Contains(r.TaskNo))
+                {
+                    await _repo.StartedAsync(r).ConfigureAwait(false);
+                    _started.Add(r.TaskNo);
+                }
                 if (j.Status == JobStatus.ManualRequired)
                     Warn($"manual:{j.JobId}", $"作业 {j.JobId}（rms_tasks {r.TaskNo}，车 {rms}）待人工处理");
                 else if (j.Status == JobStatus.Dispatched && j.Segment == 1 && arrived)
@@ -278,6 +288,8 @@ public sealed class BusinessBridge
         _serviceDone.Add(key);
         EndService(key);
         await _repo.PickedUpAsync(r).ConfigureAwait(false);
+        if (_onGoodsChanged != null && _codes.TryGetCell(r.StartCell, out int sc) && _map.Cells[sc].Type == CellType.Cell)
+            await _onGoodsChanged(sc, false).ConfigureAwait(false);
         await _repo.UpdateProgressAsync(r.TaskNo, 3, rms).ConfigureAwait(false);
         Remember(r with { Status = 3, RmsId = rms });
         var o = _coordinator.ConfirmPickup(j.JobId, _nowTick());
@@ -302,10 +314,13 @@ public sealed class BusinessBridge
         if (!_dropWritten.Contains(j.JobId))
         {
             await _repo.DroppedAsync(r).ConfigureAwait(false);
+            if (_onGoodsChanged != null && _codes.TryGetCell(r.EndCell, out int ec) && _map.Cells[ec].Type == CellType.Cell)
+                await _onGoodsChanged(ec, true).ConfigureAwait(false);
             _dropWritten.Add(j.JobId);
         }
         await _repo.FinishAsync(r, rms).ConfigureAwait(false);
         Forget(r);
+        _started.Remove(r.TaskNo);
         _coordinator.ConfirmDropoff(j.JobId, _nowTick());
         _serviceDone.Remove(key);
         _dropWritten.Remove(j.JobId);

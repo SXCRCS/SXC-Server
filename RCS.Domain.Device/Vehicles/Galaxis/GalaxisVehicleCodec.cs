@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Kean.Domain.Device.Drivers;
 using Kean.Domain.Kernel;
 using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Enums;
@@ -15,8 +16,9 @@ namespace Kean.Domain.Device.Vehicles.Galaxis;
 /// <summary>
 /// shk：Galaxis 车型编解码：状态帧 → 规范化状态、规范化命令 → 任务帧（字段填法见迁移方案 §2.3.11 第四节字段表）。
 /// shk：位置：curBarcode 非 0 时用条码坐标（实时）；逻辑坐标 curX / Y / Z 是"任务起点，完成后为终点"，只作停稳兜底【迁移方案§2.3.11 第三节 / F-3】
+/// 【TCP车辆链路补齐方案 §5】driverOf：车号 → 该车的原程序驱动（来源与上行一致：WCS_DEVICE.Driver），下行组帧交给驱动，本类只做地图换算。
 /// </summary>
-public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions options) : IVehicleCodec {
+public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions options, Func<int, IDriver?> driverOf) : IVehicleCodec {
     public string Protocol => "Galaxis";
     public GalaxisWireMap Wire => wire;
     public GalaxisOptions Options => options;
@@ -64,8 +66,20 @@ public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions opti
 
     public string Describe(int code) => $"{code}:{options.FaultText(code)}";
 
+    /// <summary>
+    /// 【TCP车辆链路补齐方案 §5】两步：① 地图换算成 GalaxisCodec.Command（BuildCommand）；② 用该车的驱动组帧（driver.EncodeOutput）。
+    /// </summary>
     public EncodedCommand Encode(int rmsId, VehicleCommand c) {
         var warnings = new List<string>();
+        var cmd = BuildCommand(rmsId, c, warnings);
+        var driver = driverOf(rmsId) ?? throw new InvalidOperationException($"车 {rmsId} 没有配置驱动，无法组帧");
+        // 【TCP车辆链路补齐方案 §5】IVehicleCodec.Encode 是同步契约，Galaxis 驱动的 EncodeOutput 是同步完成的 Task，直接取结果不会阻塞 / 死锁
+        var frame = driver.EncodeOutput(rmsId, cmd).GetAwaiter().GetResult();
+        return new EncodedCommand(frame, warnings);
+    }
+
+    // 【TCP车辆链路补齐方案 §5】原 Encode 的地图换算部分原样搬出：VehicleCommand → GalaxisCodec.Command（越界 / 不合协议抛 InvalidOperationException，警告收集到 warnings）
+    private GalaxisCodec.Command BuildCommand(int rmsId, VehicleCommand c, List<string> warnings) {
         int dev = options.DeviceNoOf(rmsId);
         var (sx, sy, sz) = wire.ToCar(c.FromCell);
         var (ex, ey, ez) = wire.ToCar(c.ToCell);
@@ -82,7 +96,7 @@ public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions opti
             VehicleCommandKind.SelfRecover => new(dev, c.TaskNo, GalaxisCodec.TaskTypes.SelfRecover, (uint)Math.Max(0, c.BackMm), sx, sy, sz, sx, sy, sz, rack, 0),
             _ => throw new InvalidOperationException($"Galaxis 不支持命令 {c.Kind}"),
         };
-        return new EncodedCommand(GalaxisCodec.EncodeCommand(cmd), warnings);
+        return cmd;
     }
 
     public int NextTaskNo(int previous) => GalaxisCodec.NextTaskNo(previous);
