@@ -23,6 +23,7 @@ namespace Kean.Domain.Kernel.Services;
 /// </summary>
 public interface IKernelSessionFactory
 {
+    //shk : 创建地图的接口
     Task<KernelSession> BuildAsync(KernelMode mode, string operatorId, CancellationToken ct);
 }
 
@@ -44,6 +45,13 @@ public sealed class KernelSessionFactory(
     ILegacyDictConfigAdapter legacyDictConfig
 ) : IKernelSessionFactory
 {
+    /// <summary>
+    /// shk ; 尝试构建一次内核运行会话；构建成功就返回，构建失败就逆序回收已经创建的资源，最后把原来的异常继续抛给调用方
+    /// </summary>
+    /// <param name="mode"></param>
+    /// <param name="operatorId"></param>
+    /// <param name="ct"></param>
+    /// <returns></returns>
     public async Task<KernelSession> BuildAsync(KernelMode mode, string operatorId, CancellationToken ct)
     {
         var cleanup = new Stack<Func<ValueTask>>();
