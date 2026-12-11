@@ -22,7 +22,8 @@ namespace Kean.Application.Command.Implements
 
         public int StartRetrySec => options.StartRetrySec;
 
-        public void Pump() => host.Session?.Pump();
+        public Task PumpAsync() =>
+            host.Session is { } session ? session.PumpAsync() : Task.CompletedTask;
 
         public Task PumpExecutorAsync() =>
             host.Session is { } session ? session.PumpExecutorAsync() : Task.CompletedTask;

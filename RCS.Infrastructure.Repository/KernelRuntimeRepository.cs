@@ -261,6 +261,65 @@ namespace Kean.Infrastructure.Repository
                 .ConfigureAwait(false);
         }
 
+        // shk：【P0-A】移动请求账本 + 认领关闭 fence
+        public async Task<bool> UpsertMoveRequestAsync(MoveRequestModel model)
+        {
+            string site = model.site_id;
+            string id = model.request_id;
+            var cur = await database.From<move_request>()
+                .Lock(Lock.UHoldLock)
+                .Where(m => m.site_id == site && m.request_id == id)
+                .Single()
+                .ConfigureAwait(false);
+            if (cur == null)
+            {
+                await database.From<move_request>()
+                    .Add(mapper.Map<move_request>(model))
+                    .ConfigureAwait(false);
+                return true;
+            }
+            if (cur.version >= model.version) return false;   // 版本单调：库里不小于入参 = 晚到的旧写，不写
+            await database.From<move_request>()
+                .Update(mapper.Map<move_request>(model))
+                .ConfigureAwait(false);
+            return true;
+        }
+
+        public async Task InsertClaimFenceIfAbsentAsync(ClaimFenceModel model)
+        {
+            string site = model.site_id;
+            string job = model.job_id;
+            long claim = model.claim_version;
+            var cur = await database.From<claim_fence>()
+                .Lock(Lock.UHoldLock)
+                .Where(f => f.site_id == site && f.job_id == job && f.claim_version == claim)
+                .Single()
+                .ConfigureAwait(false);
+            if (cur != null) return;
+            await database.From<claim_fence>()
+                .Add(mapper.Map<claim_fence>(model))
+                .ConfigureAwait(false);
+        }
+
+        public async Task<IReadOnlyList<ClaimFenceModel>> GetClaimFencesAsync(string siteId)
+        {
+            var rows = await database.From<claim_fence>()
+                .Lock(Lock.Slock)
+                .Where(f => f.site_id == siteId)
+                .Select()
+                .ConfigureAwait(false);
+            return mapper.Map<List<ClaimFenceModel>>(rows);
+        }
+
+        public async Task<IReadOnlyList<MoveRequestModel>> GetOpenMoveRequestsAsync(string siteId)
+        {
+            const string sql =
+                "SELECT m.* FROM move_request m WHERE m.site_id = @siteId AND (m.state = 'Admitted' OR (m.job_id IS NOT NULL AND NOT EXISTS (" +
+                "SELECT 1 FROM claim_fence f WHERE f.site_id = m.site_id AND f.job_id = m.job_id AND f.claim_version = m.claim_version)))";
+            var rows = await database.QueryAsync<move_request>(sql, new { siteId }).ConfigureAwait(false);
+            return mapper.Map<List<MoveRequestModel>>(rows);
+        }
+
         public Task<long> NextRouteSeqAsync()
         {
             return database.NextSequenceAsync("kernel_route_seq");

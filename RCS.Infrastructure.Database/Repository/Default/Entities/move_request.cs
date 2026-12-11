@@ -21,14 +21,14 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         public string request_id { get; set; }
 
         /// <summary>
-        /// 作业号
+        /// 作业号（shk：【P0-A】可空：人工 / 避让等无认领的请求不带作业号）
         /// </summary>
         public string job_id { get; set; }
 
         /// <summary>
-        /// 认领版本
+        /// 认领版本（shk：【P0-A】可空，无认领的请求为空）
         /// </summary>
-        public long claim_version { get; set; }
+        public long? claim_version { get; set; }
 
         /// <summary>
         /// 移动段
@@ -111,7 +111,7 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         public string state { get; set; }
 
         /// <summary>
-        /// 拒绝原因
+        /// 拒绝原因（shk：【P0-A】加宽到 400，存请求被拒 / 结束的原因文本）
         /// </summary>
         public string reject_reason { get; set; }
 
@@ -139,6 +139,21 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// 更新时间（UTC）
         /// </summary>
         public DateTime updated_at_utc { get; set; }
+
+        /// <summary>
+        /// shk：【P0-A】结局（请求唯一出口结束后才有）
+        /// </summary>
+        public string outcome { get; set; }
+
+        /// <summary>
+        /// shk：【P0-A】是否已请求取消
+        /// </summary>
+        public bool cancel_requested { get; set; }
+
+        /// <summary>
+        /// shk：【P0-A】结局说明
+        /// </summary>
+        public string detail { get; set; }
 
     }
 }

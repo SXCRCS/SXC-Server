@@ -53,7 +53,7 @@ namespace Kean.Presentation.Rest.Backgrounds
             {
                 while (await timer.WaitForNextTickAsync(stoppingToken))
                 {
-                    driver.Pump();
+                    await driver.PumpAsync();
                 }
             }
             catch (OperationCanceledException)

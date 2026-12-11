@@ -13,15 +13,15 @@ namespace Kean.Infrastructure.Connection
         /*
          * 实现 Kean.Domain.Message.Connections.ISocketConnection.NotifyHandler 属性
          */
-        public Action<IEnumerable<string>> NotifyHandler { get; set; }
+        public Func<IEnumerable<string>, Task> NotifyHandler { get; set; }
 
         /*
          * 实现 Kean.Domain.Message.Connections.ISocketConnection.Notify 方法
          */
         public Task Notify(IEnumerable<string> connectionIds)
         {
-            NotifyHandler?.Invoke(connectionIds);
-            return Task.CompletedTask;
+            // 处理程序在首个客户端连入 MessageHub 时绑定；此前没有任何连接 ID 可推，返回即可
+            return NotifyHandler?.Invoke(connectionIds) ?? Task.CompletedTask;
         }
     }
 }

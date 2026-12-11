@@ -151,5 +151,20 @@ public record PendingRecord(int GoalCell, JobContext Job, RouteFailReason LastRe
                             bool ManualRequired = false,
                             RoutePurpose Purpose = RoutePurpose.BusinessMove);
 
-public record KernelStoreSnapshot(IReadOnlyList<VehicleSnapshot> Vehicles, IReadOnlyList<Lease> Leases);
+// shk：【P0-A】MoveRequests = 尚需在内存里保留的请求账本行（认领未关闭，或仍处于 Admitted）；ClaimFences = 全部认领关闭 fence（历史 fence 不清）
+public record KernelStoreSnapshot(IReadOnlyList<VehicleSnapshot> Vehicles, IReadOnlyList<Lease> Leases,
+                                  IReadOnlyList<MoveRequestRecord>? MoveRequests = null, IReadOnlyList<ClaimFenceRecord>? ClaimFences = null);
+
+/// <summary>
+/// shk：【P0-A】请求账本的一行（落 move_request 表，主键 site_id + request_id）。内存里由 RequestTracker 持有，整行替换（with）后异步落库。
+/// shk：Version 每次改动加一（库里按版本单调覆盖，迟到的旧写不能盖掉新写）
+/// </summary>
+public sealed record MoveRequestRecord(string RequestId, int RmsId, string? JobId, long? ClaimVersion, MoveAdmission Admission,
+                                       int GoalCell, int Priority, DateTime? OrderTimeUtc, MoveRequestState State,
+                                       string? Reason = null, RequestOutcome? Outcome = null, bool CancelRequested = false,
+                                       string? RouteId = null, string? Detail = null,
+                                       DateTime SubmittedUtc = default, DateTime UpdatedUtc = default, long Version = 1);
+
+/// <summary>shk：【P0-A】认领关闭 fence（落 claim_fence 表，主键 site_id + job_id + claim_version）：该认领版本之后到达的任何段一律拒绝</summary>
+public sealed record ClaimFenceRecord(string JobId, long ClaimVersion, DateTime ClosedUtc);
 

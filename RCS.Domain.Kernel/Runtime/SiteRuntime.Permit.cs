@@ -22,20 +22,18 @@ public sealed partial class SiteRuntime {
     public Task<SegmentPermitResult> RequestPermitAsync(int rmsId, string routeId, int fromStep, int toStep, CancellationToken ct = default) {
         SegmentPermitResult NotReady() => new SegmentPermitResult.Hold(new PermitBlocker(null, Math.Max(0, fromStep), WaitReason.NotReady));
         if (_disposed || OnLoop || _recoveryFailed || _fence.IsFenced) return Task.FromResult(NotReady());   // shk：重建失败 fail-closed 时不判许可【迁移方案§5-C-9】
-        var pending = Enqueue(KernelMessageKind.Permit, nameof(RequestPermitAsync), (rmsId, routeId, fromStep, toStep),
-                              () => _permits.EvaluatePermit(rmsId, routeId, fromStep, toStep), onDisposed: NotReady);
-        if (_cfg.HostedAsyncMode) return AwaitPermitAsync(pending, ct);   // shk：宿主异步模式走真异步，不占住调用线程【迁移方案§5-C-6】
-        var (result, pushes) = pending.GetAwaiter().GetResult();
-        Publish(pushes);
-        return Task.FromResult(result);
+        var pending = EnqueueAsync(KernelMessageKind.Permit, nameof(RequestPermitAsync), (rmsId, routeId, fromStep, toStep),
+                                   () => _permits.EvaluatePermitAsync(rmsId, routeId, fromStep, toStep), onDisposed: NotReady);
+        return AwaitPermitAsync(pending, ct);
     }
 
     /// <summary>
-    /// shk：宿主异步模式下的许可问询：await 收件箱结果，不阻塞调用线程（适配层的线程池线程不会被占住等循环，避免线程池饥饿拖垮规划）；
-    /// shk：ct 取消只表示调用方不再等——已批许可不撤销，调用方重问按同一路线号幂等拿回。推送已由有序外发通道发布，这里不再发布【迁移方案§5-C-6 / C-7】
+    /// shk：许可问询：await 收件箱结果，不阻塞调用线程；ct 取消只表示调用方不再等——已批许可不撤销，调用方重问按同一路线号幂等拿回。
+    /// shk：宿主异步模式下推送已由有序外发通道发布（pushes 为 null），同步模式下在本任务发布
     /// </summary>
-    private static async Task<SegmentPermitResult> AwaitPermitAsync(Task<(SegmentPermitResult Result, List<PermitPush>? Pushes)> pending, CancellationToken ct) {
-        var (result, _) = await pending.WaitAsync(ct).ConfigureAwait(false);
+    private async Task<SegmentPermitResult> AwaitPermitAsync(Task<(SegmentPermitResult Result, List<PermitPush>? Pushes)> pending, CancellationToken ct) {
+        var (result, pushes) = await pending.WaitAsync(ct).ConfigureAwait(false);
+        Publish(pushes);
         return result;
     }
 

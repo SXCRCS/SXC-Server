@@ -66,7 +66,7 @@ namespace Kean.Domain.Kernel.Services
                     // 单车推送失败不影响其余车
                     try
                     {
-                        await target.BroadcastVehicleStateAsync(v.RmsId, v.Loaded ? 1 : 0, v.FrontState, 0, v.TaskNo).ConfigureAwait(false);
+                        await target.BroadcastVehicleStateAsync(v.RmsId, v.Loaded ? 1 : 0, v.FrontState, v.FaultCode, v.TaskNo).ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {

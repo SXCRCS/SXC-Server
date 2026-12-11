@@ -376,6 +376,19 @@ namespace Kean.Domain.Kernel.Services
             await repo.UpdateLeaseAsync(row).ConfigureAwait(false);
         }
 
+        // ==================== shk：【P0-A】移动请求账本 + 认领关闭 fence ====================
+
+        /// <summary>
+        /// shk：【P0-A】账本行异步落库：按 version 单调覆盖（库里 version 不小于入参 = 晚到的旧写，不写）；
+        /// shk：写前校验写权令牌（走 Tx 骨架）。账本按请求号独立，不进同车串行链
+        /// </summary>
+        public Task SaveMoveRequestAsync(MoveRequestRecord record) =>
+            Tx(repo => repo.UpsertMoveRequestAsync(ToMoveRequestRow(_site, record, Map)));
+
+        /// <summary>shk：【P0-A】认领关闭 fence：已存在视为成功（幂等）；写前校验写权令牌</summary>
+        public Task SaveClaimFenceAsync(ClaimFenceRecord fence) =>
+            Tx(repo => repo.InsertClaimFenceIfAbsentAsync(ToClaimFenceRow(_site, fence)));
+
         // ==================== 读与序列 ====================
 
         public async Task<long> NextRouteSeqAsync()
@@ -427,7 +440,10 @@ namespace Kean.Domain.Kernel.Services
                     raw.Intents.Where(i => i.rms_id == r.rms_id && i.intent_kind == PendingKind).Select(x => ToPending(x, Map)).FirstOrDefault(),
                     raw.Intents.Where(i => i.rms_id == r.rms_id && i.intent_kind == ContinuationKind).Select(x => ToContinuation(x, Map)).FirstOrDefault(),
                     Map)).ToList();
-                return new KernelStoreSnapshot(vehicles, leases);
+                // shk：【P0-A】账本：全部 fence + state=Admitted 或认领没有 fence 的行（过滤在仓储 SQL 里做）
+                var fences = (await repo.GetClaimFencesAsync(_site).ConfigureAwait(false)).Select(FromClaimFenceRow).ToList();
+                var moves = (await repo.GetOpenMoveRequestsAsync(_site).ConfigureAwait(false)).Select(FromMoveRequestRow).ToList();
+                return new KernelStoreSnapshot(vehicles, leases, moves, fences);
             }, fence: false);
     }
 

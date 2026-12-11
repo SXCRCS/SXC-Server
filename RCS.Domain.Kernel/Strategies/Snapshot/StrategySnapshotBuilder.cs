@@ -76,9 +76,6 @@ public sealed class StrategySnapshotBuilder
     private readonly IReadOnlyList<ChargerConfig> _chargers;
     private readonly Func<DateTime> _nowUtc;
     private readonly DateTime _epochUtc;
-    private readonly object _genLock = new();
-    // shk：每车代次记录增加 SnapVer = 最近一次用来刷新代次的内核快照版本（SiteSnapshot.Version），用于识别晚到的旧快照【迁移方案§5-C-8】
-    private readonly Dictionary<int, (string Fp, long Gen, long SnapVer)> _gen = new();
 
     // shk：充电桩故障集合改为线程安全集合——业务线程写（标记 / 恢复桩故障）、组合快照线程读，原 HashSet 无同步会并发损坏【迁移方案§5-C-8】
     public ConcurrentNameSet UnhealthyChargers { get; } = new();
@@ -95,23 +92,17 @@ public sealed class StrategySnapshotBuilder
 
     public SiteMap Map => _map;
 
-    /// <summary>yzc: 本车当前局部代次（网关首次登记请求时校验）。</summary>
-    public long GenerationOf(int rmsId)
-    {
-        lock (_genLock) return _gen.TryGetValue(rmsId, out var g) ? g.Gen : 0;
-    }
-
     /// <summary>yzc: 【章节12-Shk-策略模块】E-12：对内核取一次只读快照（执行器每拍只取一次，置脏签名 / 对账 / 组合共用）</summary>
-    public SiteSnapshot Capture() => _kernel.Query();
+    public Task<SiteSnapshot> CaptureAsync() => _kernel.QueryAsync();
 
     /// <summary>yzc: 内核里当前空闲可派的车号，供执行器判“车转空闲”自动置脏。【章节12-Shk-策略模块】E-12：口径 = DispatchEligibility.IsIdle（与快照 / 候选同一映射）</summary>
-    public IReadOnlyList<int> IdleVehicleIds() => IdleVehicleIds(_kernel.Query());
+    public async Task<IReadOnlyList<int>> IdleVehicleIdsAsync() => IdleVehicleIds(await _kernel.QueryAsync().ConfigureAwait(false));
 
     public static IReadOnlyList<int> IdleVehicleIds(SiteSnapshot ks) =>
         ks.Vehicles.Where(v => DispatchEligibility.IsIdle(v, ks.RunState)).Select(v => v.RmsId).OrderBy(x => x).ToList();
 
-    /// <summary>yzc: 取一次内核快照（同时记下取数时刻）再组合（= Compose(Capture(), 取数时刻)）</summary>
-    public StrategySnapshot Build() => Compose(_kernel.Query(), _nowUtc());
+    /// <summary>yzc: 取一次内核快照（同时记下取数时刻）再组合（= Compose(CaptureAsync(), 取数时刻)）</summary>
+    public async Task<StrategySnapshot> BuildAsync() => Compose(await _kernel.QueryAsync().ConfigureAwait(false), _nowUtc());
 
     /// <summary>yzc: 【章节12-Shk-策略模块】取数时刻（与 Capture 同时取，作为 Compose 的输入，组合过程中不再读时钟）</summary>
     public DateTime NowUtc() => _nowUtc();
@@ -168,23 +159,11 @@ public sealed class StrategySnapshotBuilder
             }
 
             var ctx = new MotionContext(v.LastConfirmed.Axis, v.Height, v.Load, true, prof.TimingMultiplier);
-            // yzc: 局部代次：本车位姿/层、水位/路线、可派状态、车型倍率/真实上下文、能耗依据变化时递增；他车变化不递增本车
-            string fp = string.Join("|", v.State, v.LastConfirmed, v.RouteId, v.ConfirmedStep, v.GrantedStep, v.PendingGoal, v.ContinuationGoal,
-                v.RequestId, v.Freeze, v.Closing, v.ManualRequired, v.Height, v.Load, prof.TimingMultiplier, cfg.Charging.EnergyModelVersion);
-            long gen;
-            lock (_genLock)
-            {
-                // shk：两个线程（如界面与 Tick）并发组合时，旧快照可能晚于新快照到达这里；原逻辑按指纹变化递增，会让代次在新旧之间来回抖动，
-                // shk：网关随即误判"依据过期"拒单。现在：快照版本比已记录的旧 → 不刷新记录；指纹也不同 → 返回 0（基于旧数据的决策提交时被网关拒绝，
-                // shk：符合"依据过期"本意）；版本为 0（测试替身不提供版本）按原逻辑处理【迁移方案§5-C-8】
-                if (!_gen.TryGetValue(v.RmsId, out var g)) { gen = 1; _gen[v.RmsId] = (fp, gen, ks.Version); }
-                else if (ks.Version != 0 && ks.Version < g.SnapVer) gen = g.Fp == fp ? g.Gen : 0;
-                else
-                {
-                    gen = g.Fp == fp ? g.Gen : g.Gen + 1;
-                    _gen[v.RmsId] = (fp, gen, Math.Max(ks.Version, g.SnapVer));
-                }
-            }
+            // yzc: 局部代次：本车位姿/层、水位/路线、可派状态、请求、冻结、收尾、高度载货变化即变；他车变化不影响本车
+            // shk：【P0-A】代次改为车辆依据指纹 VehicleBasis.Of（无状态纯函数）：内核在提交准入时按当前车辆视图重算比对，不再由本类维护计数器
+            // shk：（原计数器要靠快照版本防新旧快照交替抖动，现在旧快照自然算出旧指纹，提交时被内核判依据过期，与本意一致）。
+            // shk：原指纹里的车型倍率与能耗模型版本是会话内常量（车型档案、策略配置整个会话不变），不参与
+            long gen = VehicleBasis.Of(v);
 
             vehicles.Add(new StrategyVehicle(v.RmsId, v.ModelId, prof.TimingMultiplier, v.State, v.LastConfirmed, ctx, v.RouteId, v.RequestId, gen,
                 blocks, _telemetry.Latest(v.RmsId), cfg.Charging.EnergyModelVersion, prof.Capability ?? new VehicleCapability(),
@@ -261,9 +240,9 @@ public sealed class StrategySnapshotBuilder
     }
 
     /// <summary>yzc: 驶出中：车在巷内、有活跃路线，且路线剩余步会离开本巷（诊断用）。</summary>
-    public bool IsDrivingOutOfLane(int rmsId, int laneId)
+    public async Task<bool> IsDrivingOutOfLaneAsync(int rmsId, int laneId)
     {
-        var ks = _kernel.Query();
+        var ks = await _kernel.QueryAsync().ConfigureAwait(false);
         var v = ks.Vehicles.FirstOrDefault(x => x.RmsId == rmsId);
         var lane = _map.Lanes?.FirstOrDefault(l => l.LaneId == laneId);
         return v is not null && lane is not null && IsDrivingOut(ks, v, lane);

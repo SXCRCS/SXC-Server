@@ -28,6 +28,11 @@ namespace Kean.Domain.Kernel.Repositories
         Task<List<KernelDictModel>> GetAllDictItemsAsync();
 
         /// <summary>
+        /// 获取 T_DEVICE_MAIN 中的提升机设备（DEVICE_TYPE = Elevator）
+        /// </summary>
+        Task<List<KernelLiftDeviceModel>> GetLiftDevicesAsync();
+
+        /// <summary>
         /// 获取最近一次发布的场地配置并加更新锁（发布时防并发）
         /// </summary>
         /// <param name="siteId">场地号</param>

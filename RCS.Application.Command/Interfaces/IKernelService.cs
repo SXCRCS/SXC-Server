@@ -29,6 +29,6 @@ namespace Kean.Application.Command.Interfaces
         /// <summary>
         /// shk：内核状态（模式、链路是否在监听、车辆、活动作业、派车是否暂停、孤儿、最近告警、投影错误）【迁移方案§2.3.12 E-4】
         /// </summary>
-        Domain.Kernel.KernelStatus Status();
+        Task<Domain.Kernel.KernelStatus> Status();
     }
 }

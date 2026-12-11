@@ -76,8 +76,8 @@ internal sealed class HostOutbox
             if (_sink == null) continue;
             try
             {
-                if (item.AuditEvent is { } e) _sink.WriteAudit(e);
-                else if (item.AlarmItem is { } a) _sink.WriteAlarm(a);
+                if (item.AuditEvent is { } e) await _sink.WriteAuditAsync(e).ConfigureAwait(false);
+                else if (item.AlarmItem is { } a) await _sink.WriteAlarmAsync(a).ConfigureAwait(false);
                 _sinkFailStreak = 0;
             }
             catch (Exception ex)

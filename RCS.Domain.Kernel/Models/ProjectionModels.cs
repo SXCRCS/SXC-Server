@@ -19,7 +19,9 @@ public sealed record VehicleProjection(
     string FrontState,
     IReadOnlyList<(int Layer, int Local)> Occupied,
     IReadOnlyList<string> OccupiedCodes,
-    string SourceRef);
+    string SourceRef,
+    // 车报故障码（前端监控 error）：0 = 无故障；协议故障码取第一个；只有顶升 / 状态异常、没有数字码时为 -1
+    int FaultCode = 0);
 
 /// <summary>shk：一批投影</summary>
 public sealed record ProjectionBatch(string SiteId, long BuildId, long SourceVersion, bool WriteCellLocks, bool WriteOccupancy, IReadOnlyList<VehicleProjection> Vehicles);

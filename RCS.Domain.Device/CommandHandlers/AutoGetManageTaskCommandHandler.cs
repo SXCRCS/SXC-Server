@@ -119,10 +119,12 @@ namespace Kean.Domain.Device.CommandHandlers
                 var Rms_Id = 0;
                 var Rms_no = 0;
                 var tempVehicleNo = task.Value<string>("TASK_PARAMS");
-                if (!string.IsNullOrEmpty(tempVehicleNo)&& tempVehicleNo !="-" && tempVehicleNo.Length > 2)
+                // TASK_PARAMS 只有是纯数字时才当指定车号；"2层出库任务"这类任务说明文字不是车号，按未指定车处理
+                if (!string.IsNullOrEmpty(tempVehicleNo) && tempVehicleNo != "-" && tempVehicleNo.Length > 2
+                    && int.TryParse(tempVehicleNo.Trim(), out var specifiedVehicle))
                 {
-                    Rms_Id =Convert.ToInt32(tempVehicleNo);
-                    Rms_no = Convert.ToInt32(tempVehicleNo);
+                    Rms_Id = specifiedVehicle;
+                    Rms_no = specifiedVehicle;
                 }
 
                 var pallet_barcode = task.Value<string>("TASK_BARCODE");

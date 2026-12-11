@@ -162,7 +162,10 @@ public record KernelConfig(
     // shk：是否允许 ResetAll（只清内存、不清库）；生产必须关，防止误点把内存与库弄成两份【迁移方案§1.2-阶段0】
     bool AllowResetAll = true,
     // shk：是否要求构造时必须传入持久化实现；生产必须开，防止漏配时静默退回内存库、重启丢全部占用【迁移方案§1.2-阶段0】
-    bool RequireStore = false)
+    bool RequireStore = false,
+    // 掉线自动重连：true = 掉线不转维护；重新上线后车报到哪格就按哪格自动登记（等同人工登记位置），
+    // 因掉线超时 / 位置不自洽进的维护也按上报位置自动退出。人工转的维护、故障不受影响。false = 原语义（掉线超时转维护、等人工）
+    bool AutoRecoverOnReconnect = false)
 {
     /// <summary>
     /// shk：生产宿主推荐配置——在给定配置（默认 demo 配置）上打开宿主异步模式、设备与落库超时、禁用 ResetAll、强制持久化；
@@ -207,7 +210,9 @@ public record SiteMap(
     IReadOnlyList<FacilityResource>? Facilities = null,
     // shk：多层：本图包含的层号（按层序号排列，如 1～11）；null = 单层（只有 Layer 这一层）。各层共用 Width × Height 网格，
     // shk：Cells 按层序号依次排列，共 LayerSize × 层数 个；内核格号是全局格号 = 层序号 × LayerSize + 本层格号【迁移方案§2.3.10】
-    IReadOnlyList<int>? Layers = null) {
+    IReadOnlyList<int>? Layers = null,
+    // shk：【P0-A】场地配置版本（发布地图时的 ConfigVersion）：移动请求准入核对依据用，与策略配置版本同源
+    long ConfigVersion = 1) {
 
     /// <summary>shk：每层格数（Width × Height）【迁移方案§2.3.10】</summary>
     public int LayerSize => Width * Height;
@@ -358,7 +363,41 @@ public record Lease(
 
 // ==================== 告警 ====================
 
-public record Alarm(DateTime UtcAt, AlarmLevel Level, AlarmKind Kind, int? RmsId, string Message);
+/// <summary>
+/// 告警。Message = 中文兜底文案（T_SYS_LOG、运维日志、未适配多语言的旧调用端用）；Code = 稳定告警标识（前端按 Code + Args 走自己的多语言资源，
+/// 找不到键时降级显示 Message）；Args = 结构化参数；Layer / CellIdx / RouteId = 位置上下文（车辆告警由 KernelJournal 按车补齐）
+/// </summary>
+public record Alarm(DateTime UtcAt, AlarmLevel Level, AlarmKind Kind, int? RmsId, string Message,
+    string? Code = null, IReadOnlyDictionary<string, object?>? Args = null, int? Layer = null, int? CellIdx = null, string? RouteId = null);
+
+/// <summary>稳定告警标识：内核告警 kernel.alarm.{kind 蛇形}；车辆设备故障 vehicle.fault.{故障码}（前端多语言键，改名即破坏兼容）</summary>
+public static class KernelAlarmCodes
+{
+    public const string KernelPrefix = "kernel.alarm.";
+    public const string VehicleFaultPrefix = "vehicle.fault.";
+
+    /// <summary>告警种类的默认标识，如 VehicleOffline → kernel.alarm.vehicle_offline</summary>
+    public static string Of(AlarmKind kind) => KernelPrefix + SnakeCase(kind.ToString());
+
+    /// <summary>车辆设备故障标识，如 SendUnknown → vehicle.fault.send_unknown；协议故障码列表（"12;15"）原样保留</summary>
+    public static string VehicleFault(string code) => VehicleFaultPrefix + SnakeCase(code);
+
+    private static string SnakeCase(string s)
+    {
+        var sb = new System.Text.StringBuilder(s.Length + 8);
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (char.IsUpper(c))
+            {
+                if (i > 0 && (char.IsLower(s[i - 1]) || char.IsDigit(s[i - 1]))) sb.Append('_');
+                sb.Append(char.ToLowerInvariant(c));
+            }
+            else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+}
 
 // ==================== 段许可 ====================
 

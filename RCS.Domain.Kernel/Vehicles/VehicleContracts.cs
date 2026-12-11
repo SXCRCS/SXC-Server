@@ -63,7 +63,7 @@ public interface IVehicleCodec {
     /// <summary>shk：解析一帧；不是状态帧（长度 / 类型不符）返回 null</summary>
     VehicleStatus? Decode(byte[] frame);
     /// <summary>shk：编码命令；字段越界 / 段不合协议抛 InvalidOperationException</summary>
-    EncodedCommand Encode(int rmsId, VehicleCommand command);
+    Task<EncodedCommand> EncodeAsync(int rmsId, VehicleCommand command);
     /// <summary>shk：下一任务号（与上一次不同、在协议范围内循环）</summary>
     int NextTaskNo(int previous);
     /// <summary>shk：告警码说明（日志 / 故障消息用，D-10）</summary>
@@ -97,6 +97,8 @@ public sealed class VehicleGatewayOptions {
     public int OfflineMs { get; set; } = 3000;
     /// <summary>shk：停稳证据需要连续几帧（同一格、不在动、非任务中）</summary>
     public int SettleFrames { get; set; } = 2;
+    /// <summary>shk：停稳采样最小间隔（毫秒）：两帧周期状态帧间隔不足此值时后一帧不计入停稳帧数；0 = 不限（只按报文号 ≠ 0 计数）</summary>
+    public int MinSettleIntervalMs { get; set; } = 0;
     /// <summary>shk：急停 / 失败后等停稳证据的最长时间（毫秒）；超时报"停稳步不明"，交人工登记</summary>
     public int StopEvidenceTimeoutMs { get; set; } = 30000;
     /// <summary>shk：许可问询没拿到推进时的重问间隔（毫秒）；内核有推送（PermitAvailable）时通常等不到这么久</summary>

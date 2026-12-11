@@ -176,6 +176,15 @@ public enum RouteStateCause {
 // yzc: 避让规格 §14.2：路线用途。不新增避让业务作业：临时退让 / 授权移位只是同一请求下的不同执行路线
 public enum RoutePurpose { BusinessMove, TemporaryEvasion, AuthorizedRelocation }
 
+// shk：【P0-A】移动请求的来源（准入依据）。策略层 DispatchPurpose 由网关映射过来，内核不反向依赖策略层：
+// shk：Business = 作业取 / 送货、移位、层均衡（必须带认领）；Charging = 充电（必须带认领，唯一可以充电位为终点的自动用途）；
+// shk：Manual = 人工移车（不要求认领，可去充电位）；Evasion = 退让（不要求认领）
+public enum MoveAuthority { Business, Charging, Manual, Evasion }
+
+// shk：【P0-A】请求账本里一条移动请求的状态：Admitted = 已通过准入（规划中 / 排队 / 执行中 / 结果未知）；
+// shk：Rejected = 确定拒绝（准入或内核同步拒绝，同号重发回同一结论）；Ended = 已经由请求唯一出口结束（结局见 Outcome）
+public enum MoveRequestState { Admitted, Rejected, Ended }
+
 // yzc: 避让规格 §16.5：待发命令（outbox）状态。Prepared = 已随原子写组落库、尚未发送；Sent = 发送调用已返回；
 // yzc: Accepted = 收到本路线的接受 / 执行证据；Unknown = 发送抛异常，可能已送达（不能当没发过），同号重发并对账
 public enum DispatchStatus { Prepared, Sent, Accepted, Unknown }

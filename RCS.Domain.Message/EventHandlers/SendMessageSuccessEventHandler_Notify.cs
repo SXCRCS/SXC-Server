@@ -20,10 +20,14 @@ namespace Kean.Domain.Message.EventHandlers
         /// </summary>
         public override async Task Handle(SendMessageSuccessEvent @event, CancellationToken cancellationToken)
         {
-            var connectionIds = @event.Targets
-                .Select(i => messageRepository.GetConnections(i))
-                .SelectMany(t => t.Result);
-            if (connectionIds.Any())
+            // 异步并发取各目标用户的连接（不再 .Result 同步阻塞）；会话未绑定消息连接时 Redis 返回空值，过滤掉并去重
+            var groups = await Task.WhenAll(@event.Targets.Select(messageRepository.GetConnections));
+            var connectionIds = groups
+                .SelectMany(g => g ?? Enumerable.Empty<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct()
+                .ToList();
+            if (connectionIds.Count > 0)
             {
                 await socketConnection.Notify(connectionIds);
             }

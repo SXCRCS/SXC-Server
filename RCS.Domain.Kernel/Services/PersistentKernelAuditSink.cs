@@ -32,7 +32,7 @@ namespace Kean.Domain.Kernel.Services
         /// <summary>告警是否同时写 T_SYS_LOG（默认写，全部级别）</summary>
         public bool WriteSysLog { get; set; } = true;
 
-        public void WriteAudit(KernelAuditEvent e) => uow.ExecuteSync(async repo =>
+        public Task WriteAuditAsync(KernelAuditEvent e) => uow.Execute(async repo =>
         {
             string kind = Trunc(e.GetType().Name, 32);
             long token = await repo.GetFencingTokenAsync(_site).ConfigureAwait(false);
@@ -56,7 +56,7 @@ namespace Kean.Domain.Kernel.Services
         public static Guid AuditOperationId(string site, long token, long seq) =>
             new(Sha256($"audit|{site}|{token}|{seq}").AsSpan(0, 16));
 
-        public void WriteAlarm(Alarm a) => uow.ExecuteSync(async repo =>
+        public Task WriteAlarmAsync(Alarm a) => uow.Execute(async repo =>
         {
             string msg = a.Message.Length > 500 ? a.Message[..500] : a.Message;
             await repo.InsertAlarmAsync(new VehicleAlarmModel
@@ -67,6 +67,11 @@ namespace Kean.Domain.Kernel.Services
                 level = a.Level.ToString(),
                 kind = Trunc(a.Kind.ToString(), 32),
                 message = msg,
+                code = Trunc(a.Code ?? KernelAlarmCodes.Of(a.Kind), 64),
+                params_json = a.Args is { Count: > 0 } args ? JsonSerializer.Serialize(args) : null,
+                layer = a.Layer,
+                cell_idx = a.CellIdx,
+                route_id = a.RouteId == null ? null : Trunc(a.RouteId, 64),
                 at_utc = a.UtcAt,
                 version = 1,
                 updated_at_utc = a.UtcAt,

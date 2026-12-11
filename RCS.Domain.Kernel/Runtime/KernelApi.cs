@@ -21,7 +21,43 @@ public record MoveResult(bool Accepted, string? RouteId, RouteFailReason FailRea
 /// yzc: PersistFailed = 写组失败（已核对未写成并回滚，或核对不了转 PersistFault），本轮必须停止；
 /// yzc: Committed = 写组成功且发送调用正常返回；DispatchUnknown = 写组成功但发送抛异常（可能已送达），本轮停止，同号重发对账
 /// </summary>
-public enum CommitOutcome { NotCommitted, ConflictNoSideEffect, PersistFailed, Committed, DispatchUnknown }
+// shk：【P0-A】InProgress = 同号请求正在规划途中（上一次提交的结果还没出来），本次不重复处理，调用方按请求号对账
+public enum CommitOutcome { NotCommitted, ConflictNoSideEffect, PersistFailed, Committed, DispatchUnknown, InProgress }
+
+/// <summary>
+/// shk：【P0-A】移动请求的准入信息（原网关 KernelMoveGateway 在单写者外做的首次登记校验，现在随提交消息进循环，与登记、接收同一时刻核对）。
+/// shk：PayloadHash = 请求内容摘要（同号不同内容 → IdempotencyConflict；null 不比较）；三项依据为 null 表示不校验（人工移车）。
+/// shk：ExpectedVehicleBasis = 下决策时该车的依据指纹（VehicleBasis.Of），内核按当前车辆视图重算比对
+/// </summary>
+public sealed record MoveAdmission(MoveAuthority Authority, string? PayloadHash = null, int Segment = 0,
+                                   long? ExpectedBuildId = null, long? ExpectedConfigVersion = null, long? ExpectedVehicleBasis = null) {
+    /// <summary>shk：人工移车：不要求认领、不校验依据</summary>
+    public static MoveAdmission Manual { get; } = new(MoveAuthority.Manual);
+}
+
+/// <summary>
+/// shk：【P0-A】按请求号查询的结果（只给事实，不做 RequestState 分类——分类由策略层 RequestProgressRules 做，依赖方向保持 策略 → 内核）。
+/// shk：Known = 账本里有这条请求；Planning = 正在线程池规划、结果未提交；Vehicle = 该请求所属车的当前视图（判是否仍被槽位持有、收尾中等）
+/// </summary>
+public sealed record KernelRequestStatus(string RequestId, bool Known, MoveRequestState State, string? Reason, RequestOutcome? Outcome,
+                                         string? RouteId, string? Detail, bool CancelRequested, bool Planning, VehicleView? Vehicle);
+
+/// <summary>
+/// shk：【P0-A】车辆依据指纹：决策所依据的本车状态（位姿 / 路线 / 水位 / 可派状态 / 请求 / 冻结 / 收尾 / 高度载货）的稳定 64 位摘要。
+/// shk：策略快照把它作为车辆代次，内核在提交准入时按当前视图重算比对，不一致 = 依据过期。
+/// shk：用 FNV-1a 而不是 string.GetHashCode（后者每个进程随机化，不能落库、不能回放）
+/// </summary>
+public static class VehicleBasis {
+    public static long Of(VehicleView v) {
+        // shk：按不变文化格式化，指纹不随服务器区域设置变化
+        string fp = string.Join("|", new object?[] { v.State, v.LastConfirmed, v.RouteId, v.ConfirmedStep, v.GrantedStep, v.PendingGoal, v.ContinuationGoal,
+                                                     v.RequestId, v.Freeze, v.Closing, v.ManualRequired, v.Height, v.Load }
+                                     .Select(o => Convert.ToString(o, System.Globalization.CultureInfo.InvariantCulture)));
+        ulong h = 14695981039346656037UL;
+        foreach (char c in fp) { h ^= c; h *= 1099511628211UL; }
+        return (long)(h & 0x7FFF_FFFF_FFFF_FFFFUL);   // shk：取非负，0 留给"没有依据"
+    }
+}
 
 /// <summary>yzc: 单车只读视图：车辆状态、水位、当前占用、挂起原因</summary>
 public record VehicleView(
@@ -140,8 +176,9 @@ public abstract record ManualCommand {
 
 /// <summary>yzc: 【章节13-编排层】一次业务移动提交的参数（单写者收件箱里"业务移动请求"消息的载荷，回放日志按它重放）</summary>
 // shk：线 B 补 ClaimVersion（业务认领版本，落 route / vehicle_intent / vehicle_runtime.claim_version）【迁移方案§2.3.8】
+// shk：【P0-A】补 Admission（准入信息，随消息记入回放日志）
 public sealed record SubmitMoveRequest(int RmsId, int GoalCellIdx, int Priority, string? JobId, bool DryRun, DateTime? JobCreatedUtc, string? RequestId,
-                                       long? ClaimVersion = null);
+                                       long? ClaimVersion = null, MoveAdmission? Admission = null);
 
 /// <summary>
 /// yzc: 内核唯一入口（方案 §13）。实现类 SiteRuntime：每场地一个，所有入口作为消息进同一个收件箱，由单写者循环依次执行。
@@ -152,59 +189,43 @@ public interface ISiteRuntime {
     /// <summary>第三个端口：适配层每段下发前问询</summary>
     ISegmentPermitPort PermitPort { get; }
 
-    /// <summary>注册车辆：车型 ModelId 必须已在构造时提供对应适配器；车进入"定位中"，等第一条 Confirmed</summary>
-    void RegisterVehicle(int rmsId, string modelId, Pose start, double timingMultiplier = 1.0);
+    /// <summary>yzc: 注册车辆（异步）：车型 ModelId 必须已在构造时提供对应适配器；车进入"定位中"，等第一条 Confirmed</summary>
+    Task RegisterVehicleAsync(int rmsId, string modelId, Pose start, double timingMultiplier = 1.0);
 
-    /// <summary>提交移动请求：规划 → 提交软预约 → 落库 → 下发；作业中的车从 GrantedStep 起重规划</summary>
-    // yzc: dryRun=true 只规划不提交（WCS 试算，方案 §13）
-    // yzc: 编排层 #7/#12：jobCreatedUtc = 作业创建时间（有就用它排序），不传则取首次提交的 UTC；同一请求的重试 / 续程 / 重启都沿用
-    // yzc: 避让规格 §14.2：requestId = 业务提供的请求身份（null 时内核生成）；同号同目标重复提交幂等（返回当前状态、不刷新时间），同号改目标拒绝
-    // shk：claimVersion = 业务认领版本（可空：内部 / 人工移动），随作业上下文落库【迁移方案§2.3.8】
-    MoveResult SubmitMove(int rmsId, int goalCellIdx, int priority = 0, string? jobId = null, bool dryRun = false, DateTime? jobCreatedUtc = null,
-                          string? requestId = null, long? claimVersion = null);
+    /// <summary>yzc: 提交移动（异步）：规划 → 提交软预约 → 落库 → 下发；规划在线程池对不可变快照执行，结果作为"规划结果提交"消息进收件箱</summary>
+    // shk：【P0-A】admission 必填：每个调用方都要声明来源，准入（授权 / 充电位用途 / 认领 fence / 依据 / 账本去重）在循环内与登记同一时刻完成，没有绕过入口
+    Task<MoveResult> SubmitMoveAsync(MoveAdmission admission, int rmsId, int goalCellIdx, int priority = 0, string? jobId = null, bool dryRun = false,
+                                     DateTime? jobCreatedUtc = null, string? requestId = null, long? claimVersion = null);
 
-    /// <summary>人工处置</summary>
-    ManualResult Manual(ManualCommand cmd);   // yzc: 【章节8.3-Shk-车辆状态机】E-10：返回执行结果（已执行 / 已拒绝 / 待确认），处置界面据此提示
+    /// <summary>shk：【P0-A】撤销单个请求（规划途中 → 规划结果作废；在排队 / 续程 / 路线上 → 只取消持有它的槽位）；账本里没有返回 false。终态以请求唯一出口为准</summary>
+    Task<bool> CancelRequestAsync(string requestId);
 
-    /// <summary>定时拍：推进拍号、更新 Delay、扫停滞与挂起超时、判环、预放行。由宿主按 TickMs 周期调用</summary>
-    void Pump();
+    /// <summary>shk：【P0-A】关闭一次认领：先同步落认领 fence（拦截该版本尚未登记的段），再取消持有该认领的路线 / 排队 / 续程；全部收尾返回 true，否则 false（稍后重调）</summary>
+    Task<bool> CloseClaimAsync(string jobId, long claimVersion);
 
-    /// <summary>只读快照</summary>
-    SiteSnapshot Query();
+    /// <summary>shk：【P0-A】按请求号批量查询（一次查询消息、同一时刻的一致视图）</summary>
+    Task<IReadOnlyDictionary<string, KernelRequestStatus>> QueryRequestsAsync(IReadOnlyCollection<string> requestIds);
+
+    /// <summary>yzc: 人工处置（异步）</summary>
+    Task<ManualResult> ManualAsync(ManualCommand cmd);
+
+    /// <summary>定时拍（异步）：推进拍号、更新 Delay、扫停滞与挂起超时、判环、预放行。由宿主按 TickMs 周期调用</summary>
+    Task PumpAsync();
+
+    /// <summary>只读快照（异步）</summary>
+    Task<SiteSnapshot> QueryAsync();
 
     /// <summary>重置（界面"重置"按钮用）</summary>
-    void ResetAll();
+    Task ResetAllAsync();
 
     /// <summary>
     /// yzc: v0.7A 重启重建（方案 §8.9）：进程重启后、注册任何车之前调用一次。从 IKernelStore 载入车辆、Route、水位、
     /// yzc: 残余占用、附加冻结格与资源账本，场地转 Recovering；各车首条 Confirmed 判自洽，全部有结论或超时后自动转 Running。
     /// </summary>
-    void Recover();
-
-    // ==================== yzc: 【章节13-编排层】对外接口的异步形式与快照订阅 ====================
-
-    /// <summary>yzc: 注册车辆（异步）</summary>
-    Task RegisterVehicleAsync(int rmsId, string modelId, Pose start, double timingMultiplier = 1.0) {
-        RegisterVehicle(rmsId, modelId, start, timingMultiplier);
-        return Task.CompletedTask;
-    }
-
-    /// <summary>yzc: 提交移动（异步）：规划 → 提交 → 落库 → 下发；规划在线程池对不可变快照执行，结果作为"规划结果提交"消息进收件箱</summary>
-    Task<MoveResult> SubmitMoveAsync(int rmsId, int goalCellIdx, int priority = 0, string? jobId = null, bool dryRun = false,
-                                     DateTime? jobCreatedUtc = null, string? requestId = null, long? claimVersion = null) =>   // shk：线 B 补 claimVersion【迁移方案§2.3.8】
-        Task.FromResult(SubmitMove(rmsId, goalCellIdx, priority, jobId, dryRun, jobCreatedUtc, requestId, claimVersion));
-
-    /// <summary>yzc: 人工处置（异步）</summary>
-    Task<ManualResult> ManualAsync(ManualCommand cmd) => Task.FromResult(Manual(cmd));
-
-    /// <summary>yzc: 重启重建（异步），注册任何车之前调用一次</summary>
-    Task RecoverAsync() {
-        Recover();
-        return Task.CompletedTask;
-    }
+    Task RecoverAsync();
 
     /// <summary>
-    /// yzc: 快照订阅 = Query() 的推送形式：单写者循环每处理完一批消息、场地有可见变化时发布一次（带变化车辆号）。
+    /// yzc: 快照订阅 = QueryAsync() 的推送形式：单写者循环每处理完一批消息、场地有可见变化时发布一次（带变化车辆号）。
     /// yzc: 在独立发布任务上按序回调，订阅者只读，不能回写内核状态；默认实现不推送
     /// </summary>
     event Action<SiteSnapshotPush>? SnapshotPublished { add { } remove { } }

@@ -64,7 +64,7 @@ internal sealed class RouteLifecycle
     /// yzc:    停止同号重发、规划代次 / 场地版本 +1，然后**同步**写位置组（失败进 PersistFault 对账，不抛出）；已下发 / 执行中只是进度，位置组异步写；
     /// yzc: ⑤ 审计 RouteStateChanged
     /// </summary>
-    public bool ChangeRouteState(VehicleRuntime v, RouteStatus to, RouteStateCause cause, string detail, RouteStatus? intent = null, int? stopStep = null) {
+    public async Task<bool> ChangeRouteStateAsync(VehicleRuntime v, RouteStatus to, RouteStateCause cause, string detail, RouteStatus? intent = null, int? stopStep = null) {
         var r = v.Route!;
         var cur = v.RouteState!;
         if (!RouteStateRules.IsLegal(cur.Status, to, cause)) { RejectRoute(v, r, cur.Status, to, cause, detail); return false; }
@@ -79,9 +79,9 @@ internal sealed class RouteLifecycle
             StopResend(v, "路线已进收尾中，停止同号重发（重发 = 把已作废的命令再发给设备）");
             v.Generation++; _state.ChangeVersion++;
             // yzc: 【章节8.4-Shk-执行期占用】S2：收尾中属于位置组，状态改完后同步写（重启后据此还原收尾中，不让已作废的路线复活）；失败进 PersistFault 对账
-            _flags.TryPersistSync(v, () => _io.SaveProgress(v, sync: true), "进入收尾中");
+            await _flags.TryPersistSyncAsync(v, () => _io.SaveProgressAsync(v, sync: true), "进入收尾中").ConfigureAwait(false);
         } else {
-            _io.SaveProgress(v, sync: false);   // yzc: 已下发 / 执行中只是进度：丢了重启按已下发对账，处置相同
+            await _io.SaveProgressAsync(v, sync: false).ConfigureAwait(false);   // yzc: 已下发 / 执行中只是进度：丢了重启按已下发对账，处置相同
         }
         AuditRoute(v, r, cur.Status, to, cause, next.Intent, next.CancelMode != null, stopStep, detail);
         return true;
@@ -92,17 +92,17 @@ internal sealed class RouteLifecycle
     /// yzc: 顺序：改内存 → 停止签发 / 删已许可步之后的软预约 / "等停稳证据"计时起点 → **同步写位置组**（取消请求跨重启保持，重启后不续跑）→ 审计 → 最后才对外发取消。
     /// yzc: 下发结果未知中的路线不再同号重发（ServiceFreezes 按 ShouldResend 判），超时转收尾（意图 = 已取消）。取消调用抛错只告警：取消属性保留，等停稳证据滞留会再要
     /// </summary>
-    public bool RequestRouteCancel(VehicleRuntime v, CancelMode mode, RouteStateCause cause, string detail, bool notifyAdapter) {
+    public async Task<bool> RequestRouteCancelAsync(VehicleRuntime v, CancelMode mode, RouteStateCause cause, string detail, bool notifyAdapter) {
         if (v.Route is not { } r || v.RouteState is not { } cur || RouteStateRules.IsTerminal(cur.Status)) return false;
         if (cur.CancelMode == null) {
             v.ApplyRouteState(cur with { CancelMode = mode, Detail = detail }, v.RouteStateSinceTick);
             StopGranting(v, r);
             v.Generation++; _state.ChangeVersion++;
-            _flags.TryPersistSync(v, () => _io.SaveProgress(v, sync: true), "请求取消");
+            await _flags.TryPersistSyncAsync(v, () => _io.SaveProgressAsync(v, sync: true), "请求取消").ConfigureAwait(false);
             AuditRoute(v, r, cur.Status, cur.Status, cause, cur.Intent, true, null, detail);
         }
         if (notifyAdapter) {
-            try { _io.WaitDevice(ct => _cmd.CancelRouteAsync(v.RmsId, mode, ct), "取消路线"); }   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
+            try { await _io.WaitDeviceAsync(ct => _cmd.CancelRouteAsync(v.RmsId, mode, ct), "取消路线").ConfigureAwait(false); }   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
             catch (Exception ex) {
                 _journal.Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId,
                       $"车{v.RmsId} 取消路线 {r.RouteId} 的调用失败：{ex.Message}；取消请求已落库保持，等停稳证据滞留时会再次要求");
@@ -125,8 +125,8 @@ internal sealed class RouteLifecycle
     /// yzc: 结束写组（同步，按顺序）：位置组（最后确认位姿 + 车尾 + 残余 + **终态记录**）→ 删路线 → 清待发命令；崩在两步之间时重建按终态记录补完删除（RouteStateRules.Rebuild）。
     /// yzc: afterEnd：内存收尾做完、审计之前执行（如从停稳位姿重新排队），返回是否已自动重排（进审计 Requeued）。表外迁移 → 拒绝，路线不结束，返回 false
     /// </summary>
-    public bool FinishRoute(VehicleRuntime v, Pose stopPose, RouteStatus to, RouteStateCause cause, string detail,
-                             bool stopEvidence = true, int? stopStep = null, Func<bool>? afterEnd = null) {
+    public async Task<bool> FinishRouteAsync(VehicleRuntime v, Pose stopPose, RouteStatus to, RouteStateCause cause, string detail,
+                             bool stopEvidence = true, int? stopStep = null, Func<Task<bool>>? afterEnd = null) {
         var r = v.Route!;
         var cur = v.RouteState!;
         if (!RouteStateRules.IsTerminal(to) || !RouteStateRules.IsLegal(cur.Status, to, cause)) { RejectRoute(v, r, cur.Status, to, cause, detail); return false; }
@@ -157,8 +157,8 @@ internal sealed class RouteLifecycle
         // yzc: 且 E-11 重建按位置组里的终态记录补完删除，路线不复活），失败时旧路线号作为残留号交对账删除
         // shk：线 B：结束写组的三步（位置组 → 删路线 → 清待发命令）合并为一次整行快照写（Kind=RouteEnd，一个事务：v0.4 §10.1"有效结束 / 停稳收回"）——
         // shk：快照里已是无路线、终态记录、清掉的命令，并删除旧路线行（仍被残余引用时存储保留）；不再有"崩在两步之间"的半写状态【迁移方案§2.3.8】
-        _flags.TryPersistSync(v, () => _io.WaitStore(_io.SaveVehicleTask(v, VehicleWriteKind.RouteEnd, deleteRouteIds: new[] { r.RouteId }), "结束写组"),
-                       "结束路线", staleRouteId: r.RouteId);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
+        await _flags.TryPersistSyncAsync(v, () => _io.WaitStoreAsync(_io.SaveVehicleTask(v, VehicleWriteKind.RouteEnd, deleteRouteIds: new[] { r.RouteId }), "结束写组"),
+                       "结束路线", staleRouteId: r.RouteId).ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
         _ = clearCmd;   // shk：清命令已体现在内存 v.Command = null，随整行快照一并写【迁移方案§2.3.8】
         _state.ChangeVersion++;   // yzc: 路线结束，占用变化
         // yzc: 【章节8.3-Shk-车辆状态机】不再写"空闲"：路线清空后可调度的车自然投影为空闲，冻结车保持原生命周期（§8.3.1 派生）
@@ -168,7 +168,7 @@ internal sealed class RouteLifecycle
         if (to == RouteStatus.Completed && r.Purpose != RoutePurpose.TemporaryEvasion && r.Job?.RequestId is string rid
             && v.Continuation == null && v.Pending?.Job.RequestId != rid
             && (v.ReqProgress == null || v.ReqProgress.RequestId != rid || v.ReqProgress.GoalCell == stopPose.CellIdx))
-            _requests.FinishRequest(v, rid, r.RouteId);   // yzc: 【章节12-Shk-策略模块】E-13：声明完成（带路线号）
+            await _requests.FinishRequestAsync(v, rid, r.RouteId).ConfigureAwait(false);   // yzc: 【章节12-Shk-策略模块】E-13：声明完成（带路线号）
         // yzc: 【章节12-Shk-策略模块】E-13：按路线终态声明请求结局——只有请求因此离开全部执行槽（未重排、无续程）时才在操作收尾生效；
         // yzc: 完成已由 FinishRequest 先声明（优先）；路线完成却不在原目标 → 失败（不再留下只剩记账的死请求）
         RequestTracker.DeclareEnd(v, r.Job?.RequestId, to switch {
@@ -176,7 +176,7 @@ internal sealed class RouteLifecycle
             RouteStatus.Rejected => RequestOutcome.Rejected,
             _ => RequestOutcome.Cancelled,
         }, r.RouteId, to == RouteStatus.Completed ? $"路线 {r.RouteId} 完成但不在请求原目标" : $"路线 {r.RouteId} {to}（{cause}）：{detail}");
-        bool requeued = afterEnd?.Invoke() ?? false;
+        bool requeued = afterEnd != null && await afterEnd().ConfigureAwait(false);
         AuditRoute(v, r, cur.Status, to, cause, cur.Intent, cancelPending, stopStep,
                    cancelPending && to == RouteStatus.Completed ? $"{detail}（取消未生效：设备已走完，按设备事实记完成）" : detail, requeued);
         return true;

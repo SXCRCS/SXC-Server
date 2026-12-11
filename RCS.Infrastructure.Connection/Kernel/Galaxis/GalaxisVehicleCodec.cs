@@ -70,12 +70,11 @@ public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions opti
     /// <summary>
     /// 【TCP车辆链路补齐方案 §5】两步：① 地图换算成 GalaxisCodec.Command（BuildCommand）；② 用该车的驱动组帧（driver.EncodeOutput）。
     /// </summary>
-    public EncodedCommand Encode(int rmsId, VehicleCommand c) {
+    public async Task<EncodedCommand> EncodeAsync(int rmsId, VehicleCommand c) {
         var warnings = new List<string>();
         var cmd = BuildCommand(rmsId, c, warnings);
         var driver = driverOf(rmsId) ?? throw new InvalidOperationException($"车 {rmsId} 没有配置驱动，无法组帧");
-        // 【TCP车辆链路补齐方案 §5】IVehicleCodec.Encode 是同步契约，Galaxis 驱动的 EncodeOutput 是同步完成的 Task，直接取结果不会阻塞 / 死锁
-        var frame = driver.EncodeOutput(rmsId, cmd).GetAwaiter().GetResult();
+        var frame = await driver.EncodeOutput(rmsId, cmd).ConfigureAwait(false);
         return new EncodedCommand(frame, warnings);
     }
 

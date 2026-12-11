@@ -18,6 +18,7 @@ namespace Kean.Presentation.Rest.Backgrounds
     ) : BackgroundService
     {
         private Func<Task> _finalizer;
+        private IScoped<IDeviceService> _scope;
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
@@ -28,12 +29,15 @@ namespace Kean.Presentation.Rest.Backgrounds
             }
             try
             {
-                using var scoped = deviceServices.Create();
-                _finalizer = await scoped.Service.CreateConnectionTcp("GalaxisTcpConnection");
+                // TCP 连接的回调会长期使用这个 Scope 里的驱动、仓储和通知服务，不能像短事务一样建完即释放。
+                _scope = deviceServices.Create();
+                _finalizer = await _scope.Service.CreateConnectionTcp("GalaxisTcpConnection");
             }
             catch (Exception ex)
             {
                 logger.LogError(ex, "穿梭板 TCP 通讯启动失败。");
+                _scope?.Dispose();
+                _scope = null;
             }
         }
 
@@ -52,6 +56,8 @@ namespace Kean.Presentation.Rest.Backgrounds
                     logger.LogError(ex, "关闭穿梭板 TCP 通讯失败。");
                 }
             }
+            _scope?.Dispose();
+            _scope = null;
         }
     }
 }

@@ -124,7 +124,39 @@ public sealed class InMemoryKernelStore : IKernelStore {
     public Task<KernelStoreSnapshot> LoadAsync() {
         var vehicles = Vehicles.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToList();
         var leases = Leases.Values.Where(l => l.Status != LeaseStatus.Released).ToList();
-        return Task.FromResult(new KernelStoreSnapshot(vehicles, leases));
+        // shk：【P0-A】账本：全部 fence + state=Admitted 或认领没有 fence 的行（无认领的非 Admitted 行不加载，与数据库实现同口径）
+        List<MoveRequestRecord> moves;
+        List<ClaimFenceRecord> fences;
+        lock (_ledgerLock) {
+            fences = ClaimFences.Values.OrderBy(f => f.JobId, StringComparer.Ordinal).ThenBy(f => f.ClaimVersion).ToList();
+            moves = MoveRequests.Values
+                .Where(m => m.State == MoveRequestState.Admitted
+                            || (m.JobId != null && !ClaimFences.ContainsKey((m.JobId, m.ClaimVersion ?? 0))))
+                .OrderBy(m => m.SubmittedUtc).ThenBy(m => m.RequestId, StringComparer.Ordinal).ToList();
+        }
+        return Task.FromResult(new KernelStoreSnapshot(vehicles, leases, moves, fences));
+    }
+
+    // ==================== shk：【P0-A】移动请求账本 + 认领关闭 fence ====================
+
+    /// <summary>shk：【P0-A】请求账本（模拟 move_request）：请求号 → 行。账本写可能来自线程池，单独加锁</summary>
+    public readonly Dictionary<string, MoveRequestRecord> MoveRequests = new(StringComparer.Ordinal);
+    /// <summary>shk：【P0-A】认领关闭 fence（模拟 claim_fence）：(作业号, 认领版本) → 行，只增不删</summary>
+    public readonly Dictionary<(string JobId, long ClaimVersion), ClaimFenceRecord> ClaimFences = new();
+    private readonly object _ledgerLock = new();
+
+    /// <summary>shk：【P0-A】按版本单调覆盖：库里版本不小于入参 = 晚到的旧写，不写（真实库用版本条件更新）</summary>
+    public Task SaveMoveRequestAsync(MoveRequestRecord record) {
+        lock (_ledgerLock)
+            if (!MoveRequests.TryGetValue(record.RequestId, out var cur) || cur.Version < record.Version)
+                MoveRequests[record.RequestId] = record;
+        return Task.CompletedTask;
+    }
+
+    /// <summary>shk：【P0-A】已存在视为成功（幂等）</summary>
+    public Task SaveClaimFenceAsync(ClaimFenceRecord fence) {
+        lock (_ledgerLock) ClaimFences.TryAdd((fence.JobId, fence.ClaimVersion), fence);
+        return Task.CompletedTask;
     }
 
     // ==================== shk：验收读视图（从整行快照派生，只读；与改造前同名字典的键 / 值口径一致，生产不用）【迁移方案§2.3.8】 ====================

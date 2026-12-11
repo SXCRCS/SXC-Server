@@ -30,21 +30,19 @@ public sealed partial class SiteRuntime {
     /// yzc: ③ 故障 / 维护车保持原状态等人工，其余车一律进"定位中"，占用冻结为库里的范围（ConfirmedStep 偏旧只会偏大）；
     /// yzc: ④ 之后每台车的第一条 Confirmed 走 HandleLocating 判自洽；全部有结论或超时后由 Pump 转 Running（TryFinishRecovery）。
     /// </summary>
-    public void Recover() => Run(RecoverGuarded);
-
-    /// <summary>yzc: 【章节13-编排层】重启重建的异步形式（投递进单写者收件箱，不阻塞调用线程）</summary>
-    public Task RecoverAsync() => RunAsync<object?>(() => { RecoverGuarded(); return null; }, null, nameof(Recover));
+    /// <summary>yzc: 【章节13-编排层】重启重建（投递进单写者收件箱，不阻塞调用线程）</summary>
+    public Task RecoverAsync() => RunAsync(RecoverGuardedAsync, null, "Recover");
 
     // shk：恢复失败的场地处于"半重建"状态，此标志为真时拒绝除 Recover 以外的全部写入、许可问询一律回 NotReady（fail-closed），只能修正后重新 Recover【迁移方案§5-C-9】
     private volatile bool _recoveryFailed;
 
     /// <summary>
-    /// shk：带失败保护的重启重建：RecoverCore 中途抛异常（如库里有未注册车型）时，清空已半重建的内存（不留半套占用参与判定），
+    /// shk：带失败保护的重启重建：RecoverCoreAsync 中途抛异常（如库里有未注册车型）时，清空已半重建的内存（不留半套占用参与判定），
     /// shk：置 fail-closed 标志并发 Critical 告警，异常照常抛给宿主；修正配置后再次调用 Recover 成功即自动解除【迁移方案§5-C-9】
     /// </summary>
-    private void RecoverGuarded() {
+    private async Task RecoverGuardedAsync() {
         try {
-            _recovery.RecoverCore(WriterInstanceId);
+            await _recovery.RecoverCoreAsync(WriterInstanceId).ConfigureAwait(false);
             _recoveryFailed = false;
         } catch (Exception ex) {
             _recoveryFailed = true;

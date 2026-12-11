@@ -21,6 +21,7 @@ public sealed partial class SiteRuntime {
     /// <summary>
     /// yzc: 【章节10-Shk-指令与任务状态机】验收入口：经单写者门锁对当前路线请求一次非终态迁移（只给验收构造"表外迁移"用，生产代码不调）。返回是否迁移成功
     /// </summary>
-    internal bool ChangeRouteStateForAcceptance(int rmsId, RouteStatus to, RouteStateCause cause) =>
-        Run(() => _vehicles.TryGetValue(rmsId, out var v) && v.Route != null && _routes.ChangeRouteState(v, to, cause, "验收注入"));
+    internal Task<bool> ChangeRouteStateForAcceptanceAsync(int rmsId, RouteStatus to, RouteStateCause cause) =>
+        RunAsync(async () => _vehicles.TryGetValue(rmsId, out var v) && v.Route != null && await _routes.ChangeRouteStateAsync(v, to, cause, "验收注入").ConfigureAwait(false),
+                 name: "ChangeRouteStateForAcceptance");
 }

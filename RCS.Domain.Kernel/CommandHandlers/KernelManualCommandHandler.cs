@@ -110,7 +110,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
             {
                 if (c.Vehicle is not int id)
                     return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.车辆不允许空, c.Vehicle, "车号不允许空");
-                v = rt.Query().Vehicles.FirstOrDefault(x => x.RmsId == id);
+                v = (await rt.QueryAsync().ConfigureAwait(false)).Vehicles.FirstOrDefault(x => x.RmsId == id);
                 if (v == null)
                     return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.车辆未登记, id, $"车 {id} 未在内核登记", nameof(ErrorCode.Gone));
             }
@@ -172,7 +172,8 @@ namespace Kean.Domain.Kernel.CommandHandlers
                         var msg = $"车 {rms} 有作业 {claimed.JobId}（{claimed.Status}），请先取消作业再移车";
                         return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, $"{rms}：作业 {claimed.JobId}（{claimed.Status}）", msg, nameof(ErrorCode.Conflict));
                     }
-                    var m = await rt.SubmitMoveAsync(rms, cell, requestId: $"MAN-{rms}-{Guid.NewGuid():N}").ConfigureAwait(false);
+                    // shk：【P0-A】人工移车同样经内核准入（来源 Manual：不要求认领、可去充电位、不校验依据），不再是绕过入口
+                    var m = await rt.SubmitMoveAsync(MoveAdmission.Manual, rms, cell, requestId: $"MAN-{rms}-{Guid.NewGuid():N}").ConfigureAwait(false);
                     if (!m.Accepted)
                     {
                         var msg = $"内核拒绝移车：{m.FailReason} {m.Message}".Trim();
@@ -186,7 +187,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
                         return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, "派车执行器未运行", nameof(ErrorCode.Precondition));
                     if (string.IsNullOrWhiteSpace(c.JobId))
                         return ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.请求号不允许空, c.JobId, "作业号不允许空");
-                    var res = s.Coordinator.CancelJob(c.JobId!, s.NowTick, false, reason);
+                    var res = await s.Coordinator.CancelJobAsync(c.JobId!, s.NowTick, false, reason).ConfigureAwait(false);
                     return res.State != CancelJobState.Rejected
                         ? ManualOutcome.Ok($"{res.State}：{res.Reason}")
                         : ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.内核拒绝, $"{c.JobId}：{res.Reason}", $"{res.State}：{res.Reason}");

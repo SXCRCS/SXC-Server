@@ -61,7 +61,7 @@ internal sealed class EvasionService
     /// yzc: · §16.5 只有"确定无副作用"的提交失败才换候选；落库失败 / 结果不明停止本轮，下发结果未知按已提交处理（不换候选）；
     /// yzc: · §15.4 临时退让全程期限在接受时固定，写进续程记录
     /// </summary>
-    public bool TryEvade(VehicleRuntime v, IEnumerable<int> obstacles, EvasionTrigger trig, string why, IReadOnlySet<int>? excludeSoft = null) {
+    public async Task<bool> TryEvadeAsync(VehicleRuntime v, IEnumerable<int> obstacles, EvasionTrigger trig, string why, IReadOnlySet<int>? excludeSoft = null) {
         var cfg = _evasionCfg;
         var weights = cfg.Weights ?? new EvasionScoringWeights();
         // yzc: 原终点：已经在临时退让中（续程未完成）就沿用最初的原终点，避免"退让的终点"被当成原终点
@@ -144,7 +144,7 @@ internal sealed class EvasionService
                     }
                     r = r2;
                 }
-                if (_dispatch.NewRouteId(v) is not string newId) return false;   // yzc: 编排层 #17：路线号取自持久序列，取号失败本次不避让
+                if (await _dispatch.NewRouteIdAsync(v).ConfigureAwait(false) is not string newId) return false;   // yzc: 编排层 #17：路线号取自持久序列，取号失败本次不避让
                 var route = r with { RouteId = newId };
                 if (v.ActiveJob is not { } job) return false;   // yzc: 编排层 #8：缺作业键不提交（不退化为车号序）
                 // yzc: 避让规格 §15.4：临时退让全程期限 = max(预计时长 × 系数, 最小拍数)，接受时固定；嵌套退让是新的临时路线，期限重新固定
@@ -155,7 +155,7 @@ internal sealed class EvasionService
                 // yzc: 编排层 #8/#12：临时路线沿用原作业的上下文（同一个定序键、同一个请求号），续程请求也带它；提交复查用同一份规划依据（#4）
                 var intent = new CommitIntent(RoutePurpose.TemporaryEvasion, cont, v.Pending, "临时退让",
                                               FinalStop: rt => FinalStopReject(v, rt, req, startEntry));
-                var res = _dispatch.CommitAndDispatch(v, route with { Job = job }, basis, intent);
+                var res = await _dispatch.CommitAndDispatchAsync(v, route with { Job = job }, basis, intent).ConfigureAwait(false);
                 switch (res.Outcome) {
                     case CommitOutcome.Committed:
                     case CommitOutcome.DispatchUnknown:
@@ -271,29 +271,29 @@ internal sealed class EvasionService
     /// yzc: · 已在原终点：空闲且无路线 / 残余（路线已凭停稳证据结束）= 业务段完成，清续程并记请求完成；
     /// yzc: · 车型静态图确认不可达（NoPath）才终止并记原因；其余失败保留，由期限扫描兜底
     /// </summary>
-    public void RetryContinuations(int now, bool changed) {
+    public async Task RetryContinuationsAsync(int now, bool changed) {
         var list = _vehicles.Values.Where(v => v.Continuation != null)
             .OrderBy(v => v.Continuation!.Job.Key).ToList();   // yzc: 编排层 #12：按续程请求自带的完整定序键
         foreach (var v in list) {
             var c = v.Continuation!;
             if (c.ManualRequired || !RequestTracker.ContinuationEligible(v)) continue;
             if (v.LastConfirmed.CellIdx == c.GoalCell) {
-                if (_requests.ClearContinuation(v, null) && c.Job.RequestId is string rid) _requests.FinishRequest(v, rid);
+                if (await _requests.ClearContinuationAsync(v, null).ConfigureAwait(false) && c.Job.RequestId is string rid) await _requests.FinishRequestAsync(v, rid).ConfigureAwait(false);
                 continue;
             }
             if (!changed && now < v.NextRetryTick) continue;
             if (v.LastTrialTick == now) continue;
             if (v.ReqProgress is { Exhausted: true }) continue;   // yzc: §16.2：自动恢复已停止（预算 / 时限），续程也是自动恢复，等人工
             v.LastTrialTick = now; v.NextRetryTick = now + _cfg.RetryEveryTicks;
-            var res = _dispatch.PlanAndDispatch(v, c.GoalCell, c.Job, false, null, isReplan: false,
-                                      intent: new CommitIntent(RoutePurpose.BusinessMove, null, v.Pending, "续程"));
+            var res = await _dispatch.PlanAndDispatchAsync(v, c.GoalCell, c.Job, false, null, isReplan: false,
+                                      intent: new CommitIntent(RoutePurpose.BusinessMove, null, v.Pending, "续程")).ConfigureAwait(false);
             if (res.Outcome is CommitOutcome.Committed or CommitOutcome.DispatchUnknown) {
-                _requests.CountRecovery(v);
+                await _requests.CountRecoveryAsync(v).ConfigureAwait(false);
                 _journal.Raise(AlarmLevel.Info, AlarmKind.EvasionContinuation, v.RmsId,
                       $"车{v.RmsId} 临时退让结束，续程到原终点 Cell{c.GoalCell}（请求 {c.Job.RequestId}）：{res.Message}");
             } else if (res.FailReason == RouteFailReason.NoPath) {
                 RequestTracker.DeclareEnd(v, c.Job.RequestId, RequestOutcome.Unreachable, null, $"续程原终点 Cell{c.GoalCell} 在车型静态图上不可达");   // yzc: 【章节12-Shk-策略模块】E-13
-                if (_requests.ClearContinuation(v, "原终点在车型静态动作图上不可达，终止续程") && v.ReqProgress != null) _requests.SetReqProgress(v, null);
+                if (await _requests.ClearContinuationAsync(v, "原终点在车型静态动作图上不可达，终止续程").ConfigureAwait(false) && v.ReqProgress != null) await _requests.SetReqProgressAsync(v, null).ConfigureAwait(false);
             }
         }
     }

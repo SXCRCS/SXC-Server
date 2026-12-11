@@ -19,8 +19,8 @@ using ElevatorDevice = Kean.Domain.Device.Models.Device;
 namespace Kean.Infrastructure.Connection.Kernel
 {
     /// <summary>
-    /// shk：提升机乘梯端口提供者（实现内核的 ILiftPortProvider，TCP车辆链路补齐方案 L3）：按内核提升机配置（Kernel:Map:Lifts）的 DeviceId，
-    /// shk：从 WCS_DEVICE 取提升机设备（取不到再兜底读原提升机所在的 T_DEVICE_MAIN，旧程序的提升机实际登记在那里），
+    /// shk：提升机乘梯端口提供者（实现内核的 ILiftPortProvider，TCP车辆链路补齐方案 L3）：按内核提升机清单（LegacyDictConfigAdapter 由 T_DEVICE_MAIN 生成）的 DeviceId，
+    /// shk：从 T_DEVICE_MAIN 取原提升机设备，
     /// shk：用 Factory.CreateDriverInstance 按设备的 Driver 建原提升机驱动（ElevatorStandardDriver），按设备参数 connection 取原连接（SiemensPlcConnection，OPC UA），组装 ElevatorLiftPort。
     /// shk：复用原驱动与原连接，不重写 OPC UA 通讯、不打开也不关闭连接（连接归原程序）；一台都建不起来返回 null，内核据此让换层段报 LiftUnavailable。
     /// shk：作用逻辑：只在内核模式（Kernel:Mode ≠ Off）由 StartKernel 调用；Off 模式不会被解析，原提升机链路不变【TCP车辆链路补齐方案 L3】
@@ -28,16 +28,13 @@ namespace Kean.Infrastructure.Connection.Kernel
     public sealed class ElevatorLiftPortProvider : ILiftPortProvider
     {
         private readonly IServiceProvider _services;
-        private readonly IScopeFactory<IWcsDevieRepository> _wcsDevices;
         private readonly IScopeFactory<IDeviceRepository> _mainDevices;
         private readonly ILoggerFactory _loggers;
 
         /// <summary>shk：容器构造：设备仓库是 Scoped，每次加载开一个作用域；驱动 / 连接按原程序写法经 Factory 从根容器取（连接是单例）</summary>
-        public ElevatorLiftPortProvider(IServiceProvider services, IScopeFactory<IWcsDevieRepository> wcsDeviceRepositories,
-            IScopeFactory<IDeviceRepository> mainDeviceRepositories, ILoggerFactory loggers)
+        public ElevatorLiftPortProvider(IServiceProvider services, IScopeFactory<IDeviceRepository> mainDeviceRepositories, ILoggerFactory loggers)
         {
             _services = services ?? throw new ArgumentNullException(nameof(services));
-            _wcsDevices = wcsDeviceRepositories ?? throw new ArgumentNullException(nameof(wcsDeviceRepositories));
             _mainDevices = mainDeviceRepositories ?? throw new ArgumentNullException(nameof(mainDeviceRepositories));
             _loggers = loggers ?? throw new ArgumentNullException(nameof(loggers));
         }
@@ -55,48 +52,19 @@ namespace Kean.Infrastructure.Connection.Kernel
                 return null;
             }
 
-            // shk：先读 WCS_DEVICE（与 GalaxisVehicleLinkProvider 同样的作用域写法）；读失败记 Warning 当作空表，后面逐台报"找不到"
-            var wcsDevices = new Dictionary<int, ElevatorDevice>();
+            // shk：提升机只登记在 T_DEVICE_MAIN（DeviceType.Elevator，旧程序连接的设备表也按它加载）；内核提升机清单也由它生成，这里按设备号取原设备
             Dictionary<string, ElevatorDevice> mainDevices = null;
-            using (var wcs = _wcsDevices.Create())
+            try
             {
-                try
-                {
-                    foreach (var d in await wcs.Service.GetDevices().ConfigureAwait(false))
-                    {
-                        // shk：IDriver 的提升机编解码只认 Models.Device，这里按 WCS_DEVICE 行在内存里构造一个（只用 Id / Driver / Parameter）
-                        wcsDevices[d.DeviceId] = new ElevatorDevice
-                        {
-                            Id = d.DeviceId.ToString(),
-                            Type = DeviceType.Elevator,
-                            Driver = d.Driver,
-                            Parameter = d.Parameter,
-                            Enabled = true,
-                            Data = new JObject(),
-                        };
-                    }
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(DomainParameter.LogEventId, ex, "读取 WCS_DEVICE 失败，提升机端口按找不到设备处理。");
-                }
-
-                // shk：旧程序的提升机登记在 T_DEVICE_MAIN（DeviceType.Elevator，连接的设备表也按它加载）；WCS_DEVICE 里没有的才去兜底读
-                if (targets.Any(t => !wcsDevices.ContainsKey(t.DeviceId)))
-                {
-                    try
-                    {
-                        using var main = _mainDevices.Create();
-                        mainDevices = (await main.Service.GetDevices().ConfigureAwait(false))
-                            .Where(d => d.Type == DeviceType.Elevator)
-                            .GroupBy(d => d.Id)
-                            .ToDictionary(g => g.Key, g => g.First());
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogWarning(DomainParameter.LogEventId, ex, "读取 T_DEVICE_MAIN 失败，WCS_DEVICE 里没有的提升机无法兜底。");
-                    }
-                }
+                using var main = _mainDevices.Create();
+                mainDevices = (await main.Service.GetDevices().ConfigureAwait(false))
+                    .Where(d => d.Type == DeviceType.Elevator)
+                    .GroupBy(d => d.Id)
+                    .ToDictionary(g => g.Key, g => g.First());
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(DomainParameter.LogEventId, ex, "读取 T_DEVICE_MAIN 失败，提升机端口按找不到设备处理。");
             }
 
             var units = new Dictionary<int, ElevatorLiftPort.Unit>();
@@ -109,9 +77,10 @@ namespace Kean.Infrastructure.Connection.Kernel
                     continue;
                 }
 
-                if (!wcsDevices.TryGetValue(lift.DeviceId, out var device) && !(mainDevices?.TryGetValue(lift.DeviceId.ToString(), out device) ?? false))
+                ElevatorDevice device = null;
+                if (!(mainDevices?.TryGetValue(lift.DeviceId.ToString(), out device) ?? false))
                 {
-                    logger.LogWarning(DomainParameter.LogEventId, "提升机 {LiftId}（{Code}）：WCS_DEVICE / T_DEVICE_MAIN 里找不到设备号 {DeviceId}，该提升机不能乘梯。", lift.Id, lift.Code, lift.DeviceId);
+                    logger.LogWarning(DomainParameter.LogEventId, "提升机 {LiftId}（{Code}）：T_DEVICE_MAIN 里找不到设备号 {DeviceId}，该提升机不能乘梯。", lift.Id, lift.Code, lift.DeviceId);
                     continue;
                 }
 
