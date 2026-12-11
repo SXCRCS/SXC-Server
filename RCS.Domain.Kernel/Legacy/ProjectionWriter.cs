@@ -35,12 +35,17 @@ public sealed class ProjectionWriter : IAsyncDisposable
     private int _writes;
     private string? _lastError;
 
-    /// <summary>shk：构造（由 KernelSessionFactory 组装）：taskNoOf = 车载任务号、chargingVehiclesOf = 批量获取当前在桩充电车号集合（每批只取一次，避免 O(V*J) 锁复制）</summary>
+    private readonly Func<int, int>? _faultCodeOf;
+
+    /// <summary>shk：构造（由 KernelSessionFactory 组装）：taskNoOf = 车载任务号、chargingVehiclesOf = 批量获取当前在桩充电车号集合（每批只取一次，避免 O(V*J) 锁复制）；
+    /// faultCodeOf = 车报故障码（前端监控 error，不给为 0）</summary>
     public ProjectionWriter(string siteId, SitePublication publication, KernelMode mode, IKernelProjectionSink sink,
-                            Func<int, int> taskNoOf, Func<IReadOnlySet<int>?> chargingVehiclesOf, int periodMs, Action<string>? warn = null)
+                            Func<int, int> taskNoOf, Func<IReadOnlySet<int>?> chargingVehiclesOf, int periodMs, Action<string>? warn = null,
+                            Func<int, int>? faultCodeOf = null)
     {
         _siteId = siteId; _pub = publication; _active = mode == KernelMode.Active; _sink = sink;
         _taskNoOf = taskNoOf; _chargingVehiclesOf = chargingVehiclesOf; _periodMs = Math.Max(50, periodMs); _warn = warn ?? (_ => { });
+        _faultCodeOf = faultCodeOf;
     }
 
     /// <summary>兼容旧签名：单车回调版本</summary>
@@ -149,11 +154,12 @@ public sealed class ProjectionWriter : IAsyncDisposable
             v.State == VehicleState.Maintenance ? 0 : 1, v.Load == LoadState.Loaded, front,
             cells.Select(c => (map.LayerOf(c), map.LocalOf(c))).ToList(),
             cells.Select(c => _pub.Codes.CodeOf(c)).Where(c => c != null).Select(c => c!).ToList(),
-            v.RouteId ?? "pose");
+            v.RouteId ?? "pose",
+            _faultCodeOf?.Invoke(v.RmsId) ?? 0);
     }
 
     private static string Signature(VehicleProjection p) =>
-        string.Join("|", p.CellCode, p.Layer, p.Battery, p.Charging, p.RmsStatus, p.TaskNo, p.HandStatus, p.Loaded, p.FrontState, p.SourceRef, string.Join(",", p.OccupiedCodes),
+        string.Join("|", p.CellCode, p.Layer, p.Battery, p.Charging, p.RmsStatus, p.TaskNo, p.HandStatus, p.Loaded, p.FrontState, p.SourceRef, p.FaultCode, string.Join(",", p.OccupiedCodes),
             string.Join(",", p.Occupied.Select(o => $"{o.Layer}:{o.Local}")));
 
     /// <summary>shk：停循环（会话关停时调用；不再写，旧表保留最后一次投影）</summary>

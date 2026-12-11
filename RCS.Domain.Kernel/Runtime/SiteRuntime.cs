@@ -13,7 +13,7 @@ namespace Kean.Domain.Kernel.Runtime;
 /// yzc: 时间只从注入的 IClock 取，同样的输入顺序必然得到同样的输出（可回放，输入记录见 IKernelInputRecorder）。
 /// yzc: 文件按职责分为：入口与编排 / 单写者循环（Loop）/ 位置事件（§6.2）/ 段许可（§8.7A）/ 活性（§9）/ 快照。
 /// </summary>
-public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDisposable {
+public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsyncDisposable {
     private readonly SiteMap _map;
     private readonly KernelConfig _cfg;
     private readonly Dictionary<string, IVehicleAdapter> _models;
@@ -79,7 +79,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
                        IKernelAuditSink? auditSink = null) {   // shk：可选审计 / 告警外发端口，放在末尾不影响现有构造调用【迁移方案§1.2-阶段0】
         // 有序外发通道最先建：之后任何 Raise 都经它外发告警（2026-12-09 自 Host 抽出为 HostOutbox）
         _host = new HostOutbox(auditSink, p => PermitAvailable?.Invoke(p), ReportHostFault);
-        _journal = new KernelJournal(clock, () => Now, _host);
+        _journal = new KernelJournal(clock, () => Now, _host, _vehicles);
         _map = map;
         // shk：多层地图自检：格数必须 = 每层格数 × 层数、层号不重复，否则全局格号换算会错位（宁可不启动）【迁移方案§2.3.10】
         if (map.Cells.Count != map.LayerSize * map.LayerCount)
@@ -128,18 +128,18 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
         _dispatch = new RouteDispatcher(ctx, _flags, _leases, _goods, _permits, _requests, _routes, _life, _exec);
         _evasion = new EvasionService(ctx, _requests, _dispatch);
         _liveness = new LivenessMonitor(ctx, _flags, _leases, _permits, _requests, _routes, _life, _exec, _dispatch, _evasion);
-        _recovery = new RecoveryService(ctx, _leases, _life, _liveness);
+        _recovery = new RecoveryService(ctx, _leases, _life, _liveness, _requests);
 
         // yzc: 上行事件只投递进单写者收件箱，适配层线程不直接改内核状态（方案 §2.4；编排层 #18 见 Post）
         _events = eventPort;
         // yzc: 【章节13-编排层】事件对象本身作为输入消息的载荷记录（回放用）
-        _onPosition = e => Post(e, () => _exec.OnPosition(e));
-        _onProgress = e => Post(e, () => _exec.OnTaskProgress(e));
-        _onOffline = e => Post(e, () => _exec.OnOffline(e.RmsId));
-        _onOnline = e => Post(e, () => _exec.OnOnline(e.RmsId));
-        _onFaulted = e => Post(e, () => _exec.OnFaulted(e));
-        _onTelemetry = e => Post(e, () => OnTelemetry(e));
-        _onInvalidated = e => Post(e, () => _life.OnCommandsInvalidated(e));   // yzc: 【章节8.3-Shk-车辆状态机】E-10 R5
+        _onPosition = e => Post(e, () => _exec.OnPositionAsync(e));
+        _onProgress = e => Post(e, () => _exec.OnTaskProgressAsync(e));
+        _onOffline = e => Post(e, () => _exec.OnOfflineAsync(e.RmsId));
+        _onOnline = e => Post(e, () => _exec.OnOnlineAsync(e.RmsId));
+        _onFaulted = e => Post(e, () => _exec.OnFaultedAsync(e));
+        _onTelemetry = e => Post(e, () => OnTelemetryAsync(e));
+        _onInvalidated = e => Post(e, () => _life.OnCommandsInvalidatedAsync(e));   // yzc: 【章节8.3-Shk-车辆状态机】E-10 R5
         eventPort.PositionChanged += _onPosition;
         eventPort.TaskProgress += _onProgress;
         eventPort.Offline += _onOffline;
@@ -159,7 +159,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
     private void Raise(AlarmLevel level, AlarmKind kind, int? rmsId, string msg) => _journal.Raise(level, kind, rmsId, msg);
 
     /// <summary>yzc: 避让规格 §1.1 批次 A：遥测带载货 / 高度时更新本车固定输入；变化后规划代次加一，基于旧值的规划结果不得提交</summary>
-    private void OnTelemetry(VehicleTelemetry e) {
+    private async Task OnTelemetryAsync(VehicleTelemetry e) {
         if (!_vehicles.TryGetValue(e.RmsId, out var v)) return;
         v.BatteryPercent = e.BatteryPercent;
         var load = e.Load ?? v.Load;
@@ -169,7 +169,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
         // yzc: 载货补全（评审修正）：内存跟随物理事实——车上的货是真实发生的，写库失败也必须按新载货规划 / 签发；
         // yzc: 原来先落库、失败就整条事件被吞掉，内核会一直把载货车当空车。写库失败转落库待对账冻结，由 PersistVehicleAll 重写载货状态
         Exception? saveError = null;
-        try { _io.WaitStore(_io.SaveVehicleTask(v, VehicleWriteKind.LoadState, s => s with { Height = height, Load = load }), "SaveLoadStateAsync"); }   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】   // shk：线 B 整行快照写【迁移方案§2.3.8】
+        try { await _io.WaitStoreAsync(_io.SaveVehicleTask(v, VehicleWriteKind.LoadState, s => s with { Height = height, Load = load }), "SaveLoadStateAsync").ConfigureAwait(false); }   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】   // shk：线 B 整行快照写【迁移方案§2.3.8】
         catch (Exception ex) { saveError = ex; }
         v.Load = load; v.Height = height;
         v.Generation++;
@@ -178,19 +178,13 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
             // yzc: 【章节10-Shk-指令与任务状态机】E-11：两种冻结独立，转落库待对账不再覆盖"下发结果未知"（原来为此在这里打的特例补丁已删）
             _flags.EnterPersistFault(v, null, saveError, "载货状态");
         }
-        if (loadChanged) CheckRouteAfterLoadChange(v);
-    }
-
-    /// <summary>初始化全场地货位有货状态（启动恢复期从 WCS_CELL.cell_status == 1 加载，经单写者循环执行）</summary>
-    public void SetInitialGoodsState(IEnumerable<int> loadedCells) {
-        var list = loadedCells as IReadOnlyList<int> ?? loadedCells.ToList();
-        Run(() => SetInitialGoodsStateCore(list), list);
+        if (loadChanged) await CheckRouteAfterLoadChangeAsync(v).ConfigureAwait(false);
     }
 
     /// <summary>初始化全场地货位有货状态（异步入口，供启动命令等异步上下文 await）</summary>
     public Task SetInitialGoodsStateAsync(IEnumerable<int> loadedCells) {
         var list = loadedCells as IReadOnlyList<int> ?? loadedCells.ToList();
-        return RunAsync<object?>(() => { SetInitialGoodsStateCore(list); return null; }, list, nameof(SetInitialGoodsState));
+        return RunAsync<object?>(() => { SetInitialGoodsStateCore(list); return Task.FromResult<object?>(null); }, list, "SetInitialGoodsState");
     }
 
     private void SetInitialGoodsStateCore(IReadOnlyList<int> list) {
@@ -198,32 +192,29 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
         _state.ChangeVersion++;
     }
 
-    /// <summary>实时更新单个货位有货状态（true=有货，false=无货；经单写者循环执行）</summary>
-    public void SetGoodsState(int cellIdx, bool hasGoods) =>
-        Run(() => SetGoodsStateCore(cellIdx, hasGoods), (cellIdx, hasGoods));
-
     /// <summary>实时更新单个货位有货状态（异步入口，供桥接与人工命令等异步上下文 await）</summary>
     public Task SetGoodsStateAsync(int cellIdx, bool hasGoods) =>
-        RunAsync<object?>(() => { SetGoodsStateCore(cellIdx, hasGoods); return null; }, (cellIdx, hasGoods), nameof(SetGoodsState));
+        RunAsync<object?>(async () => { await SetGoodsStateCoreAsync(cellIdx, hasGoods).ConfigureAwait(false); return null; }, (cellIdx, hasGoods), "SetGoodsState");
 
     /// <summary>查询单个货位当前内核内存有货状态</summary>
-    public bool GetGoodsState(int cellIdx) {
+    public async Task<bool> GetGoodsStateAsync(int cellIdx) {
         bool Read() => _goods.GetCell(cellIdx);
         if (OnLoop || _disposed) return Read();
-        return Enqueue(KernelMessageKind.Query, nameof(GetGoodsState), cellIdx, Read, onDisposed: Read).GetAwaiter().GetResult().Result;
+        var (res, _) = await EnqueueAsync(KernelMessageKind.Query, "GetGoodsState", cellIdx, () => Task.FromResult(Read()), onDisposed: Read).ConfigureAwait(false);
+        return res;
     }
 
-    private void SetGoodsStateCore(int cellIdx, bool hasGoods) {
+    private async Task SetGoodsStateCoreAsync(int cellIdx, bool hasGoods) {
         if (!_goods.SetCell(cellIdx, hasGoods)) return;
         _state.ChangeVersion++;
         if (hasGoods) {
-            CheckRouteAfterGoodsChange(cellIdx);
+            await CheckRouteAfterGoodsChangeAsync(cellIdx).ConfigureAwait(false);
         } else {
-            _permits.Reevaluate();
+            await _permits.ReevaluateAsync().ConfigureAwait(false);
         }
     }
 
-    private void CheckRouteAfterGoodsChange(int cellIdx) {
+    private async Task CheckRouteAfterGoodsChangeAsync(int cellIdx) {
         foreach (var v in _vehicles.Values.Where(x => x.Load == LoadState.Loaded && x.Route != null && !x.IsClosing).ToList()) {
             var r = v.Route!;
             bool Bad(int s) => _goods.LoadBlocksCell(v, r.Poses[s].CellIdx);
@@ -234,7 +225,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
             if (_state.RunState == SiteRunState.Recovering || v.Life != VehicleLife.Schedulable || !v.Online) continue;
             bool remainBad = Enumerable.Range(g + 1, Math.Max(0, r.LastStep - g)).Any(Bad);
             if (!remainBad) continue;
-            if (!_liveness.TryReplan(v, Array.Empty<int>(), $"货位 Cell{cellIdx} 变为有货，剩余路线含不可进入的货位/货位组"))
+            if (!await _liveness.TryReplanAsync(v, Array.Empty<int>(), $"货位 Cell{cellIdx} 变为有货，剩余路线含不可进入的货位/货位组").ConfigureAwait(false))
                 Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId,
                       $"货位 Cell{cellIdx} 变为有货后车{v.RmsId} 剩余路线不合规，暂未重规划成功；许可将在不合规步前停住，挂起超时后再绕行");
         }
@@ -245,7 +236,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
     /// yzc: 停点表也按旧载货算好。已许可未确认的段收不回来，只能告警；未许可的剩余段若有新载货下不可进入的格，立即从已许可步重规划。
     /// yzc: 重规划没成（预算 / 间隔 / 无路）也不会走进去：许可判据 CheckStep 按当前载货拦截不可进入的步，挂起超时后照常绕行
     /// </summary>
-    private void CheckRouteAfterLoadChange(VehicleRuntime v) {
+    private async Task CheckRouteAfterLoadChangeAsync(VehicleRuntime v) {
         if (v.Route is not { } r || v.IsClosing) return;
         bool Bad(int s) => _goods.LoadBlocksCell(v, r.Poses[s].CellIdx);
         int c = Math.Max(v.ConfirmedStep, 0), g = Math.Max(v.GrantedStep, 0);
@@ -257,7 +248,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
         bool StaleStop(int s) => s < r.LastStep && r.LegalStops is { } ls && s < ls.Count && ls[s] && !_permits.IsLegalStopCore(v, r, s, null);
         bool remainBad = Enumerable.Range(g + 1, Math.Max(0, r.LastStep - g)).Any(s => Bad(s) || StaleStop(s));
         if (!remainBad) return;
-        if (!_liveness.TryReplan(v, Array.Empty<int>(), $"载货变为 {v.Load}，剩余路线含载货不可进入的格"))
+        if (!await _liveness.TryReplanAsync(v, Array.Empty<int>(), $"载货变为 {v.Load}，剩余路线含载货不可进入的格").ConfigureAwait(false))
             Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId,
                   $"车{v.RmsId} 载货变为 {v.Load} 后剩余路线不合规，暂未重规划成功；许可将在不合规步前停住，挂起超时后再绕行");
     }
@@ -266,15 +257,12 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
 
     // ==================== 入口：注册 / 提交 / 人工 ====================
 
-    public void RegisterVehicle(int rmsId, string modelId, Pose start, double timingMultiplier = 1.0) =>
-        Run(() => RegisterVehicleCore(rmsId, modelId, start, timingMultiplier), (rmsId, modelId, start, timingMultiplier));
-
     /// <summary>yzc: 【章节13-编排层】注册车辆的异步形式（投递进单写者收件箱，不阻塞调用线程）</summary>
     public Task RegisterVehicleAsync(int rmsId, string modelId, Pose start, double timingMultiplier = 1.0) =>
-        RunAsync<object?>(() => { RegisterVehicleCore(rmsId, modelId, start, timingMultiplier); return null; }, (rmsId, modelId, start, timingMultiplier),
-                          nameof(RegisterVehicle));
+        RunAsync<object?>(async () => { await RegisterVehicleCoreAsync(rmsId, modelId, start, timingMultiplier).ConfigureAwait(false); return null; }, (rmsId, modelId, start, timingMultiplier),
+                          "RegisterVehicle");
 
-    private void RegisterVehicleCore(int rmsId, string modelId, Pose start, double timingMultiplier) {
+    private async Task RegisterVehicleCoreAsync(int rmsId, string modelId, Pose start, double timingMultiplier) {
         if (!_models.TryGetValue(modelId, out var model)) throw new ArgumentException($"未注册的车型 {modelId}");
         // yzc: 新车进入"离线"（定位中、不在线），等适配层第一条 Confirmed 隐式上线并判自洽后才转空闲（方案 §8.3）
         var v = new VehicleRuntime {
@@ -290,20 +278,10 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
         // shk：紧接着 InitLife 的状态写组再带操作身份写一次。同号车上一轮的残留整行被覆盖【迁移方案§2.3.8】
         var initRecord = new VehicleStateRecord(VehicleState.Offline, VehicleLife.Locating, false, VehicleStateCause.Registered, _clock.UtcNow, "注册",
                                                 Array.Empty<string>(), _clock.UtcNow);
-        _io.WaitStore(_io.SaveVehicleTask(v, VehicleWriteKind.Register, s => s with { StateRecord = initRecord, State = initRecord.State }), "SaveVehicleAsync");   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
+        await _io.WaitStoreAsync(_io.SaveVehicleTask(v, VehicleWriteKind.Register, s => s with { StateRecord = initRecord, State = initRecord.State }), "SaveVehicleAsync").ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
         // yzc: 【章节8.3-Shk-车辆状态机】§8.3.2 初始化：未注册 → 离线（定位中、不在线），等适配层第一条有效确认隐式上线并判自洽
-        _life.InitLife(v, VehicleLife.Locating, online: false, VehicleStateCause.Registered, "注册");
+        await _life.InitLifeAsync(v, VehicleLife.Locating, online: false, VehicleStateCause.Registered, "注册").ConfigureAwait(false);
         _vehicles[rmsId] = v;   // shk：全部落库与状态初始化成功后才对内核可见【迁移方案§5-C-9】
-    }
-
-    /// <summary>
-    /// yzc: 提交移动请求。编排层 #7/#12：请求在这里定下完整定序键 OrderKey(优先级, 作业创建时间 ?? 首次提交 UTC, 车号)，
-    /// yzc: 之后排队重试、续程、重规划、重启都沿用这个键（不再用提交拍）；新请求排队不改当前活跃作业的键（#10）
-    /// </summary>
-    public MoveResult SubmitMove(int rmsId, int goalCellIdx, int priority = 0, string? jobId = null, bool dryRun = false, DateTime? jobCreatedUtc = null,
-                                 string? requestId = null, long? claimVersion = null) {   // shk：线 B 补 claimVersion【迁移方案§2.3.8】
-        GuardWrite(nameof(SubmitMove));   // yzc: 【章节13-编排层】同步重入 / 已关闭在调用线程上直接拒绝（异常类型与原门锁版一致）
-        return SubmitMoveAsync(rmsId, goalCellIdx, priority, jobId, dryRun, jobCreatedUtc, requestId, claimVersion).GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -313,16 +291,17 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
     /// yzc: ③ 规划结果作为"规划结果提交"消息进收件箱：提交校验（PlanBasis 代次 / 旧路线号 / 起点步 + 当前完整投影复查）→ 软预约 → 落库 → 下发；
     /// yzc:    校验不符或入口前提已变 → 丢弃草稿，在循环内从现状重走一遍（依据必然最新，最多一次）。
     /// </summary>
-    public async Task<MoveResult> SubmitMoveAsync(int rmsId, int goalCellIdx, int priority = 0, string? jobId = null, bool dryRun = false,
+    public async Task<MoveResult> SubmitMoveAsync(MoveAdmission admission, int rmsId, int goalCellIdx, int priority = 0, string? jobId = null, bool dryRun = false,
                                                   DateTime? jobCreatedUtc = null, string? requestId = null, long? claimVersion = null) {   // shk：线 B 补 claimVersion【迁移方案§2.3.8】
-        GuardWrite(nameof(SubmitMove));
-        var args = new SubmitMoveRequest(rmsId, goalCellIdx, priority, jobId, dryRun, jobCreatedUtc, requestId, claimVersion);
-        var (stage, p1) = await Enqueue(KernelMessageKind.Write, nameof(SubmitMove), args, () => SubmitBegin(args, null)).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(admission);   // shk：【P0-A】来源必填，没有绕过准入的提交
+        GuardWrite("SubmitMove");
+        var args = new SubmitMoveRequest(rmsId, goalCellIdx, priority, jobId, dryRun, jobCreatedUtc, requestId, claimVersion, admission);
+        var (stage, p1) = await EnqueueAsync(KernelMessageKind.Write, "SubmitMove", args, () => SubmitEnterAsync(args)).ConfigureAwait(false);
         Publish(p1);
         if (stage.Final is MoveResult done) return done;
         var draft = stage.Draft!;
         var planned = await Task.Run(() => PlanDetached(draft)).ConfigureAwait(false);
-        var (res, p2) = await Enqueue(KernelMessageKind.PlanCommit, "PlanResult", planned, () => SubmitFinish(draft, planned, allowRetry: true))
+        var (res, p2) = await EnqueueAsync(KernelMessageKind.PlanCommit, "PlanResult", planned, () => SubmitCommitAsync(draft, planned))
                               .ConfigureAwait(false);
         Publish(p2);
         return res;
@@ -338,8 +317,49 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
     // yzc: 规划结果（"规划结果提交"消息的载荷，回放时按它重放即可，不必重新算路）；PlannerError = 规划器自检失败 / 异常的说明
     private sealed record PlannedRoute(Route Route, string? PlannerError);
 
+    /// <summary>
+    /// shk：【P0-A】第①段入口（循环线程，与登记同一条消息）：账本去重 → 首次准入校验 → 原入口校验（SubmitBegin）→ 结论 / 规划在途记入账本。
+    /// shk：原网关"锁内登记在途 → 锁外调内核 → 锁内写回"的三段在这里合成一步，不存在"在途"中间态，也就没有它带来的竞态
+    /// </summary>
+    private async Task<SubmitStage> SubmitEnterAsync(SubmitMoveRequest a) {
+        if (!a.DryRun) {
+            if (_requests.LedgerDedup(a, out var rec) is MoveResult known) return known;
+            _vehicles.TryGetValue(a.RmsId, out var v0);
+            if (rec != null) {
+                // shk：已准入、当前不在规划途中的同号重发（下发未知对账 / 重启后重发）：不重复准入校验——不因自身已造成的依据变化重新拒绝（ST-15）；
+                // shk：已撤销、且已不被任何槽位持有 → 按已取消结束、拒绝，不再重新执行；仍被持有 → 由 SubmitBegin 的同号幂等接住
+                bool held = v0 != null && RequestTracker.HeldRequestGoal(v0, rec.RequestId).Held;
+                if (!held && _requests.Revoked(rec.RequestId, null) is string why) {
+                    _requests.LedgerEnd(rec.RequestId, RequestOutcome.Cancelled, null, why);
+                    return new MoveResult(false, null, RouteFailReason.None, why, RequestId: rec.RequestId);
+                }
+            } else if (v0 != null && !KernelKnows(v0, a.RequestId) && _requests.AdmissionReject(a, VehicleBasis.Of(ViewOf(v0))) is string reject) {
+                // shk：账本没有这行、但内核已认识该请求（槽位持有 / 已完成 / 墓碑，如账本行异步写丢失后重启）：同号去重先于准入（ST-15），交给 SubmitBegin 的幂等
+                var rejected = new MoveResult(false, null, RouteFailReason.None, reject, RequestId: a.RequestId);
+                _requests.LedgerSettle(a, a.RequestId, rejected);   // shk：确定拒绝入账本：同号重发回同一结论
+                return rejected;
+            }
+        }
+        var st = await SubmitBeginAsync(a, null).ConfigureAwait(false);
+        if (st.Final is MoveResult done) _requests.LedgerSettle(a, done.RequestId ?? a.RequestId, done);
+        else if (!a.DryRun && st.Draft!.ReqId is string rid) _requests.LedgerAdmit(st.Draft.Args, rid, planning: true);
+        return st;
+    }
+
+    /// <summary>shk：【P0-A】内核是否已认识该请求号（任一槽位持有 / 已完成 / 最近结束的墓碑）</summary>
+    private static bool KernelKnows(VehicleRuntime v, string? rid) =>
+        rid != null && (RequestTracker.HeldRequestGoal(v, rid).Held || v.LastCompletedRequestId == rid || v.LastEndedRequestId == rid);
+
+    /// <summary>shk：【P0-A】第③段入口（循环线程）：解除账本里的规划在途 → 提交 → 结论记入账本</summary>
+    private async Task<MoveResult> SubmitCommitAsync(SubmitDraft d, PlannedRoute planned) {
+        _requests.PlanningDone(d.ReqId);
+        var res = await SubmitFinishAsync(d, planned, allowRetry: true).ConfigureAwait(false);
+        _requests.LedgerSettle(d.Args, d.ReqId, res);
+        return res;
+    }
+
     /// <summary>yzc: 【章节13-编排层】第①段（循环线程）：原 SubmitMove 的入口校验与排队逻辑，末尾改为产出规划草稿。fixedJob = 重走时沿用原定序键</summary>
-    private SubmitStage SubmitBegin(SubmitMoveRequest a, JobContext? fixedJob) {
+    private async Task<SubmitStage> SubmitBeginAsync(SubmitMoveRequest a, JobContext? fixedJob) {
         int rmsId = a.RmsId, goalCellIdx = a.GoalCellIdx;
         bool dryRun = a.DryRun;
         string? requestId = a.RequestId;
@@ -372,31 +392,31 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
                 $"车{rmsId} 在临时退让续程中（原终点 Cell{cont.GoalCell}），不接受新提交；如需改派请先取消原作业");
         // yzc: 避让规格 §14.2：请求身份在这里定下（业务没给就由内核从持久序列取号），之后排队 / 重规划 / 临时退让 / 续程 / 重启都沿用
         string? reqId = requestId;
-        if (!dryRun && reqId == null && (reqId = _requests.NewRequestId(v)) == null)
+        if (!dryRun && reqId == null && (reqId = await _requests.NewRequestIdAsync(v).ConfigureAwait(false)) == null)
             return new MoveResult(false, null, RouteFailReason.None, "请求号序列不可用（存储异常），本次不受理");
         var job = fixedJob ?? new JobContext(a.JobId, new OrderKey(a.Priority, a.JobCreatedUtc ?? _clock.UtcNow, rmsId), RequestId: reqId, ClaimVersion: a.ClaimVersion);   // yzc: 【章节13】重走时沿用原定序键   // shk：认领版本随作业上下文【迁移方案§2.3.8】
         // yzc: v0.7A：场地恢复中不规划（软预约还没重建，别的车的计划不可见），请求排队，恢复完成后按统一优先序重试（§8.9）
         if (_state.RunState == SiteRunState.Recovering) {
             if (dryRun) return new MoveResult(false, null, RouteFailReason.None, "场地恢复中，暂不试算");
-            _requests.SetPending(v, _requests.NewPending(goalCellIdx, job, RouteFailReason.None));
+            await _requests.SetPendingAsync(v, _requests.NewPending(goalCellIdx, job, RouteFailReason.None)).ConfigureAwait(false);
             return new MoveResult(false, null, RouteFailReason.None, "场地恢复中，已排队，恢复完成后自动重试", Queued: true, RequestId: reqId);
         }
         // yzc: 编排层 #3/#15/#14a：新增许可冻结（下发结果未知 / 落库待对账）或收尾中（等停稳证据）时不能提交新路线，请求排队，
         // yzc: 冻结解除 / 路线结束后（场地变化版本号加一）按统一优先序自动重试
         if (RouteDispatcher.CommitBlockedReason(v) is string blocked) {
             if (dryRun) return new MoveResult(false, null, RouteFailReason.None, blocked);
-            _requests.SetPending(v, _requests.NewPending(goalCellIdx, job, RouteFailReason.None));
+            await _requests.SetPendingAsync(v, _requests.NewPending(goalCellIdx, job, RouteFailReason.None)).ConfigureAwait(false);
             return new MoveResult(false, null, RouteFailReason.None, blocked + "，已排队，解除后自动重试", Queued: true, RequestId: reqId);
         }
         if (!RouteDispatcher.CanReplace(v)) {
             if (dryRun) return new MoveResult(false, null, RouteFailReason.None, "上一次覆盖式重发还没走完旧的已许可段");
-            _requests.SetPending(v, _requests.NewPending(goalCellIdx, job, RouteFailReason.None));
+            await _requests.SetPendingAsync(v, _requests.NewPending(goalCellIdx, job, RouteFailReason.None)).ConfigureAwait(false);
             return new MoveResult(false, null, RouteFailReason.None, "上一次覆盖式重发还没走完旧的已许可段，已排队，走完后自动重试", Queued: true, RequestId: reqId);
         }
         // yzc: 【章节13-编排层】构造规划依据（不可变快照）与路线号；非试算时该车进入"规划在途"——规划结果提交（或失败）之前不给它签发新许可，
         // yzc: 其许可请求进待重评估（§8.9 Defer 条件 1），第③段处理完即解除
         var basis = _dispatch.MakePlanBasis(v, null, goalCell: goalCellIdx);
-        if (_dispatch.NewRouteId(v) is not string routeId)
+        if (await _dispatch.NewRouteIdAsync(v).ConfigureAwait(false) is not string routeId)
             return new MoveResult(false, null, RouteFailReason.None, "路线号序列不可用（存储异常），本次不规划", RequestId: reqId);
         if (!dryRun) v.PlanningInFlightCount++;   // shk：规划在途计数加一（与 SubmitFinish 成对）【迁移方案§5-C-11】
         return new SubmitStage(null, new SubmitDraft(a with { RequestId = reqId }, v, job, reqId, basis, routeId, v.Model, v.TimingMultiplier));
@@ -417,12 +437,18 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
     /// yzc: 【章节13-编排层】第③段（循环线程，"规划结果提交"消息）：解除规划在途 → 校验 → 提交 / 排队（原 SubmitMove 后半段语义不变）。
     /// yzc: 提交校验不符（规划依据过期 / 当前投影冲突）或两段之间入口前提已变 → 丢弃草稿，从现状同步重走一遍（allowRetry=false，最多一次）
     /// </summary>
-    private MoveResult SubmitFinish(SubmitDraft d, PlannedRoute planned, bool allowRetry) {
+    private async Task<MoveResult> SubmitFinishAsync(SubmitDraft d, PlannedRoute planned, bool allowRetry) {
         var a = d.Args; var v = d.V;
         if (!a.DryRun) v.PlanningInFlightCount = Math.Max(0, v.PlanningInFlightCount - 1);   // shk：规划在途计数减一，不会清掉同车另一次在途【迁移方案§5-C-11】
         // yzc: 两段之间车被重置 / 重新注册（已不是同一个运行时对象）→ 规划结果作废
         if (!_vehicles.TryGetValue(a.RmsId, out var cur) || !ReferenceEquals(cur, v))
             return new MoveResult(false, null, RouteFailReason.None, "车辆在规划期间已重置或重新注册，丢弃规划结果", RequestId: d.ReqId);
+        // shk：【P0-A】规划途中认领被关闭 / 请求被撤销：丢弃规划结果，请求按已取消结束（取代原网关的"在途标志 + 写回时锁外补发取消"）
+        if (!a.DryRun && _requests.Revoked(d.ReqId, d.Job) is string revoked) {
+            if (v.Route != null) await _permits.ReevaluateAsync().ConfigureAwait(false);   // yzc: 同下方防抖②：规划在途冻结的新增许可立即重评估
+            if (d.ReqId != null) _requests.LedgerEnd(d.ReqId, RequestOutcome.Cancelled, null, revoked);
+            return new MoveResult(false, null, RouteFailReason.None, revoked, RequestId: d.ReqId);
+        }
         // yzc: 编排层：规划器自检失败是程序缺陷——告警并按"搜索截断"处理（可重试，不当作可证不可达）
         if (planned.PlannerError is string err)
             Raise(AlarmLevel.Critical, AlarmKind.ReplanFailed, v.RmsId, $"车{v.RmsId} 规划器自检失败，丢弃本次规划结果：{err}");
@@ -432,30 +458,30 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
         else if (a.DryRun)
             return new MoveResult(true, null, RouteFailReason.None, $"试算成功：{route.Poses.Count} 步 / {route.TotalDuration:F1}s（未提交）", RequestId: d.ReqId);
         else if (SubmitPreconditionBroken(v) is string broken) {
-            if (allowRetry) return SubmitSync(a, d.Job);
+            if (allowRetry) return await SubmitSyncAsync(a, d.Job).ConfigureAwait(false);
             res = new MoveResult(false, null, RouteFailReason.None, broken);
         } else {
             // yzc: 避让规格 §16.4：新请求覆盖该车之前排队的请求——不再先单独清排队，而是随新路线的原子写组一起清（Pending = null）
-            res = _dispatch.CommitAndDispatch(v, route, d.Basis, new CommitIntent(RoutePurpose.BusinessMove, v.Continuation, null, "派车"));
-            if (res.Outcome == CommitOutcome.ConflictNoSideEffect && allowRetry) return SubmitSync(a, d.Job);   // yzc: §13 提交校验不符 → 从现状重算
+            res = await _dispatch.CommitAndDispatchAsync(v, route, d.Basis, new CommitIntent(RoutePurpose.BusinessMove, v.Continuation, null, "派车")).ConfigureAwait(false);
+            if (res.Outcome == CommitOutcome.ConflictNoSideEffect && allowRetry) return await SubmitSyncAsync(a, d.Job).ConfigureAwait(false);   // yzc: §13 提交校验不符 → 从现状重算
         }
         // yzc: 编排层 #19 防抖②：作业车规划失败 / 提交被拒后立即重评估许可（规划在途冻结的是新增许可，不能让它等到下一拍）
-        if (!res.Accepted && v.Route != null) _permits.Reevaluate();
+        if (!res.Accepted && v.Route != null) await _permits.ReevaluateAsync().ConfigureAwait(false);
         res = res with { RequestId = d.ReqId };
         // yzc: 规划失败按 §13 排队：只排"条件会变化"的失败（终点暂时被占、搜索 / 时域截断、被冻结车或停着的车挡住）；
         // yzc: 可证不可达（NoPath，#32）重试也没用，直接返回
         if (!a.DryRun && !res.Accepted && res.FailReason != RouteFailReason.NoPath && res.FailReason != RouteFailReason.None) {
-            _requests.SetPending(v, _requests.NewPending(a.GoalCellIdx, d.Job, res.FailReason));
+            await _requests.SetPendingAsync(v, _requests.NewPending(a.GoalCellIdx, d.Job, res.FailReason)).ConfigureAwait(false);
             return res with { Queued = true, Message = res.Message + "，已排队，条件变化后自动重试" };
         }
         return res;
     }
 
-    /// <summary>yzc: 【章节13-编排层】从现状同步重走一遍（循环线程内：入口校验 → 规划 → 提交），依据必然是最新的；沿用原请求号与定序键</summary>
-    private MoveResult SubmitSync(SubmitMoveRequest a, JobContext job) {
-        var st = SubmitBegin(a, job);
+    /// <summary>yzc: 【章节13-编排层】从现状同步重走一遍（循环内：入口校验 → 规划 → 提交），依据必然是最新的；沿用原请求号与定序键</summary>
+    private async Task<MoveResult> SubmitSyncAsync(SubmitMoveRequest a, JobContext job) {
+        var st = await SubmitBeginAsync(a, job).ConfigureAwait(false);
         if (st.Final is MoveResult done) return done;
-        return SubmitFinish(st.Draft!, PlanDetached(st.Draft!), allowRetry: false);
+        return await SubmitFinishAsync(st.Draft!, PlanDetached(st.Draft!), allowRetry: false).ConfigureAwait(false);
     }
 
     /// <summary>yzc: 【章节13-编排层】第①段放行之后、第③段提交之前可能被其他消息改掉的入口前提（null = 仍成立）</summary>
@@ -471,19 +497,16 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
 
     // yzc: 【章节10-Shk-指令与任务状态机】原 EndRoute 迁到 SiteRuntime.RouteState.cs 的 FinishRoute（进终态的唯一入口：终态校验 + §8.4 收回 + 结束写组 + 审计）
 
-    // yzc: 【章节8.3-Shk-车辆状态机】E-10 R8：返回 ManualResult（已执行 / 已拒绝 / 待确认），处置界面据此提示，不再只能翻告警
-    public ManualResult Manual(ManualCommand cmd) => Run(() => ManualCore(cmd), cmd);
-
     /// <summary>yzc: 【章节13-编排层】人工处置的异步形式（投递进单写者收件箱，不阻塞调用线程）</summary>
-    public Task<ManualResult> ManualAsync(ManualCommand cmd) => RunAsync(() => ManualCore(cmd), cmd, nameof(Manual));
+    public Task<ManualResult> ManualAsync(ManualCommand cmd) => RunAsync(() => ManualCoreAsync(cmd), cmd, "Manual");
 
-    private ManualResult ManualCore(ManualCommand cmd) {
+    private async Task<ManualResult> ManualCoreAsync(ManualCommand cmd) {
         _state.ChangeVersion++;   // yzc: 人工处置可能改变阻塞条件（如解除隔离），排队请求随之重试
         var res = ManualResult.Ok("已执行");
         switch (cmd) {
             case ManualCommand.QuarantineCell q: {
                 var l = _ledger.Quarantine(Resource.Cell(_map.LayerOf(q.CellIdx), q.CellIdx), _clock.UtcNow, q.Reason);   // yzc: 【章节8.1-Shk-资源类型】经工厂方法构造   // shk：多层：层号按全局格号求（单层图恒为本层）【迁移方案§2.3.10】
-                _io.WaitStore(_store.SaveLeaseAsync(l), "SaveLeaseAsync");   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
+                await _io.WaitStoreAsync(_store.SaveLeaseAsync(l), "SaveLeaseAsync").ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
                 Raise(AlarmLevel.Warning, AlarmKind.ManualAction, null, $"人工隔离 Cell{q.CellIdx}：{q.Reason}");
                 break;
             }
@@ -495,52 +518,52 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
                     res = ManualResult.No($"Cell{rq.CellIdx} 仍在车{holder.RmsId} 的占用内，拒绝解除隔离");
                     break;
                 }
-                foreach (var l in _ledger.ReleaseQuarantine(Resource.Cell(_map.LayerOf(rq.CellIdx), rq.CellIdx))) _io.WaitStore(_store.SaveLeaseAsync(l), "SaveLeaseAsync");   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】   // shk：多层：层号按全局格号求（单层图恒为本层）【迁移方案§2.3.10】
+                foreach (var l in _ledger.ReleaseQuarantine(Resource.Cell(_map.LayerOf(rq.CellIdx), rq.CellIdx))) await _io.WaitStoreAsync(_store.SaveLeaseAsync(l), "SaveLeaseAsync").ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】   // shk：多层：层号按全局格号求（单层图恒为本层）【迁移方案§2.3.10】
                 Raise(AlarmLevel.Info, AlarmKind.ManualAction, null, $"解除隔离 Cell{rq.CellIdx}");
-                _permits.Reevaluate();
+                await _permits.ReevaluateAsync().ConfigureAwait(false);
                 break;
             }
             case ManualCommand.QuarantineResource qr: {
-                _leases.ManualQuarantineFacility(qr.Resource, qr.Reason);   // yzc: 【章节8.1-Shk-资源类型】设施停用（坏桩、提升机检修）
+                await _leases.ManualQuarantineFacilityAsync(qr.Resource, qr.Reason).ConfigureAwait(false);   // yzc: 【章节8.1-Shk-资源类型】设施停用（坏桩、提升机检修）
                 break;
             }
             case ManualCommand.ReleaseResourceQuarantine rr: {
-                if (_leases.ManualReleaseFacility(rr.Resource)) _permits.Reevaluate();   // yzc: 【章节8.1-Shk-资源类型】设施恢复（解环：恢复成功后的重评估原在 ManualReleaseFacility 末尾，现由此处原位执行）
+                if (await _leases.ManualReleaseFacilityAsync(rr.Resource).ConfigureAwait(false)) await _permits.ReevaluateAsync().ConfigureAwait(false);   // yzc: 【章节8.1-Shk-资源类型】设施恢复（解环：恢复成功后的重评估原在 ManualReleaseFacility 末尾，现由此处原位执行）
                 break;
             }
             case ManualCommand.RegisterPosition rp when _vehicles.TryGetValue(rp.RmsId, out var v): {
                 // yzc: 【章节8.3-Shk-车辆状态机】人工登记位置（§8.13 原子操作：校验 / 取消确认 / 清占用来源 / 释放全部资源 / 一次迁移到定位中）
                 // yzc: 编排层 #14a：人工登记是唯一不需要停稳证据的结束方式（有附加冻结格、收尾中时也只认它）
                 // yzc: E-10 R5：两段式——异步确认的车型返回"待确认"，确认事件到达后才提交
-                res = _life.ManualRegisterPosition(v, rp.CellIdx, rp.Operator);
+                res = await _life.ManualRegisterPositionAsync(v, rp.CellIdx, rp.Operator).ConfigureAwait(false);
                 break;
             }
             case ManualCommand.ExitMaintenance em when _vehicles.TryGetValue(em.RmsId, out var v): {
-                res = _life.ManualExit(v, em.Operator);   // yzc: 【章节8.3-Shk-车辆状态机】§8.3.5：只接受故障 / 维护车，带附加冻结格拒绝
+                res = await _life.ManualExitAsync(v, em.Operator).ConfigureAwait(false);   // yzc: 【章节8.3-Shk-车辆状态机】§8.3.5：只接受故障 / 维护车，带附加冻结格拒绝
                 break;
             }
             case ManualCommand.EnterMaintenance enm when _vehicles.TryGetValue(enm.RmsId, out var v): {
                 // yzc: 【章节8.3-Shk-车辆状态机】任何生命周期都可人工转维护（离线车转维护后仍保持不在线标志）；出待重评估清单由迁移入口统一做
-                res = _life.ManualEnterMaintenance(v, enm.Reason, enm.Operator);
+                res = await _life.ManualEnterMaintenanceAsync(v, enm.Reason, enm.Operator).ConfigureAwait(false);
                 break;
             }
             case ManualCommand.CancelRoute cr when _vehicles.TryGetValue(cr.RmsId, out var v): {
                 // yzc: 避让模块（§9.2）：显式取消 = 取消原作业，续程一并撤销。先清续程：落库失败（已告警）则整条取消不执行，
                 // yzc: 不能在续程仍留在内存 / 库里的情况下继续清排队、清进展、取消路线（内存与库不一致，续程还会被自动续跑）
                 RequestTracker.DeclareEndAll(v, RequestOutcome.Cancelled, "人工取消");   // yzc: 【章节12-Shk-策略模块】E-13：排队 / 续程里的请求立即结束；路线上的请求等路线终态（仍在槽里的声明随操作收尾丢弃）
-                if (!_requests.ClearContinuation(v, "显式取消原作业")) { res = ManualResult.No("续程撤销落库失败，取消未执行（见告警）"); break; }
-                _requests.SetPending(v, null);   // yzc: 取消也撤销该车排队的请求（编排层 #7：同步落库）
-                if (v.ReqProgress != null) _requests.SetReqProgress(v, null);   // yzc: 避让规格 §6.3：显式取消原作业，进展记账一并结束
+                if (!await _requests.ClearContinuationAsync(v, "显式取消原作业").ConfigureAwait(false)) { res = ManualResult.No("续程撤销落库失败，取消未执行（见告警）"); break; }
+                await _requests.SetPendingAsync(v, null).ConfigureAwait(false);   // yzc: 取消也撤销该车排队的请求（编排层 #7：同步落库）
+                if (v.ReqProgress != null) await _requests.SetReqProgressAsync(v, null).ConfigureAwait(false);   // yzc: 避让规格 §6.3：显式取消原作业，进展记账一并结束
                 if (v.Route == null) break;
                 // yzc: 取消：停止签发新许可，等适配层回报 Cancelled + 停稳步后收回占用（§10 补充表）
                 // yzc: 【章节10-Shk-指令与任务状态机】E-11：经取消属性的唯一入口——先同步落库（重启后不续跑、重发取消），再对外发取消；调用抛错只告警不中断
                 var mode = (v.Model.Devices & DeviceCapabilities.InstantStop) != 0 ? cr.Mode : CancelMode.FinishCurrentSegment;
-                _routes.RequestRouteCancel(v, mode, RouteStateCause.ManualCancel, $"人工取消（{mode}）", notifyAdapter: true);
+                await _routes.RequestRouteCancelAsync(v, mode, RouteStateCause.ManualCancel, $"人工取消（{mode}）", notifyAdapter: true).ConfigureAwait(false);
                 Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"取消车{v.RmsId} 的路线（{mode}）");
                 break;
             }
             case ManualCommand.ResumeRequest rr when _vehicles.TryGetValue(rr.RmsId, out var v): {
-                _requests.ResumeRequest(v);
+                await _requests.ResumeRequestAsync(v).ConfigureAwait(false);
                 break;
             }
             default:
@@ -551,15 +574,17 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
     }
 
     // shk：ResetAll 只清内存、不清库；生产配置（AllowResetAll=false）下直接拒绝，防止内存与库变成两份、重启后复活旧占用【迁移方案§1.2-阶段0】
-    public void ResetAll() {
+    public Task ResetAllAsync() {
         if (!_cfg.AllowResetAll)
             throw new InvalidOperationException("KernelConfig.AllowResetAll=false：生产模式禁止 ResetAll（它只清内存不清库）");
-        Run(() => {
+        return RunAsync(() => {
             _vehicles.Clear(); _table.Clear(); _ledger.Clear(); _dist.Clear(); _journal.ClearAlarms(); _liveness.LastEdges.Clear(); _cycleRegistry.Clear();
+            _requests.RestoreLedger(new KernelStoreSnapshot(Array.Empty<VehicleSnapshot>(), Array.Empty<Lease>()));   // shk：【P0-A】请求账本与 fence 随场地重置清空（只清内存，同 ResetAll 其它状态）
             _goods.Reset();
             _journal.ClearAudit();   // yzc: 【章节8.4-Shk-执行期占用】审计事件随场地重置清空
             _ticks.ResetOrigin(); _state.RunState = SiteRunState.Running; _recovery.RecoveryStartTick = 0; _lastLivenessTick = long.MinValue / 4; _state.ChangeVersion = 0; _liveness.RetriedVersion = -1;
-        });
+            return Task.CompletedTask;
+        }, name: "ResetAll");
     }
 
     // ==================== 快照 ====================
@@ -567,7 +592,17 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
     /// <summary>yzc: 【章节13-编排层】构造只读快照（只在循环线程上、或实例关闭后不再有写者时调用；公开入口 Query 见 SiteRuntime.Loop.cs）</summary>
     private SiteSnapshot BuildSnapshot() {
         {
-            var vehicles = _vehicles.Values.OrderBy(v => v.RmsId).Select(v => new VehicleView(
+            var vehicles = _vehicles.Values.OrderBy(v => v.RmsId).Select(ViewOf).ToList();
+            var routes = _vehicles.Values.Where(v => v.Route != null)
+                .Select(v => new RouteView(v.RmsId, v.Route!, v.RouteStatus, v.RouteState?.Cause, v.RouteState?.Intent, v.CancelPending)).ToList();
+            return new SiteSnapshot(Now, _state.RunState, vehicles, routes, _ledger.All.ToList(), _liveness.LastEdges.ToList(), _journal.Alarms.ToList(),
+                                    _journal.AuditEvents.ToList(),   // yzc: 【章节8.4-Shk-执行期占用】结构化审计事件
+                                    Interlocked.Increment(ref _snapshotVersion));   // shk：快照版本号单调加一；关闭后多个线程可能同时直接构造，用原子加保证不重号【迁移方案§5-C-8】
+        }
+    }
+
+    /// <summary>shk：【P0-A】单车只读视图（快照与准入的车辆依据共用同一构造，保证策略侧与内核侧算出的依据指纹一致）</summary>
+    private VehicleView ViewOf(VehicleRuntime v) => new VehicleView(
                 v.RmsId, v.ModelId, v.State, v.LastConfirmed, v.Route?.RouteId, v.ConfirmedStep, v.GrantedStep,
                 v.OccupiedCells().OrderBy(c => c).ToList(), v.HoldBlocker, v.DelayTicks, v.ReplanCount, v.Pending?.GoalCell,
                 v.PendingReeval ? (DeferCause?)v.PendingCause : null,   // yzc: 段许可更新 §8.9 开发规格：待重评估细分原因对外可查
@@ -580,12 +615,5 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IDis
                 v.StateDetail, v.StateSinceUtc, v.OnlineSinceUtc, v.PendingRegistration?.Cell,   // yzc: 【章节8.3-Shk-车辆状态机】E-10 R8：说明 / 进入 UTC / 失联时长 / 待确认登记
                 // yzc: 【章节10-Shk-指令与任务状态机】E-11：取消中、最近一条已结束路线的结果、两种冻结独立可查
                 v.CancelPending, v.Route == null ? v.RouteState?.RouteId : null, v.Route == null ? v.RouteState?.Status : null, v.DispatchUnknown,
-                v.LastEndedRequestId, v.LastEndedOutcome)).ToList();   // yzc: 【章节12-Shk-策略模块】E-13：最近一个已结束请求的号与结局（墓碑）
-            var routes = _vehicles.Values.Where(v => v.Route != null)
-                .Select(v => new RouteView(v.RmsId, v.Route!, v.RouteStatus, v.RouteState?.Cause, v.RouteState?.Intent, v.CancelPending)).ToList();
-            return new SiteSnapshot(Now, _state.RunState, vehicles, routes, _ledger.All.ToList(), _liveness.LastEdges.ToList(), _journal.Alarms.ToList(),
-                                    _journal.AuditEvents.ToList(),   // yzc: 【章节8.4-Shk-执行期占用】结构化审计事件
-                                    Interlocked.Increment(ref _snapshotVersion));   // shk：快照版本号单调加一；关闭后多个线程可能同时直接构造，用原子加保证不重号【迁移方案§5-C-8】
-        }
-    }
+                v.LastEndedRequestId, v.LastEndedOutcome);   // yzc: 【章节12-Shk-策略模块】E-13：最近一个已结束请求的号与结局（墓碑）
 }

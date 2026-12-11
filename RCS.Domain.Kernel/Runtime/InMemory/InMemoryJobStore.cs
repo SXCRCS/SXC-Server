@@ -23,9 +23,10 @@ public sealed class InMemoryJobStore(string siteId, IReadOnlyDictionary<string, 
     public static string RequestIdOf(string siteId, string jobId, int segment, long claimVersion) =>
         JobRules.RequestIdOf(siteId, jobId, segment, claimVersion);
 
-    public void Add(JobRecord job)
+    public Task AddAsync(JobRecord job)
     {
         lock (_tx) { _machine.Add(job); _machine.PublishSnapshot(); }
+        return Task.CompletedTask;
     }
 
     public IReadOnlyList<JobRecord> All() => _machine.AllSnapshot();
@@ -42,31 +43,31 @@ public sealed class InMemoryJobStore(string siteId, IReadOnlyDictionary<string, 
         lock (_tx) { bool ok = _machine.Remove(jobId); _machine.PublishSnapshot(); return ok; }
     }
 
-    public ClaimResult TryClaim(string jobId, long expectedVersion, int rmsId, int nowTick)
+    public Task<ClaimResult> TryClaimAsync(string jobId, long expectedVersion, int rmsId, int nowTick)
     {
-        lock (_tx) { var r = _machine.TryClaim(jobId, expectedVersion, rmsId, nowTick); if (r.Success) _machine.PublishSnapshot(); return r; }
+        lock (_tx) { var r = _machine.TryClaim(jobId, expectedVersion, rmsId, nowTick); if (r.Success) _machine.PublishSnapshot(); return Task.FromResult(r); }
     }
 
-    public bool Transition(string jobId, long claimVersion, JobStatus from, JobStatus to, int nowTick, Action<JobRecord>? mutate = null)
+    public Task<bool> TransitionAsync(string jobId, long claimVersion, JobStatus from, JobStatus to, int nowTick, Action<JobRecord>? mutate = null)
     {
-        lock (_tx) { bool ok = _machine.Transition(jobId, claimVersion, from, to, nowTick, mutate); if (ok) _machine.PublishSnapshot(); return ok; }
+        lock (_tx) { bool ok = _machine.Transition(jobId, claimVersion, from, to, nowTick, mutate); if (ok) _machine.PublishSnapshot(); return Task.FromResult(ok); }
     }
 
-    public bool ReleaseToPool(string jobId, long claimVersion, int nowTick, string reason)
+    public Task<bool> ReleaseToPoolAsync(string jobId, long claimVersion, int nowTick, string reason)
     {
-        lock (_tx) { bool ok = _machine.ReleaseToPool(jobId, claimVersion, nowTick, reason); if (ok) _machine.PublishSnapshot(); return ok; }
+        lock (_tx) { bool ok = _machine.ReleaseToPool(jobId, claimVersion, nowTick, reason); if (ok) _machine.PublishSnapshot(); return Task.FromResult(ok); }
     }
 
-    public bool Complete(string jobId, long claimVersion, int nowTick)
+    public Task<bool> CompleteAsync(string jobId, long claimVersion, int nowTick)
     {
-        lock (_tx) { bool ok = _machine.Complete(jobId, claimVersion, nowTick); if (ok) _machine.PublishSnapshot(); return ok; }
+        lock (_tx) { bool ok = _machine.Complete(jobId, claimVersion, nowTick); if (ok) _machine.PublishSnapshot(); return Task.FromResult(ok); }
     }
 
     public IReadOnlyDictionary<string, int> PortRemaining() => _machine.PortRemainingSnapshot();
 
-    public void AppendOutbox(OutboxEvent e) { lock (_tx) _machine.AppendOutbox(e); }
+    public Task AppendOutboxAsync(OutboxEvent e) { lock (_tx) _machine.AppendOutbox(e); return Task.CompletedTask; }
 
     public IReadOnlyList<OutboxEvent> PeekOutbox() { lock (_tx) return _machine.PeekOutbox(); }
 
-    public IReadOnlyList<OutboxEvent> DrainOutbox() { lock (_tx) return _machine.DrainOutbox(); }
+    public Task<IReadOnlyList<OutboxEvent>> DrainOutboxAsync() { lock (_tx) return Task.FromResult(_machine.DrainOutbox()); }
 }

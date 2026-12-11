@@ -49,6 +49,16 @@ namespace Kean.Domain.Kernel.Repositories
         Task InsertLeaseAsync(LeaseModel model);
         Task UpdateLeaseAsync(LeaseModel model);
 
+        // shk：【P0-A】移动请求账本 + 认领关闭 fence
+        /// <summary>按版本单调写账本行：库里没有则插入；库里 version 小于入参才覆盖；返回是否写入</summary>
+        Task<bool> UpsertMoveRequestAsync(MoveRequestModel model);
+        /// <summary>插入认领关闭 fence，已存在忽略（幂等）</summary>
+        Task InsertClaimFenceIfAbsentAsync(ClaimFenceModel model);
+        /// <summary>读本场地全部认领关闭 fence</summary>
+        Task<IReadOnlyList<ClaimFenceModel>> GetClaimFencesAsync(string siteId);
+        /// <summary>读尚需保留的账本行：state = Admitted，或认领（job_id + claim_version）没有对应 fence</summary>
+        Task<IReadOnlyList<MoveRequestModel>> GetOpenMoveRequestsAsync(string siteId);
+
         Task<long> NextRouteSeqAsync();
         Task<long> NextRouteSeqRangeAsync(int count);
         Task<KernelRawSnapshotData> LoadRawSnapshotAsync(string siteId);

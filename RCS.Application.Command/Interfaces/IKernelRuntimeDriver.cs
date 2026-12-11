@@ -24,7 +24,7 @@ namespace Kean.Application.Command.Interfaces
         int StartRetrySec { get; }
 
         /// <summary>推进一拍内核定时循环（未挂载时为空操作）</summary>
-        void Pump();
+        Task PumpAsync();
 
         /// <summary>推进一拍派车执行器与业务桥接（未挂载或非 Active 时为空操作）</summary>
         Task PumpExecutorAsync();

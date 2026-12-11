@@ -54,6 +54,9 @@ namespace Kean.Domain.Device.Drivers
             int driveDirection = data[23];
             int hasRack = data[24];
             int electric = data[25];
+            bool swapXY = device.Parameter?.Value<bool?>("swapXY") ?? false;
+            int bay = swapXY ? curY : curX;
+            int row = swapXY ? curX : curY;
 
             var errors = new List<int>();
             for (int byteIndex = 0; byteIndex < 15; byteIndex++)
@@ -81,6 +84,11 @@ namespace Kean.Domain.Device.Drivers
                 ["curX"] = curX,
                 ["curY"] = curY,
                 ["curZ"] = curZ,
+                // 老项目统一口径：Bay=列、Row=排、Tier=层；swapXY=true 时车的 x=排、y=列。
+                ["Bay"] = bay,
+                ["Row"] = row,
+                ["Tier"] = curZ,
+                ["CurrentCell"] = $"{curZ:D2}-{bay:D2}-{row:D2}",
                 ["distance"] = distance,
                 ["curBarcode"] = curBarcode,
                 ["carStatus"] = carStatus,

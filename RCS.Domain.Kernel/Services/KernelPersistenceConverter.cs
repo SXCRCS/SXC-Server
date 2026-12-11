@@ -514,5 +514,72 @@ namespace Kean.Domain.Kernel.Services
                 x.route_id,
                 x.step);
         }
+
+        // ==================== shk：【P0-A】移动请求账本 + 认领关闭 fence ====================
+
+        private static string? Clip(string? s, int max) => s is { Length: > 0 } && s.Length > max ? s[..max] : s;
+
+        /// <summary>
+        /// shk：【P0-A】账本行 → 表行：完整记录序列化进 payload_json（加载时据此无损还原），其余列只用于查询与审计；
+        /// shk：goal_layer 用地图求层号（Map 为空 = 单层恒等，层号记 0）；payload_hash 把 64 位十六进制转成 32 字节，空 / 非法写 32 个零字节
+        /// </summary>
+        internal static MoveRequestModel ToMoveRequestRow(string siteId, MoveRequestRecord r, SiteMap? map)
+        {
+            byte[] hash = new byte[32];
+            if (r.Admission.PayloadHash is { Length: 64 } hex)
+            {
+                try { hash = Convert.FromHexString(hex); } catch (FormatException) { hash = new byte[32]; }
+            }
+            return new MoveRequestModel
+            {
+                site_id = siteId,
+                request_id = r.RequestId,
+                job_id = r.JobId,
+                claim_version = r.ClaimVersion,
+                segment = r.Admission.Segment,
+                rms_id = r.RmsId,
+                purpose = r.Admission.Authority.ToString(),
+                abortable = true,
+                goal_layer = map != null && r.GoalCell >= 0 && r.GoalCell < map.Cells.Count ? map.LayerOf(r.GoalCell) : 0,   // shk：【P0-A】越界目标格（准入前就被拒的请求）不抛异常
+                goal_cell_idx = r.GoalCell,
+                goal_axis = null,
+                priority = r.Priority,
+                order_time_utc = r.OrderTimeUtc ?? r.SubmittedUtc,
+                expected_build_id = r.Admission.ExpectedBuildId ?? 0,
+                expected_config_version = r.Admission.ExpectedConfigVersion ?? 0,
+                expected_vehicle_generation = r.Admission.ExpectedVehicleBasis ?? 0,
+                remaining_intent_json = "null",
+                payload_json = JsonSerializer.Serialize(r),
+                payload_hash = hash,
+                state = r.State.ToString(),
+                reject_reason = Clip(r.Reason, 400),
+                current_route_id = r.RouteId,
+                submitted_at_utc = r.SubmittedUtc,
+                queue_deadline_utc = null,
+                version = r.Version,
+                updated_at_utc = r.UpdatedUtc,
+                outcome = r.Outcome?.ToString(),
+                cancel_requested = r.CancelRequested,
+                detail = Clip(r.Detail, 400),
+            };
+        }
+
+        /// <summary>shk：【P0-A】表行 → 账本行：只信 payload_json；库里的 version 列与记录里不一致时以列为准（列是版本条件写的依据）</summary>
+        internal static MoveRequestRecord FromMoveRequestRow(MoveRequestModel x)
+        {
+            var r = JsonSerializer.Deserialize<MoveRequestRecord>(x.payload_json)
+                ?? throw new InvalidOperationException($"移动请求 {x.request_id} 的 payload_json 无法还原");
+            return r.Version == x.version ? r : r with { Version = x.version };
+        }
+
+        internal static ClaimFenceModel ToClaimFenceRow(string siteId, ClaimFenceRecord f) => new()
+        {
+            site_id = siteId,
+            job_id = f.JobId,
+            claim_version = f.ClaimVersion,
+            closed_at_utc = f.ClosedUtc,
+        };
+
+        internal static ClaimFenceRecord FromClaimFenceRow(ClaimFenceModel x) => new(x.job_id, x.claim_version, Utc(x.closed_at_utc));
     }
 }

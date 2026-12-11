@@ -368,7 +368,7 @@ namespace Kean.Infrastructure.Connection
             try
             {
                 await server.Open();
-                MarkListening(server);
+                await MarkListeningAsync(server);
             }
             catch (Exception ex)
             {
@@ -380,7 +380,7 @@ namespace Kean.Infrastructure.Connection
         /*
          * 【TCP车辆链路补齐方案 C1】登记监听成功；若期间已被 Close（_server 不再是它），则把刚打开的监听关掉，防止孤儿占端口
          */
-        private void MarkListening(TcpServer server)
+        private async Task MarkListeningAsync(TcpServer server)
         {
             bool current;
             lock (_lifecycle)
@@ -395,7 +395,7 @@ namespace Kean.Infrastructure.Connection
             {
                 try
                 {
-                    server.Close().GetAwaiter().GetResult();
+                    await server.Close();
                 }
                 catch (Exception)
                 {
@@ -427,7 +427,7 @@ namespace Kean.Infrastructure.Connection
                     {
                         await server.Open();
                         logger.LogInformation(DomainParameter.LogEventId, "穿梭板 TCP 服务重试打开成功（共失败 {Failures} 次）。", failures);
-                        MarkListening(server);
+                        await MarkListeningAsync(server);
                         return;
                     }
                     catch (Exception ex)

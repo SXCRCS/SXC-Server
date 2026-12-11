@@ -68,6 +68,10 @@ namespace Kean.Application.Query.ViewModels
         public string Level { get; set; }
         public string Kind { get; set; }
         public string Message { get; set; }
+        /// <summary>稳定告警标识（前端多语言键；老数据为空时前端显示 Message）</summary>
+        public string Code { get; set; }
+        /// <summary>结构化参数（JSON，配合 Code 渲染多语言文案）</summary>
+        public string ParamsJson { get; set; }
         public int? Layer { get; set; }
         public int? CellIdx { get; set; }
         public string RouteId { get; set; }

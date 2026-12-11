@@ -104,10 +104,10 @@ namespace Kean.Domain.Kernel
         /// shk：定时拍：内核 Pump（晚点顺延、停滞检测、活性、恢复结束判定等）；作用逻辑：由 KernelBackground 的 PeriodicTimer 按 Kernel:TickMs 调用，
         /// shk：只做内核自己的拍（派车执行器不在这里，见 PumpExecutorAsync）；单拍异常只记日志不中断定时（下一拍照常）【迁移方案§2.3.12 E-1】
         /// </summary>
-        public void Pump()
+        public async Task PumpAsync()
         {
             if (Volatile.Read(ref _disposed) != 0) return;
-            try { Runtime.Pump(); }
+            try { await Runtime.PumpAsync().ConfigureAwait(false); }
             catch (Exception ex) { _log?.Invoke($"内核定时拍异常：{ex.Message}"); }
         }
 
@@ -121,14 +121,15 @@ namespace Kean.Domain.Kernel
             if (Volatile.Read(ref _disposed) != 0) return;
             if (Coordinator is { } c)
             {
-                try { c.Tick(NowTick); }
+                try { await c.TickAsync(NowTick).ConfigureAwait(false); }
                 catch (Exception ex) { _log?.Invoke($"派车执行器定时拍异常：{ex.Message}"); }
             }
             await PumpBridgeAsync().ConfigureAwait(false);
         }
 
         /// <summary>
-        /// shk：关停：① 网关先停（不再发任务帧、定时器停）② 关链路（关 TCP 监听、断开车）③ 内核停（单写者线程退出）。
+        /// shk：关停：① 先封链路下行口（Galaxis 只封本会话发送口、不关共享 TCP：网关排空期间即使有残留重发 / 急停 / 自恢复也发不出去）
+        /// shk：② 网关停（关停屏障、定时器停、邮箱排空、补写落库失败状态、未完成等待失败收尾）③ 内核停（单写者线程退出）。
         /// shk：每步单独容错，前一步失败不影响后一步，保证端口与线程都能回收；可重复调用【迁移方案§2.3.12 E-1】
         /// </summary>
         public async ValueTask DisposeAsync()
@@ -136,9 +137,9 @@ namespace Kean.Domain.Kernel
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             // shk：先停投影循环（之后不再写旧表）【迁移方案§2.3.12 E-4】
             if (Projection is { } pj) { try { await pj.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"停止投影失败：{ex.Message}"); } }
-            try { await Gateway.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"关闭车辆网关失败：{ex.Message}"); }
             try { await Link.CloseAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"关闭车辆链路失败：{ex.Message}"); }
-            try { Runtime.Dispose(); } catch (Exception ex) { _log?.Invoke($"停止内核失败：{ex.Message}"); }
+            try { await Gateway.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"关闭车辆网关失败：{ex.Message}"); }
+            try { await Runtime.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"停止内核失败：{ex.Message}"); }
             try { _storeScope.Dispose(); } catch (Exception ex) { _log?.Invoke($"释放存储作用域失败：{ex.Message}"); }
         }
     }

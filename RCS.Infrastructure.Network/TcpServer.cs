@@ -266,7 +266,25 @@ namespace Kean.Infrastructure.Network
                 //重连       → Socket 对象②（IP 192.168.1.101）   ← 这就是 remote
                 if (ReferenceEquals(kv.Key, remote)) continue;   // 跳过自己
 
-                var oldEp = kv.Key.RemoteEndPoint as IPEndPoint;
+                // 旧连接可能在本次枚举前已被接收线程清理并 Dispose；此时读 RemoteEndPoint 会抛
+                // ObjectDisposedException。直接移除残留项，不能让它逃出 BeginAccept 回调把进程打崩。
+                IPEndPoint oldEp;
+                try
+                {
+                    oldEp = kv.Key.RemoteEndPoint as IPEndPoint;
+                }
+                catch (ObjectDisposedException)
+                {
+                    _buffer.TryRemove(kv.Key, out _);
+                    _decoders.TryRemove(kv.Key, out _);
+                    continue;
+                }
+                catch (SocketException)
+                {
+                    _buffer.TryRemove(kv.Key, out _);
+                    _decoders.TryRemove(kv.Key, out _);
+                    continue;
+                }
                 if (oldEp == null) continue;
 
                 //client 要是每次连接都不同的端口 也给他弄了  默认一个client 只能是一个IP ，不管他能不呢自动生成端口

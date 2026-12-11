@@ -28,7 +28,7 @@ namespace Kean.Domain.Kernel.Services
     public sealed class PersistentJobStore(IBackgroundWorkUnit<IKernelJobRepository> uow, KernelOptions options) : IPersistentJobStore, IMapBoundStore
     {
         private readonly string _site = options.SiteId;
-        private readonly object _tx = new();
+        private readonly SemaphoreSlim _tx = new(1, 1);
         private JobStateMachine _mem = new(options.SiteId);
         private readonly List<(Guid Id, OutboxEvent Event)> _pending = new();
         private long _outboxSeq;
@@ -57,19 +57,20 @@ namespace Kean.Domain.Kernel.Services
 
         // ==================== 加载 ====================
 
-        public int Load()
+        public async Task<int> LoadAsync()
         {
-            lock (_tx)
+            await _tx.WaitAsync().ConfigureAwait(false);
+            try
             {
                 List<KernelJobModel> rows = null!;
                 List<OutboxMsgModel> outbox = null!;
                 long maxSeq = 0;
-                uow.ExecuteSync(async repo =>
+                await uow.Execute(async repo =>
                 {
                     rows = await repo.GetActiveJobsAsync(_site).ConfigureAwait(false);
                     outbox = await repo.GetPendingOutboxAsync(_site).ConfigureAwait(false);
                     maxSeq = await repo.GetMaxOutboxSeqAsync(_site).ConfigureAwait(false);
-                });
+                }).ConfigureAwait(false);
                 var mem = new JobStateMachine(_site);
                 foreach (var r in rows) mem.Restore(FromRow(r));
                 mem.PublishSnapshot();
@@ -78,6 +79,10 @@ namespace Kean.Domain.Kernel.Services
                 foreach (var o in outbox) _pending.Add((o.outbox_id, FromOutbox(o)));
                 _outboxSeq = maxSeq;
                 return rows.Count;
+            }
+            finally
+            {
+                _tx.Release();
             }
         }
 
@@ -91,9 +96,10 @@ namespace Kean.Domain.Kernel.Services
 
         // ==================== 写（写穿：DB 成功后再发布只读快照，避免脏读） ====================
 
-        public void Add(JobRecord job)
+        public async Task AddAsync(JobRecord job)
         {
-            lock (_tx)
+            await _tx.WaitAsync().ConfigureAwait(false);
+            try
             {
                 _mem.Add(job);
                 var after = _mem.GetWorking(job.JobId)!;
@@ -101,7 +107,7 @@ namespace Kean.Domain.Kernel.Services
                 {
                     var now = DateTime.UtcNow;
                     var row = ToRow(after, now);
-                    uow.ExecuteSync(async repo =>
+                    await uow.Execute(async repo =>
                     {
                         var status = (await repo.GetJobForUpdateAsync(_site, after.JobId).ConfigureAwait(false))?.status;
                         if (status == null)
@@ -116,7 +122,7 @@ namespace Kean.Domain.Kernel.Services
                         {
                             throw new InvalidOperationException($"作业 {after.JobId} 在库里已存在且未结束（{status}）");
                         }
-                    });
+                    }).ConfigureAwait(false);
                     _mem.PublishSnapshot();
                 }
                 catch
@@ -125,71 +131,104 @@ namespace Kean.Domain.Kernel.Services
                     throw;
                 }
             }
+            finally
+            {
+                _tx.Release();
+            }
         }
 
-        public ClaimResult TryClaim(string jobId, long expectedVersion, int rmsId, int nowTick)
+        public async Task<ClaimResult> TryClaimAsync(string jobId, long expectedVersion, int rmsId, int nowTick)
         {
-            lock (_tx)
+            await _tx.WaitAsync().ConfigureAwait(false);
+            try
             {
                 var before = _mem.GetWorking(jobId);
                 var r = _mem.TryClaim(jobId, expectedVersion, rmsId, nowTick);
                 if (!r.Success || before == null) return r;
-                var err = Commit(before);
+                var err = await CommitAsync(before).ConfigureAwait(false);
                 return err == null ? r : new ClaimResult(false, $"认领落库失败：{err}");
             }
-        }
-
-        public bool Transition(string jobId, long claimVersion, JobStatus from, JobStatus to, int nowTick, Action<JobRecord>? mutate = null)
-        {
-            lock (_tx)
+            finally
             {
-                var before = _mem.GetWorking(jobId);
-                return before != null && _mem.Transition(jobId, claimVersion, from, to, nowTick, mutate) && Commit(before) == null;
+                _tx.Release();
             }
         }
 
-        public bool ReleaseToPool(string jobId, long claimVersion, int nowTick, string reason)
+        public async Task<bool> TransitionAsync(string jobId, long claimVersion, JobStatus from, JobStatus to, int nowTick, Action<JobRecord>? mutate = null)
         {
-            lock (_tx)
+            await _tx.WaitAsync().ConfigureAwait(false);
+            try
             {
                 var before = _mem.GetWorking(jobId);
-                return before != null && _mem.ReleaseToPool(jobId, claimVersion, nowTick, reason) && Commit(before) == null;
+                return before != null && _mem.Transition(jobId, claimVersion, from, to, nowTick, mutate)
+                    && await CommitAsync(before).ConfigureAwait(false) == null;
+            }
+            finally
+            {
+                _tx.Release();
             }
         }
 
-        public bool Complete(string jobId, long claimVersion, int nowTick)
+        public async Task<bool> ReleaseToPoolAsync(string jobId, long claimVersion, int nowTick, string reason)
         {
-            lock (_tx)
+            await _tx.WaitAsync().ConfigureAwait(false);
+            try
             {
                 var before = _mem.GetWorking(jobId);
-                return before != null && _mem.Complete(jobId, claimVersion, nowTick) && Commit(before) == null;
+                return before != null && _mem.ReleaseToPool(jobId, claimVersion, nowTick, reason)
+                    && await CommitAsync(before).ConfigureAwait(false) == null;
+            }
+            finally
+            {
+                _tx.Release();
             }
         }
 
-        public void AppendOutbox(OutboxEvent e)
+        public async Task<bool> CompleteAsync(string jobId, long claimVersion, int nowTick)
         {
-            lock (_tx)
+            await _tx.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var before = _mem.GetWorking(jobId);
+                return before != null && _mem.Complete(jobId, claimVersion, nowTick)
+                    && await CommitAsync(before).ConfigureAwait(false) == null;
+            }
+            finally
+            {
+                _tx.Release();
+            }
+        }
+
+        public async Task AppendOutboxAsync(OutboxEvent e)
+        {
+            await _tx.WaitAsync().ConfigureAwait(false);
+            try
             {
                 var id = Guid.NewGuid();
                 long seq = _outboxSeq + 1;
                 var now = DateTime.UtcNow;
                 var row = ToOutboxRow(id, seq, e, now);
-                uow.ExecuteSync(repo => repo.InsertOutboxAsync(row));
+                await uow.Execute(repo => repo.InsertOutboxAsync(row)).ConfigureAwait(false);
                 _outboxSeq = seq;
                 _pending.Add((id, e));
             }
+            finally
+            {
+                _tx.Release();
+            }
         }
 
-        public IReadOnlyList<OutboxEvent> DrainOutbox()
+        public async Task<IReadOnlyList<OutboxEvent>> DrainOutboxAsync()
         {
-            lock (_tx)
+            await _tx.WaitAsync().ConfigureAwait(false);
+            try
             {
                 if (_pending.Count == 0) return Array.Empty<OutboxEvent>();
                 var ids = _pending.Select(p => p.Id).ToList();
                 try
                 {
                     var now = DateTime.UtcNow;
-                    uow.ExecuteSync(repo => repo.MarkOutboxPublishedAsync(_site, ids, now));
+                    await uow.Execute(repo => repo.MarkOutboxPublishedAsync(_site, ids, now)).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -199,11 +238,15 @@ namespace Kean.Domain.Kernel.Services
                 _pending.Clear();
                 return r;
             }
+            finally
+            {
+                _tx.Release();
+            }
         }
 
         // ==================== 提交 / 回滚 ====================
 
-        private string? Commit(JobRecord before)
+        private async Task<string?> CommitAsync(JobRecord before)
         {
             var events = _mem.DrainOutbox();
             var after = _mem.GetWorking(before.JobId)!;
@@ -216,13 +259,13 @@ namespace Kean.Domain.Kernel.Services
                 var outboxes = new List<OutboxMsgModel>(events.Count);
                 for (int i = 0; i < events.Count; i++)
                     outboxes.Add(ToOutboxRow(ids[i], seq + i + 1, events[i], now));
-                uow.ExecuteSync(async repo =>
+                await uow.Execute(async repo =>
                 {
                     bool ok = await repo.TryUpdateJobVersionAsync(row, before.Version).ConfigureAwait(false);
                     if (!ok) throw new InvalidOperationException($"作业 {before.JobId} 库里版本已不是 {before.Version}（并发写或库被改动）");
                     if (outboxes.Count > 0)
                         await repo.InsertOutboxBatchAsync(outboxes).ConfigureAwait(false);
-                });
+                }).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

@@ -39,23 +39,35 @@ public sealed record SiteSnapshotPush(long Version, SiteSnapshot Snapshot, IRead
 
 public sealed partial class SiteRuntime {
 
-    /// <summary>yzc: 【章节13-编排层】一条收件箱消息：Execute 在循环线程执行（自己完成结果），Reject 在实例已关闭时调用</summary>
-    private sealed record KernelMessage(KernelMessageKind Kind, string Name, object? Payload, Action Execute, Action Reject);
+    /// <summary>yzc: 【章节13-编排层】一条收件箱消息：ExecuteAsync 在单写者循环里异步执行，Complete/Reject 完成调用方结果</summary>
+    private sealed record KernelMessage(KernelMessageKind Kind, string Name, object? Payload, Func<Task> ExecuteAsync, Action Complete, Action Reject) {
+        // yzc: 本条消息是否仍在执行（消息即令牌）：ProcessAsync 进入时置真、结束时置假。
+        // yzc: 执行上下文复制到派生任务时只复制引用，消息一结束，所有泄漏出去的副本同时看到 false
+        public volatile bool Active;
+    }
 
     private readonly Channel<KernelMessage> _channel =
         Channel.CreateUnbounded<KernelMessage>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
-    // yzc: 循环线程号（专用后台线程，避免同步等待方占满线程池时循环本身没有线程可用）
-    private volatile int _loopThreadId;
+    // yzc: 单写者循环上下文标记（AsyncLocal，随异步执行流在当前消息期间保持，避免阻塞专用线程）。
+    // yzc: 存的是"当前正在执行的消息"而不是实例本身：.NET 会把执行上下文带进消息里新建的任务 / 续延（含端口实现内部的 Task.Run、定时器、后台循环），
+    // yzc: 若只存实例，这些任务在消息结束后仍会被误判为"在循环上"（Post 跨线程写 _inbox、QueryAsync 跨线程读状态、许可问询误回 NotReady）。
+    // yzc: 按实例存（非静态），多场地实例互不干扰。
+    // yzc: 端口契约：端口在内核下行调用里需要启动脱离本次调用的后台工作时，先投进自己的队列 / 邮箱（Channel 不传执行上下文，见 TcpVehicleGateway），
+    // yzc: 不得让后台任务在本条消息执行期间并发回调内核——这种并发 AsyncLocal 无法与本流区分
+    private readonly AsyncLocal<KernelMessage?> _currentMessage = new();
     private readonly IKernelInputRecorder? _recorder;
     private long _inputSeq;
 
-    // yzc: 同线程重入的上行事件缓冲（循环线程处理某条消息期间，适配层在下发调用里同步回的事件）：本条消息结束前逐条处理
-    private readonly Queue<(object Payload, Action Handle)> _inbox = new();
-    // yzc: 循环线程当前嵌套在消息处理里的深度（只有循环线程读写）
+    // yzc: 同循环重入的上行事件缓冲（循环处理某条消息期间，适配层在下发调用里同步回的事件）：本条消息结束前逐条处理
+    private readonly Queue<(object Payload, Func<Task> Handle)> _inbox = new();
+    // yzc: 循环当前嵌套在消息处理里的深度（只有单写者顺序读写）
     private int _depth;
     private volatile bool _disposed;
-    // yzc: 待发布的许可推送：本条消息（含内部收件箱）全部处理完后交给等待方线程发布
+    // yzc: 待发布的许可推送：本条消息（含内部收件箱）全部处理完后交给等待方或外发通道发布
     private readonly List<PermitPush> _pushes = new();
+    // 同步模式（HostedAsyncMode=false）下的有序事件发布链（供 FlushEventsAsync 等待）
+    private readonly object _eventTailLock = new();
+    private Task _lastEventTask = Task.CompletedTask;
 
     // yzc: 快照增量推送：发布在独立的有序发布通道上（不在循环线程回调订阅者）
     public event Action<SiteSnapshotPush>? SnapshotPublished;
@@ -64,34 +76,42 @@ public sealed partial class SiteRuntime {
     private SiteSnapshot? _lastPushed;
     private long _pushVersion;
 
-    private bool OnLoop => Environment.CurrentManagedThreadId == _loopThreadId;
+    // yzc: 在循环上 = 当前执行流挂着本实例的某条消息，且该消息仍在执行
+    private bool OnLoop => _currentMessage.Value is { Active: true };
 
-    /// <summary>yzc: 【章节13-编排层】构造末尾调用：启动循环线程与快照发布任务</summary>
+    /// <summary>yzc: 【章节13-编排层】构造末尾调用：启动单写者异步循环与快照发布任务</summary>
     private void StartLoop() {
-        var t = new Thread(LoopMain) { IsBackground = true, Name = "SiteRuntime-SingleWriter" };
-        t.Start();
+        _ = Task.Run(LoopMainAsync);
         _ = Task.Run(PublishSnapshotsAsync);
         StartHostPublisher();   // shk：宿主异步模式 / 接了审计端口时，启动有序外发任务（许可推送、审计、告警按产生顺序发布）【迁移方案§5-C-7】
     }
 
-    /// <summary>yzc: 【章节13-编排层】循环主体：逐条取消息执行；一批（收件箱暂时取空）处理完后发布一次快照增量；通道关闭后退出</summary>
-    private void LoopMain() {
-        _loopThreadId = Environment.CurrentManagedThreadId;
+    /// <summary>yzc: 【章节13-编排层】循环主体：逐条取消息异步执行；一批（收件箱暂时取空）处理完后发布一次快照增量；通道关闭后退出</summary>
+    private async Task LoopMainAsync() {
         var reader = _channel.Reader;
-        while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult()) {
-            while (reader.TryRead(out var m)) Process(m);
+        while (await reader.WaitToReadAsync().ConfigureAwait(false)) {
+            while (reader.TryRead(out var m)) await ProcessAsync(m).ConfigureAwait(false);
             if (!_disposed) PublishSnapshotIfChanged();
         }
         _snapshotOut.Writer.TryComplete();
     }
 
-    private void Process(KernelMessage m) {
+    private async Task ProcessAsync(KernelMessage m) {
         if (_disposed && m.Kind != KernelMessageKind.Dispose) { m.Reject(); return; }
-        if (m.Kind != KernelMessageKind.Query) RecordInput(m.Kind, m.Name, m.Payload);
-        m.Execute();
+        var prev = _currentMessage.Value;
+        m.Active = true;
+        _currentMessage.Value = m;
+        try {
+            if (m.Kind != KernelMessageKind.Query) RecordInput(m.Kind, m.Name, m.Payload);
+            await m.ExecuteAsync().ConfigureAwait(false);
+        } finally {
+            m.Active = false;   // yzc: 先作废令牌：本消息期间派生出去的执行流从此一律按非循环调用方处理
+            _currentMessage.Value = prev;
+        }
+        m.Complete();
     }
 
-    /// <summary>yzc: 【章节13-编排层】记录一条输入（循环线程上，按处理顺序）；记录器异常隔离为告警，不影响内核</summary>
+    /// <summary>yzc: 【章节13-编排层】记录一条输入（循环上，按处理顺序）；记录器异常隔离为告警，不影响内核</summary>
     private void RecordInput(KernelMessageKind kind, string name, object? payload) {
         if (_recorder == null) return;
         try { _recorder.Record(new KernelInputRecord(++_inputSeq, _clock.UtcNow, kind, name, payload)); }
@@ -100,107 +120,115 @@ public sealed partial class SiteRuntime {
 
     /// <summary>
     /// yzc: 【章节13-编排层】把一个内核操作投递进收件箱，返回"结果 + 本次操作产生的许可推送"。
-    /// yzc: 循环线程执行：操作 → 处理内部收件箱 + 请求清扫（FinishOperation）→ 取走推送；实例已关闭时按 onDisposed（无则抛 ObjectDisposedException）
+    /// yzc: 单写者执行：操作 → 处理内部收件箱 + 请求清扫（FinishOperationAsync）→ 取走推送；实例已关闭时按 onDisposed（无则抛 ObjectDisposedException）
     /// </summary>
-    private Task<(T Result, List<PermitPush>? Pushes)> Enqueue<T>(KernelMessageKind kind, string name, object? payload, Func<T> f, Func<T>? onDisposed = null) {
+    private Task<(T Result, List<PermitPush>? Pushes)> EnqueueAsync<T>(KernelMessageKind kind, string name, object? payload, Func<Task<T>> f, Func<T>? onDisposed = null) {
         var tcs = new TaskCompletionSource<(T, List<PermitPush>?)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        T result = default!;
+        Exception? error = null;
+        List<PermitPush>? pushes = null;
         void Reject() {
             if (onDisposed != null) tcs.TrySetResult((onDisposed(), null));
             else tcs.TrySetException(new ObjectDisposedException(nameof(SiteRuntime), "内核实例已关闭（重启交接后旧实例不再接受写入）"));
         }
-        void Execute() {
-            T result = default!;
-            Exception? error = null;
+        async Task ExecuteAsync() {
             _depth++;
-            try { result = f(); }
+            try { result = await f().ConfigureAwait(false); }
             catch (Exception ex) { error = ex; }
             finally {
                 _depth--;
-                try { FinishOperation(); }   // yzc: 【章节12-Shk-策略模块】E-13：处理内部收件箱 + 请求清扫（唯一出口）
+                try { await FinishOperationAsync().ConfigureAwait(false); }   // yzc: 【章节12-Shk-策略模块】E-13：处理内部收件箱 + 请求清扫（唯一出口）
                 catch (Exception ex) { error ??= ex; }
             }
-            var pushes = TakePushes();
-            // shk：宿主异步模式：推送在循环线程上按处理顺序写进有序外发通道，不再交给各自的等待方线程发布——
-            // shk：多个等待方线程谁先醒谁先发会让适配层先收到新许可、后收到旧许可；同步模式（demo）保持原语义【迁移方案§5-C-7】
+            pushes = TakePushes();
+            // shk：宿主异步模式：推送在循环上按处理顺序写进有序外发通道，不再交给各自的等待方发布——
+            // shk：多个任务谁先醒谁先发会让适配层先收到新许可、后收到旧许可；同步模式（demo）保持原语义【迁移方案§5-C-7】
             // shk：操作抛异常时保持原语义"本次推送丢弃"，只有成功的操作才把推送交给外发通道【迁移方案§5-C-7】
             if (error == null && RoutePushesToHost(pushes)) pushes = null;
+        }
+        void Complete() {
             if (error != null) tcs.TrySetException(error);   // yzc: 与原门锁语义相同：操作抛异常时本次推送丢弃，异常抛回调用方
             else tcs.TrySetResult((result, pushes));
         }
-        var msg = new KernelMessage(kind, name, payload, Execute, Reject);
-        if (!_channel.Writer.TryWrite(msg)) Reject();   // yzc: 通道已关闭（Dispose 之后）
+        var msg = new KernelMessage(kind, name, payload, ExecuteAsync, Complete, Reject);
+        if (!_channel.Writer.TryWrite(msg)) Reject();   // yzc: 通道已关闭（DisposeAsync 之后）
         return tcs.Task;
     }
 
-    /// <summary>yzc: 写入口（注册 / 人工 / 定时拍 / 恢复 / 重置）的同步包装：投递并等待处理完，再在本线程发布许可推送</summary>
-    private void Run(Action a, object? payload = null, [CallerMemberName] string name = "") =>
-        Run<object?>(() => { a(); return null; }, payload, name);
+    /// <summary>yzc: 【章节13-编排层】写入口的异步形式：不阻塞调用线程，处理完后发布许可推送</summary>
+    private Task RunAsync(Func<Task> a, object? payload = null, [CallerMemberName] string name = "") =>
+        RunAsync<object?>(async () => { await a().ConfigureAwait(false); return null; }, payload, name);
 
-    private T Run<T>(Func<T> f, object? payload = null, [CallerMemberName] string name = "") {
+    private async Task<T> RunAsync<T>(Func<Task<T>> f, object? payload = null, [CallerMemberName] string name = "") {
         GuardWrite(name);
-        var (result, pushes) = Enqueue(KernelMessageKind.Write, name, payload, f).GetAwaiter().GetResult();
+        var (result, pushes) = await EnqueueAsync(KernelMessageKind.Write, name, payload, f).ConfigureAwait(false);
         Publish(pushes);
         return result;
     }
 
-    /// <summary>yzc: 【章节13-编排层】写入口的异步形式（RegisterVehicleAsync / ManualAsync / RecoverAsync 用）：不阻塞调用线程</summary>
-    private async Task<T> RunAsync<T>(Func<T> f, object? payload = null, [CallerMemberName] string name = "") {
-        GuardWrite(name);
-        var (result, pushes) = await Enqueue(KernelMessageKind.Write, name, payload, f).ConfigureAwait(false);
-        Publish(pushes);
-        return result;
-    }
-
-    /// <summary>yzc: 写入口前置校验：已关闭抛 ObjectDisposedException；循环线程上（内核回调里）同步重入写入口属于调用方编程错误，直接拒绝</summary>
+    /// <summary>yzc: 写入口前置校验：已关闭抛 ObjectDisposedException；循环上（内核回调里）重入写入口属于调用方编程错误，直接拒绝</summary>
     private void GuardWrite(string name) {
         // shk：写权已被新实例接管：任何写入口（含 Recover）都拒绝，由新实例接管场地【v0.4 §1.3】
         if (_fence.IsFenced)
             throw new InvalidOperationException("场地写权已被新实例接管，本实例已 fail-closed，不再接受写入");
         // shk：重启重建失败后 fail-closed：只放行再次 Recover，其余写入口一律拒绝【迁移方案§5-C-9】
-        if (_recoveryFailed && name != nameof(Recover))
+        if (_recoveryFailed && name != nameof(RecoverAsync) && name != "Recover")
             throw new InvalidOperationException("内核重启重建失败、已 fail-closed：修正后重新调用 Recover 才能恢复写入");
         if (_disposed) throw new ObjectDisposedException(nameof(SiteRuntime), "内核实例已关闭（重启交接后旧实例不再接受写入）");
-        if (OnLoop) throw new InvalidOperationException("禁止在内核回调中同步重入调用内核写入口（13-编排层 #18）");
+        if (OnLoop) throw new InvalidOperationException("禁止在内核回调中重入调用内核写入口（13-编排层 #18）");
     }
 
     /// <summary>
-    /// yzc: 【章节13-编排层】上行事件投递：适配层线程只往收件箱投递，内核状态由循环线程改。
-    /// yzc: 循环线程上的同步重入事件进内部收件箱（本条消息结束前处理）；其他线程投递后等待处理完——保持单线程适配器（仿真车队）
-    /// yzc: 的"事件在调用内同步生效"契约，且适配器自身状态不会被两个线程同时访问。处理异常只告警，不抛回适配层；已关闭的实例直接丢弃
+    /// yzc: 【章节13-编排层】上行事件投递：适配层只往收件箱投递，内核状态由单写者循环改。
+    /// yzc: 循环上的重入事件进内部收件箱（本条消息结束前处理）；其他调用方投递进收件箱并在非宿主异步模式下串行发布推送（可通过 FlushEventsAsync 等待处理完）。
+    /// yzc: 处理异常只告警，不抛回适配层；已关闭的实例直接丢弃
     /// </summary>
-    private void Post(object payload, Action handle, [CallerMemberName] string name = "") {
+    private void Post(object payload, Func<Task> handle, [CallerMemberName] string name = "") {
         if (_disposed) return;
         if (OnLoop) {
             _inbox.Enqueue((payload, handle));
-            if (_depth == 0) DrainInbox();   // yzc: 循环线程上但不在消息处理中（理论上不会发生）：立即处理
+            if (_depth == 0) _ = DrainInboxAsync();
             return;
         }
-        // shk：宿主异步模式：上报线程只投递、不等待处理完（推送已由有序外发通道发布），TCP 每车消费线程不会被内核处理时长或落库卡住，
-        // shk：也就不会出现"循环等设备 ACK、ACK 排在被阻塞的上报线程后面"的互等【迁移方案§5-C-1】
+        // shk：事件处理异常已在 HandleEventAsync 里隔离为告警；收尾（FinishOperationAsync）若抛异常，这里观察掉，避免成为未观察的任务异常
+        var pending = EnqueueAsync(KernelMessageKind.Event, payload.GetType().Name, payload,
+                                   async () => { await HandleEventAsync(handle).ConfigureAwait(false); return 0; }, onDisposed: () => 0);
         if (_cfg.HostedAsyncMode) {
-            // shk：事件处理异常已在 HandleEvent 里隔离为告警；收尾（FinishOperation）若抛异常，这里观察掉，避免成为未观察的任务异常
-            _ = Enqueue(KernelMessageKind.Event, payload.GetType().Name, payload, () => { HandleEvent(handle); return 0; }, onDisposed: () => 0)
-                .ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            _ = pending.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
             return;
         }
-        var (_, pushes) = Enqueue(KernelMessageKind.Event, payload.GetType().Name, payload,
-                                  () => { HandleEvent(handle); return 0; }, onDisposed: () => 0).GetAwaiter().GetResult();
-        Publish(pushes);
+        lock (_eventTailLock) {
+            _lastEventTask = ChainEventPublishAsync(_lastEventTask, pending);
+        }
+    }
+
+    private async Task ChainEventPublishAsync(Task prev, Task<(int Result, List<PermitPush>? Pushes)> pending) {
+        try { await prev.ConfigureAwait(false); } catch { }
+        try {
+            var (_, pushes) = await pending.ConfigureAwait(false);
+            Publish(pushes);
+        } catch { }
+    }
+
+    /// <summary>同步模式（测试 / 验收）：等待此前经 Post 投递的全部上行事件及其许可推送处理完成</summary>
+    public Task FlushEventsAsync() {
+        if (OnLoop) return Task.CompletedTask;
+        lock (_eventTailLock) return _lastEventTask;
     }
 
     /// <summary>yzc: 单条上行事件处理：异常只告警（已隔离，未抛回适配层）</summary>
-    private void HandleEvent(Action handle) {
-        try { handle(); }
+    private async Task HandleEventAsync(Func<Task> handle) {
+        try { await handle().ConfigureAwait(false); }
         catch (Exception ex) { Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, null, $"上行事件处理异常（已隔离，未抛回适配层）：{ex.Message}"); }
     }
 
     /// <summary>yzc: 逐条处理内部收件箱（处理中新投递的事件排在后面一并处理）；每条按输入记录（重入事件同样是输入）</summary>
-    private void DrainInbox() {
+    private async Task DrainInboxAsync() {
         while (_inbox.Count > 0) {
             var (payload, handle) = _inbox.Dequeue();
             RecordInput(KernelMessageKind.Event, payload.GetType().Name + "(重入)", payload);
             _depth++;
-            try { HandleEvent(handle); }
+            try { await HandleEventAsync(handle).ConfigureAwait(false); }
             finally { _depth--; }
         }
     }
@@ -212,31 +240,33 @@ public sealed partial class SiteRuntime {
         return list;
     }
 
-    /// <summary>yzc: 在等待方线程（非循环线程）发布许可推送；订阅者异常隔离，告警经收件箱写入（不在本线程改内核状态）</summary>
+    /// <summary>yzc: 在等待方（非循环）发布许可推送；订阅者异常隔离，告警经收件箱写入（不在本处改内核状态）</summary>
     private void Publish(List<PermitPush>? pushes) {
         if (pushes == null) return;
         foreach (var p in pushes) {
             try { PermitAvailable?.Invoke(p); }
             catch (Exception ex) {
                 var msg = $"许可推送订阅者异常（已隔离）：{ex.Message}";
-                Post(p, () => Raise(AlarmLevel.Warning, AlarmKind.InvariantViolated, p.RmsId, msg), "PermitPushFault");
+                Post(p, () => { Raise(AlarmLevel.Warning, AlarmKind.InvariantViolated, p.RmsId, msg); return Task.CompletedTask; }, "PermitPushFault");
             }
         }
     }
 
     /// <summary>
-    /// yzc: 退订全部上行事件。之后本实例不再改任何状态；持久化数据留在 IKernelStore 里，由新实例 Recover 接管（方案 §8.9）。
+    /// yzc: 退订全部上行事件。之后本实例不再改任何状态；持久化数据留在 IKernelStore 里，由新实例 RecoverAsync 接管（方案 §8.9）。
     /// yzc: 【章节13-编排层】编排层 #21 生命周期交接：关闭作为一条消息进收件箱 = 在途写操作完成屏障（排在它前面的消息先处理完）；
     /// yzc: 置关闭标志后内部收件箱里没处理的旧事件丢弃，通道关闭，排在后面的消息一律拒绝（事件丢弃、问询回 NotReady、写入口抛 ObjectDisposedException）
     /// </summary>
-    public void Dispose() {
+    public async ValueTask DisposeAsync() {
         if (_disposed) return;
         if (OnLoop) { DisposeCore(); return; }
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var msg = new KernelMessage(KernelMessageKind.Dispose, nameof(Dispose), null,
-                                    () => { DisposeCore(); done.TrySetResult(); }, () => done.TrySetResult());
+        var msg = new KernelMessage(KernelMessageKind.Dispose, "Dispose", null,
+                                    () => { DisposeCore(); return Task.CompletedTask; },
+                                    () => done.TrySetResult(),
+                                    () => done.TrySetResult());
         if (!_channel.Writer.TryWrite(msg)) return;   // yzc: 已关闭
-        done.Task.GetAwaiter().GetResult();
+        await done.Task.ConfigureAwait(false);
     }
 
     private void DisposeCore() {
@@ -257,11 +287,13 @@ public sealed partial class SiteRuntime {
 
     /// <summary>
     /// yzc: 【章节13-编排层】只读快照：作为查询消息进收件箱，拿到的是"排在它前面的输入全部生效后"的一致视图。
-    /// yzc: 循环线程上（内核回调里）或实例已关闭（不再有写者）时直接构造
+    /// yzc: 循环上（内核回调里）或实例已关闭（不再有写者）时直接构造
     /// </summary>
-    public SiteSnapshot Query() {
+    public async Task<SiteSnapshot> QueryAsync() {
         if (OnLoop || _disposed) return BuildSnapshot();
-        return Enqueue(KernelMessageKind.Query, nameof(Query), null, BuildSnapshot, onDisposed: BuildSnapshot).GetAwaiter().GetResult().Result;
+        var (snap, _) = await EnqueueAsync(KernelMessageKind.Query, "Query", null,
+                                           () => Task.FromResult(BuildSnapshot()), onDisposed: BuildSnapshot).ConfigureAwait(false);
+        return snap;
     }
 
     /// <summary>yzc: 【章节13-编排层】一批消息处理完后：有订阅者且场地有可见变化 → 构造快照、算出变化车辆，交给发布通道</summary>
@@ -282,7 +314,7 @@ public sealed partial class SiteRuntime {
             try { SnapshotPublished?.Invoke(p); }
             catch (Exception ex) {
                 var msg = $"快照订阅者异常（已隔离）：{ex.Message}";
-                Post(p, () => Raise(AlarmLevel.Warning, AlarmKind.InvariantViolated, null, msg), "SnapshotPushFault");
+                Post(p, () => { Raise(AlarmLevel.Warning, AlarmKind.InvariantViolated, null, msg); return Task.CompletedTask; }, "SnapshotPushFault");
             }
         }
     }

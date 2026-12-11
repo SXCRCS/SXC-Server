@@ -64,6 +64,6 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IKernelService.Status 方法
          */
-        public Domain.Kernel.KernelStatus Status() => Domain.Kernel.KernelStatus.Of(host);
+        public Task<Domain.Kernel.KernelStatus> Status() => Domain.Kernel.KernelStatus.OfAsync(host);
     }
 }

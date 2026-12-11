@@ -23,6 +23,10 @@ public interface ISiteMapService
     Task<IReadOnlyDictionary<string, string>> LoadDictAsync(IEnumerable<string> codes) =>
         Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
 
+    /// <summary>读 T_DEVICE_MAIN 中的提升机设备（设备号 + 参数）</summary>
+    Task<IReadOnlyList<KernelLiftDeviceModel>> LoadLiftDevicesAsync() =>
+        Task.FromResult<IReadOnlyList<KernelLiftDeviceModel>>(Array.Empty<KernelLiftDeviceModel>());
+
     /// <summary>读业务库 WCS_CELL 中当前有货（cell_status == 1）的格码列表</summary>
     Task<IReadOnlyList<string>> LoadLoadedCellsAsync() =>
         Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());

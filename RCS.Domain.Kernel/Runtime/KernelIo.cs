@@ -32,38 +32,38 @@ internal sealed class KernelIo
     // ==================== 限时等待（迁移方案 §5-C-1 / C-2） ====================
 
     /// <summary>设备端口"尽力而为"调用：限时等待，失败只记 Warning 告警（结果未知由各处既有出口继续处理）；合并自 Occupancy / Recovery / Liveness 中 4 处相同的 try/catch（2026-12-09）</summary>
-    public void TryDevice(Func<CancellationToken, Task> call, string what, AlarmKind kind, int rmsId, Func<Exception, string> message) {
-        try { WaitDevice(call, what); }
+    public async Task TryDeviceAsync(Func<CancellationToken, Task> call, string what, AlarmKind kind, int rmsId, Func<Exception, string> message) {
+        try { await WaitDeviceAsync(call, what).ConfigureAwait(false); }
         catch (Exception ex) { _journal.Raise(AlarmLevel.Warning, kind, rmsId, message(ex)); }
     }
 
     /// <summary>shk：循环线程上调用设备端口的限时等待（DevicePortTimeoutMs；0 = 不限时）【§5-C-1】</summary>
-    public void WaitDevice(Func<CancellationToken, Task> call, string what) =>
-        BoundedWait.Device(call, what, _cfg.DevicePortTimeoutMs);
+    public Task WaitDeviceAsync(Func<CancellationToken, Task> call, string what) =>
+        BoundedWait.DeviceAsync(call, what, _cfg.DevicePortTimeoutMs);
 
     /// <summary>
     /// shk：循环线程上同步落库的限时等待（StoreTimeoutMs；0 = 不限时），超时交给调用点既有的写失败出口；
     /// shk：写权已被接管时先转 fail-closed 再把异常交给调用点【§5-C-2 / v0.4 §1.3】
     /// </summary>
-    public void WaitStore(Task t, string what) {
-        try { BoundedWait.Store(t, what, _cfg.StoreTimeoutMs); }
+    public async Task WaitStoreAsync(Task t, string what) {
+        try { await BoundedWait.StoreAsync(t, what, _cfg.StoreTimeoutMs).ConfigureAwait(false); }
         catch (KernelWriterFencedException ex) {
             EnterFenced(ex, what);
             throw;
         }
     }
 
-    /// <summary>shk：带返回值的限时落库等待（LoadAsync / NextRouteSeqAsync / GetCommitVersionAsync 用），语义同 WaitStore【§5-C-2】</summary>
-    public T WaitStore<T>(Task<T> t, string what) {
-        WaitStore((Task)t, what);
-        return t.Result;
+    /// <summary>shk：带返回值的限时落库等待（LoadAsync / NextRouteSeqAsync / GetCommitVersionAsync 用），语义同 WaitStoreAsync【§5-C-2】</summary>
+    public async Task<T> WaitStoreAsync<T>(Task<T> t, string what) {
+        await WaitStoreAsync((Task)t, what).ConfigureAwait(false);
+        return await t.ConfigureAwait(false);
     }
 
     // ==================== shk：写权与操作回执（v0.4 §1.3 / §3.1 / §3.7；迁移方案 §2.1-阶段0 写组接口） ====================
 
     /// <summary>shk：Recover 第一步：向存储取场地写权（fencing_token 原子加一），记下令牌并把操作序号清零【v0.4 §10.4-1】</summary>
-    public void AcquireWriter(string writerInstanceId) {
-        var grant = WaitStore(_store.AcquireWriterAsync(writerInstanceId), "AcquireWriterAsync");
+    public async Task AcquireWriterAsync(string writerInstanceId) {
+        var grant = await WaitStoreAsync(_store.AcquireWriterAsync(writerInstanceId), "AcquireWriterAsync").ConfigureAwait(false);
         _fence.Acquire(grant.FencingToken);
     }
 
@@ -86,10 +86,11 @@ internal sealed class KernelIo
     /// yzc: 存储按版本丢弃晚到的旧写，异步写不会覆盖之后的同步写，也不会出现"步号写成、车尾没写"的半成功
     /// </summary>
     // shk：线 B：位置组写改为整行快照写（Kind=Progress），同步 / 异步属性不变【迁移方案§2.3.8】
-    public void SaveProgress(VehicleRuntime v, bool sync) {
+    public Task SaveProgressAsync(VehicleRuntime v, bool sync) {
         var task = SaveVehicleTask(v, VehicleWriteKind.Progress);
-        if (sync) WaitStore(task, "位置组");   // shk：同步写限时等待，超时按写失败走调用点的 PersistFault 出口【迁移方案§5-C-2】
-        else ObserveAsyncWrite(task, v.RmsId, "位置组");   // yzc: 【章节8.4-Shk-执行期占用】S5：异步写失败入观测队列，Pump 里补写
+        if (sync) return WaitStoreAsync(task, "位置组");   // shk：同步写限时等待，超时按写失败走调用点的 PersistFault 出口【迁移方案§5-C-2】
+        ObserveAsyncWrite(task, v.RmsId, "位置组");   // yzc: 【章节8.4-Shk-执行期占用】S5：异步写失败入观测队列，Pump 里补写
+        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -146,10 +147,11 @@ internal sealed class KernelIo
 
     /// <summary>yzc: 附加冻结格落库：增加（扩大占用）必须同步；清空（缩小占用）可异步</summary>
     // shk：线 B：改为整行快照写（Kind=ExtraCells）【迁移方案§2.3.8】
-    public void SaveExtraCells(VehicleRuntime v, bool sync) {
+    public Task SaveExtraCellsAsync(VehicleRuntime v, bool sync) {
         var task = SaveVehicleTask(v, VehicleWriteKind.ExtraCells);
-        if (sync) WaitStore(task, "附加冻结格");   // shk：同步写限时等待【迁移方案§5-C-2】
-        else ObserveAsyncWrite(task, v.RmsId, "附加冻结格");   // yzc: 【章节8.4-Shk-执行期占用】S5：异步写失败入观测队列
+        if (sync) return WaitStoreAsync(task, "附加冻结格");   // shk：同步写限时等待【迁移方案§5-C-2】
+        ObserveAsyncWrite(task, v.RmsId, "附加冻结格");   // yzc: 【章节8.4-Shk-执行期占用】S5：异步写失败入观测队列
+        return Task.CompletedTask;
     }
 
     // ==================== 异步写失败观测（原 SiteRuntime.Occupancy，§8.4 S5） ====================

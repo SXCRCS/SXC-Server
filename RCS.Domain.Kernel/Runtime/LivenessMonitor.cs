@@ -91,7 +91,7 @@ internal sealed class LivenessMonitor
     /// yzc: 停滞检测（方案 §6.3 影响二、§9.4）：只有手里有许可（GrantedStep > ConfirmedStep）才计停滞；
     /// yzc: 阈值 = ceil(下一动作拍数 × (1 + 缓冲)) + 观测补偿 ceil(上报周期 / 拍长) + 附加拍。超阈值 → 故障，占用冻结。
     /// </summary>
-    public void DetectStalls(int now) {
+    public async Task DetectStallsAsync(int now) {
         // yzc: 【章节8.4-Shk-执行期占用】§9.4"仅 g > c* 或残余未走完才计停滞"：原实现只看当前路线，走残余段（多许可车被改路线后）卡住的车
         // yzc: 永远不计停滞、不告警不转故障，占用就一直挂着没人知道。现残余未走完时按残余下一动作计时，否则按当前路线
         foreach (var v in _vehicles.Values.Where(v => v.State == VehicleState.Working && v.Route != null
@@ -104,7 +104,7 @@ internal sealed class LivenessMonitor
             int threshold = StallThresholdTicks(v, r, c, e);
             int since = Math.Max(v.ConfirmedAtTick, v.LastGrantTick);
             if (now - since <= threshold) continue;
-            _life.EnterFault(v, VehicleStateCause.Stalled, "停滞超时");   // yzc: 【章节8.3-Shk-车辆状态机】唯一迁移入口（出待重评估清单、落库、审计）
+            await _life.EnterFaultAsync(v, VehicleStateCause.Stalled, "停滞超时").ConfigureAwait(false);   // yzc: 【章节8.3-Shk-车辆状态机】唯一迁移入口（出待重评估清单、落库、审计）
             _journal.Raise(AlarmLevel.Critical, AlarmKind.VehicleStalled, v.RmsId,
                 onResidual   // yzc: 【章节8.4-Shk-执行期占用】残余段停滞单独说明：占用含旧路线残余，转故障后只能人工登记
                     ? $"车{v.RmsId} 停滞：旧路线 {r.RouteId} 残余许可到第 {v.Residual!.Granted} 步，但 {now - since} 拍（阈值 {threshold}）未确认到达第 {e + 1} 步且无停稳证据，转故障，占用（含残余）冻结，需人工"
@@ -157,7 +157,7 @@ internal sealed class LivenessMonitor
     /// yzc: 超告警阈值 → Warning 告警 + 向适配层要一次终态（每条路线只要一次）；再超 ClosingFaultTicks（附录 A #30）→ 经迁移入口转故障（FinishTimeout）、
     /// yzc: 占用冻结不缩（只能人工登记），Critical 告警。超时只告警 / 转状态，从不缩小占用（§8.4 推论一）
     /// </summary>
-    public void ScanFinishing(int now) {
+    public async Task ScanFinishingAsync(int now) {
         foreach (var v in _vehicles.Values.Where(x => !x.IsFrozen && IsFinishCandidate(x)).ToList()) {
             var r = v.Route!;
             int since = FinishSince(v), warn = FinishWarnTicks(v);
@@ -168,11 +168,11 @@ internal sealed class LivenessMonitor
                       $"车{v.RmsId} 完成滞留：路线 {r.RouteId} 已到末步 {r.LastStep}，{now - since} 拍没有终态（阈值 {warn}），要求适配层补报");
                 AuditLiveness(LivenessEventKind.FinishLinger, new[] { v.RmsId }, v.RmsId, null,
                               $"路线 {r.RouteId} 已到末步 {now - since} 拍无终态（阈值 {warn}，计时起点 {since}），要求适配层补报终态");
-                _io.TryDevice(ct => _cmd.RequestStatusReportAsync(v.RmsId, ct), "补报状态", AlarmKind.ReplanFailed, v.RmsId, ex => $"车{v.RmsId} 完成滞留要终态的调用失败：{ex.Message}");   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
+                await _io.TryDeviceAsync(ct => _cmd.RequestStatusReportAsync(v.RmsId, ct), "补报状态", AlarmKind.ReplanFailed, v.RmsId, ex => $"车{v.RmsId} 完成滞留要终态的调用失败：{ex.Message}").ConfigureAwait(false);   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】
                 continue;   // yzc: 调用里同线程重入的终态事件可能已经结束了路线，下一拍再看
             }
             if (now - since <= warn + _cfg.ClosingFaultTicks) continue;
-            _life.EnterFault(v, VehicleStateCause.FinishTimeout, "完成滞留超时");   // yzc: 唯一迁移入口
+            await _life.EnterFaultAsync(v, VehicleStateCause.FinishTimeout, "完成滞留超时").ConfigureAwait(false);   // yzc: 唯一迁移入口
             _journal.Raise(AlarmLevel.Critical, AlarmKind.VehicleStalled, v.RmsId,
                   $"车{v.RmsId} 完成滞留超时：路线 {r.RouteId} 已到末步 {now - since} 拍仍无终态（阈值 {warn}+{_cfg.ClosingFaultTicks}），转故障，占用冻结不释放，需人工确认后登记");
             AuditLiveness(LivenessEventKind.FinishTimeout, new[] { v.RmsId }, v.RmsId, null,
@@ -190,7 +190,7 @@ internal sealed class LivenessMonitor
     /// yzc: ② 无环但挂起超时：阻塞方异常（冻结 / 收尾 / 已请求取消 / 无路线 / 待重评估滞留 / 完成滞留 / 自己也挂起超时）→ 被挡的车绕行；绕不开继续等并告警。
     /// yzc: 【章节9.1-Shk-死锁与活性】等待图改为与 / 或图（WaitGraph.Analyze）；【章节9.2-Shk-死锁与活性】环由环登记簿节流（首见告警一次、按 DeadlockRetryTicks 重试、首次全员失败升级一次）。
     /// </summary>
-    public void Liveness(int now) {
+    public async Task LivenessAsync(int now) {
         // yzc: 等待图每拍由当前 Hold 派生，不单独维护，不会有残留边（§9.1）。只算真正停下来在等的车（IsWaiting）
         // yzc: 【章节9.1-Shk-死锁与活性】L1：节点带全部阻塞车与"全部 / 任一"语义；没有阻塞车的挂起（隔离格等）不入图；快照边每个阻塞车一条
         var nodes = _vehicles.Values.Where(v => IsWaiting(v) && v.HoldBlocker!.Blockers.Count > 0)
@@ -209,7 +209,11 @@ internal sealed class LivenessMonitor
             if (!attempt) continue;   // yzc: 【章节9.2-Shk-死锁与活性】L3：未到重试间隔，不重复尝试
             // yzc: 编排层 #19 防抖①：启动重规划前先给环内各车重评估一次，能签就不规划（环可能已因别处推进而自然解开）
             // yzc: 【章节9.2】探测顺序按统一优先序（KeyOf 升序 = 高优先先），高优先车先拿到新许可
-            if (members.OrderBy(id => PermitService.KeyOf(_vehicles[id])).Any(id => TryGrantNow(_vehicles[id]))) {
+            bool cycleGranted = false;
+            foreach (var id in members.OrderBy(id => PermitService.KeyOf(_vehicles[id]))) {
+                if (await TryGrantNowAsync(_vehicles[id]).ConfigureAwait(false)) { cycleGranted = true; break; }
+            }
+            if (cycleGranted) {
                 AuditLiveness(LivenessEventKind.CycleResolved, members, null, fp, "重评估放行：环内有车拿到新许可，环自然解开，未重规划");
                 _cycleRegistry.OnResolved(fp);
                 continue;
@@ -226,7 +230,7 @@ internal sealed class LivenessMonitor
                 var trig = new EvasionTrigger(victim.HoldBlocker?.BlockedByRmsId, EvasionService.ConflictCellOf(victim), avoid);
                 // yzc: 编排层 #25：牺牲车规划 / 提交时排除环内其他车的软预约（它们的计划已经失真），真实占用仍按 obstacles 永久挡；脚下格不豁免
                 var excludeSoft = members.Where(id => id != victim.RmsId).ToHashSet();
-                if (TryReplan(victim, obstacles, "死锁解除", trig, excludeSoft, cycleResolution: true)) {
+                if (await TryReplanAsync(victim, obstacles, "死锁解除", trig, excludeSoft, cycleResolution: true).ConfigureAwait(false)) {
                     resolved = true;
                     AuditLiveness(LivenessEventKind.CycleResolved, members, victim.RmsId, fp, $"牺牲车 车{victim.RmsId} 重规划成功（第 {entry.Attempts + 1} 轮尝试）");
                     _cycleRegistry.OnResolved(fp);
@@ -243,7 +247,7 @@ internal sealed class LivenessMonitor
             } else AuditLiveness(LivenessEventKind.CycleAttemptFailed, members, null, fp, detail);
         }
 
-        ResequenceLateBlockers(now);
+        await ResequenceLateBlockersAsync(now).ConfigureAwait(false);
 
         // yzc: 【章节9.2】批量规划先后按统一优先序（KeyOf 升序 = 作业优先级降序、创建时间升序、车号升序），与晚点重排写法一致
         foreach (var v in _vehicles.Values.Where(v => IsWaiting(v) && !handled.Contains(v.RmsId)).OrderBy(PermitService.KeyOf).ToList()) {
@@ -273,9 +277,9 @@ internal sealed class LivenessMonitor
                 var remaining = EvasionService.RemainingCells(u);
                 if (remaining.Overlaps(v.OccupiedCells())) { trig = new EvasionTrigger(u.RmsId, EvasionService.ConflictCellOf(v), remaining); break; }
             }
-            if (TryGrantNow(v)) continue;   // yzc: 编排层 #19 防抖①：挂起超时启动绕行前先重评估，能签就不规划
+            if (await TryGrantNowAsync(v).ConfigureAwait(false)) continue;   // yzc: 编排层 #19 防抖①：挂起超时启动绕行前先重评估，能签就不规划
             string who = found.Count == 0 ? "隔离格" : string.Join("、", found.Select(u => "车" + u.RmsId));
-            var outcome = ReplanWithOutcome(v, obstacles, "挂起超时绕行", trig);
+            var outcome = await ReplanWithOutcomeAsync(v, obstacles, "挂起超时绕行", trig).ConfigureAwait(false);
             // yzc: 【章节9.2】闸门拒绝（距上次重规划不足 #19③）不是"绕不开"：不告警、不重置 HoldSinceTick、不写 HoldTimeoutStuck，下拍再判
             if (outcome == ReplanOutcome.Gated) continue;
             if (outcome == ReplanOutcome.Failed) {   // yzc: 【章节9.2】只有真正规划失败才走"绕不开继续等并告警"
@@ -327,7 +331,7 @@ internal sealed class LivenessMonitor
     /// yzc: 提交后两车先后顺序重新一致，v 先走。不能反过来重规划 v：v 永远排不到 u 的原窗口起点之前。
     /// yzc: 不计入重规划预算（预算用于死锁解除 / 挂起绕行，不能被重排耗光），改为按挂起超时周期限流；重排失败 u 保持原路线，v 继续按顺序等。
     /// </summary>
-    public void ResequenceLateBlockers(int now) {
+    public async Task ResequenceLateBlockersAsync(int now) {
         if (!_cfg.StrictPassageOrder) return;
         var tried = new HashSet<int>();
         foreach (var v in _vehicles.Values.Where(IsWaiting).OrderBy(PermitService.KeyOf).ToList()) {
@@ -341,14 +345,14 @@ internal sealed class LivenessMonitor
             if (!LivenessRules.ReplanGate(now, u.LastReplanTick, _cfg.MinReplanIntervalTicks, false)) continue;   // yzc: 编排层 #19 防抖③：同车重规划间隔下限；【章节9.2】闸门改名 ReplanGate（与文档同名）
             if (b.Step > v.Route!.LastStep || !HasExpiredWindow(u, v.Route.Poses[b.Step].CellIdx, now)) continue;
             // yzc: 避让规格 §16.2：晚点重排不计入无进展预算（不是退让），但受原请求无进展时限约束；换路线不重置时限
-            if (!_requests.RecoveryAllowed(u, "晚点重排", countsAsRecovery: false)) continue;
-            _requests.CountRecovery(u, increment: false);
+            if (!await _requests.RecoveryAllowedAsync(u, "晚点重排", countsAsRecovery: false).ConfigureAwait(false)) continue;
+            await _requests.CountRecoveryAsync(u, increment: false).ConfigureAwait(false);
 
             tried.Add(uid);
             u.ResequenceRetryTick = now + _permits.HoldTimeoutTicks(u);
             u.LastReplanTick = now;
             int goal = u.Route.Poses[u.Route.LastStep].CellIdx;
-            var res = _dispatch.PlanAndDispatch(u, goal, uJob, false, null, isReplan: true, intent: RouteDispatcher.KeepIntent(u, "晚点重排"));   // yzc: 编排层 #8：重排沿用原作业键；避让规格 §16.4：用途 / 续程不变
+            var res = await _dispatch.PlanAndDispatchAsync(u, goal, uJob, false, null, isReplan: true, intent: RouteDispatcher.KeepIntent(u, "晚点重排")).ConfigureAwait(false);   // yzc: 编排层 #8：重排沿用原作业键；避让规格 §16.4：用途 / 续程不变
             if (res.Accepted) u.ReplanCount++;
             _journal.Raise(res.Accepted ? AlarmLevel.Info : AlarmLevel.Warning, AlarmKind.ReplanFailed, u.RmsId,
                   $"车{u.RmsId} 晚点重排（车{v.RmsId} 在第 {b.Step} 步按顺序等它）：{res.Message}");
@@ -383,10 +387,10 @@ internal sealed class LivenessMonitor
     /// yzc: 与重启恢复续跑，文档明确这两类不受④约束
     /// yzc: 【章节9.2】④改为显式门槛：IsDebounceExemptPending 识别这两类例外，其余来源在车仍在前进（IsStillProgressing）时不触发规划，保证以后新增来源时④生效
     /// </summary>
-    public void RetryPendingMoves(int now) {
+    public async Task RetryPendingMovesAsync(int now) {
         bool changed = _state.ChangeVersion != RetriedVersion;
         RetriedVersion = _state.ChangeVersion;
-        _evasion.RetryContinuations(now, changed);   // yzc: 避让模块（§9.2、§13）：临时退让的续程单独一槽，优先于普通排队请求
+        await _evasion.RetryContinuationsAsync(now, changed).ConfigureAwait(false);   // yzc: 避让模块（§9.2、§13）：临时退让的续程单独一槽，优先于普通排队请求
         var queue = _vehicles.Values.Where(v => v.Pending != null).OrderBy(v => v.Pending!.Job.Key).ToList();
         foreach (var v in queue) {
             var p = v.Pending!;
@@ -398,20 +402,28 @@ internal sealed class LivenessMonitor
             if (RouteDispatcher.CommitBlockedReason(v) != null) continue;   // yzc: 编排层：冻结 / 收尾中先不重试，解除时场地版本号会变，再按序重试
             // yzc: 【章节9.2】§13 防抖④：非例外的普通排队请求，车还在作业中且手里有没走完的许可 / 还能签发新许可时不触发规划，
             // yzc: 【章节9.2】等它停到许可末端且签不出新许可再试（不占本拍试次、不消耗定时重试次数）；先判例外，例外请求不做 TryGrantNow 探测
-            if (!IsDebounceExemptPending(v, p) && IsStillProgressing(v)) continue;
+            if (!IsDebounceExemptPending(v, p) && await IsStillProgressingAsync(v).ConfigureAwait(false)) continue;
+            // shk：【P0-A】排队请求所属认领已关闭 / 请求已撤销（如停稳合法化或重启续跑重新排进来的）：不再规划，撤销排队、按已取消结束
+            if (_requests.Revoked(p.Job.RequestId, p.Job) is string revoked) {
+                RequestTracker.DeclareEnd(v, p.Job.RequestId, RequestOutcome.Cancelled, null, revoked);
+                await _requests.SetPendingAsync(v, null).ConfigureAwait(false);
+                if (v.ReqProgress?.RequestId == p.Job.RequestId) await _requests.SetReqProgressAsync(v, null).ConfigureAwait(false);
+                _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"车{v.RmsId} 排队的移动请求 {p.Job.RequestId} 已撤销（{revoked}），不再重试");
+                continue;
+            }
             v.LastTrialTick = now; v.NextRetryTick = now + _cfg.RetryEveryTicks;
-            var res = _dispatch.PlanAndDispatch(v, p.GoalCell, p.Job, false, null, isReplan: false,
-                                      intent: new CommitIntent(p.Purpose, v.Continuation, null, "排队重试"));
+            var res = await _dispatch.PlanAndDispatchAsync(v, p.GoalCell, p.Job, false, null, isReplan: false,
+                                      intent: new CommitIntent(p.Purpose, v.Continuation, null, "排队重试")).ConfigureAwait(false);
             if (res.Accepted) {
                 _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"车{v.RmsId} 排队的移动请求（目标 Cell{p.GoalCell}）重试成功：{res.Message}");
             } else if (res.FailReason == RouteFailReason.NoPath) {
                 RequestTracker.DeclareEnd(v, p.Job.RequestId, RequestOutcome.Unreachable, null, $"排队目标 Cell{p.GoalCell} 在车型静态图上不可达");   // yzc: 【章节12-Shk-策略模块】E-13
-                _requests.SetPending(v, null);   // yzc: 可证不可达（车型静态图不可达，如地图变化，#32），撤销排队并告警
-                if (v.ReqProgress?.RequestId == p.Job.RequestId) _requests.SetReqProgress(v, null);
+                await _requests.SetPendingAsync(v, null).ConfigureAwait(false);   // yzc: 可证不可达（车型静态图不可达，如地图变化，#32），撤销排队并告警
+                if (v.ReqProgress?.RequestId == p.Job.RequestId) await _requests.SetReqProgressAsync(v, null).ConfigureAwait(false);
                 _journal.Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId, $"车{v.RmsId} 排队的移动请求目标 Cell{p.GoalCell} 已不可达，撤销排队（请求 {p.Job.RequestId}）");
             } else if (v.Pending == p && (p.LastReason != res.FailReason || timer)) {
                 // yzc: 避让规格 §16.3：记最后失败原因（诊断，不进等待图）与定时重试次数；不刷新接受时间
-                _requests.SetPending(v, p with { LastReason = res.FailReason, TimerRetries = p.TimerRetries + (timer ? 1 : 0) });
+                await _requests.SetPendingAsync(v, p with { LastReason = res.FailReason, TimerRetries = p.TimerRetries + (timer ? 1 : 0) }).ConfigureAwait(false);
             }
         }
     }
@@ -434,16 +446,16 @@ internal sealed class LivenessMonitor
     /// yzc: 【章节9.2】§13 防抖④ 的"仍在前进"判定：作业中且有路线，并且手里还有没走完的许可（GrantedStep &gt; 有效确认步），或此刻还能签发新许可
     /// yzc: 【章节9.2】（TryGrantNow 成功即已签发并推送，车继续走，本拍不规划）。到了许可末端且签不出新许可才返回 false
     /// </summary>
-    public bool IsStillProgressing(VehicleRuntime v) =>
-        v.State == VehicleState.Working && v.Route != null && (v.HasUnwalkedGrant || TryGrantNow(v));
+    public async Task<bool> IsStillProgressingAsync(VehicleRuntime v) =>
+        v.State == VehicleState.Working && v.Route != null && (v.HasUnwalkedGrant || await TryGrantNowAsync(v).ConfigureAwait(false));
 
     /// <summary>
     /// yzc: 编排层 #19 防抖①：挂起 / 死锁启动重规划前先对该车重评估一次许可（按预放行视野），能签就不规划。返回是否拿到了新增许可
     /// </summary>
-    public bool TryGrantNow(VehicleRuntime v) {
+    public async Task<bool> TryGrantNowAsync(VehicleRuntime v) {
         if (v.Route is not { } r || v.State != VehicleState.Working || v.GrantedStep >= r.LastStep) return false;
         int before = v.GrantedStep;
-        _permits.EvaluatePermit(v.RmsId, r.RouteId, before + 1, _permits.PreGrantTo(v, r));
+        await _permits.EvaluatePermitAsync(v.RmsId, r.RouteId, before + 1, _permits.PreGrantTo(v, r)).ConfigureAwait(false);
         if (v.GrantedStep <= before) return false;
         if (_cfg.PushPermitAvailable) _pushes.Add(new PermitPush(v.RmsId, r.RouteId, v.GrantedStep));
         return true;
@@ -454,15 +466,15 @@ internal sealed class LivenessMonitor
     /// yzc: 避让模块（§11.3）：evade 非空时，绕行失败再走临时退让（候选生成 + 评分）；绕行 + 退让合计只计一次预算（"重规划含临时退让"）
     /// </summary>
     // yzc: 【章节9.2】bool 包装保留给只关心"成没成"的调用方（死锁解除、SiteRuntime.cs 载货变化重规划）；需要区分"闸门拒绝 / 真失败"的用 ReplanWithOutcome
-    public bool TryReplan(VehicleRuntime v, IEnumerable<int> obstacles, string why, EvasionTrigger? evade = null,
+    public async Task<bool> TryReplanAsync(VehicleRuntime v, IEnumerable<int> obstacles, string why, EvasionTrigger? evade = null,
                            IReadOnlySet<int>? excludeSoft = null, bool cycleResolution = false) =>
-        ReplanWithOutcome(v, obstacles, why, evade, excludeSoft, cycleResolution) == ReplanOutcome.Replanned;
+        await ReplanWithOutcomeAsync(v, obstacles, why, evade, excludeSoft, cycleResolution).ConfigureAwait(false) == ReplanOutcome.Replanned;
 
     /// <summary>
     /// yzc: 【章节9.2】重规划本体，返回三态结果：Replanned = 已下发；Gated = 被 ReplanGate 拒绝（间隔 &lt; #19③，本次根本没规划）；Failed = 不合格或规划 / 提交失败。
     /// yzc: 【章节9.2】挂起超时绕行据此区分"间隔太短下拍再判"与"真正绕不开继续等并告警"
     /// </summary>
-    public ReplanOutcome ReplanWithOutcome(VehicleRuntime v, IEnumerable<int> obstacles, string why, EvasionTrigger? evade = null,
+    public async Task<ReplanOutcome> ReplanWithOutcomeAsync(VehicleRuntime v, IEnumerable<int> obstacles, string why, EvasionTrigger? evade = null,
                                             IReadOnlySet<int>? excludeSoft = null, bool cycleResolution = false) {
         // yzc: 有残余占用时，只要新 Route 还停在第 0 步就允许重规划（CanReplace），残余段车也能当牺牲车
         if (v.Route == null || !RouteDispatcher.CanReplace(v) || v.GrantedStep >= v.Route.LastStep) return ReplanOutcome.Failed;
@@ -475,13 +487,13 @@ internal sealed class LivenessMonitor
         // yzc: 【章节9.2】改调同名纯函数闸门 ReplanGate；被拒返回 Gated（不是"绕不开"），由调用方下拍再判
         if (!LivenessRules.ReplanGate(_ticks.Now, v.LastReplanTick, _cfg.MinReplanIntervalTicks, cycleResolution)) return ReplanOutcome.Gated;
         // yzc: 避让规格 §16.2：预算按原请求记账——自上次"原目标静态距离创新低"以来的自动恢复次数与时限，不再因任意确认推进清零
-        if (!_requests.RecoveryAllowed(v, why)) return ReplanOutcome.Failed;
+        if (!await _requests.RecoveryAllowedAsync(v, why).ConfigureAwait(false)) return ReplanOutcome.Failed;
         v.LastReplanTick = _ticks.Now;
         int goal = v.Route.Poses[v.Route.LastStep].CellIdx;
         v.ReplanCount++;
-        _requests.CountRecovery(v);   // yzc: 绕行 + 退让一轮只计一次
+        await _requests.CountRecoveryAsync(v).ConfigureAwait(false);   // yzc: 绕行 + 退让一轮只计一次
         var obstacleList = obstacles as IReadOnlyCollection<int> ?? obstacles.ToList();
-        var res = _dispatch.PlanAndDispatch(v, goal, job, false, obstacleList, isReplan: true, excludeSoft, RouteDispatcher.KeepIntent(v, why));
+        var res = await _dispatch.PlanAndDispatchAsync(v, goal, job, false, obstacleList, isReplan: true, excludeSoft, RouteDispatcher.KeepIntent(v, why)).ConfigureAwait(false);
         _journal.Raise(res.Accepted ? AlarmLevel.Info : AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId,
               $"车{v.RmsId} {why}：{res.Message}");
         // yzc: 【章节9.2】以下各分支映射为三态：成功 = Replanned，其余（规划失败 / 落库失败 / 退让失败）= Failed
@@ -489,7 +501,7 @@ internal sealed class LivenessMonitor
         if (evade == null) return ReplanOutcome.Failed;
         // yzc: 避让规格 §16.5：绕行落库失败 / 结果不明时本轮停止，不再尝试退让
         if (res.Outcome == CommitOutcome.PersistFailed) return ReplanOutcome.Failed;
-        return _evasion.TryEvade(v, obstacleList, evade, why, excludeSoft) ? ReplanOutcome.Replanned : ReplanOutcome.Failed;
+        return await _evasion.TryEvadeAsync(v, obstacleList, evade, why, excludeSoft).ConfigureAwait(false) ? ReplanOutcome.Replanned : ReplanOutcome.Failed;
     }
 
     /// <summary>

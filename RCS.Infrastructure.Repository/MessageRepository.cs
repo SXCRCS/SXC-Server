@@ -19,9 +19,10 @@ namespace Kean.Infrastructure.Repository
         /*
          * 实现 Kean.Domain.Message.Repositories.IMessageRepository.SendMessage 方法
          */
-        public Task<bool> SendMessage(string subject, string content, int source, int target, DateTime time)
+        public async Task<bool> SendMessage(string subject, string content, int source, int target, DateTime time)
         {
-            return database.From<T_SYS_USER_MESSAGE>()
+            // 数据库异常（含死锁）原样冒泡给 CommandBus：死锁走重试、其它异常回滚并抛给调用方，不再吞成 false 当业务失败
+            var row = await database.From<T_SYS_USER_MESSAGE>()
                 .Add(new()
                 {
                     MESSAGE_TIME = time,
@@ -32,8 +33,8 @@ namespace Kean.Infrastructure.Repository
                     MESSAGE_FLAG = false,
                     CREATE_TIME = time,
                     UPDATE_TIME = time
-                })
-                .ContinueWith(r => !r.IsFaulted && r.Result != null);
+                });
+            return row != null;
         }
 
         /*

@@ -123,44 +123,44 @@ internal sealed class LeaseService
     /// <summary>
     /// yzc: 【章节8.1-Shk-资源类型】全场扫描（每拍兜底、重启后）：每台车判一次释放规则；持有车不存在的无主租约直接释放并告警（车不存在 = 没有物理占用）
     /// </summary>
-    public void ReconcileAllLeases() {
+    public async Task ReconcileAllLeasesAsync() {
         foreach (int owner in _ledger.Owners.ToList()) {
             if (_vehicles.TryGetValue(owner, out var v)) { ReconcileLeases(v); continue; }
             foreach (var l in _ledger.OwnedBy(owner).ToList()) {
                 if (_ledger.Release(l.LeaseId) is not { } rel) continue;
-                _io.WaitStore(_store.SaveLeaseAsync(rel), "SaveLeaseAsync");   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
+                await _io.WaitStoreAsync(_store.SaveLeaseAsync(rel), "SaveLeaseAsync").ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
                 _journal.Raise(AlarmLevel.Warning, AlarmKind.KernelRecovery, owner, $"资源 {l.Resource} 的持有车{owner} 不存在，无主租约已释放（{l.Reason}）");
             }
         }
     }
 
     /// <summary>yzc: 【章节8.3-Shk-车辆状态机】§8.13 ③ 释放该车全部资源持有（不论车是否仍在资源范围内）；同步写释放（人工处置要可追溯）</summary>
-    public void ReleaseAllLeases(VehicleRuntime v) {
+    public async Task ReleaseAllLeasesAsync(VehicleRuntime v) {
         foreach (var l in _ledger.OwnedBy(v.RmsId).ToList())
-            if (_ledger.Release(l.LeaseId) is { } rel) _io.WaitStore(_store.SaveLeaseAsync(rel), "SaveLeaseAsync");   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
+            if (_ledger.Release(l.LeaseId) is { } rel) await _io.WaitStoreAsync(_store.SaveLeaseAsync(rel), "SaveLeaseAsync").ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
     }
 
     /// <summary>
     /// yzc: 【章节8.1-Shk-资源类型】停用设施（§8.13）：只接受资源目录里的设施；同步落库带审计。已持有的车不收回（它可能正压着成员格），
     /// yzc: 之后新的签发不再给出需要它的步；规划投影把它的成员格当永久障碍（已压着的车除外）
     /// </summary>
-    public void ManualQuarantineFacility(Resource res, string reason) {
+    public async Task ManualQuarantineFacilityAsync(Resource res, string reason) {
         res = res.Normalize();
         if (!res.IsFacility || !_catalog.TryGetFacility(res, out var f)) {
             _journal.Raise(AlarmLevel.Warning, AlarmKind.ManualAction, null, $"拒绝停用 {res}：不是资源目录里的设施（格请用隔离格，巷道请隔离其格）");
             return;
         }
         var l = _ledger.Quarantine(res, _clock.UtcNow, reason);
-        _io.WaitStore(_store.SaveLeaseAsync(l), "SaveLeaseAsync");   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
+        await _io.WaitStoreAsync(_store.SaveLeaseAsync(l), "SaveLeaseAsync").ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
         _journal.Raise(AlarmLevel.Warning, AlarmKind.ManualAction, null, $"人工停用设施 {f.Code}（{res}）：{reason}");
     }
 
     /// <summary>yzc: 【章节8.1-Shk-资源类型】恢复设施：解除隔离、同步落库，立即重评估（被它挡住的车可能马上能走；返回 true = 已恢复，调用方随即 Reevaluate）</summary>
-    public bool ManualReleaseFacility(Resource res) {
+    public async Task<bool> ManualReleaseFacilityAsync(Resource res) {
         res = res.Normalize();
         var released = _ledger.ReleaseQuarantine(res);
         if (released.Count == 0) { _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, null, $"{res} 未处于停用状态，无需恢复"); return false; }
-        foreach (var l in released) _io.WaitStore(_store.SaveLeaseAsync(l), "SaveLeaseAsync");   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
+        foreach (var l in released) await _io.WaitStoreAsync(_store.SaveLeaseAsync(l), "SaveLeaseAsync").ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
         _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, null, $"恢复设施 {res}");
         return true;   // 解环：原末尾的 Reevaluate() 由调用方（SiteRuntime 人工入口）在返回 true 时原位执行
     }

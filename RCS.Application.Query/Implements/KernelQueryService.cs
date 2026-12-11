@@ -107,6 +107,8 @@ namespace Kean.Application.Query.Implements
                 Level = r.level,
                 Kind = r.kind,
                 Message = r.message,
+                Code = r.code,
+                ParamsJson = r.params_json,
                 Layer = r.layer,
                 CellIdx = r.cell_idx,
                 RouteId = r.route_id,

@@ -10,9 +10,9 @@ namespace Kean.Domain.Message.Connections
     public interface ISocketConnection
     {
         /// <summary>
-        /// 通知处理程序
+        /// 通知处理程序（异步：由 MessageHub 推 SignalR "notify"，不再同步 Wait 阻塞线程池）
         /// </summary>
-        Action<IEnumerable<string>> NotifyHandler { get; set; }
+        Func<IEnumerable<string>, Task> NotifyHandler { get; set; }
 
         /// <summary>
         /// 消息通知

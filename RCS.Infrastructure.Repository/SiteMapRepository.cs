@@ -50,6 +50,16 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<List<KernelDictModel>>(rows);
         }
 
+        public async Task<List<KernelLiftDeviceModel>> GetLiftDevicesAsync()
+        {
+            string elevator = nameof(Domain.Device.Enums.DeviceType.Elevator);
+            var rows = await database.From<T_DEVICE_MAIN>()
+                .Where(d => d.DEVICE_TYPE == elevator)
+                .Select()
+                .ConfigureAwait(false);
+            return mapper.Map<List<KernelLiftDeviceModel>>(rows);
+        }
+
         public async Task<SiteConfigModel?> GetLatestConfigForUpdateAsync(string siteId)
         {
             var row = await database.From<site_config>()

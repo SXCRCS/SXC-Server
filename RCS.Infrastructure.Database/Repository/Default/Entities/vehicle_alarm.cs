@@ -40,6 +40,16 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         public string message { get; set; }
 
         /// <summary>
+        /// 稳定告警标识（如 kernel.alarm.vehicle_offline、vehicle.fault.send_unknown；前端多语言键）
+        /// </summary>
+        public string code { get; set; }
+
+        /// <summary>
+        /// 结构化参数（JSON）
+        /// </summary>
+        public string params_json { get; set; }
+
+        /// <summary>
         /// 层
         /// </summary>
         public int? layer { get; set; }

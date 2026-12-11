@@ -30,7 +30,7 @@ namespace Kean.Presentation.Rest.Controllers
         }
 
         [HttpGet("status")]
-        public IActionResult GetStatus() => Ok(kernelCommandService.Status());
+        public async Task<IActionResult> GetStatus() => Ok(await kernelCommandService.Status());
 
         [HttpPost("start")]
         public async Task<IActionResult> Start(CancellationToken ct)

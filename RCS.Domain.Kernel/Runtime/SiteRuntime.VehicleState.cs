@@ -25,11 +25,12 @@ public sealed partial class SiteRuntime {
     /// yzc: 【章节8.3-Shk-车辆状态机】E-10 验收入口：经单写者门锁直接请求一次生命周期迁移（只给验收构造"表外迁移"用，生产代码不调）。
     /// yzc: 返回是否迁移成功；严格模式（附录 A #40）下表外迁移抛异常
     /// </summary>
-    internal bool TransitForAcceptance(int rmsId, VehicleLife to, VehicleStateCause cause) =>
-        Run(() => _vehicles.TryGetValue(rmsId, out var v) && _life.Transit(v, to, cause, "验收注入"));
+    internal Task<bool> TransitForAcceptanceAsync(int rmsId, VehicleLife to, VehicleStateCause cause) =>
+        RunAsync(async () => _vehicles.TryGetValue(rmsId, out var v) && await _life.TransitAsync(v, to, cause, "验收注入").ConfigureAwait(false),
+                 name: "TransitForAcceptance");
 
     /// <summary>yzc: 【章节8.3-Shk-车辆状态机】只读查询：某路线在预约表里是否还有窗口（验收核对"冻结 ⇒ 无窗口"用，经单写者门锁读）</summary>
-    internal bool HasReservations(string routeId) => Run(() => _table.HasRoute(routeId));
+    internal Task<bool> HasReservationsAsync(string routeId) => RunAsync(() => Task.FromResult(_table.HasRoute(routeId)), name: "HasReservations");
 
     // ==================== 人工迁移（§8.3.5、§8.13）====================
 

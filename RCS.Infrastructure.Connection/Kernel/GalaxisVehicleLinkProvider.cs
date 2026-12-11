@@ -24,6 +24,8 @@ namespace Kean.Infrastructure.Connection.Kernel
 
         private readonly GalaxisTcpBase _connection;
         private readonly Func<Task<IEnumerable<WCSDEVICE>>> _loadDevices;
+        // shk：会话代次（单调递增）：每次 CreateAsync 分配新代次，旧会话的链路随即拒发（GalaxisVehicleLink.SendAsync 校验）
+        private long _activeEpoch;
 
         /// <summary>shk：容器构造：设备从 WCS_DEVICE 读（仓储是 Scoped，每次加载开一个作用域）</summary>
         public GalaxisVehicleLinkProvider(GalaxisTcpBase connection, IScopeFactory<IWcsDevieRepository> repositories)
@@ -64,7 +66,8 @@ namespace Kean.Infrastructure.Connection.Kernel
             var deviceToRms = devices.ToDictionary(p => p.Key, p => p.Value.DeviceId, StringComparer.Ordinal);
             var deviceNos = devices.Values.ToDictionary(d => d.DeviceId, d => d.Parameter?.Value<int?>("tcpNo") ?? d.DeviceNo);
 
-            var link = new GalaxisVehicleLink(_connection, deviceToRms);
+            long epoch = Interlocked.Increment(ref _activeEpoch);
+            var link = new GalaxisVehicleLink(_connection, deviceToRms, epoch, () => Interlocked.Read(ref _activeEpoch));
             return new VehicleLinkSession
             {
                 Link = link,
@@ -73,8 +76,8 @@ namespace Kean.Infrastructure.Connection.Kernel
                 OpenAsync = () => _connection.IsListening
                     ? Task.CompletedTask
                     : Task.FromException(new InvalidOperationException("穿梭板 TCP 服务没有在监听（原程序通讯尚未启动、端口被占用或 Connections:Tcp:Server:Galaxis 配置无效），内核暂不启动。")),
-                // shk：连接归原程序，内核停止时不关闭
-                CloseAsync = () => Task.CompletedTask,
+                // shk：连接归原程序，内核停止时不关闭；只封住本会话的下行口（之后本会话残留的重发 / 急停 / 自恢复一律拒发）
+                CloseAsync = () => { link.Close(); return Task.CompletedTask; },
                 IsListening = () => _connection.IsListening,   // shk：状态查询显示链路是否在监听【迁移方案§2.3.12 E-4】
             };
         }

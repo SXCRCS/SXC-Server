@@ -20,6 +20,8 @@ namespace Kean.Domain.Kernel.Legacy;
 /// </summary>
 public interface ILegacyDictConfigAdapter
 {
+    /// <summary>shk：地图发布配置：格类型码 / 拍长沿用 appsettings 的 Kernel:Map，地图字典名按旧字典固定填入，提升机清单由 T_DEVICE_MAIN 的提升机设备生成</summary>
+    Task<SiteMapOptions> BuildSiteMapOptionsAsync(SiteMapOptions baseline);
     Task<ChargingConfig> BuildChargingConfigAsync(ChargingConfig baseline);
     Task<LayerConfig> BuildLayerConfigAsync(LayerConfig baseline, SiteMap map, CellCodeIndex codes);
 }
@@ -33,6 +35,107 @@ public sealed class LegacyDictConfigAdapter(
     ILogger<LegacyDictConfigAdapter> logger
 ) : ILegacyDictConfigAdapter
 {
+    // shk：提升机耗时 / 能否载载货车：T_DEVICE_MAIN 里没有这几项，先按原 appsettings 的值（耗时待现场标定；2026-12-07 用户确认载货车不能乘）
+    private const double LiftSecPerLayer = 5;
+    private const double LiftFixedSec = 10;
+    private const bool LiftCarriesLoaded = false;
+
+    public async Task<SiteMapOptions> BuildSiteMapOptionsAsync(SiteMapOptions baseline)
+    {
+        return new SiteMapOptions
+        {
+            StorageCellType = baseline.StorageCellType,
+            TrackCellType = baseline.TrackCellType,
+            DisabledCellType = baseline.DisabledCellType,
+            SubTrackFork = baseline.SubTrackFork,
+            TickMs = baseline.TickMs,
+            NoStopDicts = new() { "直角节点", "固定起点", "主轨固定起点", "层间线固定起点", "不能停车" },
+            KeyCellDicts = new() { "出库物流线", "入库物流线", "回库物流线", "安全门站台" },
+            ChargerDicts = new() { "AllChargingPositions" },
+            LoadedNoEntryDicts = new() { "载货不能通行" },
+            LoadedNoStopDicts = new(),
+            EmptyNoEntryDicts = new() { "空载不能通行", "空载轨道的其他车也不能通行" },
+            PolicyDicts = new()
+            {
+                "一层自由避让点", "二层自由避让点", "三层自由避让点", "小黑屋1", "小黑屋2", "小黑屋3", "1层安全区", "2层安全区", "3层安全区",
+                "不分配任务的电量", "完全不分配任务的电量", "空闲车电量", "允许换层电量", "MaxVehiclesPerLayer", "MaxVehiclesPerLayerInScarce",
+                "HighLoadThreshold", "LowLoadThreshold", "CriticalTaskThreshold", "PeakTaskLimit", "MinIdleVehiclesOnTaskLayer", "reservedVehicleLayer",
+                "每层入库口最大车辆数", "出库最大等待百分比", "空车权重增加",
+            },
+            Lifts = await BuildLiftsAsync().ConfigureAwait(false),
+        };
+    }
+
+    /// <summary>
+    /// shk：T_DEVICE_MAIN 的提升机设备 → 内核提升机清单：DEVICE_PARAMS 的 coord{层} 是该层出入口格码（WCS_CELL.cell_code，层-X-Y），
+    /// shk：由它反推服务层与 X-Y（各层 X-Y 必须相同）；停用、参数解析不了、不足两层的跳过并告警。编号按设备号升序编 1..n（资源号不与充电位全局格号混用）
+    /// </summary>
+    private async Task<List<LiftOptions>> BuildLiftsAsync()
+    {
+        var lifts = new List<LiftOptions>();
+        var devices = await maps.LoadLiftDevicesAsync().ConfigureAwait(false);
+        foreach (var d in devices.OrderBy(d => int.TryParse(d.DeviceId, out var n) ? n : int.MaxValue).ThenBy(d => d.DeviceId))
+        {
+            var id = d.DeviceId?.Trim();
+            if (!int.TryParse(id, out var deviceId) || deviceId <= 0)
+            {
+                logger.LogWarning(DomainParameter.LogEventId, "提升机设备号 {DeviceId} 不是正整数，跳过。", id);
+                continue;
+            }
+            if (!d.Enabled)
+            {
+                logger.LogWarning(DomainParameter.LogEventId, "提升机 {DeviceId} 在 T_DEVICE_MAIN 已停用（DEVICE_FLAG = 0），不参与换层。", deviceId);
+                continue;
+            }
+            var coords = new SortedDictionary<int, (int X, int Y)>();
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(string.IsNullOrWhiteSpace(d.Params) ? "{}" : d.Params);
+                foreach (var p in doc.RootElement.EnumerateObject())
+                {
+                    if (!p.Name.StartsWith("coord", StringComparison.OrdinalIgnoreCase) || !int.TryParse(p.Name.AsSpan(5), out var layer)) continue;
+                    var parts = (p.Value.ValueKind == System.Text.Json.JsonValueKind.String ? p.Value.GetString() : p.Value.ToString())?.Split('-') ?? [];
+                    if (parts.Length == 3 && int.TryParse(parts[0], out var z) && int.TryParse(parts[1], out var x) && int.TryParse(parts[2], out var y) && z == layer)
+                        coords[layer] = (x, y);
+                    else
+                        logger.LogWarning(DomainParameter.LogEventId, "提升机 {DeviceId} 的 {Key} = {Value} 不是“层-X-Y”格码或层号对不上，忽略这一层。", deviceId, p.Name, p.Value.ToString());
+                }
+            }
+            catch (System.Text.Json.JsonException ex)
+            {
+                logger.LogWarning(DomainParameter.LogEventId, ex, "提升机 {DeviceId} 的 DEVICE_PARAMS 不是合法 JSON，跳过。", deviceId);
+                continue;
+            }
+            if (coords.Count < 2)
+            {
+                logger.LogWarning(DomainParameter.LogEventId, "提升机 {DeviceId} 只有 {Count} 层 coord，至少要两层，不参与换层。", deviceId, coords.Count);
+                continue;
+            }
+            var pos = coords.Values.First();
+            if (coords.Values.Any(c => c != pos))
+            {
+                logger.LogWarning(DomainParameter.LogEventId, "提升机 {DeviceId} 各层 coord 的 X-Y 不一致（{Coords}），不参与换层。",
+                    deviceId, string.Join(';', coords.Select(c => $"{c.Key}:{c.Value.X}-{c.Value.Y}")));
+                continue;
+            }
+            lifts.Add(new LiftOptions
+            {
+                Id = lifts.Count + 1,
+                Code = $"LIFT-{deviceId}",
+                X = pos.X,
+                Y = pos.Y,
+                Layers = coords.Keys.ToList(),
+                SecPerLayer = LiftSecPerLayer,
+                FixedSec = LiftFixedSec,
+                CarriesLoaded = LiftCarriesLoaded,
+                DeviceId = deviceId,
+            });
+        }
+        logger.LogInformation(DomainParameter.LogEventId, "内核提升机清单（T_DEVICE_MAIN）：{Count} 台 {Lifts}。", lifts.Count,
+            string.Join(", ", lifts.Select(l => $"{l.Code}@X{l.X}-Y{l.Y} 层[{string.Join(',', l.Layers!)}]")));
+        return lifts;
+    }
+
     public async Task<ChargingConfig> BuildChargingConfigAsync(ChargingConfig baseline)
     {
         var c = options.Charging;

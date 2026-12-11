@@ -19,11 +19,15 @@ internal sealed class KernelJournal
     private readonly List<KernelAuditEvent> _audit = new();
     private long _auditSeq;
 
-    public KernelJournal(IClock clock, Func<int> now, HostOutbox host)
+    // 只读车表（循环线程上读）：车辆告警据此补位置上下文（层、最后确认格、当前路线）
+    private readonly IReadOnlyDictionary<int, VehicleRuntime>? _vehicles;
+
+    public KernelJournal(IClock clock, Func<int> now, HostOutbox host, IReadOnlyDictionary<int, VehicleRuntime>? vehicles = null)
     {
         _clock = clock;
         _now = now;
         _host = host;
+        _vehicles = vehicles;
     }
 
     /// <summary>当前告警缓冲（快照构造时 ToList 拷贝）</summary>
@@ -32,8 +36,23 @@ internal sealed class KernelJournal
     /// <summary>当前审计事件缓冲（快照构造时 ToList 拷贝）</summary>
     public IReadOnlyList<KernelAuditEvent> AuditEvents => _audit;
 
-    public void Raise(AlarmLevel level, AlarmKind kind, int? rmsId, string msg) {
-        var a = new Alarm(_clock.UtcNow, level, kind, rmsId, msg);
+    /// <summary>
+    /// 产生一条告警。code 不给时按种类取默认稳定标识（KernelAlarmCodes.Of）；车辆告警自动补位置上下文（层 / 最后确认格 / 当前路线），
+    /// args 里补 rmsId，便于前端按 Code + Args 渲染多语言文案（Message 保留中文兜底）
+    /// </summary>
+    public void Raise(AlarmLevel level, AlarmKind kind, int? rmsId, string msg, string? code = null, IReadOnlyDictionary<string, object?>? args = null) {
+        int? layer = null, cell = null;
+        string? routeId = null;
+        if (rmsId is int r && _vehicles != null && _vehicles.TryGetValue(r, out var v)) {
+            if (v.LastConfirmed is { } p) { layer = p.Layer; cell = p.CellIdx; }
+            routeId = v.Route?.RouteId;
+        }
+        if (rmsId is int id && (args == null || !args.ContainsKey("rmsId"))) {
+            var d = args == null ? new Dictionary<string, object?>() : new Dictionary<string, object?>(args);
+            d["rmsId"] = id;
+            args = d;
+        }
+        var a = new Alarm(_clock.UtcNow, level, kind, rmsId, msg, code ?? KernelAlarmCodes.Of(kind), args, layer, cell, routeId);
         _alarms.Add(a);
         if (_alarms.Count > 1000) _alarms.RemoveRange(0, _alarms.Count - 1000);
         _host.EmitAlarm(a);   // shk：同时交给审计外发通道（接了 IKernelAuditSink 才有效），内存缓冲被覆盖也不丢【迁移方案§5-C-14】

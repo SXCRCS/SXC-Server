@@ -35,11 +35,11 @@ namespace Kean.Domain.Kernel
         string? ProjectionError)
     {
         /// <summary>shk：从当前会话取一份状态（未运行返回只有模式的空状态）</summary>
-        public static KernelStatus Of(KernelHost host)
+        public static async Task<KernelStatus> OfAsync(KernelHost host)
         {
             var s = host.Session;
             if (s == null) return new KernelStatus(KernelMode.Off.ToString(), false, null, false, 0, [], [], false, [], [], null);
-            var snap = s.Runtime.Query();
+            var snap = await s.Runtime.QueryAsync().ConfigureAwait(false);
             var vehicles = snap.Vehicles.OrderBy(v => v.RmsId).Select(v => new KernelVehicleStatus(v.RmsId, v.State.ToString(), v.Online,
                 s.Publication.Codes.CodeOf(v.LastConfirmed.CellIdx), v.LastConfirmed.Layer, v.Load == LoadState.Loaded, v.RouteId, v.RequestId, v.ManualRequired, v.StateDetail)).ToList();
             var jobs = s.Jobs?.All().Where(j => JobRules.IsActive(j.Status) || j.Status == JobStatus.New)

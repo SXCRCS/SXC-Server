@@ -109,6 +109,12 @@ namespace Kean.Domain.Kernel
         /// <summary>落库限时（毫秒），写入 KernelConfig.StoreTimeoutMs</summary>
         public int StoreTimeoutMs { get; set; } = 5000;
 
+        /// <summary>掉线自动重连：true = 掉线不转维护，重新上线后按车上报的位置自动登记并恢复调度（不等人工）；写入 KernelConfig.AutoRecoverOnReconnect</summary>
+        public bool AutoRecoverOnReconnect { get; set; } = false;
+
+        /// <summary>定位中且掉线超过多少拍转维护（原 KernelConfig 默认 300）；0 = 不转。AutoRecoverOnReconnect = true 时强制按 0 处理</summary>
+        public int OfflineMaintenanceTicks { get; set; } = 300;
+
         /// <summary>连续多少毫秒收不到车的心跳判离线（TCP 适配器用）</summary>
         public int VehicleOfflineMs { get; set; } = 3000;
 

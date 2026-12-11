@@ -56,7 +56,7 @@ internal sealed class PermitService
     /// yzc: 段许可更新 签发许可（§8.9 开发规格 §3）：A 前置校验 → B 算区间（从 g+1 起、补到合法停点）→ D 逐格判据链（0/①/②/③/④/⑤，任一不过即停）
     /// yzc: → E 一步都发不出 → F 签发 + 落库（先库后生效）→ G 三态映射。ToStep 一律是绝对步序；fromStep 不信任（永远从 g+1 起）。
     /// </summary>
-    public SegmentPermitResult EvaluatePermit(int rmsId, string routeId, int fromStep, int toStep) {
+    public async Task<SegmentPermitResult> EvaluatePermitAsync(int rmsId, string routeId, int fromStep, int toStep) {
         _vehicles.TryGetValue(rmsId, out var vv);
 
         // ---------- A. 前置校验（fail-closed）----------
@@ -109,7 +109,7 @@ internal sealed class PermitService
 
         // ---------- F. 签发 + 落库（lastStop ≥ from = g+1，必然前进）----------
         int grantTo = lastStop;
-        if (!CommitGrant(v, r, grantTo, pending)) {
+        if (!await CommitGrantAsync(v, r, grantTo, pending).ConfigureAwait(false)) {
             // yzc: 编排层 #6：落库失败——不返回任何新增许可（已在冻结对账中）；适配层手里的旧许可仍有效
             var nr = new PermitBlocker(null, g + 1, WaitReason.NotReady);
             return fromStep <= g ? new SegmentPermitResult.Truncated(g, nr) : new SegmentPermitResult.Hold(nr);
@@ -342,7 +342,7 @@ internal sealed class PermitService
     /// yzc: ② 库里结果未知（租约 / 水位可能已写成）→ 不盲删资源，进 PersistFault 冻结：对账时先把内存水位写回，再把本次租约写成"已释放"，
     /// yzc: 全部成功才解冻；③ 返回 false，调用方不返回任何新增许可
     /// </summary>
-    public bool CommitGrant(VehicleRuntime v, Route r, int grantTo, List<ResourceClaim> pending) {
+    public async Task<bool> CommitGrantAsync(VehicleRuntime v, Route r, int grantTo, List<ResourceClaim> pending) {
         // yzc: 【章节8.1-Shk-资源类型】资源只登记到实际签发的步为止；一次 TryAcquire：归一化 → 按 (类型, 编码) 排序 → 全成或全败
         var acq = _ledger.TryAcquire(v.RmsId, pending.Where(p => p.Step <= grantTo), r.RouteId, _clock.UtcNow, v.OccupiedCells());
         if (!acq.Ok) {
@@ -356,7 +356,7 @@ internal sealed class PermitService
             var grantOp = _io.NewOp("Grant", v.RmsId, r.Job?.RequestId);
             // shk：线 B：签发写组携带整行快照（Granted = 本次签发后的已许可步，其余为内存现值，含尚未落库的最新确认 / 车尾：v0.4 §10.2-3）【迁移方案§2.3.8】
             var grantSnap = _io.BuildSnapshot(v) with { Granted = new StepMark(r.RouteId, grantTo), LastOperationId = grantOp.OperationId };
-            _io.WaitStore(_store.CommitGrantAsync(new GrantCommitGroup(grantSnap, acq.Acquired, grantOp)), "CommitGrantAsync");   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
+            await _io.WaitStoreAsync(_store.CommitGrantAsync(new GrantCommitGroup(grantSnap, acq.Acquired, grantOp)), "CommitGrantAsync").ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
             KernelIo.OnOpPersisted(v, grantOp);   // shk：签发写组写成：记下最近操作号【迁移方案§2.3.8】
         } catch (Exception ex) {
             // yzc: 【章节8.2-Shk-两层占用】结果未知：内存精确回退本次申请；库里可能已写了租约（无事务后端先租约后水位），记下待写"已释放"，对账时先写回水位再写它们
@@ -491,7 +491,7 @@ internal sealed class PermitService
     /// yzc: 段许可更新 重评估：事件驱动放行 + 预放行（方案 §8.7A；§8.9 开发规格 §5）。候选 = 有挂起 / 在待重评估清单 / 剩余已许可格 ≤ PreGrantCells；
     /// yzc: 按统一优先序评估到 PreGrantTo，已许可步前进才通过 PermitAvailable 推给适配层（唯一发推送的地方；绝对步序，重复推送无副作用）。
     /// </summary>
-    public void Reevaluate() {
+    public async Task ReevaluateAsync() {
         if (_state.RunState != SiteRunState.Running) return;
         foreach (var v in _vehicles.Values.Where(v => v.State == VehicleState.Working && v.Route != null).OrderBy(KeyOf).ToList()) {
             var r = v.Route!;
@@ -502,7 +502,7 @@ internal sealed class PermitService
             bool want = v.HoldBlocker != null || v.PendingReeval || remaining <= _cfg.PreGrantCells;
             if (!want) continue;
             int before = v.GrantedStep;
-            EvaluatePermit(v.RmsId, r.RouteId, before + 1, PreGrantTo(v, r));
+            await EvaluatePermitAsync(v.RmsId, r.RouteId, before + 1, PreGrantTo(v, r)).ConfigureAwait(false);
             // yzc: 段许可更新 §5.2 关闭推送时照常预放行（按统一优先序先批好、落库），只是不推；适配层下次问询走幂等分支直接拿到 Grant(g)。
             // yzc: 这样问询多半不用逐格判和落库，锁内很短，并发问询才有意义；也避免并发时谁先进锁谁先批打乱优先序
             // yzc: 编排层 #18：推送先记下，等本次操作（含收件箱）全部处理完、释放门锁后再发布，订阅者不会在写者半途被回调

@@ -176,9 +176,9 @@ namespace Kean.Domain.Device.CommandHandlers
             bool changed = previous == null || raw.Properties()
                 .Where(p => p.Name != "HeartBeat" && p.Name != "seqNo")
                 .Any(p => !JToken.DeepEquals(p.Value, previous[p.Name]));
-            int bay = raw.Value<int>("curX");
-            int row = raw.Value<int>("curY");
-            int tier = raw.Value<int>("curZ");
+            int bay = raw.Value<int?>("Bay") ?? raw.Value<int>("curX");
+            int row = raw.Value<int?>("Row") ?? raw.Value<int>("curY");
+            int tier = raw.Value<int?>("Tier") ?? raw.Value<int>("curZ");
             int electric = raw.Value<int>("electric");
             int hasRack = raw.Value<int>("hasRack");
             int carStatus = raw.Value<int>("carStatus");

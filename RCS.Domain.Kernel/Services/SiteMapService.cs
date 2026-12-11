@@ -155,6 +155,12 @@ namespace Kean.Domain.Kernel.Services
         }
 
         /// <summary>
+        /// 读 T_DEVICE_MAIN 中的提升机设备
+        /// </summary>
+        public async Task<IReadOnlyList<KernelLiftDeviceModel>> LoadLiftDevicesAsync() =>
+            await repository.GetLiftDevicesAsync().ConfigureAwait(false);
+
+        /// <summary>
         /// 读 WCS_CELL 中当前有货（cell_status == 1）的格码列表
         /// </summary>
         public async Task<IReadOnlyList<string>> LoadLoadedCellsAsync() =>

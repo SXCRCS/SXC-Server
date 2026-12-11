@@ -36,7 +36,7 @@ public sealed class BusinessBridge
     private readonly DispatchCoordinator _coordinator;
     private readonly IMoveGateway _moves;
     private readonly Func<int, MoveKind, Task<VehicleServiceResult>> _service;
-    private readonly Func<IReadOnlyList<VehicleView>> _vehicles;
+    private readonly Func<Task<IReadOnlyList<VehicleView>>> _vehicles;
     private readonly Func<int> _nowTick;
     private readonly Func<DateTime> _utcNow;
     private readonly BridgeOptions _opt;
@@ -59,7 +59,7 @@ public sealed class BusinessBridge
 
     /// <summary>shk：构造：依赖都由 StartKernel 的 Active 组装传入（网关原地服务、内核快照、执行器、作业库、移动网关）【迁移方案§2.3.12 E-3】</summary>
     public BusinessBridge(SiteMap map, CellCodeIndex codes, IBusinessTaskPort repo, IJobStore jobs, DispatchCoordinator coordinator, IMoveGateway moves,
-                          Func<int, MoveKind, Task<VehicleServiceResult>> service, Func<IReadOnlyList<VehicleView>> vehicles,
+                          Func<int, MoveKind, Task<VehicleServiceResult>> service, Func<Task<IReadOnlyList<VehicleView>>> vehicles,
                           Func<int> nowTick, Func<DateTime> utcNow, BridgeOptions options, Action<string>? info = null, Action<string>? warn = null,
                           Func<int, bool, Task>? onGoodsChanged = null)
     {
@@ -121,7 +121,7 @@ public sealed class BusinessBridge
             {
                 if (r.JobId is null)
                 {
-                    if (PrepareIntake(r) is { } jobId) pendingBind.Add((r, jobId));
+                    if (await PrepareIntakeAsync(r).ConfigureAwait(false) is { } jobId) pendingBind.Add((r, jobId));
                 }
                 else
                 {
@@ -156,7 +156,7 @@ public sealed class BusinessBridge
     }
 
     /// <summary>校验未入池行并在作业库建作业，返回待批量回写 rms_tasks.job_id 的作业号（不合格返回 null）</summary>
-    private string? PrepareIntake(BusinessTask r)
+    private async Task<string?> PrepareIntakeAsync(BusinessTask r)
     {
         if (r.TaskKind is not (0 or 1 or 2 or 3))
         {
@@ -178,7 +178,7 @@ public sealed class BusinessBridge
             return null;
         }
         string jobId = JobIdOf(r.TaskNo);
-        if (_jobs.Get(jobId) is null) _jobs.Add(NewJob(jobId, r, from, to));
+        if (_jobs.Get(jobId) is null) await _jobs.AddAsync(NewJob(jobId, r, from, to)).ConfigureAwait(false);
         return jobId;
     }
 
@@ -203,7 +203,7 @@ public sealed class BusinessBridge
         int now = _nowTick();
         if (r.Status == 900 || j?.Status == JobStatus.Cancelled)
         {
-            var res = j is null || j.Status == JobStatus.Cancelled ? null : _coordinator.CancelJob(r.JobId!, now, false, $"业务取消（rms_tasks {r.TaskNo} status = 900）");
+            var res = j is null || j.Status == JobStatus.Cancelled ? null : await _coordinator.CancelJobAsync(r.JobId!, now, false, $"业务取消（rms_tasks {r.TaskNo} status = 900）").ConfigureAwait(false);
             j = _jobs.Get(r.JobId!);
             if (j is null || j.Status == JobStatus.Cancelled)
             {
@@ -220,7 +220,7 @@ public sealed class BusinessBridge
             // shk：作业库里没有（如作业行被清）：待选车的重新入池（同号作业已结束的整行覆盖），其余只告警
             if (r.Status == 0 && _codes.TryGetCell(r.StartCell ?? "", out int from) && _codes.TryGetCell(r.EndCell ?? "", out int to))
             {
-                _jobs.Add(NewJob(r.JobId!, r, from, to));
+                await _jobs.AddAsync(NewJob(r.JobId!, r, from, to)).ConfigureAwait(false);
                 Event($"重新入池 {r.JobId}（作业库里没有该作业）");
             }
             else Warn($"nojob:{r.TaskNo}", $"rms_tasks {r.TaskNo} 已关联作业 {r.JobId}，但作业库里没有该作业（status {r.Status}），请人工处理");
@@ -228,7 +228,7 @@ public sealed class BusinessBridge
         }
         if (r.Status == 600)
         {
-            var res = _coordinator.CancelJob(r.JobId!, now, true, $"业务改车（rms_tasks {r.TaskNo} status = 600）");
+            var res = await _coordinator.CancelJobAsync(r.JobId!, now, true, $"业务改车（rms_tasks {r.TaskNo} status = 600）").ConfigureAwait(false);
             if (res.State == CancelJobState.Rejected) Warn($"reassign:{r.TaskNo}", $"rms_tasks {r.TaskNo} 改车被拒：{res.Reason}");
             if (_jobs.Get(r.JobId!)?.Status == JobStatus.New)
             {
@@ -245,8 +245,26 @@ public sealed class BusinessBridge
     private async Task ProgressAsync(bool scanned)
     {
         IReadOnlyList<VehicleView>? vs = null;
-        VehicleView? Vehicle(int rms) => (vs ??= _vehicles()).FirstOrDefault(v => v.RmsId == rms);
+        async Task<VehicleView?> VehicleAsync(int rms) => (vs ??= await _vehicles().ConfigureAwait(false)).FirstOrDefault(v => v.RmsId == rms);
         var activeJobs = _jobs.All().Where(x => JobRules.IsActive(x.Status)).ToList();
+
+        // 0. 本拍刚整表扫描过：业务行已删除、仍在池中未认领（New）的业务作业直接作废，免得先派给车再撤销（派了又撤）
+        if (scanned)
+        {
+            foreach (var j in _jobs.All().Where(x => x.Status == JobStatus.New && x.Kind != IntentKind.Charging
+                         && x.JobId.StartsWith(JobPrefix, StringComparison.Ordinal) && !_byJob.ContainsKey(x.JobId)).ToList())
+            {
+                try
+                {
+                    var res = await _coordinator.CancelJobAsync(j.JobId, _nowTick(), false, "业务行已删除（未认领）").ConfigureAwait(false);
+                    Event($"作废孤儿作业 {j.JobId}：业务行已删除，{res.Reason}");
+                }
+                catch (Exception ex)
+                {
+                    Warn($"orphan-new:{j.JobId}", $"作废孤儿作业 {j.JobId} 失败（下一轮重试）：{ex.GetBaseException().Message}");
+                }
+            }
+        }
 
         // 1. 收集本拍所有进度变化，一次事务批量回写 rms_tasks（消除逐条短事务与 SELECT Single）
         var progressBatch = new List<(BusinessTask Row, int Status, int RmsId)>();
@@ -255,7 +273,7 @@ public sealed class BusinessBridge
         {
             if (j.Kind == IntentKind.Charging || !j.JobId.StartsWith(JobPrefix, StringComparison.Ordinal)) continue;
             if (!_byJob.TryGetValue(j.JobId, out var r) || r.Status >= 600) continue;
-            bool arrived = j.RequestId is not null && _moves.QueryRequest(j.RequestId) == RequestState.Completed;
+            bool arrived = j.RequestId is not null && await _moves.QueryRequestAsync(j.RequestId).ConfigureAwait(false) == RequestState.Completed;
             arrivedMap[j.JobId] = arrived;
             int rms = j.ClaimedBy ?? 0;
             int? want = j.Status switch
@@ -295,9 +313,9 @@ public sealed class BusinessBridge
                 if (j.Kind == IntentKind.Charging)
                 {
                     if (j.Status == JobStatus.InService && scanned) _coordinator.MarkDirty();
-                    if (j.Status == JobStatus.Dispatched && j.RequestId is not null && _moves.QueryRequest(j.RequestId) == RequestState.Completed)
+                    if (j.Status == JobStatus.Dispatched && j.RequestId is not null && await _moves.QueryRequestAsync(j.RequestId).ConfigureAwait(false) == RequestState.Completed)
                     {
-                        _coordinator.ConfirmChargingStarted(j.JobId, _nowTick());
+                        await _coordinator.ConfirmChargingStartedAsync(j.JobId, _nowTick()).ConfigureAwait(false);
                         Event($"充电到桩 {j.JobId}：车 {j.ClaimedBy}（{j.ChargerCode}）");
                     }
                     continue;
@@ -305,7 +323,7 @@ public sealed class BusinessBridge
                 if (!j.JobId.StartsWith(JobPrefix, StringComparison.Ordinal)) continue;
                 if (!_byJob.TryGetValue(j.JobId, out var r))
                 {
-                    if (_scanned) await OrphanAsync(j, Vehicle).ConfigureAwait(false);
+                    if (_scanned) await OrphanAsync(j, VehicleAsync).ConfigureAwait(false);
                     continue;
                 }
                 if (r.Status >= 600) continue;
@@ -319,9 +337,9 @@ public sealed class BusinessBridge
                 if (j.Status == JobStatus.ManualRequired)
                     Warn($"manual:{j.JobId}", $"作业 {j.JobId}（rms_tasks {r.TaskNo}，车 {rms}）待人工处理");
                 else if (j.Status == JobStatus.Dispatched && j.Segment == 1 && arrived)
-                    await PickupAsync(j, r, Vehicle(rms)).ConfigureAwait(false);
+                    await PickupAsync(j, r, await VehicleAsync(rms).ConfigureAwait(false)).ConfigureAwait(false);
                 else if (j.Status == JobStatus.PickedUp && arrived)
-                    await DropoffAsync(j, r, Vehicle(rms)).ConfigureAwait(false);
+                    await DropoffAsync(j, r, await VehicleAsync(rms).ConfigureAwait(false)).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -337,7 +355,7 @@ public sealed class BusinessBridge
         string key = j.JobId + "#1";
         if (!_serviceDone.Contains(key) && v?.Load != LoadState.Loaded)
         {
-            var res = Service(key, rms, MoveKind.PickUp);
+            var res = await ServiceAsync(key, rms, MoveKind.PickUp).ConfigureAwait(false);
             if (res is null) return;
             if (!res.Ok) { Warn($"svc:{key}", $"作业 {j.JobId} 车 {rms} 取货（顶升）未完成：{res.Reason}，稍后重试"); return; }
         }
@@ -348,7 +366,7 @@ public sealed class BusinessBridge
             await _onGoodsChanged(sc, false).ConfigureAwait(false);
         await _repo.UpdateProgressAsync(r.TaskNo, 3, rms).ConfigureAwait(false);
         Remember(r with { Status = 3, RmsId = rms });
-        var o = _coordinator.ConfirmPickup(j.JobId, _nowTick());
+        var o = await _coordinator.ConfirmPickupAsync(j.JobId, _nowTick()).ConfigureAwait(false);
         _serviceDone.Remove(key);
         if (o.Status == SubmitStatus.Rejected) Warn($"seg2:{j.JobId}", $"作业 {j.JobId} 段 2 提交被拒：{o.Reason}");
         Event($"取货完成 {j.JobId}：车 {rms} 在 {r.StartCell}，段 2 {o.Status}");
@@ -361,7 +379,7 @@ public sealed class BusinessBridge
         string key = j.JobId + "#2";
         if (!_serviceDone.Contains(key) && v?.Load != LoadState.Empty)
         {
-            var res = Service(key, rms, MoveKind.DropOff);
+            var res = await ServiceAsync(key, rms, MoveKind.DropOff).ConfigureAwait(false);
             if (res is null) return;
             if (!res.Ok) { Warn($"svc:{key}", $"作业 {j.JobId} 车 {rms} 放货（放下）未完成：{res.Reason}，稍后重试"); return; }
         }
@@ -377,7 +395,7 @@ public sealed class BusinessBridge
         await _repo.FinishAsync(r, rms).ConfigureAwait(false);
         Forget(r);
         _started.Remove(r.TaskNo);
-        _coordinator.ConfirmDropoff(j.JobId, _nowTick());
+        await _coordinator.ConfirmDropoffAsync(j.JobId, _nowTick()).ConfigureAwait(false);
         _serviceDone.Remove(key);
         _dropWritten.Remove(j.JobId);
         Event($"放货完成 {j.JobId}：车 {rms} 在 {r.EndCell}，业务已回写（IO_CONTROL = 12、T_DEVICE_TASK 推进、删行）");
@@ -386,38 +404,39 @@ public sealed class BusinessBridge
     /// <summary>
     /// shk：业务行已不在的活动作业：载货段已到终点且车已放下（收尾后、确认前中断）→ 补 ConfirmDropoff；未取货的 → 取消（行被删 = 业务取消）；其余载货中的只告警等人工【迁移方案§2.3.12 E-3】
     /// </summary>
-    private Task OrphanAsync(JobRecord j, Func<int, VehicleView?> vehicle)
+    private async Task OrphanAsync(JobRecord j, Func<int, Task<VehicleView?>> vehicleAsync)
     {
         int now = _nowTick();
         bool loadedSeg = j.Status == JobStatus.PickedUp || j.Segment == 2;
         if (loadedSeg)
         {
-            var v = j.ClaimedBy is int rms ? vehicle(rms) : null;
-            bool arrived = j.RequestId is not null && _moves.QueryRequest(j.RequestId) == RequestState.Completed;
+            var v = j.ClaimedBy is int rms ? await vehicleAsync(rms).ConfigureAwait(false) : null;
+            bool arrived = j.RequestId is not null && await _moves.QueryRequestAsync(j.RequestId).ConfigureAwait(false) == RequestState.Completed;
             if (v is not null && v.Load == LoadState.Empty && (arrived || v.LastConfirmed.CellIdx == j.Dropoff.CellIdx))
             {
-                _coordinator.ConfirmDropoff(j.JobId, now);
+                await _coordinator.ConfirmDropoffAsync(j.JobId, now).ConfigureAwait(false);
                 Event($"补确认放货 {j.JobId}：业务已收尾（行已删），车 {j.ClaimedBy} 已放下");
             }
             else Warn($"orphan:{j.JobId}", $"作业 {j.JobId} 载货中但业务行已删除，请人工处理");
-            return Task.CompletedTask;
+            return;
         }
-        var res = _coordinator.CancelJob(j.JobId, now, false, "业务行已删除");
+        var res = await _coordinator.CancelJobAsync(j.JobId, now, false, "业务行已删除").ConfigureAwait(false);
         if (res.State == CancelJobState.Cancelled) Event($"取消 {j.JobId}：业务行已删除，作业已作废");
         else if (res.State == CancelJobState.Rejected) Warn($"orphan:{j.JobId}", $"作业 {j.JobId} 业务行已删除，取消被拒：{res.Reason}");
-        return Task.CompletedTask;
     }
 
     /// <summary>
     /// shk：原地服务一步（键 = 作业号#段）：没在途就发起并返回 null；在途未完成返回 null；完成返回结果（失败记重试时刻，到点前不再发起）【迁移方案§2.3.12 E-3】
     /// </summary>
-    private VehicleServiceResult? Service(string key, int rms, MoveKind kind)
+    private async Task<VehicleServiceResult?> ServiceAsync(string key, int rms, MoveKind kind)
     {
         if (_svc.TryGetValue(key, out var s))
         {
             if (!s.Task.IsCompleted) return null;
             _svc.Remove(key);
-            var res = s.Task.IsCompletedSuccessfully ? s.Task.Result : new VehicleServiceResult(false, s.Task.Exception?.GetBaseException().Message ?? "原地服务异常");
+            VehicleServiceResult res;
+            try { res = await s.Task.ConfigureAwait(false); }
+            catch (Exception ex) { res = new VehicleServiceResult(false, ex.GetBaseException().Message ?? "原地服务异常"); }
             if (!res.Ok) _retryAt[key] = _utcNow().AddMilliseconds(_opt.ServiceRetryMs);
             return res;
         }

@@ -76,8 +76,8 @@ internal sealed class VehicleFlags
     /// yzc: 【章节8.4-Shk-执行期占用】S4：同步落库统一处置——成功返回 true；抛异常不向上抛，进 PersistFault 冻结（停新增许可与新提交），
     /// yzc: 由 ServiceFreezes 按拍整组重写对账；记审计 PersistWriteFailed。staleRouteId = 库里残留、对账时要删除的路线号
     /// </summary>
-    public bool TryPersistSync(VehicleRuntime v, Action write, string what, string? staleRouteId = null) {
-        try { write(); return true; }
+    public async Task<bool> TryPersistSyncAsync(VehicleRuntime v, Func<Task> write, string what, string? staleRouteId = null) {
+        try { await write().ConfigureAwait(false); return true; }
         catch (Exception ex) {
             EnterPersistFault(v, staleRouteId, ex, what);
             _journal.Audit((seq, tick, utc) => new PersistWriteFailed(seq, tick, utc, v.RmsId, what, true, ex.Message, "PersistFault 冻结，按拍整组重写对账"));
@@ -88,20 +88,25 @@ internal sealed class VehicleFlags
     /// <summary>
     /// yzc: 【章节8.4-Shk-执行期占用】S5：写者线程里取空异步写失败队列（按车去重）：告警 + 审计 + 同步补写当前位置组与附加冻结格；补写再失败进 PersistFault
     /// </summary>
-    public void ServiceAsyncWriteFaults() {
+    public async Task ServiceAsyncWriteFaultsAsync() {
         if (_io.AsyncWriteFaults.IsEmpty) return;
         var seen = new HashSet<int>();
         while (_io.AsyncWriteFaults.TryDequeue(out var f)) {
             if (!seen.Add(f.RmsId)) continue;
             if (!_vehicles.TryGetValue(f.RmsId, out var v)) {
                 // shk：不属于某辆车的异步写（如租约释放墓碑，rmsId = -1）失败：只告警，不补写位置组——释放墓碑丢了重启重扫会补齐【迁移方案§5-C-2】
-                _journal.Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, null, $"异步落库失败（{f.What}：{f.Error}），库里占用偏大（安全），重启重扫补齐");
+                _journal.Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, null, f.RmsId == RequestTracker.LedgerWriteRms
+                    ? $"异步落库失败（{f.What}：{f.Error}），重启后该请求按库里的旧状态恢复（同号重发会重新对账）"   // shk：【P0-A】请求账本行
+                    : $"异步落库失败（{f.What}：{f.Error}），库里占用偏大（安全），重启重扫补齐");
                 continue;
             }
             _journal.Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId,
                   $"车{v.RmsId} 异步落库失败（{f.What}：{f.Error}），库里占用偏大（安全），现同步补写当前位置组");
             _journal.Audit((seq, tick, utc) => new PersistWriteFailed(seq, tick, utc, v.RmsId, f.What, false, f.Error, "同步补写"));
-            TryPersistSync(v, () => { _io.SaveProgress(v, sync: true); _io.SaveExtraCells(v, sync: true); }, "异步写补写");
+            await TryPersistSyncAsync(v, async () => {
+                await _io.SaveProgressAsync(v, sync: true).ConfigureAwait(false);
+                await _io.SaveExtraCellsAsync(v, sync: true).ConfigureAwait(false);
+            }, "异步写补写").ConfigureAwait(false);
         }
     }
 

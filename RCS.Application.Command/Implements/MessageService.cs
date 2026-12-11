@@ -28,7 +28,7 @@ namespace Kean.Application.Command.Implements
                 Id = id
             };
             await commandBus.Execute(command);
-            command.Connection.NotifyHandler ??= e => notifyHandler.Invoke(e).Wait();
+            command.Connection.NotifyHandler ??= notifyHandler;   // 异步委托直接挂上，不再 .Wait() 同步阻塞
         }
 
         /*

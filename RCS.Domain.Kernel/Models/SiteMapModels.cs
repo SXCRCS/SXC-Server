@@ -49,6 +49,7 @@ public sealed class SiteMapOptions
     /// <summary>shk：子轨的 double_fork 值（保留配置兼容字段）</summary>
     public int SubTrackFork { get; set; } = 1;
 
+    // shk：以下 *Dicts 与 Lifts 不再从 appsettings 读，由 LegacyDictConfigAdapter.BuildSiteMapOptionsAsync 在内核启动时填（旧字典名隔离在 Legacy 防腐层；提升机取 T_DEVICE_MAIN）
     /// <summary>shk：禁停格来源字典（不能作段尾 / 临时停点；任务终点不受影响）</summary>
     public List<string> NoStopDicts { get; set; } = new();
     /// <summary>shk：关键格来源字典（空闲车不长期停）</summary>
@@ -58,11 +59,11 @@ public sealed class SiteMapOptions
     /// <summary>shk：载货禁入 / 载货禁停 / 空载禁入来源字典（可空）</summary>
     public List<string> LoadedNoEntryDicts { get; set; } = new();
     public List<string> LoadedNoStopDicts { get; set; } = new();
-    public List<string> EmptyNoEntryDicts { get; set; } = new() { "空载不能通行", "空载轨道的其他车也不能通行" };
+    public List<string> EmptyNoEntryDicts { get; set; } = new();
     /// <summary>shk：原样存进 site_config 的其它字典（避让点、安全区、阈值等，线 E 绑定到策略）</summary>
     public List<string> PolicyDicts { get; set; } = new();
 
-    /// <summary>shk：提升机清单（位置 X-Y、服务层、耗时、能否载载货车）；没配 = 没有跨层能力</summary>
+    /// <summary>shk：提升机清单（位置 X-Y、服务层、耗时、能否载载货车）；由 T_DEVICE_MAIN 的提升机设备生成，没有 = 没有跨层能力</summary>
     public List<LiftOptions> Lifts { get; set; } = new();
 
     /// <summary>shk：拍长（毫秒）</summary>
@@ -113,6 +114,14 @@ public sealed class KernelDictModel
 {
     public string? Code { get; set; }
     public string? Value { get; set; }
+}
+
+/// <summary>shk：提升机设备领域模型（映射 T_DEVICE_MAIN 中 DEVICE_TYPE = Elevator 的行）；作用逻辑：内核提升机清单由它的 coord{层} 参数反推位置与服务层，不再在 appsettings 配</summary>
+public sealed class KernelLiftDeviceModel
+{
+    public string? DeviceId { get; set; }
+    public string? Params { get; set; }
+    public bool Enabled { get; set; }
 }
 
 /// <summary>场地配置发布领域模型（映射 site_config）</summary>

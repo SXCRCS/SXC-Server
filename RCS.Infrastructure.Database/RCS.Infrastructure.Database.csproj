@@ -58,6 +58,10 @@
 		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_TABLES%40003.sql" />
 		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_INDEXES%40003.sql" />
 		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_COMMENTS%40003.sql" />
+		<!-- shk：【P0-A】内核 移动请求账本与认领关闭 fence 持久化（Version_006）：KERNEL_TABLES / INDEXES / COMMENTS @004 内嵌资源 -->
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_TABLES%40004.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_INDEXES%40004.sql" />
+		<EmbeddedResource Include="Repository\Default\Migrations\Scripts\SqlServer\KERNEL_COMMENTS%40004.sql" />
 	</ItemGroup>
 
 	<ItemGroup>

@@ -159,10 +159,12 @@ namespace Kean.Domain
          * 主要用于 Command 和 Event 的异常信息缓存
          * 基于 MediatR 广播方式
          */
-        public async Task Notify(string errorMessage, string propertyName = default, object attemptedValue = default, object errorCode = default, CancellationToken cancellationToken = default)
+        public async Task Notify(string propertyName, string errorMessage = default, object attemptedValue = default, object errorCode = default, CancellationToken cancellationToken = default)
         {
+            // 形参名与接口 ICommandBus.Notify(propertyName, errorMessage, ...) 对齐（原实现形参名与实参位置同时写反，运行结果正确但易误读；
+            // 全库 128 处调用均按"属性名在前、消息在后"传参，行为不变）
             //mediator 中介者实例
-            await mediator.Publish(new NotificationEvent(errorCode, propertyName, errorMessage, attemptedValue), cancellationToken);
+            await mediator.Publish(new NotificationEvent(errorCode, errorMessage, propertyName, attemptedValue), cancellationToken);
         }
 
         /*

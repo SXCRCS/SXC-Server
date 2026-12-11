@@ -22,7 +22,7 @@ public sealed partial class SiteRuntime {
 
     /// <summary>shk：外发通道的故障上报：投递进收件箱记 Warning 告警（不在发布线程改内核状态）</summary>
     private void ReportHostFault(object payload, int? rmsId, string message, string name) =>
-        Post(payload, () => Raise(AlarmLevel.Warning, AlarmKind.InvariantViolated, rmsId, message), name);
+        Post(payload, () => { Raise(AlarmLevel.Warning, AlarmKind.InvariantViolated, rmsId, message); return Task.CompletedTask; }, name);
 
     /// <summary>shk：构造末尾由 StartLoop 调用：需要时启动有序外发任务（与快照发布任务相互独立）</summary>
     private void StartHostPublisher() => _host.Start(_cfg.HostedAsyncMode);

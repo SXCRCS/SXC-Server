@@ -459,6 +459,12 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(model => model.Code, options => options.MapFrom(entity => entity.code))
                 .ForMember(model => model.Value, options => options.MapFrom(entity => entity.value));
 
+            // shk：T_DEVICE_MAIN（提升机行）-> KernelLiftDeviceModel
+            CreateMap<T_DEVICE_MAIN, KernelLiftDeviceModel>()
+                .ForMember(model => model.DeviceId, options => options.MapFrom(entity => entity.DEVICE_ID))
+                .ForMember(model => model.Params, options => options.MapFrom(entity => entity.DEVICE_PARAMS))
+                .ForMember(model => model.Enabled, options => options.MapFrom(entity => entity.DEVICE_FLAG));
+
             // 3. site_config <-> SiteConfigModel
             CreateMap<SiteConfigModel, site_config>()
                 .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
@@ -553,6 +559,9 @@ namespace Kean.Infrastructure.Repository
             CreateMap<VehicleIntentModel, vehicle_intent>().ReverseMap();
             CreateMap<KernelOperationModel, kernel_operation>().ReverseMap();
             CreateMap<LeaseModel, lease>().ReverseMap();
+            // shk：【P0-A】移动请求账本 + 认领关闭 fence
+            CreateMap<MoveRequestModel, move_request>().ReverseMap();
+            CreateMap<ClaimFenceModel, claim_fence>().ReverseMap();
             CreateMap<WcsUserOpModel, wcs_user_op>().ReverseMap();
 
             // 19. rms_tasks -> BusinessTask

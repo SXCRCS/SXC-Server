@@ -64,10 +64,16 @@ public sealed class KernelSessionFactory(
 
     private async Task<KernelSession> BuildCoreAsync(KernelMode mode, string op, Stack<Func<ValueTask>> cleanup, CancellationToken ct)
     {
-        var pub = await maps.PublishAsync(options.Map, op).ConfigureAwait(false);
+        // shk：地图字典名与提升机清单由 Legacy 适配器填（提升机取 T_DEVICE_MAIN），发布地图与建提升机端口用同一份
+        var mapOptions = await legacyDictConfig.BuildSiteMapOptionsAsync(options.Map).ConfigureAwait(false);
+        var pub = await maps.PublishAsync(mapOptions, op).ConfigureAwait(false);
         foreach (var w in pub.Warnings) logger.LogWarning(DomainParameter.LogEventId, "地图发布告警：{Warning}", w);
 
-        var map = pub.Map with { Config = KernelConfig.ForProduction(pub.Map.Config, options.DevicePortTimeoutMs, options.StoreTimeoutMs) };
+        var map = pub.Map with { Config = KernelConfig.ForProduction(pub.Map.Config, options.DevicePortTimeoutMs, options.StoreTimeoutMs) with {
+                                     AutoRecoverOnReconnect = options.AutoRecoverOnReconnect,
+                                     OfflineMaintenanceTicks = options.AutoRecoverOnReconnect ? 0 : Math.Max(0, options.OfflineMaintenanceTicks),
+                                 },
+                                 ConfigVersion = Math.Max(1, pub.ConfigVersion) };   // shk：【P0-A】配置版本随地图进内核（提交准入核对），策略配置版本取同一个值
 
         var storeScope = storeScopes.Create();
         cleanup.Push(() => { storeScope.Dispose(); return ValueTask.CompletedTask; });
@@ -90,7 +96,7 @@ public sealed class KernelSessionFactory(
         var g = options.Gateway;
         var gwOptions = new VehicleGatewayOptions
         {
-            AckTimeoutMs = g.AckTimeoutMs, MaxResend = g.MaxResend, OfflineMs = g.OfflineMs, SettleFrames = g.SettleFrames,
+            AckTimeoutMs = g.AckTimeoutMs, MaxResend = g.MaxResend, OfflineMs = g.OfflineMs, SettleFrames = g.SettleFrames, MinSettleIntervalMs = g.MinSettleIntervalMs,
             StopEvidenceTimeoutMs = g.StopEvidenceTimeoutMs, PermitRetryMs = g.PermitRetryMs, TelemetryPeriodMs = g.TelemetryPeriodMs,
             MaxSegmentCells = g.MaxSegmentCells, TimerMs = g.TimerMs, Shadow = mode == KernelMode.Shadow,
             MailboxWarnDepth = g.MailboxWarnDepth, NoProgressMs = g.NoProgressMs,
@@ -98,16 +104,17 @@ public sealed class KernelSessionFactory(
         };
         var model = vehicleModels.CreateAdapter();
         var clock = new MonotonicClock();
-        var lift = await liftPorts.CreateAsync(options.Map.Lifts, ct).ConfigureAwait(false);
-        if (lift == null && options.Map.Lifts.Count > 0)
-            logger.LogWarning(DomainParameter.LogEventId, "配置了 {Count} 台提升机，但一台都没接上（检查 Kernel:Map:Lifts 的 DeviceId 与 WCS_DEVICE），本次不允许换层。", options.Map.Lifts.Count);
+        var lift = await liftPorts.CreateAsync(mapOptions.Lifts, ct).ConfigureAwait(false);
+        if (lift == null && mapOptions.Lifts.Count > 0)
+            logger.LogWarning(DomainParameter.LogEventId, "T_DEVICE_MAIN 有 {Count} 台提升机，但一台都没接上（检查设备驱动与参数 connection），本次不允许换层。", mapOptions.Lifts.Count);
         var gateway = new TcpVehicleGateway(map, model, codec, link.Link, stores.DeviceTasks, clock, gwOptions, lift: lift,
-            log: s => logger.LogInformation(DomainParameter.LogEventId, "车辆网关：{Message}", s));
+            log: s => logger.LogInformation(DomainParameter.LogEventId, "车辆网关：{Message}", s),
+            warn: s => logger.LogWarning(DomainParameter.LogEventId, "车辆网关：{Message}", s));
         cleanup.Push(async () => await gateway.DisposeAsync().ConfigureAwait(false));
         foreach (var rms in link.DeviceNos.Keys) gateway.AddVehicle(rms);
 
         var runtime = new SiteRuntime(map, new IVehicleAdapter[] { model }, gateway, gateway, clock, stores.Store, auditSink: audit);
-        cleanup.Push(() => { runtime.Dispose(); return ValueTask.CompletedTask; });
+        cleanup.Push(() => runtime.DisposeAsync());
         gateway.AttachPermitPort(runtime.PermitPort);
 
         await runtime.RecoverAsync().ConfigureAwait(false);
@@ -118,7 +125,7 @@ public sealed class KernelSessionFactory(
         await runtime.SetInitialGoodsStateAsync(loadedCells).ConfigureAwait(false);
         logger.LogInformation(DomainParameter.LogEventId, "内核货位有货态初始化完成：同步有货格 {Count} 个（源库命中 {Total} 个）。", loadedCells.Count, loadedCodes.Count);
         int adopted = await gateway.RecoverAsync().ConfigureAwait(false);
-        var known = runtime.Query().Vehicles.Select(v => v.RmsId).ToHashSet();
+        var known = (await runtime.QueryAsync().ConfigureAwait(false)).Vehicles.Select(v => v.RmsId).ToHashSet();
         logger.LogInformation(DomainParameter.LogEventId, "内核恢复完成：库里车辆 {Vehicles} 台，取回活动设备任务 {Tasks} 条。", known.Count, adopted);
         foreach (var rms in known.Where(r => !link.DeviceNos.ContainsKey(r)))
             logger.LogWarning(DomainParameter.LogEventId, "库里的车 {Rms} 不在当前链路配置里（WCS_DEVICE 未配或已删除），它不会再有上报。", rms);
@@ -138,12 +145,12 @@ public sealed class KernelSessionFactory(
     {
         var runtime = session.Runtime;
         sessionJobs.BindClock(runtime.UtcOfTick, runtime.TickOfUtc);
-        int loaded = sessionJobs.Load();
+        int loaded = await sessionJobs.LoadAsync().ConfigureAwait(false);
         var telemetry = new TelemetryStore();
         long seq = 0;
         gateway.Telemetry += e => telemetry.Report(e.RmsId, e.BatteryPercent, clock.UtcNow, Interlocked.Increment(ref seq));
 
-        var baseCfg = StrategyConfig.Default(Math.Max(1, session.Publication.ConfigVersion));
+        var baseCfg = StrategyConfig.Default(map.ConfigVersion);   // shk：【P0-A】与内核准入核对用的配置版本同源
         var charging = await legacyDictConfig.BuildChargingConfigAsync(baseCfg.Charging).ConfigureAwait(false);
         var layer = await legacyDictConfig.BuildLayerConfigAsync(
             baseCfg.Layer with { AllowChangeLayer = gateway.Lift != null, LayerRebalanceEnabled = gateway.Lift != null },
@@ -155,13 +162,13 @@ public sealed class KernelSessionFactory(
 
         var builder = new StrategySnapshotBuilder(options.SiteId, runtime, map, () => cfg, sessionJobs, telemetry,
             session.Link.DeviceNos.Keys.Select(r => new VehicleProfile(r)), chargers, () => clock.UtcNow, runtime.UtcOfTick(0));
-        var moves = new KernelMoveGateway(runtime, map, () => cfg.Version, builder.GenerationOf);
+        var moves = new KernelMoveGateway(runtime);   // shk：【P0-A】准入依据由内核按地图 / 配置版本 / 车辆依据指纹自行核对，网关只做翻译
         var models = new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model };
         var coordinator = new DispatchCoordinator(options.SiteId, cfg, map, models, sessionJobs, moves, builder,
             policies.CreateDispatchPolicy(cfg), policies.CreateChargingPolicy(cfg), () => clock.UtcNow);
 
         var bridge = new BusinessBridge(map, session.Publication.Codes, business, sessionJobs, coordinator, moves,
-            (rms, kind) => gateway.ServiceAsync(rms, kind), () => runtime.Query().Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,
+            (rms, kind) => gateway.ServiceAsync(rms, kind), async () => (await runtime.QueryAsync().ConfigureAwait(false)).Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,
             info: s => logger.LogInformation(DomainParameter.LogEventId, "业务桥接：{Message}", s),
             warn: s => logger.LogWarning(DomainParameter.LogEventId, "业务桥接：{Message}", s),
             onGoodsChanged: (cell, hasGoods) => runtime.SetGoodsStateAsync(cell, hasGoods));
@@ -196,7 +203,8 @@ public sealed class KernelSessionFactory(
                 return set;
             },
             options.Projection.PeriodMs,
-            warn: s => logger.LogWarning(DomainParameter.LogEventId, "{Message}", s));
+            warn: s => logger.LogWarning(DomainParameter.LogEventId, "{Message}", s),
+            faultCodeOf: rms => session.Gateway.View(rms)?.FaultCode ?? 0);
         session.Runtime.SnapshotPublished += writer.OnSnapshot;
         session.Gateway.Telemetry += writer.OnTelemetry;
         session.AttachProjection(writer);
