@@ -28,6 +28,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
     private sealed class Row
     {
         public required StrategyJob Job;
+        public (IReadOnlyList<int> Vehicles, bool Quarantined, string? Text) Held = (Array.Empty<int>(), false, null);   // 起终点被谁占住
         public readonly List<(int Col, long Lb)> Ranked = new();   // yzc: 按 (LB, RmsId) 排好的可试候选
         public SkipReason? FilterReason;                            // yzc: 无候选时的原因
         public int Tried;                                           // yzc: Ranked 中已安排试算的前缀长度
@@ -95,15 +96,19 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         }
 
         // ---------- ② 边级过滤 + 时间下界排序（粗筛）----------
+        var endpoints = new EndpointOccupancy(snap);
         for (int ri = 0; ri < rows.Count; ri++)
         {
             var row = rows[ri];
             var reasons = new List<SkipReason>();
+            row.Held = endpoints.Of(row.Job.Pickup, row.Job.Dropoff);
             for (int ci = 0; ci < vehicles.Count; ci++)
             {
                 var v = vehicles[ci];
                 var why = EdgeFilter(row.Job, v, energy[v.RmsId]);
                 if (why is not null) { reasons.Add(why.Value); continue; }
+                // 起终点被别的车占住：除占位车自己外谁去都不可行，不进试算（占位车自己能接就由它接）
+                if (row.Held.Quarantined || row.Held.Vehicles.Any(r => r != v.RmsId)) { reasons.Add(SkipReason.EndpointOccupied); continue; }
                 var lb = planner.JobLowerBoundTicks(Request(snap, row.Job, v));
                 if (lb is null) { reasons.Add(SkipReason.Infeasible); continue; }   // yzc: 拓扑确定不可达
                 row.Ranked.Add((ci, lb.Value));
@@ -238,7 +243,8 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                 : row.AnyUnknown ? SkipReason.TrialUnknown
                 : row.AnyEnergyFail ? SkipReason.EnergyInsufficient
                 : SkipReason.Infeasible;
-            skipped.Add(new SkippedJob(row.Job.JobId, reason, untriedBeyondK ? $"K 外未查 {row.Ranked.Count - row.Tried} 车" : null));
+            var detail = new[] { row.Held.Text, untriedBeyondK ? $"K 外未查 {row.Ranked.Count - row.Tried} 车" : null }.Where(x => x is not null).ToList();
+            skipped.Add(new SkippedJob(row.Job.JobId, reason, detail.Count == 0 ? null : string.Join("；", detail), row.Held.Text is null ? null : row.Held.Vehicles));
         }
 
         bool selectionComplete = sel.SelectionComplete;
@@ -267,6 +273,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         if (!_cfg.Layer.AllowChangeLayer && (v.Pose.Layer != job.Pickup.Layer || job.Pickup.Layer != job.Dropoff.Layer))
             return SkipReason.LayerChangeForbidden;
         if (_cfg.Charging.Enabled && e.Wh is null) return SkipReason.EnergyUnknown;   // yzc: 遥测未知生产默认不派新单
+        if (_cfg.Charging.Enabled && e.SocPercent < _cfg.Charging.ChargeThreshold) return SkipReason.EnergyInsufficient;   // 低电量线以下不派新任务，等充电
         // yzc: 【章节12-Shk-策略模块】巷道不是边级硬过滤（§3.2/ST-25），只在 Cost 里加 LaneCongestionPenalty 软项
         return null;
     }
@@ -274,7 +281,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
     private static SkipReason MostSpecific(List<SkipReason> reasons)
     {
         // yzc: 多车各自原因不同时，取"最接近可行"的原因，便于业务判断留池等待
-        foreach (var r in new[] { SkipReason.EnergyUnknown, SkipReason.Infeasible,
+        foreach (var r in new[] { SkipReason.EndpointOccupied, SkipReason.EnergyUnknown, SkipReason.EnergyInsufficient, SkipReason.Infeasible,
                      SkipReason.LayerChangeForbidden, SkipReason.CapabilityMismatch })
             if (reasons.Contains(r)) return r;
         return SkipReason.NoCandidateVehicle;

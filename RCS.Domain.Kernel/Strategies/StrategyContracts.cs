@@ -202,6 +202,7 @@ public enum SkipReason
     LayerChangeForbidden,
     EnergyInsufficient,
     EnergyUnknown,
+    EndpointOccupied,      // 起点或终点被别的车占住（或被隔离），谁去都不可行：挂起等它离开，不试算
     Infeasible,            // yzc: 已试算的候选全部确定不可行
     TrialUnknown,          // yzc: 有试算被预算截断（Unknown），且无可行边
     TrialBudgetExhausted,  // yzc: 候选未试算完就耗尽 MaxTrialsPerRound
@@ -223,7 +224,8 @@ public sealed record Assignment(string JobId, int Segment, int RmsId, long CostT
 public sealed record MatchingScope(IReadOnlyList<string> ScannedJobIds, IReadOnlyList<string> SelectedJobIds,
     IReadOnlyList<int> CandidateRmsIds, string KnownGraphHash);
 
-public sealed record SkippedJob(string JobId, SkipReason Reason, string? Detail = null);
+/// <param name="Blockers">占住起点 / 终点的车号（没有被占为 null；被隔离时为空列表）</param>
+public sealed record SkippedJob(string JobId, SkipReason Reason, string? Detail = null, IReadOnlyList<int>? Blockers = null);
 
 public sealed record AssignmentResult(
     IReadOnlyList<Assignment> Assignments,

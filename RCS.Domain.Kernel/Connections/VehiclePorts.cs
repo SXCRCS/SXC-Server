@@ -38,6 +38,8 @@ public interface IVehicleEventPort {
     // yzc: 【章节8.3-Shk-车辆状态机】E-10 §8.13 ②′：作废全部命令的异步确认（只有声明 AsyncInvalidateAck 的车型需要发）。
     // yzc: 默认实现为空访问器：不声明该能力的适配层不必实现，已有实现类不受影响
     event Action<VehicleCommandsInvalidated>? CommandsInvalidated { add { } remove { } }
+    // 车空闲证据：成立期间约每秒报一次，内核据此自动解除故障 / 收尾 / 重启待续；默认空访问器，不实现的适配层不受影响
+    event Action<VehicleIdleConfirmed>? IdleConfirmed { add { } remove { } }
 }
 
 /// <summary>

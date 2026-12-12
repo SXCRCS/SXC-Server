@@ -5,9 +5,11 @@
       "commandName": "Project",
       "launchUrl": "api",
       "environmentVariables": {
-        "ASPNETCORE_ENVIRONMENT": "Development"
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "Kernel__Simulation__Enabled": "true",
+        "Kernel__Simulation__AllowReset": "true"
       },
-      "applicationUrl": "http://127.0.0.1:9012"
+      "applicationUrl": "http://127.0.0.1:9013"
     }
   }
 }

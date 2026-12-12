@@ -28,6 +28,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
     private readonly Action<VehicleOnline> _onOnline;
     private readonly Action<VehicleFaulted> _onFaulted;
     private readonly Action<VehicleTelemetry> _onTelemetry;
+    private readonly Action<VehicleIdleConfirmed> _onIdle;
     private readonly Action<VehicleCommandsInvalidated> _onInvalidated;   // yzc: 【章节8.3-Shk-车辆状态机】E-10 R5：作废全部命令的异步确认
 
     private readonly ReservationTable _table = new();
@@ -140,6 +141,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         _onFaulted = e => Post(e, () => _exec.OnFaultedAsync(e));
         _onTelemetry = e => Post(e, () => OnTelemetryAsync(e));
         _onInvalidated = e => Post(e, () => _life.OnCommandsInvalidatedAsync(e));   // yzc: 【章节8.3-Shk-车辆状态机】E-10 R5
+        _onIdle = e => Post(e, () => _exec.OnIdleConfirmedAsync(e));
         eventPort.PositionChanged += _onPosition;
         eventPort.TaskProgress += _onProgress;
         eventPort.Offline += _onOffline;
@@ -147,6 +149,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         eventPort.Faulted += _onFaulted;
         eventPort.Telemetry += _onTelemetry;
         eventPort.CommandsInvalidated += _onInvalidated;
+        eventPort.IdleConfirmed += _onIdle;
         StartLoop();   // yzc: 【章节13-编排层】启动单写者循环（构造期间投递的消息排在队列里，循环启动后依次处理）
     }
 
@@ -415,7 +418,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         }
         // yzc: 【章节13-编排层】构造规划依据（不可变快照）与路线号；非试算时该车进入"规划在途"——规划结果提交（或失败）之前不给它签发新许可，
         // yzc: 其许可请求进待重评估（§8.9 Defer 条件 1），第③段处理完即解除
-        var basis = _dispatch.MakePlanBasis(v, null, goalCell: goalCellIdx);
+        var basis = _dispatch.MakePlanBasis(v, null, a.Admission?.YieldTo is { Count: > 0 } yieldTo ? yieldTo.ToHashSet() : null, goalCellIdx);
         if (await _dispatch.NewRouteIdAsync(v).ConfigureAwait(false) is not string routeId)
             return new MoveResult(false, null, RouteFailReason.None, "路线号序列不可用（存储异常），本次不规划", RequestId: reqId);
         if (!dryRun) v.PlanningInFlightCount++;   // shk：规划在途计数加一（与 SubmitFinish 成对）【迁移方案§5-C-11】
@@ -615,5 +618,6 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
                 v.StateDetail, v.StateSinceUtc, v.OnlineSinceUtc, v.PendingRegistration?.Cell,   // yzc: 【章节8.3-Shk-车辆状态机】E-10 R8：说明 / 进入 UTC / 失联时长 / 待确认登记
                 // yzc: 【章节10-Shk-指令与任务状态机】E-11：取消中、最近一条已结束路线的结果、两种冻结独立可查
                 v.CancelPending, v.Route == null ? v.RouteState?.RouteId : null, v.Route == null ? v.RouteState?.Status : null, v.DispatchUnknown,
-                v.LastEndedRequestId, v.LastEndedOutcome);   // yzc: 【章节12-Shk-策略模块】E-13：最近一个已结束请求的号与结局（墓碑）
+                v.LastEndedRequestId, v.LastEndedOutcome,
+                v.State == VehicleState.Idle && Now - v.IdleAtTick <= 3, v.IdleCarrying);   // yzc: 【章节12-Shk-策略模块】E-13：最近一个已结束请求的号与结局（墓碑）
 }

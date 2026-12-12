@@ -19,6 +19,8 @@ namespace Kean.Domain.Kernel.Repositories
     public interface IKernelJobRepository
     {
         Task<List<KernelJobModel>> GetActiveJobsAsync(string siteId);
+        /// <summary>sinceUtc 之后正常完成的充电作业（充电次数统计用）</summary>
+        Task<List<KernelJobModel>> GetCompletedChargingJobsAsync(string siteId, DateTime sinceUtc);
         Task<List<OutboxMsgModel>> GetPendingOutboxAsync(string siteId);
         Task<long> GetMaxOutboxSeqAsync(string siteId);
         Task<KernelJobModel?> GetJobForUpdateAsync(string siteId, string jobId);

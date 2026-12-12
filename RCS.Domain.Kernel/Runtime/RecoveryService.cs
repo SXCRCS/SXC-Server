@@ -108,6 +108,7 @@ internal sealed class RecoveryService
             // yzc: 【章节8.3-Shk-车辆状态机】E-10 R7：判定规则抽成纯函数 VehicleStateRules.Rebuild——写组自身不一致（生命周期与对外投影一个说人工态一个不说、
             // yzc: 违反不变量、进入时刻在未来）一律按更保守的一方重建并报 Critical，不让故障车被重建成定位中后自洽洗白
             var dec = VehicleStateRules.Rebuild(sv.StateRecord, sv.State, _clock.UtcNow);
+            v.AwaitIdleAfterRestart = _cfg.AutoRecoverOnReconnect && (v.Route != null || v.Residual != null);
             _vehicles[v.RmsId] = v;
             await _life.InitLifeAsync(v, dec.Life, online: true, VehicleStateCause.Rebuilt, "重启重建", keepCause: dec.KeepCause, sinceUtc: dec.SinceUtc, keepDetail: dec.Detail).ConfigureAwait(false);
             v.RestoredOfflineSinceUtc = dec.OfflineSinceUtc;   // yzc: E-10 R3：库里为不在线的车，恢复超时置离线时沿用原离线起点（离线超时跨重启连续）

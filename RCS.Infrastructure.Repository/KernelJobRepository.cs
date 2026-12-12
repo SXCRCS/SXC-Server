@@ -30,6 +30,15 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<List<KernelJobModel>>(rows.AsUtc());
         }
 
+        public async Task<List<KernelJobModel>> GetCompletedChargingJobsAsync(string siteId, DateTime sinceUtc)
+        {
+            var rows = await database.From<kernel_job>()
+                .Where(j => j.site_id == siteId && j.kind == "Charging" && j.status == "Completed" && j.updated_at_utc >= sinceUtc)
+                .Select()
+                .ConfigureAwait(false);
+            return mapper.Map<List<KernelJobModel>>(rows.AsUtc());
+        }
+
         public async Task<List<OutboxMsgModel>> GetPendingOutboxAsync(string siteId)
         {
             var rows = await database.From<outbox_msg>()

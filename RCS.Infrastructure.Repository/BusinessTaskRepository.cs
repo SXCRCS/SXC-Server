@@ -86,7 +86,7 @@ namespace Kean.Infrastructure.Repository
             return bound;
         }
 
-        /// <summary>仅当状态或车号变化时更新进度（避免无意义刷新 update_time）</summary>
+        /// <summary>仅当状态或车号变化时更新进度（避免无意义刷新 update_time）；不覆盖业务刚写入的取消（900）/ 改车（600），只有改车处理完清回 0 时可以替换 600</summary>
         public async Task UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime)
         {
             var cur = await database.From<rms_tasks>()
@@ -98,13 +98,15 @@ namespace Kean.Infrastructure.Repository
                 return;
             }
 
+            // 条件写在 UPDATE 里：上面读完之后业务才写入的取消 / 改车也不会被盖掉，留给下一轮扫描处理
+            int replaceable = status == 0 ? 600 : 0;
             await database.From<rms_tasks>()
-                .Where(t => t.Task_no == taskNo)
+                .Where(t => t.Task_no == taskNo && (t.status < 600 || t.status == replaceable))
                 .Update(new { status, Rms_Id = rmsId, Rms_no = rmsId, update_time = updateTime })
                 .ConfigureAwait(false);
         }
 
-        /// <summary>单事务批量更新进度（每片 200 行参数化 VALUES，仅变更行实际写入）</summary>
+        /// <summary>单事务批量更新进度（每片 200 行参数化 VALUES，仅变更行实际写入）；业务已写入取消（900）/ 改车（600）的行不动，留给下一轮扫描处理</summary>
         public async Task UpdateProgressBatchAsync(IReadOnlyList<(long TaskNo, int Status, int RmsId)> items, DateTime updateTime)
         {
             if (items == null || items.Count == 0) return;
@@ -126,7 +128,7 @@ namespace Kean.Infrastructure.Repository
                     dp.Add($"@s{i}", item.Status, DbType.Int32);
                     dp.Add($"@r{i}", item.RmsId, DbType.Int32);
                 }
-                sb.Append(") AS v(task_no, status, rms_id) ON t.Task_no = v.task_no WHERE ISNULL(t.status, -1) <> v.status OR ISNULL(t.Rms_Id, -1) <> v.rms_id OR ISNULL(t.Rms_no, -1) <> v.rms_id");
+                sb.Append(") AS v(task_no, status, rms_id) ON t.Task_no = v.task_no WHERE ISNULL(t.status, -1) < 600 AND (ISNULL(t.status, -1) <> v.status OR ISNULL(t.Rms_Id, -1) <> v.rms_id OR ISNULL(t.Rms_no, -1) <> v.rms_id)");
                 await database.ExecuteAsync(sb.ToString(), dp).ConfigureAwait(false);
             }
         }

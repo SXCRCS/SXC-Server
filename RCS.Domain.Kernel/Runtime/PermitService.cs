@@ -146,7 +146,7 @@ internal sealed class PermitService
         if (_state.RunState != SiteRunState.Running || v.State != VehicleState.Working || !RouteStateRules.AcceptsGrants(v.RouteStatus, v.RouteState?.CancelMode) || v.CancelRequested)   // yzc: 【章节10-Shk-指令与任务状态机】E-11：可签发 = 活跃且未请求取消（纯规则）
             return new PermitBlocker(null, next, WaitReason.NotReady);
         // yzc: 编排层 #3/#15：冻结新增许可（下发结果未知 / 落库待对账）；已在许可内的请求仍由 EvaluatePermit 幂等返回 Grant(g)，不撤销
-        if (v.Freeze != null) return new PermitBlocker(null, next, WaitReason.NotReady);
+        if (v.Freeze != null || v.AwaitsIdle) return new PermitBlocker(null, next, WaitReason.NotReady);
         // yzc: 段许可更新 Defer 三条：① 新路线还没定；② 车还没确认收到这条路线；③ 没有软预约窗口，判据② 没法比原窗口（如重启后待重规划）
         if (v.PlanningInFlight) cause = DeferCause.PlanningInFlight;
         else if (v.DispatchUnconfirmed) cause = DeferCause.DispatchUnconfirmed;

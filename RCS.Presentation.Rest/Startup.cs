@@ -41,6 +41,10 @@ namespace Kean.Presentation.Rest
         /// </summary>
         public void ConfigureServices(IServiceCollection services) =>
             DependencyInject(services
+                .AddScoped<Application.Command.Implements.SimulationResetService>()
+                .AddScoped<Domain.Kernel.Repositories.ISimulationResetStore>(_ =>
+                    new Infrastructure.Repository.SimulationResetStore(configuration["Database:Default:ConnectionString"],
+                        configuration["Kernel:Simulation:Database"]))
                 // shk：先按 appsettings 的 Kernel 节注册绑定好的内核配置（内核领域与仓储里的 TryAdd 默认值就不会生效）【迁移方案§2.3.12 E-1】
                 .AddSingleton(configuration.GetSection("Kernel").Get<Domain.Kernel.KernelOptions>() ?? new Domain.Kernel.KernelOptions())
                 .AddSingleton(configuration.GetSection("Kernel:Galaxis").Get<Infrastructure.Connection.Kernel.Galaxis.GalaxisOptions>() ?? new Infrastructure.Connection.Kernel.Galaxis.GalaxisOptions())

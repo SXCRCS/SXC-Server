@@ -31,6 +31,7 @@ internal interface IExecutorHost {
     void RaiseOnline(VehicleOnline e);
     void RaiseTelemetry(VehicleTelemetry e);
     void RaiseInvalidated(VehicleCommandsInvalidated e);
+    void RaiseIdleConfirmed(VehicleIdleConfirmed e);
     void Log(int rmsId, string message);
     /// <summary>异常类日志（Warning 级）</summary>
     void Warn(int rmsId, string message);
@@ -85,6 +86,8 @@ internal sealed class VehicleExecutor {
     private int _settleCount;
     private DateTime _lastSettleSampleAt = DateTime.MinValue;   // shk：最近一次计入停稳帧数的采样时刻（MinSettleIntervalMs 用）
     private VehicleStatus? _last;
+    private DateTime _lastSendAt = DateTime.MinValue;   // 最近一次给车发帧的时刻（任何指令）：刚发过指令的车不算空闲
+    private DateTime _idleReportAt = DateTime.MinValue;   // 最近一次上报空闲证据的时刻（成立期间每秒一次）
 
     // ---------- 路线执行 ----------
     private Route? _route;
@@ -110,6 +113,7 @@ internal sealed class VehicleExecutor {
     private bool _liftAsking;                 // shk：L1：进梯许可问询在途
     private DateTime _retryAt = DateTime.MinValue;   // shk：落库 / 编码失败后的重试时刻
     private DeviceTask? _recovered;           // shk：重启后从库里取回、尚未对账的活动任务
+    private DateTime? _recoverSince;          // 重启对账等待起点：车在动 / 任务中时顺延，超时仍无结论才报故障
     private DeviceTask? _retryNew;            // shk：T7：落库失败（提交结果不明）的新任务；同一段重试沿用原 TaskId，不换号盲插
     private readonly Dictionary<long, DeviceTask> _unsaved = new();   // shk：T7：状态落库失败的设备任务（按 TaskId 只留最新状态），补写成功前不发新任务
     private bool _fenced;                     // shk：T7：写权已被新会话接管（台账拒写），本实例不再补写、不再发新任务
@@ -341,6 +345,28 @@ internal sealed class VehicleExecutor {
         if (_recovered != null) await ReconcileRecoveredAsync(s).ConfigureAwait(false);
         else await OnTaskStatusAsync(s).ConfigureAwait(false);
         await AdvanceAsync().ConfigureAwait(false);
+        ReportIdle(s);
+    }
+
+    /// <summary>
+    /// 车是否真的空闲：就绪 / 充电中、不在动、无故障、连续 IdleFrames 帧停稳在同一条码格、车上没有未结束的任务（收到未完成 / 申请自恢复都算有）、
+    /// AckTimeoutMs 内没给它发过帧（避免指令还在路上）。提升机格里一律不算：梯可能在动或不在本层，只能人工确认
+    /// </summary>
+    private bool IdleEvidence(VehicleStatus s) =>
+        _online && !SendBlocked && !Opt.Shadow && !_liftRiding
+        && s.Run is VehicleRunState.Ready or VehicleRunState.Charging && !s.Moving && !s.PalletFault && s.Faults.Count == 0
+        && s.Cell is int c && _settleCell == c && _settleCount >= Math.Max(Opt.IdleFrames, Opt.SettleFrames) && LiftOfCell(c) == null
+        && (s.TaskNo == 0 || s.TaskResult is VehicleTaskResult.Success or VehicleTaskResult.Error)
+        && Now - _lastSendAt > TimeSpan.FromMilliseconds(Opt.AckTimeoutMs);
+
+    private void ReportIdle(VehicleStatus s) {
+        if (!IdleEvidence(s)) { _idleReportAt = DateTime.MinValue; return; }
+        var now = Now;
+        if (now - _idleReportAt < TimeSpan.FromSeconds(1)) return;
+        _idleReportAt = now;
+        bool clean = _task == null && !RouteActive && _pending == null && _stopping == null && _recovered == null && _service == null && _invalidateRequestId == null;
+        bool? carrying = s.PalletRaised == false ? false : s.PalletRaised == true && s.Load == LoadState.Loaded ? true : null;
+        _h.RaiseIdleConfirmed(new VehicleIdleConfirmed(RmsId, s.Cell!.Value, clean, carrying));
     }
 
     private bool Settled => _settleCell != null && _settleCount >= Math.Max(1, Opt.SettleFrames);
@@ -354,6 +380,7 @@ internal sealed class VehicleExecutor {
         if (!Settled || _liftRiding) return false;
         if (CanEStop || _task is null || _task.Kind == DeviceTaskKind.Wait || _task.WireTaskNo is not int no) return true;
         if (s.TaskNo == no) return s.TaskResult is VehicleTaskResult.Success or VehicleTaskResult.Error or VehicleTaskResult.Relocate;
+        if (IdleEvidence(s)) return true;   // 车已回执过、现在却空闲且报别的任务号（如车重启过）：这条任务已不在车上
         return _task.Status is DeviceTaskStatus.Sent or DeviceTaskStatus.Unknown && Now - _sentAt > TimeSpan.FromMilliseconds(Opt.AckTimeoutMs);
     }
 
@@ -467,7 +494,7 @@ internal sealed class VehicleExecutor {
     private async Task AdvanceAsync() {
         if (Opt.Shadow) return;
         for (int guard = 0; guard < 32; guard++) {
-            if (_invalidateRequestId != null && _task == null && _stopping == null) {
+            if (_invalidateRequestId != null && _task == null && _stopping == null && _recovered == null) {   // 重启前的任务没对完账：车可能还在走，不能确认已作废
                 if (!_online) return;   // shk：离线期间不发确认，上线后再发
                 TryAckInvalidate();
                 continue;
@@ -489,7 +516,7 @@ internal sealed class VehicleExecutor {
         var req = _invalidateRequestId!;
         _invalidateRequestId = null;
         _done = true; _cancelling = false; _pending = null; _askRoute = null;
-        _h.RaiseInvalidated(new VehicleCommandsInvalidated(RmsId, req, true));
+        _h.RaiseInvalidated(new VehicleCommandsInvalidated(RmsId, req, true, Cell: _settleCell ?? _cell));
     }
 
     // shk：取消收尾：收到过取消且车停在任务边界 → 报 Cancelled(停稳步 = 已执行步)，路线终结
@@ -735,6 +762,7 @@ internal sealed class VehicleExecutor {
 
     private async Task SendFrameAsync(byte[] frame) {
         if (SendBlocked) { _h.Log(RmsId, "本实例已被接管或网关正在关闭，不发帧"); return; }
+        _lastSendAt = Now;
         try { await _h.Link.SendAsync(RmsId, frame).ConfigureAwait(false); }
         catch (ObjectDisposedException ex) { _h.Log(RmsId, $"链路已封口，不发帧：{ex.Message}"); }
         catch (Exception ex) { _h.Warn(RmsId, $"发帧失败（回执超时后同号重发）：{ex.Message}"); }
@@ -958,26 +986,30 @@ internal sealed class VehicleExecutor {
     // shk：重启对账（§2.3.11 第五节）
     // =====================================================================
 
+    /// <summary>
+    /// 重启前的活动任务与车对账：车报同号完成 → 补记完成；车有空闲证据 → 任务已不在车上，记取消（位置由内核按空闲证据登记）；
+    /// 车还在动 / 任务中 → 继续等；停着却说不清（收到未动、申请自恢复、没有条码等）超过 StopEvidenceTimeoutMs → 标结果不明并报故障
+    /// </summary>
     private async Task ReconcileRecoveredAsync(VehicleStatus s) {
         var t = _recovered!;
         if (t.Kind == DeviceTaskKind.Wait) { _recovered = null; await SaveTaskAsync(t with { Status = DeviceTaskStatus.Cancelled, FinishedUtc = Now }).ConfigureAwait(false); return; }
-        if (s.TaskNo == t.WireTaskNo) {
-            if (s.TaskResult == VehicleTaskResult.Success && Settled && (t.Kind != DeviceTaskKind.Straight || _settleCell == t.ToCell)) {
-                _recovered = null;
-                await SaveTaskAsync(t with { Status = DeviceTaskStatus.Completed, FinishedUtc = Now }).ConfigureAwait(false);
-                _h.Log(RmsId, $"重启对账：任务 {t.WireTaskNo} 车上已完成，补记完成");
-            } else if (s.TaskResult is VehicleTaskResult.Received or VehicleTaskResult.Duplicate || s.Run == VehicleRunState.Busy) {
-                // shk：车还在执行：继续等
-            } else if (s.TaskResult is VehicleTaskResult.Error or VehicleTaskResult.Relocate) {
-                _recovered = null;
-                await SaveTaskAsync(t with { Status = DeviceTaskStatus.Unknown }).ConfigureAwait(false);
-                Fault("RecoverMismatch", $"重启对账：任务 {t.WireTaskNo} 车报异常（{s.RawTaskResult}），交内核恢复 / 人工登记");
-            }
+        if (s.TaskNo == t.WireTaskNo && s.TaskResult == VehicleTaskResult.Success && Settled && (t.Kind != DeviceTaskKind.Straight || _settleCell == t.ToCell)) {
+            _recovered = null;
+            await SaveTaskAsync(t with { Status = DeviceTaskStatus.Completed, FinishedUtc = Now }).ConfigureAwait(false);
+            _h.Log(RmsId, $"重启对账：任务 {t.WireTaskNo} 车上已完成，补记完成");
             return;
         }
+        if (IdleEvidence(s)) {
+            _recovered = null;
+            await SaveTaskAsync(t with { Status = DeviceTaskStatus.Cancelled, FinishedUtc = Now }).ConfigureAwait(false);
+            _h.Log(RmsId, $"重启对账：库里活动任务号 {t.WireTaskNo}，车上报 {s.TaskNo}（结果 {s.RawTaskResult}）且空闲停稳在 Cell{s.Cell}，任务已不在车上，记取消");
+            return;
+        }
+        if (_recoverSince == null || s.Moving || s.Run is VehicleRunState.Busy or VehicleRunState.ManualMoving) { _recoverSince = Now; return; }
+        if (Now - _recoverSince.Value <= TimeSpan.FromMilliseconds(Opt.StopEvidenceTimeoutMs)) return;
         _recovered = null;
         await SaveTaskAsync(t with { Status = DeviceTaskStatus.Unknown }).ConfigureAwait(false);
-        Fault("RecoverMismatch", $"重启对账：库里活动任务号 {t.WireTaskNo}，车上报 {s.TaskNo}，标为结果不明，交内核恢复 / 人工登记");
+        Fault("RecoverMismatch", $"重启对账：库里活动任务号 {t.WireTaskNo}，车上报 {s.TaskNo}（结果 {s.RawTaskResult}、状态 {s.RawCarStatus}），{Opt.StopEvidenceTimeoutMs} ms 内不能证明车空闲，标为结果不明");
     }
 
     // =====================================================================

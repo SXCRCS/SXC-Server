@@ -42,8 +42,44 @@ namespace Kean.Domain.Kernel
         /// <summary>shk：触发线取值的旧字典键（sys_dict_data.code）</summary>
         public string ChargeThresholdDict { get; set; } = "不分配任务的电量";
 
-        /// <summary>shk：充到该电量百分比结束（旧 ChargeEnd 写死 95）；须大于触发线</summary>
-        public double ResumeThreshold { get; set; } = 95;
+        /// <summary>满电电量：LeaveWhenFull = true 时充到它就结束并离桩；须大于触发线</summary>
+        public double ResumeThreshold { get; set; } = 90;
+
+        /// <summary>关机保护线（%）：低于它告警（车辆自己关机）</summary>
+        public double ShutdownSoc { get; set; } = 5;
+
+        /// <summary>低电量保护线（%）：低于它不派车、不自动充电，告警等人工切手动遥控到充电位</summary>
+        public double ProtectSoc { get; set; } = 20;
+
+        /// <summary>工作电量（%）：低于它空闲 IdleWaitLowSec 秒去充，达到它空闲 IdleWaitHighSec 秒去充；充电中的车达到它可被新任务叫走</summary>
+        public double WorkSoc { get; set; } = 60;
+
+        /// <summary>同层充电线（%）：达到它只许同层充电；不配 =（工作电量 + 满电电量）/ 2</summary>
+        public double? SameLayerOnlySoc { get; set; }
+
+        /// <summary>跨层充电开关：电量低于同层充电线时允许跨层找桩</summary>
+        public bool CrossLayerCharge { get; set; } = true;
+
+        /// <summary>true = 充到满电电量自动离桩；false = 充到 100% 后原地待机</summary>
+        public bool LeaveWhenFull { get; set; } = true;
+
+        /// <summary>再充线（%）：离桩后低于它才再次闲充，防止在满电线附近来回跑；设成与满电电量相同 = 不防抖</summary>
+        public double RechargeBelowSoc { get; set; } = 85;
+
+        /// <summary>电量低于工作电量时，空闲多少秒后去充</summary>
+        public double IdleWaitLowSec { get; set; } = 30;
+
+        /// <summary>电量达到工作电量时，空闲多少秒后去充</summary>
+        public double IdleWaitHighSec { get; set; } = 60;
+
+        /// <summary>正常充完多少次后，下一次强制充到 100% 才能工作（被任务叫走的不计次）；0 = 不强制</summary>
+        public int ForceFullEvery { get; set; } = 10;
+
+        /// <summary>充电评估周期（秒），独立于派车</summary>
+        public double EvalPeriodSeconds { get; set; } = 5;
+
+        /// <summary>充电中电量多少分钟没变化就告警；0 = 不告警</summary>
+        public double StallAlarmMinutes { get; set; } = 15;
 
         /// <summary>shk：每桩排队上限（旧系统一桩一车 = 0）</summary>
         public int MaxQueueLength { get; set; } = 0;
@@ -62,6 +98,31 @@ namespace Kean.Domain.Kernel
 
         /// <summary>shk：同一车充电建议冷却（拍）</summary>
         public int CooldownTicks { get; set; } = 60;
+    }
+
+    /// <summary>派车参数（Kernel:Dispatch 节）：候选车数量、重试间隔、空闲占位车让位</summary>
+    public sealed class DispatchOptions
+    {
+        /// <summary>每单先精算估时最短的几辆车</summary>
+        public int K { get; set; } = 5;
+
+        /// <summary>前 K 辆都不行时，只对派不出的单接着往后试，最多试到几辆；等于 K = 不扩展</summary>
+        public int KMax { get; set; } = 20;
+
+        /// <summary>有单没算完时隔多少拍再算；车或任务有变化时立即算</summary>
+        public int RetryIncompleteTicks { get; set; } = 10;
+
+        /// <summary>有单派不出、仍有空闲车时的兜底重试间隔（拍）</summary>
+        public int RetryWaitingTicks { get; set; } = 60;
+
+        /// <summary>空闲车占住任务起终点 / 挡住行驶中的车时，自动移到自由避让点</summary>
+        public bool YieldIdleBlockers { get; set; } = true;
+
+        /// <summary>行驶中的车被空闲车挡住多少拍后，让空闲车移开</summary>
+        public int YieldHoldTicks { get; set; } = 5;
+
+        /// <summary>同一辆车两次让位的最小间隔（拍）</summary>
+        public int YieldCooldownTicks { get; set; } = 30;
     }
 
     /// <summary>
@@ -109,11 +170,14 @@ namespace Kean.Domain.Kernel
         /// <summary>落库限时（毫秒），写入 KernelConfig.StoreTimeoutMs</summary>
         public int StoreTimeoutMs { get; set; } = 5000;
 
-        /// <summary>掉线自动重连：true = 掉线不转维护，重新上线后按车上报的位置自动登记并恢复调度（不等人工）；写入 KernelConfig.AutoRecoverOnReconnect</summary>
+        /// <summary>掉线自动恢复：true = 掉线、故障或重启后，车报空闲且停稳就按上报位置自动登记并恢复调度（人工转的维护除外）；写入 KernelConfig.AutoRecoverOnReconnect</summary>
         public bool AutoRecoverOnReconnect { get; set; } = false;
 
         /// <summary>定位中且掉线超过多少拍转维护（原 KernelConfig 默认 300）；0 = 不转。AutoRecoverOnReconnect = true 时强制按 0 处理</summary>
         public int OfflineMaintenanceTicks { get; set; } = 300;
+
+        /// <summary>重启后全场最多等几拍再开始派车：没上报的车照旧占着自己的格，不拖住别的车；写入 KernelConfig.RecoveryTimeoutTicks，0 = 不等</summary>
+        public int RecoveryTimeoutTicks { get; set; } = 2;
 
         /// <summary>连续多少毫秒收不到车的心跳判离线（TCP 适配器用）</summary>
         public int VehicleOfflineMs { get; set; } = 3000;
@@ -131,6 +195,9 @@ namespace Kean.Domain.Kernel
 
         /// <summary>shk：Active 的充电策略配置（Kernel:Charging 节）【迁移方案§2.3.12 E-3】</summary>
         public ChargingOptions Charging { get; set; } = new();
+
+        /// <summary>派车参数（Active）</summary>
+        public DispatchOptions Dispatch { get; set; } = new();
 
         /// <summary>shk：业务桥接参数（Kernel:Bridge 节）【迁移方案§2.3.12 E-3】</summary>
         public BridgeOptions Bridge { get; set; } = new();

@@ -232,6 +232,7 @@ internal sealed class VehicleLifecycle
             return RejectManual(v, Locating, VehicleStateCause.ManualExit, StateRejectKind.ManualPrecondition,
                                 $"带附加冻结格 {string.Join(",", v.ExtraCells.OrderBy(c => c))}，拒绝退出维护：请先到现场确认并人工登记位置（§8.13）", op);
         if (!await TransitAsync(v, Locating, VehicleStateCause.ManualExit, "人工退出维护", op).ConfigureAwait(false)) return ManualResult.No("迁移被拒（见告警）");
+        v.IdleRecoverCount = 0;
         _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"车{v.RmsId} 退出维护，等待定位确认");
         return ManualResult.Ok("已退出维护，等待定位确认");
     }
@@ -251,14 +252,15 @@ internal sealed class VehicleLifecycle
     /// yzc:     声明了 → 调用返回只代表已发出：车进"待确认登记"（置已请求取消，不再签发），收到同号确认事件后**重新校验**再提交，失败 / 超时（附录 A #39）拒绝；
     /// yzc: ③④ 提交见 CommitRegistration。任何一步不过，占用与状态都不变
     /// </summary>
-    public async Task<ManualResult> ManualRegisterPositionAsync(VehicleRuntime v, int cell, string? op) {
+    /// <param name="invalidate">车没有路线也要先让适配层作废命令（执行器侧还有没结束的任务时）</param>
+    public async Task<ManualResult> ManualRegisterPositionAsync(VehicleRuntime v, int cell, string? op, bool invalidate = false) {
         if (v.PendingRegistration is { } pr)
             return RejectManual(v, Locating, VehicleStateCause.ManualRegister, StateRejectKind.ManualPrecondition,
                                 $"上一条人工登记（Cell{pr.Cell}，请求 {pr.RequestId}）正等适配层确认作废，请等确认或超时后再登记", op);
         if (ValidateRegisterCell(v, cell) is { } bad)
             return RejectManual(v, Locating, VehicleStateCause.ManualRegister, StateRejectKind.ManualPrecondition,
                                 $"拒绝人工登记到 Cell{cell}：{bad}；占用与状态不变", op);
-        if (v.Route == null && v.Residual == null) return await CommitRegistrationAsync(v, cell, op).ConfigureAwait(false);
+        if (v.Route == null && v.Residual == null && !invalidate) return await CommitRegistrationAsync(v, cell, op).ConfigureAwait(false);
 
         bool async = (v.Model.Devices & DeviceCapabilities.AsyncInvalidateAck) != 0;
         string requestId = $"INV{_clock.UtcNow:yyyyMMddHHmmssfff}-{++_invalidateSeq}-V{v.RmsId}";   // yzc: 含 UTC：重启后计数归零也不会与迟到的旧确认撞号
@@ -284,6 +286,12 @@ internal sealed class VehicleLifecycle
 
     private long _invalidateSeq;
 
+    /// <summary>空闲证据触发的自动登记所用的操作人标识</summary>
+    public const string AutoOperator = "空闲自动恢复";
+
+    /// <summary>本车执行槽上的或刚失败的作业号（自动恢复记账用；没有作业的不计次）</summary>
+    public static string? RecoverJobOf(VehicleRuntime v) => v.Route?.Job?.JobId ?? v.Residual?.Route.Job?.JobId ?? v.Pending?.Job.JobId ?? v.Continuation?.Job.JobId ?? v.FailedJob;
+
     /// <summary>yzc: 【章节8.3-Shk-车辆状态机】§8.13 ② 登记格校验：可通行、未隔离、不在他车执行期占用内。通过返回 null</summary>
     public string? ValidateRegisterCell(VehicleRuntime v, int cell) {
         if (cell < 0 || cell >= _map.Cells.Count || _map.Cells[cell].Type == CellType.Wall) return $"Cell{cell} 不可通行";
@@ -298,7 +306,11 @@ internal sealed class VehicleLifecycle
     /// yzc: 撤销排队 / 续程 / 进展
     /// </summary>
     public async Task<ManualResult> CommitRegistrationAsync(VehicleRuntime v, int cell, string? op) {
+        bool failed = v.Life == Fault || (v.Life == Schedulable && v.Route != null);   // 断线重连、等位超时不算做作业出问题
         if (!await TransitAsync(v, Locating, VehicleStateCause.ManualRegister, $"人工登记位置 Cell{cell}", op).ConfigureAwait(false)) return ManualResult.No("迁移被拒（见告警）");
+        if (op != AutoOperator) v.IdleRecoverCount = 0;
+        else if (failed && RecoverJobOf(v) != null && !v.SwitchedManual && !v.AwaitsIdle) v.IdleRecoverCount++;
+        v.AwaitIdleAfterRestart = false; v.SwitchedManual = false; v.FailedJob = null;
         // yzc: 【章节10-Shk-指令与任务状态机】E-11：经进终态的唯一入口 → 已取消（原因 = 人工登记）
         RequestTracker.DeclareEndAll(v, RequestOutcome.Cancelled, $"人工登记位置 Cell{cell}");   // yzc: 【章节12-Shk-策略模块】E-13：路线 / 排队 / 续程里的请求全部按已取消结束
         if (v.Route != null) await _routes.FinishRouteAsync(v, v.Route.Poses[v.ConfirmedStep], RouteStatus.Cancelled, RouteStateCause.ManualRegister, $"人工登记位置 Cell{cell}").ConfigureAwait(false);
@@ -343,6 +355,9 @@ internal sealed class VehicleLifecycle
         if (!e.Success)
             RejectManual(v, Locating, VehicleStateCause.ManualRegister, StateRejectKind.InvalidateNotConfirmed,
                          $"拒绝人工登记到 Cell{pr.Cell}：适配层报告作废失败（{e.Detail ?? "无说明"}）；占用与状态不变", pr.Operator);
+        else if (pr.Operator == AutoOperator && e.Cell is int now && now != pr.Cell)
+            RejectManual(v, Locating, VehicleStateCause.ManualRegister, StateRejectKind.ManualPrecondition,
+                         $"自动恢复登记到 Cell{pr.Cell} 作罢：等确认期间车已停到 Cell{now}，按新位置重来；占用与状态不变", pr.Operator);
         else if (ValidateRegisterCell(v, pr.Cell) is { } bad)
             RejectManual(v, Locating, VehicleStateCause.ManualRegister, StateRejectKind.ManualPrecondition,
                          $"拒绝人工登记到 Cell{pr.Cell}：确认到达时复核不通过（{bad}）；占用与状态不变", pr.Operator);
@@ -393,7 +408,7 @@ internal sealed class VehicleLifecycle
         if (v.State != VehicleState.Working || v.Route is not { } r || v.Pending != null) return;
         // yzc: 【章节8.4-Shk-执行期占用】S2：收尾中只等停稳证据，不续跑（重启还原的收尾中路线已在设备上作废）；
         // yzc: 【章节10-Shk-指令与任务状态机】E-11：已请求取消同理——原来取消请求不落库，重启后被取消的作业在这里按路线作业上下文续跑复活
-        if (v.AwaitsStopEvidence || v.CancelRequested) return;
+        if (v.AwaitsStopEvidence || v.CancelRequested || v.AwaitsIdle) return;
         if (_table.HasRoute(r.RouteId) || v.GrantedStep >= r.LastStep) return;
         // yzc: 重启核对已置待人工（临时路线与续程对不上、未决命令不属于当前路线等）的请求不自动续跑，占用按永久投影保持，等人工
         if (RequestTracker.IsManualRequired(v)) return;

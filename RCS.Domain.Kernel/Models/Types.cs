@@ -163,8 +163,8 @@ public record KernelConfig(
     bool AllowResetAll = true,
     // shk：是否要求构造时必须传入持久化实现；生产必须开，防止漏配时静默退回内存库、重启丢全部占用【迁移方案§1.2-阶段0】
     bool RequireStore = false,
-    // 掉线自动重连：true = 掉线不转维护；重新上线后车报到哪格就按哪格自动登记（等同人工登记位置），
-    // 因掉线超时 / 位置不自洽进的维护也按上报位置自动退出。人工转的维护、故障不受影响。false = 原语义（掉线超时转维护、等人工）
+    // 自动恢复：true = 掉线不转维护，重启前的路线不续跑，停滞只告警；掉线 / 故障 / 收尾 / 重启待续的车报空闲且停稳（IdleConfirmed）后，
+    // 按所在格自动登记（等同人工登记位置）。人工转的维护不受影响。false = 原语义（掉线超时转维护、故障等人工）
     bool AutoRecoverOnReconnect = false)
 {
     /// <summary>
@@ -444,11 +444,17 @@ public record VehiclePositionEvent(
 // yzc: 【章节6.3-Shk-位置事件】E-9：CompletedStep = 已完成步（§2.4 / §6.3.5）：推进取放等"不换格"的步；须在 (c, g]（残余为 (rc, rg]）内且第 c 步到该步全部同格，否则不采信并告警
 public record VehicleTaskProgress(int RmsId, string RouteId, KernelTaskStatus Status, int? StopStep = null, string? Reason = null, int? CompletedStep = null);
 public record VehicleFaulted(int RmsId, string Code, string Message);
+/// <summary>
+/// 空闲证据：车报就绪 / 充电中、停稳在 Cell（连续多帧同一条码）、无故障、车上没有未结束的任务、近期没给它发过指令。
+/// Clean = 执行器侧也没有路线 / 任务 / 待对账项；Carrying = 车上是否带货（顶升在上位且有货 = true，顶升在下位 = false，说不清 = null）
+/// </summary>
+public record VehicleIdleConfirmed(int RmsId, int Cell, bool Clean, bool? Carrying);
 public record VehicleOffline(int RmsId);
 public record VehicleOnline(int RmsId);   // yzc: v0.7 新增：重新上线，随后应上报一条 Confirmed
 // yzc: 【章节8.3-Shk-车辆状态机】E-10 §8.13 ②′：适配层对"作废全部命令"（InvalidateCommandsAsync）的确认。RequestId 与请求一一对应（迟到 / 不匹配的确认丢弃）；
 // yzc: Success = 该车全部路线、许可、推送已作废且车已停稳；false = 作废失败（Detail 说明），内核拒绝登记
-public record VehicleCommandsInvalidated(int RmsId, string RequestId, bool Success, string? Detail = null);
+// Cell = 确认时车停稳的格（不知道为 null）：自动恢复据此复核登记格，车在等待期间又走了就按新位置重来
+public record VehicleCommandsInvalidated(int RmsId, string RequestId, bool Success, string? Detail = null, int? Cell = null);
 // yzc: 避让规格 §1.1 / 批次 A：遥测带上载货 / 顶升高度（为 null 表示不变），内核据此更新本车 Height/Load——规划与避让候选都用真实值，不再恒 Low / Empty
 public record VehicleTelemetry(int RmsId, double BatteryPercent, LoadState? Load = null, HeightState? Height = null);
 

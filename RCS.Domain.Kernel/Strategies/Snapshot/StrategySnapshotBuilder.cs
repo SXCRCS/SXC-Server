@@ -92,6 +92,18 @@ public sealed class StrategySnapshotBuilder
 
     public SiteMap Map => _map;
 
+    /// <summary>长期占着该格的车（静止车的脚下 / 占用格、行驶车的路线终点），升序；执行器判断"挂起的任务能不能重新算"用</summary>
+    public static IReadOnlyList<int> HoldersOf(SiteSnapshot ks, int cell)
+    {
+        var ends = ks.Routes.Where(r => RouteStateRules.IsActive(r.Status)).ToDictionary(r => r.Route.RouteId, r => r.Route.Poses[^1].CellIdx);
+        return ks.Vehicles.Where(v => v.RouteId is not null && ends.TryGetValue(v.RouteId, out int end) ? end == cell
+                : v.LastConfirmed.CellIdx == cell || v.OccupiedCells.Contains(cell))
+            .Select(v => v.RmsId).OrderBy(x => x).ToList();
+    }
+
+    /// <summary>该车最近一次上报的电量（%），没有上报为 null</summary>
+    public double? SocOf(int rmsId) => _telemetry.Latest(rmsId)?.SocPercent;
+
     /// <summary>yzc: 【章节12-Shk-策略模块】E-12：对内核取一次只读快照（执行器每拍只取一次，置脏签名 / 对账 / 组合共用）</summary>
     public Task<SiteSnapshot> CaptureAsync() => _kernel.QueryAsync();
 
@@ -133,6 +145,7 @@ public sealed class StrategySnapshotBuilder
 
             // yzc: 【章节12-Shk-策略模块】E-12：不可派标记唯一映射（DispatchUnknown 取独立标志、CancelPending 置取消位、待终点确认单独成位）
             var blocks = DispatchEligibility.Blocks(v, ks.RunState);
+            if (v is { IdleConfirmed: true, Carrying: true }) blocks |= VehicleBlock.ManualRequired;   // 车上有货：只能由送货段接着用，不派新任务
 
             activeByVehicle.TryGetValue(v.RmsId, out var claim);
             DispatchPurpose? purpose = claim is null ? null : claim.Kind switch

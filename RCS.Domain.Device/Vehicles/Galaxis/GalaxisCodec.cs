@@ -42,7 +42,7 @@ public static class GalaxisCodec {
         int CurX, int CurY, int CurZ, long Distance, uint Barcode,
         int CarStatus, int PalletStatus, int ReserveStatus, int DriveDirection, int HasRack, int Electric,
         byte[] Warnings, int ComponentType, long Usage) {
-        /// <summary>shk：条码属性字节（curBarcode 第 1 字节）；0 = 没扫到码</summary>
+        /// <summary>条码属性字节（curBarcode 第 1 字节）可为 0。四个字节全为 0 才表示未扫码。</summary>
         public int BarcodeAttr => (int)(Barcode >> 24);
         /// <summary>shk：条码里的实时坐标（curBarcode = 属性、X、Y、Z 四字节；厂家日志的 1282801 只是十进制拼接，不是数值）；没扫到码为 null【§2.3.11 F-3】</summary>
         public (int X, int Y, int Z)? BarcodePosition => Barcode == 0 ? null : ((int)((Barcode >> 16) & 0xFF), (int)((Barcode >> 8) & 0xFF), (int)(Barcode & 0xFF));

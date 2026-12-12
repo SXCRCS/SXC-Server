@@ -31,7 +31,12 @@ public sealed record DispatchConfig(
     int RequestReconcileTimeoutTicks = 60,
     int AdmissionWaitLimitTicks = 1200,
     int Parallelism = 1,               // yzc: 试算并行度；配额先按行键/车号划定，结果与并行度无关（ST-5）
-    DispatchBudget? Budget = null)
+    DispatchBudget? Budget = null,
+    int RetryIncompleteTicks = 10,     // 有单没试完（预算 / 搜索截断）时，隔多久再算一轮；车或任务有变化时立即算，不等它
+    int RetryWaitingTicks = 60,        // 有单确定派不出且仍有空闲车时的兜底重试间隔
+    bool YieldIdleBlockers = true,     // 空闲车占住任务起终点 / 挡住行驶中的车时，自动移到自由避让点
+    int YieldHoldTicks = 5,            // 行驶中的车被空闲车挡住多久后让空闲车移开
+    int YieldCooldownTicks = 30)       // 同一辆车两次让位（含找不到停车点）的最小间隔
 {
     public DispatchBudget EffectiveBudget => Budget ?? new DispatchBudget();
 }
@@ -59,9 +64,23 @@ public sealed record ChargingConfig(
     double MaxTelemetryAgeSec = 120,
     int CooldownTicks = 60,
     bool AssumeFullBattery = false,    // yzc: 仅仿真；日志标假设
-    string EnergyModelVersion = "demo-1")
+    string EnergyModelVersion = "demo-1",
+    // ---------- 充电档位（用户 2026-12-11 确定）。ChargeThreshold = 低电量线（低于它不派新任务、空闲立即充）；ResumeThreshold = 满电电量 ----------
+    double ShutdownSoc = 5,            // 关机保护线：低于它只告警
+    double ProtectSoc = 20,            // 低电量保护线：低于它不派车也不自动充，告警等人工遥控去充电
+    double WorkSoc = 60,               // 工作电量：低于它空闲 IdleWaitLowSec 秒去充，否则空闲 IdleWaitHighSec 秒去充；闲充的车达到它可被任务叫走
+    double? SameLayerOnlySoc = null,   // 达到它只许同层充电；不配 =（工作电量 + 满电电量）/ 2
+    bool CrossLayerCharge = true,      // 跨层充电开关（还须有可用提升机）
+    bool LeaveWhenFull = true,         // true = 到满电电量结束并离桩；false = 充到 100% 后原地待机
+    double RechargeBelowSoc = 85,      // 离桩后电量低于它才再次闲充，防止在满电线附近来回跑
+    double IdleWaitLowSec = 30,
+    double IdleWaitHighSec = 60,
+    int ForceFullEvery = 10,           // 正常充完这么多次后，下一次强制充到 100% 才能工作；0 = 不强制
+    double EvalPeriodSeconds = 5,      // 充电评估周期（独立于派车轮）
+    double StallAlarmMinutes = 15)     // 充电中电量这么久没变化就告警；0 = 不告警
 {
     public PowerTable EffectivePower => Power ?? new PowerTable();
+    public double EffectiveSameLayerOnlySoc => SameLayerOnlySoc ?? (WorkSoc + ResumeThreshold) / 2;
 }
 
 // shk：【TCP车辆链路补齐方案 L6】层均衡参数（旧 AutoChangeLayerTask 的字典参数，默认值 = 旧代码字典缺省；StartKernel 的 BuildDispatchAsync 读旧字典填入）。
@@ -120,6 +139,7 @@ public sealed record StrategyConfig(
         Require(d.Wcross >= 0 && d.Wlate >= 0 && d.Wsoc >= 0 && d.LaneCongestionPenalty >= 0, "权重必须非负");
         Require(d.Parallelism >= 1, "并行度必须 ≥1");
         Require(d.DispatchEveryTicks >= 1, "DispatchEveryTicks 必须 ≥1");
+        Require(d.RetryIncompleteTicks >= 1 && d.RetryWaitingTicks >= 1 && d.YieldHoldTicks >= 0 && d.YieldCooldownTicks >= 1, "派车重试 / 让位间隔非法");
         var c = Charging;
         // yzc: 电量软罚分按有效容量换算 SoC，与是否启用充电策略无关：Wsoc>0 就必须有正容量，否则 /0 → NaN/∞ → 负代价边，匹配器整轮抛异常
         Require(d.Wsoc == 0 || c.EffectiveCapacityWh > 0, "Wsoc>0 时 EffectiveCapacityWh 必须 >0");
@@ -127,6 +147,10 @@ public sealed record StrategyConfig(
         {
             Require(c.ResumeThreshold > c.ChargeThreshold, "ResumeThreshold 必须大于 ChargeThreshold");
             Require(c.ChargeThreshold is >= 0 and <= 100 && c.ResumeThreshold <= 100, "阈值必须在 0–100");
+            Require(c.ShutdownSoc >= 0 && c.ShutdownSoc <= c.ProtectSoc && c.ProtectSoc <= c.ChargeThreshold && c.ChargeThreshold <= c.WorkSoc && c.WorkSoc <= c.ResumeThreshold,
+                "充电档位必须满足 关机 ≤ 保护 ≤ 低电量 ≤ 工作 ≤ 满电");
+            Require(c.RechargeBelowSoc <= c.ResumeThreshold && c.EffectiveSameLayerOnlySoc is >= 0 and <= 100, "再充线须 ≤ 满电电量，同层充电线须在 0–100");
+            Require(c.IdleWaitLowSec >= 0 && c.IdleWaitHighSec >= 0 && c.ForceFullEvery >= 0 && c.EvalPeriodSeconds > 0 && c.StallAlarmMinutes >= 0, "充电等待 / 次数 / 周期非法");
             Require(c.SafetyFactor > 1, "k安全 必须 >1");
             Require(c.EffectiveCapacityWh > 0 && c.ReserveWh >= 0, "容量/保底非法");
             Require(c.ChargerReachCongestionFactor >= 1, "到桩估算系数必须 ≥1");

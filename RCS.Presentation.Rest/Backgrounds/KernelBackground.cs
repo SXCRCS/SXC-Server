@@ -40,14 +40,17 @@ namespace Kean.Presentation.Rest.Backgrounds
                 if (driver.StartRetrySec <= 0)
                 {
                     logger.LogError("调度内核未启动：{Reason}；未配置重试（Kernel:StartRetrySec = 0）。", reason);
-                    return;
+                    // 保留后台循环，供管理员手动启动或模拟重置后挂载的新会话使用。
+                    break;
                 }
                 logger.LogWarning("调度内核未启动：{Reason}；{Sec} 秒后重试。", reason, driver.StartRetrySec);
                 try { await Task.Delay(TimeSpan.FromSeconds(driver.StartRetrySec), stoppingToken); }
                 catch (OperationCanceledException) { return; }
             }
 
-            var executorLoop = Task.Run(() => ExecutorLoopAsync(stoppingToken), CancellationToken.None);
+            // 派车执行器与业务桥接各走各的循环：派车算得久不拖住取放货
+            var executorLoop = Task.Run(() => LoopAsync("执行器", driver.PumpExecutorAsync, stoppingToken), CancellationToken.None);
+            var bridgeLoop = Task.Run(() => LoopAsync("业务桥接", driver.PumpBridgeAsync, stoppingToken), CancellationToken.None);
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(Math.Max(50, driver.TickMs)));
             try
             {
@@ -59,10 +62,10 @@ namespace Kean.Presentation.Rest.Backgrounds
             catch (OperationCanceledException)
             {
             }
-            await executorLoop;
+            await Task.WhenAll(executorLoop, bridgeLoop);
         }
 
-        private async Task ExecutorLoopAsync(CancellationToken stoppingToken)
+        private async Task LoopAsync(string name, Func<Task> pump, CancellationToken stoppingToken)
         {
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(Math.Max(50, driver.BridgeTickMs)));
             try
@@ -71,11 +74,11 @@ namespace Kean.Presentation.Rest.Backgrounds
                 {
                     try
                     {
-                        await driver.PumpExecutorAsync();
+                        await pump();
                     }
                     catch (Exception ex)
                     {
-                        logger.LogWarning(ex, "执行器循环异常。");
+                        logger.LogWarning(ex, "{Name}循环异常。", name);
                     }
                 }
             }

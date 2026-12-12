@@ -135,6 +135,8 @@ internal sealed class RouteLifecycle
         _table.RemoveRoute(r.RouteId);
         // yzc: UpdateKUn D-1 收回规则③：有停稳证据 → 清空车尾格（与最后确认位姿同一组写）
         if (stopEvidence) v.TailCells.Clear();
+        if (to == RouteStatus.Completed) { v.IdleRecoverCount = 0; v.FailedJob = null; }   // 走完一段：自动恢复次数清零
+        else if (to is RouteStatus.Failed or RouteStatus.Rejected) v.FailedJob = r.Job?.JobId;
         v.Route = null; v.ConfirmedStep = -1; v.GrantedStep = -1;
         // yzc: 【章节10-Shk-指令与任务状态机】终态记录留在车上（最近一条路线结果），随下面的位置组同步落库；取消属性随路线结束（CancelPending 因无路线自然为假）
         v.ApplyRouteState(new RouteStateRecord(r.RouteId, to, cause, null, cur.CancelMode, _clock.UtcNow, detail), _ticks.Now);

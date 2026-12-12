@@ -42,6 +42,38 @@ public static class EnergyEstimator
     }
 }
 
+/// <summary>
+/// 任务端点占用：谁长期占着某格（静止车的脚下 / 占用格、别的车路线终点、隔离格）。
+/// 口径与试算的"终点被永久占用"一致：取货点看"现在已占"，放货点看"有人要一直停在那"。提前判定，不再逐车白算。
+/// </summary>
+public sealed class EndpointOccupancy
+{
+    private readonly ILookup<(int Layer, int Cell), OccupancyWindow> _forever;
+    private readonly HashSet<int> _blocked;
+    private readonly int _now;
+
+    public EndpointOccupancy(StrategySnapshot snap)
+    {
+        _forever = snap.Occupancy.Where(o => o.To == Tick.Forever).ToLookup(o => (o.Layer, o.CellIdx));
+        _blocked = snap.BlockedCells.ToHashSet();
+        _now = snap.NowTick;
+    }
+
+    /// <summary>占住起点 / 终点的车（去重升序）、是否被隔离、说明文字；都没有则 Text = null</summary>
+    public (IReadOnlyList<int> Vehicles, bool Quarantined, string? Text) Of(PoseGoal pickup, PoseGoal dropoff)
+    {
+        var p = _forever[(pickup.Layer, pickup.CellIdx)].Where(o => o.From <= _now).Select(o => o.RmsId).Distinct().OrderBy(x => x).ToList();
+        var d = _forever[(dropoff.Layer, dropoff.CellIdx)].Select(o => o.RmsId).Distinct().OrderBy(x => x).ToList();
+        bool qp = _blocked.Contains(pickup.CellIdx), qd = _blocked.Contains(dropoff.CellIdx);
+        var text = new List<string>();
+        if (p.Count > 0) text.Add($"起点被车{string.Join("、", p)}占用");
+        if (qp) text.Add("起点被隔离");
+        if (d.Count > 0) text.Add($"终点被车{string.Join("、", d)}占用");
+        if (qd) text.Add("终点被隔离");
+        return (p.Union(d).OrderBy(x => x).ToList(), qp || qd, text.Count == 0 ? null : string.Join("，", text));
+    }
+}
+
 /// <summary>yzc: 输入哈希（ST-5）：只剔非语义字段；OrderTimeUtc 是排序语义，保留在哈希内。集合先规范排序，与输入顺序无关。</summary>
 public static class InputHasher
 {

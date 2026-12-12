@@ -79,6 +79,7 @@ public sealed class KernelSessionFactory(
 
         var map = pub.Map with { Config = KernelConfig.ForProduction(pub.Map.Config, options.DevicePortTimeoutMs, options.StoreTimeoutMs) with {
                                      AutoRecoverOnReconnect = options.AutoRecoverOnReconnect,
+                                     RecoveryTimeoutTicks = Math.Max(0, options.RecoveryTimeoutTicks),
                                      OfflineMaintenanceTicks = options.AutoRecoverOnReconnect ? 0 : Math.Max(0, options.OfflineMaintenanceTicks),
                                  },
                                  ConfigVersion = Math.Max(1, pub.ConfigVersion) };   // shk：【P0-A】配置版本随地图进内核（提交准入核对），策略配置版本取同一个值
@@ -104,7 +105,7 @@ public sealed class KernelSessionFactory(
         var g = options.Gateway;
         var gwOptions = new VehicleGatewayOptions
         {
-            AckTimeoutMs = g.AckTimeoutMs, MaxResend = g.MaxResend, OfflineMs = g.OfflineMs, SettleFrames = g.SettleFrames, MinSettleIntervalMs = g.MinSettleIntervalMs,
+            AckTimeoutMs = g.AckTimeoutMs, MaxResend = g.MaxResend, OfflineMs = g.OfflineMs, SettleFrames = g.SettleFrames, IdleFrames = g.IdleFrames, MinSettleIntervalMs = g.MinSettleIntervalMs,
             StopEvidenceTimeoutMs = g.StopEvidenceTimeoutMs, PermitRetryMs = g.PermitRetryMs, TelemetryPeriodMs = g.TelemetryPeriodMs,
             MaxSegmentCells = g.MaxSegmentCells, TimerMs = g.TimerMs, Shadow = mode == KernelMode.Shadow,
             MailboxWarnDepth = g.MailboxWarnDepth, NoProgressMs = g.NoProgressMs,
@@ -163,7 +164,13 @@ public sealed class KernelSessionFactory(
         var layer = await legacyDictConfig.BuildLayerConfigAsync(
             baseCfg.Layer with { AllowChangeLayer = gateway.Lift != null, LayerRebalanceEnabled = gateway.Lift != null },
             map, session.Publication.Codes).ConfigureAwait(false);
-        var cfg = (baseCfg with { Charging = charging, Layer = layer }).Validate();
+        var o = options.Dispatch;
+        var dispatch = baseCfg.Dispatch with
+        {
+            K = o.K, KMax = Math.Max(o.K, o.KMax), RetryIncompleteTicks = o.RetryIncompleteTicks, RetryWaitingTicks = o.RetryWaitingTicks,
+            YieldIdleBlockers = o.YieldIdleBlockers, YieldHoldTicks = o.YieldHoldTicks, YieldCooldownTicks = o.YieldCooldownTicks,
+        };
+        var cfg = (baseCfg with { Dispatch = dispatch, Charging = charging, Layer = layer }).Validate();
         var chargers = ChargersOf(map, session.Publication.Codes);
         if (charging.Enabled && chargers.Count == 0)
             logger.LogWarning(DomainParameter.LogEventId, "内核充电已启用，但地图上没有充电格（Kernel:Map:ChargerDicts 未配或字典为空），车不会被派去充电。");
@@ -173,7 +180,8 @@ public sealed class KernelSessionFactory(
         var moves = new KernelMoveGateway(runtime);   // shk：【P0-A】准入依据由内核按地图 / 配置版本 / 车辆依据指纹自行核对，网关只做翻译
         var models = new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model };
         var coordinator = new DispatchCoordinator(options.SiteId, cfg, map, models, sessionJobs, moves, builder,
-            policies.CreateDispatchPolicy(cfg), policies.CreateChargingPolicy(cfg), () => clock.UtcNow);
+            policies.CreateDispatchPolicy(cfg), policies.CreateChargingPolicy(cfg), () => clock.UtcNow,
+            chargeCounts: await sessionJobs.LoadChargeCountsAsync().ConfigureAwait(false));
 
         var bridge = new BusinessBridge(map, session.Publication.Codes, business, sessionJobs, coordinator, moves,
             (rms, kind) => gateway.ServiceAsync(rms, kind), async () => (await runtime.QueryAsync().ConfigureAwait(false)).Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,

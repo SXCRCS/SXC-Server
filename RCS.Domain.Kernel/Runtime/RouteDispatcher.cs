@@ -131,6 +131,7 @@ internal sealed class RouteDispatcher
     public static string? CommitBlockedReason(VehicleRuntime v) {
         if (v.Freeze is { } f) return f == StoreFreeze.DispatchUnknown ? "上一条路线下发结果未知，正在按同一路线号重发" : "落库状态待对账，新增许可已冻结";
         if (v.IsClosing) return "当前路线收尾中，等待停稳证据";
+        if (v.AwaitsIdle) return "重启前的路线不续跑，等车空闲后按实际位置恢复";
         return null;
     }
 
@@ -401,6 +402,7 @@ internal sealed class RouteDispatcher
             }
             if (!v.DispatchUnknown || now < v.DispatchRetryTick) continue;
             if (v.Route is not { } r) { _flags.ClearDispatchUnknown(v, "路线已结束，无需重发"); continue; }
+            if (v.AwaitsIdle) continue;   // 重启前的路线不再重发，等空闲证据收尾
             if (v.IsClosing) { _routes.StopResend(v, $"路线 {r.RouteId} 已进收尾中，停止同号重发"); continue; }
             bool cancel = v.CancelPending;
             if (now - v.DispatchUnknownSinceTick >= _cfg.DispatchRetryTimeoutTicks) {

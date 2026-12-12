@@ -215,7 +215,7 @@ internal sealed class RequestTracker
         if (v.ReqProgress is { } rp) await SetReqProgressAsync(v, rp with { Exhausted = false, NoProgressRecoveries = 0, RecoverySinceUtc = null }).ConfigureAwait(false);
         v.NextRetryTick = _ticks.Now;
         _state.ChangeVersion++;
-        _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"人工恢复车{v.RmsId} 请求 {CurrentRequestId(v) ?? "-"} 的自动处理");
+        _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"恢复车{v.RmsId} 请求 {CurrentRequestId(v) ?? "-"} 的自动处理");
     }
 
     /// <summary>yzc: 【章节12-Shk-策略模块】本车执行槽当前持有的请求号（路线 / 排队 / 续程；不含进展记账）</summary>

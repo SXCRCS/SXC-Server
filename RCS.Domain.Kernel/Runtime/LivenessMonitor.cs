@@ -104,6 +104,14 @@ internal sealed class LivenessMonitor
             int threshold = StallThresholdTicks(v, r, c, e);
             int since = Math.Max(v.ConfirmedAtTick, v.LastGrantTick);
             if (now - since <= threshold) continue;
+            if (_cfg.AutoRecoverOnReconnect) {   // 只告警、占用不动：车继续走就自动消除，停着且有空闲证据则按实际位置自动恢复
+                if (v.IsStalled) continue;
+                v.StallMark = v.ProgressMark;
+                _state.ChangeVersion++;
+                _journal.Raise(AlarmLevel.Warning, AlarmKind.VehicleStalled, v.RmsId,
+                    $"车{v.RmsId} 停滞：路线 {r.RouteId} 已 {now - since} 拍（阈值 {threshold}）未确认到达第 {e + 1} 步，占用保持，等车继续走或报空闲后自动恢复");
+                continue;
+            }
             await _life.EnterFaultAsync(v, VehicleStateCause.Stalled, "停滞超时").ConfigureAwait(false);   // yzc: 【章节8.3-Shk-车辆状态机】唯一迁移入口（出待重评估清单、落库、审计）
             _journal.Raise(AlarmLevel.Critical, AlarmKind.VehicleStalled, v.RmsId,
                 onResidual   // yzc: 【章节8.4-Shk-执行期占用】残余段停滞单独说明：占用含旧路线残余，转故障后只能人工登记
@@ -313,7 +321,7 @@ internal sealed class LivenessMonitor
         bool holdTimedOut = false;
         // yzc: 【章节9.2】多阻塞方时原来只看第一个阻塞方（BlockedByRmsId）；改为对它全部阻塞方取阈值最大值（HoldThresholdOf），与挂起超时绕行循环口径一致
         if (IsWaiting(u)) holdTimedOut = now - WaitingSince(u) > HoldThresholdOf(u.HoldBlocker!);
-        return new BlockerStatus(u.IsFrozen, u.IsClosing, u.CancelRequested, u.Route != null, IsPendingLinger(u, now), IsFinishLinger(u, now), holdTimedOut);
+        return new BlockerStatus(u.IsFrozen || u.IsStalled || u.AwaitsIdle, u.IsClosing, u.CancelRequested, u.Route != null, IsPendingLinger(u, now), IsFinishLinger(u, now), holdTimedOut);
     }
 
     /// <summary>

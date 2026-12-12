@@ -45,15 +45,10 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     private Action<PermitPush>? _onPermit;
 
     public TcpVehicleGateway(SiteMap map, IVehicleAdapter model, IVehicleCodec codec, IVehicleLink link, IDeviceTaskStore store,
-<<<<<<< HEAD
-                             IClock clock, VehicleGatewayOptions? options = null, ILiftPort? lift = null, Action<string>? log = null)
+                             IClock clock, VehicleGatewayOptions? options = null, ILiftPort? lift = null, Action<string>? log = null, Action<string>? warn = null)
     {
-        Map = map; Model = model; Codec = codec; Link = link; Store = store; Clock = clock; Options = options ?? new(); Lift = lift; _log = log;
-=======
-                             IClock clock, VehicleGatewayOptions? options = null, ILiftPort? lift = null, Action<string>? log = null, Action<string>? warn = null) {
         Map = map; Model = model; Codec = codec; Link = link; Store = store; Clock = clock; Options = options ?? new(); Lift = lift; _log = log; _warn = warn;
         _shutdownToken = _shutdownCts.Token;
->>>>>>> 069e5778a02cbeff971251e070382c99cb2f77d0
         // shk：设备任务号：毫秒时间戳 × 1000 起步、进程内递增；重启后从新的时间戳起，不与库里旧号冲突（库里 task_id 是主键）
         _taskId = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond * 1000;
         _onFrame = (rms, frame) => { if (_exec.TryGetValue(rms, out var e)) Post(rms, () => e.OnFrameAsync(frame)); else Warn(rms, "收到未登记车的帧，丢弃"); };
@@ -280,6 +275,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     public event Action<VehicleOnline>? Online;
     public event Action<VehicleTelemetry>? Telemetry;
     public event Action<VehicleCommandsInvalidated>? CommandsInvalidated;
+    public event Action<VehicleIdleConfirmed>? IdleConfirmed;
 
     // shk：【TCP车辆链路补齐方案 T7/C3】逐订阅者隔离：一个订阅者抛异常只记日志，不影响后面的订阅者
     private void Raise<T>(Action<T>? h, T e, int rmsId) {
@@ -296,6 +292,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     void IExecutorHost.RaiseOnline(VehicleOnline e) => Raise(Online, e, e.RmsId);
     void IExecutorHost.RaiseTelemetry(VehicleTelemetry e) => Raise(Telemetry, e, e.RmsId);
     void IExecutorHost.RaiseInvalidated(VehicleCommandsInvalidated e) => Raise(CommandsInvalidated, e, e.RmsId);
+    void IExecutorHost.RaiseIdleConfirmed(VehicleIdleConfirmed e) => Raise(IdleConfirmed, e, e.RmsId);
 
     /// <summary>
     /// shk：关停屏障：① 与登记互斥地置关闭标记（之后执行器一律不发帧、端口拒投、AddVehicle 不再建邮箱）② 退订外部事件 ③ 取消在途外部等待（乘梯 / 进梯许可）

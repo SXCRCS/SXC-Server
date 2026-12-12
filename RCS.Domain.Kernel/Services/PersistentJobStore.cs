@@ -86,6 +86,15 @@ namespace Kean.Domain.Kernel.Services
             }
         }
 
+        public async Task<IReadOnlyDictionary<int, int>> LoadChargeCountsAsync()
+        {
+            List<KernelJobModel> rows = null!;
+            var since = DateTime.UtcNow.AddDays(-90);
+            await uow.Execute(async repo => rows = await repo.GetCompletedChargingJobsAsync(_site, since).ConfigureAwait(false)).ConfigureAwait(false);
+            return rows.Where(r => r.claimed_by != null).GroupBy(r => r.claimed_by!.Value).ToDictionary(g => g.Key,
+                g => g.OrderByDescending(r => r.updated_at_utc).TakeWhile(r => !JobRules.IsFullChargeJob(r.job_id)).Count());
+        }
+
         // ==================== 读（无锁不可变快照，不被 DB 写穿阻塞） ====================
 
         public IReadOnlyList<JobRecord> All() => _mem.AllSnapshot();

@@ -21,6 +21,8 @@ namespace Kean.Domain.Kernel
         private readonly Action<string>? _log;
         private readonly IDisposable _storeScope;
         private int _disposed;
+        private readonly SemaphoreSlim _executorPump = new(1, 1);   // 执行器拍在途标志；关停时取走不还，等在途的一拍做完、之后不再进
+        private readonly SemaphoreSlim _bridgePump = new(1, 1);     // 桥接拍在途标志，同上
 
         /// <summary>shk：由 StartKernelCommandHandler 构造；调用方负责在构造后再打开链路</summary>
         internal KernelSession(KernelMode mode, SitePublication publication, SiteRuntime runtime, TcpVehicleGateway gateway,
@@ -57,8 +59,13 @@ namespace Kean.Domain.Kernel
         /// <summary>shk：业务桥接（Active；Shadow 为 null）；由宿主的桥接循环按 Kernel:Bridge:TickMs 调 TickAsync【迁移方案§2.3.12 E-3】</summary>
         public Kean.Domain.Kernel.Legacy.BusinessBridge? Bridge { get; private set; }
 
-        /// <summary>shk：桥接一拍（会话已关停或非 Active 直接返回）；异常在桥接内部只告警【迁移方案§2.3.12 E-3】</summary>
-        public Task PumpBridgeAsync() => Volatile.Read(ref _disposed) != 0 || Bridge is null ? Task.CompletedTask : Bridge.TickAsync();
+        /// <summary>shk：桥接一拍（会话已关停或非 Active 直接返回）；异常在桥接内部只告警【迁移方案§2.3.12 E-3】；独立循环，不等派车轮</summary>
+        public async Task PumpBridgeAsync()
+        {
+            if (Bridge is null || !await _bridgePump.WaitAsync(0).ConfigureAwait(false)) return;
+            try { if (Volatile.Read(ref _disposed) == 0) await Bridge.TickAsync().ConfigureAwait(false); }
+            finally { _bridgePump.Release(); }
+        }
 
         /// <summary>shk：投影写入器（Off 不建；Kernel:Projection:Enabled = false 时为 null）【迁移方案§2.3.12 E-4】</summary>
         public Kean.Domain.Kernel.Legacy.ProjectionWriter? Projection { get; private set; }
@@ -97,7 +104,10 @@ namespace Kean.Domain.Kernel
         public DispatchCoordinator? Coordinator { get; private set; }
 
         /// <summary>shk：已自动登记的车数（诊断用）</summary>
-        public int AutoRegistered => _autoRegistered;
+        public int AutoRegistered => Volatile.Read(ref _autoRegistered);
+        private bool _waitRegistration;
+        public void WaitForRegistration() => _waitRegistration = true;
+        public bool ShutdownSucceeded { get; private set; } = true;
         internal int _autoRegistered;
 
         /// <summary>
@@ -112,23 +122,30 @@ namespace Kean.Domain.Kernel
         }
 
         /// <summary>
-        /// shk：执行器拍（Active；由宿主的执行器循环按 Kernel:Bridge:TickMs 调用）：先派车执行器 Tick（重启对账 → 常规对账 → 死锁监督 → 按节拍派车），再业务桥接一拍。
-        /// shk：作用逻辑：派车轮在大地图上一轮可达数秒（BR-7 实测单拍最长约 4.6 s），放在内核 Pump 的定时上会把内核拍一起拖住；
-        /// shk：执行器与桥接同在这条"执行器线程"上串行（作业库同步写库只在执行器线程，§2.3.12 第四节），与人工命令经执行器锁串行（C-3）【迁移方案§2.3.12 E-3】
+        /// shk：执行器拍（Active；由宿主的执行器循环按 Kernel:Bridge:TickMs 调用）：重启对账 → 常规对账 → 死锁监督 → 按节拍开派车轮（后台算，不在本拍等）。
+        /// 业务桥接走自己的循环（PumpBridgeAsync）；两边改执行器状态都经执行器锁，写作业库都经作业库自己的写锁，每次写库各用各的数据库作用域【迁移方案§2.3.12 E-3】
         /// </summary>
         public async Task PumpExecutorAsync()
         {
-            if (Volatile.Read(ref _disposed) != 0) return;
-            if (Coordinator is { } c)
-            {
-                try { await c.TickAsync(NowTick).ConfigureAwait(false); }
-                catch (Exception ex) { _log?.Invoke($"派车执行器定时拍异常：{ex.Message}"); }
-            }
-            await PumpBridgeAsync().ConfigureAwait(false);
+            if (_waitRegistration && AutoRegistered < Link.DeviceNos.Count) return;
+            if (Coordinator is not { } c || !await _executorPump.WaitAsync(0).ConfigureAwait(false)) return;
+            try { if (Volatile.Read(ref _disposed) == 0) await c.TickAsync(NowTick).ConfigureAwait(false); }
+            catch (Exception ex) { _log?.Invoke($"派车执行器定时拍异常：{ex.Message}"); }
+            finally { _executorPump.Release(); }
+        }
+
+        /// <summary>派车侧停下：中断在算的派车轮，等在途的执行器拍、桥接拍、提交做完；返回后不再有计算、认领或写作业库</summary>
+        private async Task StopDispatchAsync()
+        {
+            Coordinator?.RequestStop();
+            await _executorPump.WaitAsync().ConfigureAwait(false);
+            await _bridgePump.WaitAsync().ConfigureAwait(false);
+            if (Coordinator is { } c) await c.StopAsync().ConfigureAwait(false);
         }
 
         /// <summary>
-        /// shk：关停：① 先封链路下行口（Galaxis 只封本会话发送口、不关共享 TCP：网关排空期间即使有残留重发 / 急停 / 自恢复也发不出去）
+        /// 关停：先停派车与桥接（限时等待，超时也照常往下封链路，停内核前再等一次），再：
+        /// shk：① 先封链路下行口（Galaxis 只封本会话发送口、不关共享 TCP：网关排空期间即使有残留重发 / 急停 / 自恢复也发不出去）
         /// shk：② 网关停（关停屏障、定时器停、邮箱排空、补写落库失败状态、未完成等待失败收尾）③ 内核停（单写者线程退出）。
         /// shk：每步单独容错，前一步失败不影响后一步，保证端口与线程都能回收；可重复调用【迁移方案§2.3.12 E-1】
         /// </summary>
@@ -136,11 +153,14 @@ namespace Kean.Domain.Kernel
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             // shk：先停投影循环（之后不再写旧表）【迁移方案§2.3.12 E-4】
-            if (Projection is { } pj) { try { await pj.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"停止投影失败：{ex.Message}"); } }
-            try { await Link.CloseAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"关闭车辆链路失败：{ex.Message}"); }
-            try { await Gateway.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"关闭车辆网关失败：{ex.Message}"); }
-            try { await Runtime.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"停止内核失败：{ex.Message}"); }
-            try { _storeScope.Dispose(); } catch (Exception ex) { _log?.Invoke($"释放存储作用域失败：{ex.Message}"); }
+            if (Projection is { } pj) { try { await pj.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ShutdownSucceeded = false; _log?.Invoke($"停止投影失败：{ex.Message}"); } }
+            var dispatch = StopDispatchAsync();
+            try { await dispatch.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch (Exception ex) { _log?.Invoke($"停止派车未在 5 秒内完成，先关闭链路：{ex.Message}"); }
+            try { await Link.CloseAsync().ConfigureAwait(false); } catch (Exception ex) { ShutdownSucceeded = false; _log?.Invoke($"关闭车辆链路失败：{ex.Message}"); }
+            try { await Gateway.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ShutdownSucceeded = false; _log?.Invoke($"关闭车辆网关失败：{ex.Message}"); }
+            try { await dispatch.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false); } catch (Exception ex) { ShutdownSucceeded = false; _log?.Invoke($"停止派车失败：{ex.Message}"); }
+            try { await Runtime.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ShutdownSucceeded = false; _log?.Invoke($"停止内核失败：{ex.Message}"); }
+            try { _storeScope.Dispose(); } catch (Exception ex) { ShutdownSucceeded = false; _log?.Invoke($"释放存储作用域失败：{ex.Message}"); }
         }
     }
 }

@@ -38,8 +38,124 @@ public static class EnergyModel
     }
 }
 
+/// <summary>
+/// 静态路线查表（到桩能耗 / 充电选桩用）：只与地图、车型、起点位姿、载货高度有关，不含动态占用，一次会话一份、跨轮共用。
+/// 每个起点位姿一次算出到本层全部格的最短拍数与能耗；跨层 = 起点 → 梯口 + 乘梯 + 目标层出口 → 目标。
+/// 时长与 SnapshotTrialPlanner 的静态搜索一致（同一车型展开、同一拍数量化），只是去掉静态场景用不到的时间 / 等待状态。
+/// </summary>
+public sealed class StaticReachTable(SiteMap map, PowerTable power, bool allowChangeLayer)
+{
+    private const int MaxFields = 1024;   // 每张表约 50 KB；超出整体清空重建，防止长期运行内存无界增长
+    private sealed record Field(int[] Ticks, double[] Wh);
+    private readonly Dictionary<(string ModelId, Pose From, MotionContext Ctx), Field> _fields = new();
+    private readonly object _lock = new();
+
+    /// <summary>从 from 到 goal 的静态最短时长与能耗；不可达返回 Infeasible</summary>
+    public TrialResult Query(IVehicleAdapter model, Pose from, PoseGoal goal, MotionContext ctx, int startTick, double tickMs)
+    {
+        lock (_lock)
+        {
+            var first = FieldOf(model, from, ctx, tickMs);
+            if (from.Layer == goal.Layer)
+            {
+                var b = Best(first, goal);
+                return Result(b.Ticks, b.Wh, new Pose(goal.Layer, goal.CellIdx, b.Axis), from, startTick);
+            }
+            int bestTicks = int.MaxValue;
+            double bestWh = 0;
+            var bestPose = from;
+            if (allowChangeLayer)
+            {
+                var rideCtx = ctx with { Axis = from.Axis, FromStandstill = true };
+                foreach (var f in map.Facilities ?? Array.Empty<FacilityResource>())
+                {
+                    if (f.Kind != ResourceKind.Lift || !f.Cells.Any(c => c.Layer == goal.Layer)) continue;
+                    foreach (var c in f.Cells)
+                    {
+                        if (c.Layer != from.Layer) continue;
+                        int s = map.GlobalOf(from.Layer, c.CellIdx);
+                        var l1 = Best(first, new PoseGoal(from.Layer, s));
+                        if (l1.Ticks == int.MaxValue) continue;
+                        foreach (var opt in model.Expand(map, new Pose(from.Layer, s, from.Axis), rideCtx))
+                        {
+                            if (opt.Action.Kind != MoveKind.ChangeLayer || opt.Next.Layer != goal.Layer) continue;
+                            int ride = SnapshotTrialPlanner.Quantize(model.GetDuration(opt.Action, rideCtx), tickMs);
+                            var l2 = Best(FieldOf(model, new Pose(goal.Layer, opt.Next.CellIdx, l1.Axis), ctx, tickMs), goal);   // 换层不换轴
+                            if (l2.Ticks == int.MaxValue || l1.Ticks + ride + l2.Ticks >= bestTicks) continue;
+                            bestTicks = l1.Ticks + ride + l2.Ticks;
+                            bestWh = l1.Wh + EnergyModel.ActionWh(MoveKind.ChangeLayer, ctx.Load, ride * tickMs / 1000.0, power) + l2.Wh;
+                            bestPose = new Pose(goal.Layer, goal.CellIdx, l2.Axis);
+                        }
+                    }
+                }
+            }
+            return Result(bestTicks, bestWh, bestPose, from, startTick);
+        }
+    }
+
+    private static TrialResult Result(int ticks, double wh, Pose end, Pose from, int startTick) => ticks == int.MaxValue
+        ? new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "静态不可达")
+        : new TrialResult(TrialStatus.Ok, ticks, startTick + ticks, end, wh, 0);
+
+    private int Id(int cell, TravelAxis axis, bool stopped) => map.LocalOf(cell) * 4 + (axis == TravelAxis.Main ? 0 : 2) + (stopped ? 1 : 0);
+
+    private (int Ticks, double Wh, TravelAxis Axis) Best(Field f, PoseGoal goal)
+    {
+        (int Ticks, double Wh, TravelAxis Axis) best = (int.MaxValue, 0, TravelAxis.Main);
+        foreach (var axis in new[] { TravelAxis.Main, TravelAxis.Cross })
+        {
+            int i = Id(goal.CellIdx, axis, true);
+            if (f.Ticks[i] < best.Ticks && goal.Accepts(new Pose(goal.Layer, goal.CellIdx, axis))) best = (f.Ticks[i], f.Wh[i], axis);
+        }
+        return best;
+    }
+
+    private Field FieldOf(IVehicleAdapter model, Pose from, MotionContext baseCtx, double tickMs)
+    {
+        baseCtx = baseCtx with { Axis = from.Axis, FromStandstill = true };
+        var key = (model.ModelId, from, baseCtx);
+        if (_fields.TryGetValue(key, out var hit)) return hit;
+
+        int n = map.LayerSize * 4;
+        var ticks = new int[n];
+        Array.Fill(ticks, int.MaxValue);
+        var wh = new double[n];
+        var done = new bool[n];
+        var open = new PriorityQueue<(int Cell, TravelAxis Axis, bool Stopped), (int, int)>();
+        int seq = 0;
+        ticks[Id(from.CellIdx, from.Axis, true)] = 0;
+        open.Enqueue((from.CellIdx, from.Axis, true), (0, seq++));
+        while (open.TryDequeue(out var cur, out _))
+        {
+            int i = Id(cur.Cell, cur.Axis, cur.Stopped);
+            if (done[i]) continue;
+            done[i] = true;
+            var pose = new Pose(from.Layer, cur.Cell, cur.Axis);
+            var ctx = baseCtx with { Axis = cur.Axis, FromStandstill = cur.Stopped };
+            foreach (var opt in model.Expand(map, pose, ctx))
+            {
+                if (opt.Action.Kind == MoveKind.ChangeLayer || opt.Next.Layer != from.Layer) continue;
+                foreach (bool stop in new[] { true, false })
+                {
+                    var action = opt.Action with { StopAtEnd = stop };
+                    int dur = SnapshotTrialPlanner.Quantize(model.GetDuration(action, ctx), tickMs);
+                    int j = Id(opt.Next.CellIdx, opt.Next.Axis, stop);
+                    if (ticks[i] + dur >= ticks[j]) continue;
+                    ticks[j] = ticks[i] + dur;
+                    wh[j] = wh[i] + EnergyModel.ActionWh(action.Kind, baseCtx.Load, dur * tickMs / 1000.0, power);
+                    open.Enqueue((opt.Next.CellIdx, opt.Next.Axis, stop), (ticks[j], seq++));
+                }
+            }
+        }
+        if (_fields.Count >= MaxFields) _fields.Clear();
+        return _fields[key] = new Field(ticks, wh);
+    }
+}
+
 public sealed class SnapshotTrialPlanner : ITrialPlanner
 {
+    private readonly StaticReachTable? _reach;   // 静态路线查表（执行器持有、跨轮共用）；未传入时静态估算仍走原搜索
+    private readonly CancellationToken _stop;    // 停机时中断计算（每次估算 / 搜索开始前检查）
     private readonly SiteMap _map;
     private readonly IReadOnlyDictionary<string, IVehicleAdapter> _models;
     private readonly StrategySnapshot _snap;
@@ -56,8 +172,10 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
     private const int Unreachable = int.MaxValue / 4;
 
     public SnapshotTrialPlanner(SiteMap map, IReadOnlyDictionary<string, IVehicleAdapter> models, StrategySnapshot snap, PowerTable? power = null,
-        StrategyConfig? cfg = null)
+        StrategyConfig? cfg = null, StaticReachTable? reach = null, CancellationToken stop = default)
     {
+        _reach = reach;
+        _stop = stop;
         // shk：【TCP车辆链路补齐方案 L5】新增可选参数 cfg：仅用来读换层开关；调用方（DispatchCoordinator.PlannerFor）需传入 _cfg 才会启用跨层试算，不传即 false
         _allowChangeLayer = cfg?.Layer.AllowChangeLayer ?? false;
         if (map.BuildId != snap.BuildId)
@@ -73,7 +191,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             if (!_windows.TryGetValue(k, out var l)) _windows[k] = l = new List<OccupancyWindow>();
             l.Add(w);
         }
-        foreach (var c in snap.BlockedCells) _blocked.Add(Key(map.Layer, c));
+        foreach (var c in snap.BlockedCells) _blocked.Add(Key(map.LayerOf(c), c));   // 隔离格是全局格号，按它所在层登记（原来一律记成首层，其它层的隔离格不生效）
     }
 
     private static long Key(int layer, int cell) => ((long)layer << 32) | (uint)cell;
@@ -89,7 +207,8 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
     }
 
     public TrialResult StaticDuration(string modelId, double multiplier, Pose from, PoseGoal goal, MotionContext ctx, SearchLimit limit) =>
-        Search(Model(modelId), -1, from, _snap.NowTick, goal, ctx with { TimingMultiplier = multiplier }, null, limit.MaxNodes, false);
+        _reach?.Query(Model(modelId), from, goal, ctx with { TimingMultiplier = multiplier }, _snap.NowTick, _snap.TickMs)
+        ?? Search(Model(modelId), -1, from, _snap.NowTick, goal, ctx with { TimingMultiplier = multiplier }, null, limit.MaxNodes, false);
 
     public JobTrialResult PlanJob(JobTrialRequest r, SearchLimit limit)
     {
@@ -128,8 +247,15 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
 
     public long? LowerBoundTicks(int rmsId, Pose from, PoseGoal goal, LoadState load)
     {
+        _stop.ThrowIfCancellationRequested();
         var v = _vehicles[rmsId];
         var model = Model(v.ModelId);
+        // 有静态查表时用真实最短时长作下界（含到梯 / 出梯 / 转弯）：跨层车不再只算乘梯而排到同层近车前面
+        if (_reach is not null)
+        {
+            var r = _reach.Query(model, from, goal, new MotionContext(from.Axis, v.Context.Height, load, true, v.TimingMultiplier), _snap.NowTick, _snap.TickMs);
+            return r.Status == TrialStatus.Ok ? r.DurationTicks : null;
+        }
         // shk：【TCP车辆链路补齐方案 L5】跨层：下界 = 最快一台提升机的乘梯拍数（两条腿的行驶下界取 0，仍是真下界）；不允许换层或无提升机 → 不可达（与改造前口径一致）
         if (goal.Layer != from.Layer)
             return CrossLayerLowerBound(model, v.TimingMultiplier, v.Context.Height, load, from.Layer, goal.Layer, from.Axis);
@@ -259,6 +385,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
     private TrialResult Search(IVehicleAdapter model, int selfRms, Pose from, int startTick, PoseGoal goal, MotionContext baseCtx,
         int? dwell, int maxNodes, bool useProjection)
     {
+        _stop.ThrowIfCancellationRequested();
         // shk：【TCP车辆链路补齐方案 L5】跨层：换层开关为 false 时原样判不可行；为 true 时走 SearchCrossLayer（腿1 + 乘梯 + 腿2，每条腿仍是同层 Search）
         if (goal.Layer != from.Layer)
             return SearchCrossLayer(model, selfRms, from, startTick, goal, baseCtx, dwell, maxNodes, useProjection);

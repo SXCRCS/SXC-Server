@@ -30,7 +30,8 @@ public enum CommitOutcome { NotCommitted, ConflictNoSideEffect, PersistFailed, C
 /// shk：ExpectedVehicleBasis = 下决策时该车的依据指纹（VehicleBasis.Of），内核按当前车辆视图重算比对
 /// </summary>
 public sealed record MoveAdmission(MoveAuthority Authority, string? PayloadHash = null, int Segment = 0,
-                                   long? ExpectedBuildId = null, long? ExpectedConfigVersion = null, long? ExpectedVehicleBasis = null) {
+                                   long? ExpectedBuildId = null, long? ExpectedConfigVersion = null, long? ExpectedVehicleBasis = null,
+                                   IReadOnlyList<int>? YieldTo = null) {   // 为哪些车让路：规划与许可顺序不把它们的预约当冲突（同死锁避让的豁免口径），实际占用仍然避让
     /// <summary>shk：人工移车：不要求认领、不校验依据</summary>
     public static MoveAdmission Manual { get; } = new(MoveAuthority.Manual);
 }
@@ -107,7 +108,10 @@ public record VehicleView(
     bool DispatchUnknown = false,
     // yzc: 【章节12-Shk-策略模块】E-13：最近一个已结束请求的号与结局（墓碑，同号再提交据此确定拒绝；不落库，同 LastCompletedRequestId）
     string? LastEndedRequestId = null,
-    RequestOutcome? LastEndedOutcome = null);
+    RequestOutcome? LastEndedOutcome = null,
+    // 近几拍内有空闲证据且内核侧已无路线；Carrying = 当时车上是否带货（null = 说不清）
+    bool IdleConfirmed = false,
+    bool? Carrying = null);
 
 /// <summary>yzc: 【章节8.3-Shk-车辆状态机】E-10：人工处置指令的结果（§8.13 处置界面据此提示操作员）</summary>
 public enum ManualOutcome {

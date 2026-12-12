@@ -26,7 +26,10 @@ namespace Kean.Application.Command.Interfaces
         /// <summary>推进一拍内核定时循环（未挂载时为空操作）</summary>
         Task PumpAsync();
 
-        /// <summary>推进一拍派车执行器与业务桥接（未挂载或非 Active 时为空操作）</summary>
+        /// <summary>推进一拍派车执行器（未挂载或非 Active 时为空操作）；派车计算在后台进行，不在本拍等待</summary>
         Task PumpExecutorAsync();
+
+        /// <summary>推进一拍业务桥接：入池、取放货、确认（未挂载或非 Active 时为空操作）</summary>
+        Task PumpBridgeAsync();
     }
 }

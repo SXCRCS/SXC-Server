@@ -27,5 +27,8 @@ namespace Kean.Application.Command.Implements
 
         public Task PumpExecutorAsync() =>
             host.Session is { } session ? session.PumpExecutorAsync() : Task.CompletedTask;
+
+        public Task PumpBridgeAsync() =>
+            host.Session is { } session ? session.PumpBridgeAsync() : Task.CompletedTask;
     }
 }

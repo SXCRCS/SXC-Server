@@ -28,4 +28,6 @@ public interface IPersistentJobStore : IJobStore
 {
     void BindClock(Func<int, DateTime> utcOfTick, Func<DateTime, int> tickOfUtc);
     Task<int> LoadAsync();
+    /// <summary>各车上次充到 100% 之后正常充完的次数（从作业表统计，重启不丢）；被任务叫走 / 取消的不计</summary>
+    Task<IReadOnlyDictionary<int, int>> LoadChargeCountsAsync();
 }

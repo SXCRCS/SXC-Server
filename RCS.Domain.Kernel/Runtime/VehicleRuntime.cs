@@ -229,7 +229,28 @@ internal sealed class VehicleRuntime {
     public readonly List<(string RouteId, int GrantedAtReplace)> SupersededRoutes = new();
 
     // yzc: 编排层 #23：占用无法按计划预计释放的车——冻结车、收尾中、已请求取消（停在许可末端后不再走），规划视图里一律按 [当前拍, Forever) 投影
-    public bool HoldsIndefinitely => IsFrozen || IsClosing || CancelRequested;
+    // 停滞未动、重启后等空闲的车同样预计不了何时释放
+    public bool HoldsIndefinitely => IsFrozen || IsClosing || CancelRequested || IsStalled || AwaitsIdle;
+
+    /// <summary>重启前带着路线的车：执行器里已没有这条路线，不续跑、不重规划，等空闲证据后按实际位置登记、作业重新派；路线结束即自动失效</summary>
+    public bool AwaitIdleAfterRestart;
+    public bool AwaitsIdle => AwaitIdleAfterRestart && (Route != null || Residual != null);
+
+    /// <summary>停滞标记（路线号 + 当时的确认步 / 许可步）：车一推进、换路线或拿到新许可就自动失效</summary>
+    public (string RouteId, int Confirmed, int Granted)? StallMark;
+    public (string RouteId, int Confirmed, int Granted)? ProgressMark =>
+        Residual is { } rs ? (rs.Route.RouteId, rs.Confirmed, rs.Granted) : Route is { } rt ? (rt.RouteId, ConfirmedStep, GrantedStep) : null;
+    public bool IsStalled => StallMark is { } m && m == ProgressMark;
+
+    /// <summary>最近一次空闲证据的拍与当时带货情况（null = 说不清）</summary>
+    public int IdleAtTick = int.MinValue / 2;
+    public bool? IdleCarrying;
+    /// <summary>做作业时出问题、靠自动恢复解开的连续次数：到上限转人工；走完一段路线或人工处置后清零</summary>
+    public int IdleRecoverCount;
+    /// <summary>刚失败的路线所属作业（作业可能已先回池，车上看不到了）；自动恢复或走完一段后清掉</summary>
+    public string? FailedJob;
+    /// <summary>本次故障期间被人切过手动：切回自动后的恢复不计次数</summary>
+    public bool SwitchedManual;
 
     public bool HasRoute => Route != null;
 

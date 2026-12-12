@@ -325,6 +325,7 @@ internal sealed class ExecutionTracker
         var code = KernelAlarmCodes.VehicleFault(e.Code);
         var args = new Dictionary<string, object?> { ["faultCode"] = e.Code, ["detail"] = e.Message };
         bool wasFault = v.Life == VehicleLife.Fault;
+        if (e.Code == "Manual") v.SwitchedManual = true;
         if (await _life.EnterFaultAsync(v, VehicleStateCause.DeviceFault, $"设备故障 {e.Code}").ConfigureAwait(false))
             _journal.Raise(AlarmLevel.Critical, AlarmKind.VehicleStalled, e.RmsId, $"车{e.RmsId} 设备故障 {e.Code}：{e.Message}", code, args);
         else if (wasFault) {
@@ -643,11 +644,13 @@ internal sealed class ExecutionTracker
         if (r.Kind == LocateKind.Stale) return ApplyOutcome.Ignored;
         await _life.SetOnlineAsync(v, true, VehicleStateCause.CameOnline, "上报有效确认").ConfigureAwait(false);
         int cell = input.E.Pose.CellIdx;
-        // 掉线自动重连：因掉线超时 / 位置不自洽自动进的维护，按上报位置自动登记退出；人工转的维护、故障仍等人工
-        if (v.Life == VehicleLife.Maintenance && v.StateCause is VehicleStateCause.OfflineTimeout or VehicleStateCause.PositionInconsistent
-            && await TryAutoRegisterAsync(v, input, cell, $"处于维护（{v.StateCause}）").ConfigureAwait(false))
-            return ApplyOutcome.Changed;
         bool outside = !v.OccupiedCells().Contains(cell);
+        // 自动恢复打开时：故障 / 自动转的维护期间车自己（或被人手动）走到别的格 → 把实际所在格一并占住，停稳空闲后由空闲证据收成一格
+        if (outside && _cfg.AutoRecoverOnReconnect && v.StateCause != VehicleStateCause.ManualEnterMaintenance) {
+            await AddExtraCellAsync(v, cell).ConfigureAwait(false);
+            AuditPosition(v, input, PositionEventOutcome.Inconsistent, $"{input.StateBefore}车上报 Cell{cell}，在冻结占用之外，已并入占用，等车空闲后自动恢复");
+            return ApplyOutcome.Changed;
+        }
         AuditPosition(v, input, PositionEventOutcome.MonitorOnly,
                       outside ? $"{input.StateBefore}车上报 Cell{cell}，在冻结占用之外；只进监控，占用不变" : $"{input.StateBefore}车上报 Cell{cell}；只进监控");
         if (outside && v.ViolationAlarmed.Add($"monitor:{cell}"))
@@ -692,8 +695,6 @@ internal sealed class ExecutionTracker
                 AuditPosition(v, input, PositionEventOutcome.Stale, r.Why);
                 return ApplyOutcome.Ignored;
             default:
-                if (await TryAutoRegisterAsync(v, input, cell, $"空闲车无路线却上报 Cell{cell}（最后确认 Cell{v.LastConfirmed.CellIdx}）").ConfigureAwait(false))
-                    return ApplyOutcome.Changed;
                 // yzc: 空闲车无路线却报了别的格：不搬占用（不改最后确认格），上报格冻结，转维护（修复：原实现把最后确认格改成上报格 = 悄悄放掉原位置占用）
                 await MarkInconsistentAsync(v, cell, $"空闲车{v.RmsId} 无路线却上报 Cell{cell}（最后确认 Cell{v.LastConfirmed.CellIdx}）").ConfigureAwait(false);
                 AuditPosition(v, input, PositionEventOutcome.Inconsistent, "空闲车上报原地集之外的格");
@@ -714,8 +715,11 @@ internal sealed class ExecutionTracker
         if (await _life.SetOnlineAsync(v, true, VehicleStateCause.CameOnline, "失联期间上报有效确认（隐式上线）").ConfigureAwait(false))
             _journal.Raise(AlarmLevel.Info, AlarmKind.VehicleOnline, v.RmsId, $"车{v.RmsId} 失联期间上报位置，按重新上线处理");
         if (r.Kind == LocateKind.Outside) {
-            if (await TryAutoRegisterAsync(v, input, cell, $"重新上线后上报 Cell{cell}，不在冻结占用范围内").ConfigureAwait(false))
+            if (_cfg.AutoRecoverOnReconnect) {   // 车可能还在动：先把上报格并入占用、保持定位中，等空闲证据再登记
+                await AddExtraCellAsync(v, cell).ConfigureAwait(false);
+                AuditPosition(v, input, PositionEventOutcome.Inconsistent, $"定位中上报 Cell{cell}，在冻结占用之外，已并入占用，等车空闲后自动恢复");
                 return ApplyOutcome.Changed;
+            }
             await MarkInconsistentAsync(v, cell, $"车{v.RmsId} 上报 Cell{cell}，不在冻结占用范围内").ConfigureAwait(false);
             AuditPosition(v, input, PositionEventOutcome.Inconsistent, "定位中上报冻结占用之外的格");
             return ApplyOutcome.Changed;
@@ -743,27 +747,61 @@ internal sealed class ExecutionTracker
     }
 
     /// <summary>
-    /// 掉线自动重连（KernelConfig.AutoRecoverOnReconnect）：不考虑车被人挪动，车报到哪格就按哪格登记——
-    /// 走人工登记位置的同一条路径（校验格、有路线先作废设备命令、结束旧路线、释放旧占用），登记后车转定位中，下一条原地确认即自洽恢复调度。
-    /// 开关关闭或登记被拒（如上报格在他车占用内 / 已隔离）返回 false，由调用方按原规则处置（转维护）
+    /// 空闲证据（KernelConfig.AutoRecoverOnReconnect 打开时）：车已证明空闲停稳，内核却还卡在故障 / 收尾 / 重启待续 / 停滞 / 待人工等状态 →
+    /// 走人工登记位置的同一条路径（校验格不在他车占用内、作废设备命令、结束旧路线、占用收成脚下一格），随后报位自洽即可派。
+    /// 人工转的维护不动；落库待对账的先等对账；做作业连续出问题、恢复 IdleRecoverLimit 次都没走完一段 → 停止自动恢复，等人工
     /// </summary>
-    private async Task<bool> TryAutoRegisterAsync(VehicleRuntime v, PositionInput input, int cell, string why) {
-        if (!_cfg.AutoRecoverOnReconnect) return false;
-        if (v.PendingRegistration != null) return true;   // 已在等作废确认，不重复登记，也不转维护
-        var res = await _life.ManualRegisterPositionAsync(v, cell, "自动重连").ConfigureAwait(false);
-        if (!res.Accepted) return false;
-        _journal.Raise(AlarmLevel.Info, AlarmKind.VehicleOnline, v.RmsId, $"车{v.RmsId} {why}：按上报位置自动登记（{res.Message}）");
-        AuditPosition(v, input, PositionEventOutcome.MonitorOnly, $"自动重连：{why}，按上报 Cell{cell} 自动登记");
-        return true;
+    public async Task OnIdleConfirmedAsync(VehicleIdleConfirmed e) {
+        if (!_vehicles.TryGetValue(e.RmsId, out var v)) return;
+        v.IdleAtTick = _ticks.Now;
+        v.IdleCarrying = e.Carrying;
+        if (!_cfg.AutoRecoverOnReconnect || v.PendingRegistration != null || v.PersistFaulted || !NeedsIdleRecovery(v, e)) return;
+        string state = v.Life is VehicleLife.Fault or VehicleLife.Maintenance ? $"{v.State}（{v.StateDetail}）"
+            : v.AwaitsIdle ? "重启待续" : v.IsClosing ? "收尾中" : v.CancelPending ? "取消中" : v.IsStalled ? "停滞" : v.State.ToString();
+        // 只是排队 / 续程等过了期限、车上带着货（或说不清）：车没毛病，保留原请求继续等目标腾空；空车则往下走，作业回池、车去接别的单
+        if (v.State == VehicleState.Idle && RequestTracker.IsManualRequired(v) && e.Carrying != false) {
+            await _requests.ResumeRequestAsync(v).ConfigureAwait(false);
+            return;
+        }
+        string? job = VehicleLifecycle.RecoverJobOf(v);
+        if (job != null && v.IdleRecoverCount >= IdleRecoverLimit) {
+            if (v.ViolationAlarmed.Add("idle-limit"))
+                _journal.Raise(AlarmLevel.Critical, AlarmKind.VehicleStalled, v.RmsId, $"车{v.RmsId} 连续自动恢复 {IdleRecoverLimit} 次仍{state}（作业 {job}），停止自动恢复，需人工处理");
+            return;
+        }
+        if (_life.ValidateRegisterCell(v, e.Cell) is { } bad) {
+            if (v.ViolationAlarmed.Add($"idle-cell:{e.Cell}"))
+                _journal.Raise(AlarmLevel.Warning, AlarmKind.PositionInconsistent, v.RmsId, $"车{v.RmsId} {state}，已报空闲但{bad}，暂不自动恢复，占用不变");
+            return;
+        }
+        await _life.SetOnlineAsync(v, true, VehicleStateCause.CameOnline, "上报空闲证据").ConfigureAwait(false);
+        var res = await _life.ManualRegisterPositionAsync(v, e.Cell, VehicleLifecycle.AutoOperator, invalidate: !e.Clean).ConfigureAwait(false);
+        _journal.Raise(AlarmLevel.Info, AlarmKind.VehicleOnline, v.RmsId, $"车{v.RmsId} {state}，车端已空闲停稳在 Cell{e.Cell}，自动恢复：{res.Message}");
     }
+
+    private const int IdleRecoverLimit = 3;
+
+    /// <summary>空闲的车是否需要自动恢复。执行器侧还有活动路线 / 任务（Clean = false）时，只处理已判故障或停滞的，正常收尾、取消让它自己走完</summary>
+    private static bool NeedsIdleRecovery(VehicleRuntime v, VehicleIdleConfirmed e) => v.Life switch {
+        VehicleLife.Fault => true,
+        VehicleLife.Maintenance => v.StateCause is VehicleStateCause.OfflineTimeout or VehicleStateCause.PositionInconsistent,
+        VehicleLife.Locating => true,   // 车停着不动不会再报位置，空闲证据就是位置确认（如人工退出维护之后）
+        _ => v.AwaitsIdle || v.IsStalled || (e.Clean && (v.AwaitsStopEvidence || RequestTracker.IsManualRequired(v))),
+    };
 
     /// <summary>yzc: 【章节6.3-Shk-位置事件】位置不自洽（空闲 / 定位中窗外）：上报格同步落库为附加冻结格，车转维护，严重告警；最后确认格不动</summary>
     public async Task MarkInconsistentAsync(VehicleRuntime v, int cell, string what) {
-        v.ExtraCells.Add(cell);
-        // yzc: 【章节8.4-Shk-执行期占用】S4：内存已加格（更保守）；同步落库失败不抛出，进 PersistFault 对账
-        await _flags.TryPersistSyncAsync(v, () => _io.SaveExtraCellsAsync(v, sync: true), "附加冻结格").ConfigureAwait(false);   // yzc: 附加冻结格扩大占用，同步落库
+        await AddExtraCellAsync(v, cell).ConfigureAwait(false);   // yzc: 附加冻结格扩大占用，同步落库
         await _life.TransitAsync(v, VehicleLife.Maintenance, VehicleStateCause.PositionInconsistent, $"位置不自洽：上报 Cell{cell}").ConfigureAwait(false);   // yzc: 【章节8.3-Shk-车辆状态机】唯一迁移入口
-        _journal.Raise(AlarmLevel.Critical, AlarmKind.PositionInconsistent, v.RmsId, $"{what}，转维护，原占用与上报格一起封锁，需人工到现场确认");
+        if (_cfg.AutoRecoverOnReconnect) _journal.Raise(AlarmLevel.Warning, AlarmKind.PositionInconsistent, v.RmsId, $"{what}，原占用与上报格一起封锁，等车空闲后自动恢复");
+        else _journal.Raise(AlarmLevel.Critical, AlarmKind.PositionInconsistent, v.RmsId, $"{what}，转维护，原占用与上报格一起封锁，需人工到现场确认");
+    }
+
+    /// <summary>上报格并入附加冻结格（只扩大占用）。yzc: 【章节8.4-Shk-执行期占用】S4：内存先加（更保守），同步落库失败不抛出，进 PersistFault 对账</summary>
+    private async Task AddExtraCellAsync(VehicleRuntime v, int cell) {
+        if (!v.ExtraCells.Add(cell)) return;
+        _state.ChangeVersion++;
+        await _flags.TryPersistSyncAsync(v, () => _io.SaveExtraCellsAsync(v, sync: true), "附加冻结格").ConfigureAwait(false);
     }
 
     /// <summary>

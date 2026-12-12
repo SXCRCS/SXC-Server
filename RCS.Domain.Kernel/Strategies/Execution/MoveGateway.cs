@@ -23,7 +23,7 @@ public sealed record RemainingIntentSpec(PoseGoal? NextGoal, MoveKind? NextServi
 public sealed record MoveRequest(string SiteId, string RequestId, int RmsId, string? JobId, int Segment, PoseGoal Goal,
     int Priority, DateTime OrderTimeUtc, DispatchPurpose Purpose, bool Abortable,
     long ClaimVersion, long ExpectedBuildId, long ExpectedConfigVersion, long ExpectedVehicleGeneration,
-    RemainingIntentSpec RemainingIntent);
+    RemainingIntentSpec RemainingIntent, IReadOnlyList<int>? YieldTo = null);
 
 public enum SubmitStatus { Accepted, Queued, Rejected, Unknown }
 public sealed record SubmitOutcome(SubmitStatus Status, string Reason);
@@ -73,7 +73,7 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
         // shk：【P0-A】段2（取货后送货）不带车辆依据：车与目标在认领时已定，不是按快照选车的决策，有效性由认领 fence 保证；
         // shk：取货刚完成时车的载货 / 高度 / 位姿还在变，按实时状态比对会误判"依据过期"，而段2 被拒会让载货作业直接转人工
         var admission = new MoveAdmission(AuthorityOf(r.Purpose), PayloadHash(r), r.Segment,
-                                          r.ExpectedBuildId, r.ExpectedConfigVersion, r.Segment >= 2 ? null : r.ExpectedVehicleGeneration);
+                                          r.ExpectedBuildId, r.ExpectedConfigVersion, r.Segment >= 2 ? null : r.ExpectedVehicleGeneration, r.YieldTo);
         try
         {
             // yzc: 统一时间键：传作业创建 UTC（OrderTimeUtc），不让内核用提交拍刷新年龄（§6.2 / D4）

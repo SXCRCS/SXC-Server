@@ -22,6 +22,11 @@ public static class JobRules
     /// <summary>活动认领 = 已认领且未完成 / 未回池（含 Closing / ManualRequired：关闭未确认前保留认领）</summary>
     public static bool IsActive(JobStatus s) => s is not (JobStatus.New or JobStatus.Completed or JobStatus.Cancelled);
 
+    // 充电作业号前缀：强制充满（充到 100% 才结束、期间不可被任务叫走）与普通充电按前缀区分，充电次数也据此从作业表统计
+    public const string ChargePrefix = "CHG-";
+    public const string FullChargePrefix = "CHG-F-";
+    public static bool IsFullChargeJob(string? jobId) => jobId?.StartsWith(FullChargePrefix, StringComparison.Ordinal) == true;
+
     /// <summary>按场地、作业号、段号与认领版本生成确定性段请求号</summary>
     public static string RequestIdOf(string siteId, string jobId, int segment, long claimVersion) =>
         $"{siteId}:{jobId}:S{segment}:C{claimVersion}";

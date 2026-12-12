@@ -1,4 +1,4 @@
-﻿using Kean.Domain.Device.Commands;
+using Kean.Domain.Device.Commands;
 using Kean.Domain.Device.Drivers;
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Events;
@@ -40,6 +40,13 @@ namespace Kean.Domain.Device.CommandHandlers
         /// </summary>
 
         public override async Task Handle(AutoGetManageTaskCommand command, CancellationToken cancellationToken)
+        {
+            await SimulationIntake.Gate.WaitAsync(cancellationToken);
+            try { await HandleCore(command, cancellationToken); }
+            finally { SimulationIntake.Gate.Release(); }
+        }
+
+        private async Task HandleCore(AutoGetManageTaskCommand command, CancellationToken cancellationToken)
         {
 
             if (Private("Queue") is not Queue<JObject> queue)
