@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Kean.Application.Query.ViewModels
 {
@@ -37,6 +38,35 @@ namespace Kean.Application.Query.ViewModels
         public string JobId { get; set; }
         public long Version { get; set; }
         public DateTime UpdatedAtUtc { get; set; }
+    }
+
+    /// <summary>调度内核当前路线查询视图（格码已按发布地图还原）</summary>
+    public sealed class KernelRouteView
+    {
+        public string SiteId { get; set; }
+        public int RmsId { get; set; }
+        public string RouteId { get; set; }
+        public string JobId { get; set; }
+        public string Purpose { get; set; }
+        public string RouteStatus { get; set; }
+        public int LastStep { get; set; }
+        public int ConfirmedStep { get; set; }
+        public int GrantedStep { get; set; }
+        public List<KernelRouteStepView> Steps { get; set; } = new();
+    }
+
+    /// <summary>调度内核路线的一步（layer + cell_idx 已换成前端地图格码）</summary>
+    public sealed class KernelRouteStepView
+    {
+        public int Step { get; set; }
+        public int Layer { get; set; }
+        public int CellIdx { get; set; }
+        public string CellCode { get; set; }
+        public int X { get; set; }
+        public int Y { get; set; }
+        public int? MoveKind { get; set; }
+        public bool LegalStop { get; set; }
+        public bool StopAtEnd { get; set; }
     }
 
     /// <summary>调度内核作业查询视图</summary>

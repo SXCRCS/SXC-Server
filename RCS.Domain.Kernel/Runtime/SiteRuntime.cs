@@ -385,8 +385,8 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
                                       Queued: queued, Outcome: CommitOutcome.Committed, RequestId: requestId);
             }
         }
-        if (v.State is not (VehicleState.Idle or VehicleState.Working))
-            return new MoveResult(false, null, RouteFailReason.None, $"车处于 {v.State}，不能派任务");
+        if (MoveStateRejection(v, a) is string stateError)
+            return new MoveResult(false, null, RouteFailReason.None, stateError);
         if (v.CancelRequested)
             return new MoveResult(false, null, RouteFailReason.None, "正在取消当前路线");
         // yzc: 避让模块（方案 §9.2、§13）：临时退让续程中，业务再次提交不覆盖也不撤销续程请求；要改派须先显式取消原作业（CancelRoute）
@@ -460,7 +460,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         if (!route.Success) res = new MoveResult(false, null, route.FailReason, $"规划失败：{route.FailReason}");
         else if (a.DryRun)
             return new MoveResult(true, null, RouteFailReason.None, $"试算成功：{route.Poses.Count} 步 / {route.TotalDuration:F1}s（未提交）", RequestId: d.ReqId);
-        else if (SubmitPreconditionBroken(v) is string broken) {
+        else if (SubmitPreconditionBroken(v, a) is string broken) {
             if (allowRetry) return await SubmitSyncAsync(a, d.Job).ConfigureAwait(false);
             res = new MoveResult(false, null, RouteFailReason.None, broken);
         } else {
@@ -487,9 +487,19 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         return await SubmitFinishAsync(st.Draft!, PlanDetached(st.Draft!), allowRetry: false).ConfigureAwait(false);
     }
 
+    // 以实际准入或提交复查时的车态为准，人工移车提示操作者何时可重新提交。
+    private static string? MoveStateRejection(VehicleRuntime v, SubmitMoveRequest request) => v.State switch {
+        VehicleState.Idle or VehicleState.Working => null,
+        VehicleState.Offline when request.Admission?.Authority == MoveAuthority.Manual =>
+            $"车辆 {v.RmsId} 已离线，请检查车辆或模拟器连接，待上线并完成定位后重试",
+        VehicleState.Locating when request.Admission?.Authority == MoveAuthority.Manual =>
+            $"车辆 {v.RmsId} 正在定位，请等待定位完成后重试",
+        _ => $"车处于 {v.State}，不能派任务"
+    };
+
     /// <summary>yzc: 【章节13-编排层】第①段放行之后、第③段提交之前可能被其他消息改掉的入口前提（null = 仍成立）</summary>
-    private string? SubmitPreconditionBroken(VehicleRuntime v) {
-        if (v.State is not (VehicleState.Idle or VehicleState.Working)) return $"车处于 {v.State}，不能派任务";
+    private string? SubmitPreconditionBroken(VehicleRuntime v, SubmitMoveRequest request) {
+        if (MoveStateRejection(v, request) is string stateError) return stateError;
         if (v.CancelRequested) return "正在取消当前路线";
         if (v.Continuation != null) return "车在临时退让续程中";
         if (_state.RunState == SiteRunState.Recovering) return "场地恢复中";

@@ -50,7 +50,6 @@
 
 	<ItemGroup>
         <None Include="Controllers\UtilitiesController.cs;Program.cs" Visible="False" />
-        <EmbeddedResource Include="SimulationReset.js" LogicalName="SimulationReset.js" />
 	</ItemGroup>
 
 	<Target Name="IncludeSourceCodes" BeforeTargets="CoreCompile">

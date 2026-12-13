@@ -32,6 +32,15 @@ namespace Kean.Presentation.Rest.Controllers
         [HttpGet("status")]
         public async Task<IActionResult> GetStatus() => Ok(await kernelCommandService.Status());
 
+        [HttpGet("floor-traffic"), Produces("application/json")]
+        public async Task<IActionResult> GetFloorTraffic([FromQuery] int layer)
+        {
+            if (layer <= 0) return BadRequest(new { message = "layer 必须为正整数" });
+
+            var traffic = await kernelCommandService.FloorTraffic(layer);
+            return traffic is null ? StatusCode(503, new { message = "内核未运行" }) : Ok(traffic);
+        }
+
         [HttpPost("start")]
         public async Task<IActionResult> Start(CancellationToken ct)
         {
@@ -71,6 +80,12 @@ namespace Kean.Presentation.Rest.Controllers
         [HttpGet("vehicles")]
         public async Task<IActionResult> GetVehicles([FromQuery] string siteId = null, [FromQuery] int? rmsId = null) =>
             Ok(await kernelQueryService.GetVehicles(siteId, rmsId));
+
+        [HttpGet("route")]
+        public async Task<IActionResult> GetCurrentRoute([FromQuery] string siteId = null, [FromQuery] int? rmsId = null) =>
+            rmsId is null
+                ? BadRequest(new { message = "rmsId 不能为空" })
+                : Ok(await kernelQueryService.GetCurrentRoute(siteId, rmsId.Value));
 
         [HttpGet("jobs")]
         public async Task<IActionResult> GetJobs([FromQuery] string siteId = null, [FromQuery] bool activeOnly = true, [FromQuery] int? limit = 200) =>

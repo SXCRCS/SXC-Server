@@ -174,12 +174,14 @@ namespace Kean.Domain.Kernel.CommandHandlers
                     }
                     // shk：【P0-A】人工移车同样经内核准入（来源 Manual：不要求认领、可去充电位、不校验依据），不再是绕过入口
                     var m = await rt.SubmitMoveAsync(MoveAdmission.Manual, rms, cell, requestId: $"MAN-{rms}-{Guid.NewGuid():N}").ConfigureAwait(false);
-                    if (!m.Accepted)
-                    {
-                        var msg = $"内核拒绝移车：{m.FailReason} {m.Message}".Trim();
-                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.内核拒绝, msg, msg);
-                    }
-                    return ManualOutcome.Ok(m.Queued ? $"已受理（排队中）：{m.Message}" : $"已下发移车到 {c.Cell}");
+                    // 排队时尚未下发（Accepted=false），内核会自动重试，不能提示操作员重复提交。
+                    if (m.Queued)
+                        return ManualOutcome.Ok(m.FailReason == RouteFailReason.GoalOccupied
+                            ? $"目标格 {c.Cell} 被占用，车辆 {rms} 的移车请求已排队，目标腾空后自动重试"
+                            : $"移车到 {c.Cell} 已受理，{m.Message}");
+                    if (m.Accepted) return ManualOutcome.Ok($"已下发移车到 {c.Cell}");
+                    // 前端按错误码显示标题，attemptedValue 只带具体原因。规划失败时 Message 已包含原因。
+                    return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.内核拒绝, m.Message, $"内核拒绝移车：{m.Message}");
                 }
                 case KernelManualAction.CancelJob:
                 {
