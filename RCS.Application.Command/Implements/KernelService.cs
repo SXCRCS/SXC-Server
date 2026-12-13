@@ -65,5 +65,7 @@ namespace Kean.Application.Command.Implements
          * 实现 Kean.Application.Command.Interfaces.IKernelService.Status 方法
          */
         public Task<Domain.Kernel.KernelStatus> Status() => Domain.Kernel.KernelStatus.OfAsync(host);
+
+        public Task<Domain.Kernel.KernelFloorTraffic> FloorTraffic(int layer) => Domain.Kernel.KernelFloorTraffic.OfAsync(host, layer);
     }
 }

@@ -7,7 +7,9 @@
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development",
         "Kernel__Simulation__Enabled": "true",
-        "Kernel__Simulation__AllowReset": "true"
+        "Kernel__Simulation__AllowReset": "true",
+        "Kernel__Simulation__ResetAuth__Username": "king",
+        "Kernel__Simulation__ResetAuth__Password": "king"
       },
       "applicationUrl": "http://127.0.0.1:9013"
     }

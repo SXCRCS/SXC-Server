@@ -30,5 +30,8 @@ namespace Kean.Application.Command.Interfaces
         /// shk：内核状态（模式、链路是否在监听、车辆、活动作业、派车是否暂停、孤儿、最近告警、投影错误）【迁移方案§2.3.12 E-4】
         /// </summary>
         Task<Domain.Kernel.KernelStatus> Status();
+
+        /// <summary>读取当前楼层的路线与阻挡，内核未启动时返回空值。</summary>
+        Task<Domain.Kernel.KernelFloorTraffic> FloorTraffic(int layer);
     }
 }

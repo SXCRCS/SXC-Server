@@ -41,6 +41,8 @@ namespace Kean.Presentation.Rest
         /// </summary>
         public void ConfigureServices(IServiceCollection services) =>
             DependencyInject(services
+                .AddDataProtection()
+                .Services
                 .AddScoped<Application.Command.Implements.SimulationResetService>()
                 .AddScoped<Domain.Kernel.Repositories.ISimulationResetStore>(_ =>
                     new Infrastructure.Repository.SimulationResetStore(configuration["Database:Default:ConnectionString"],

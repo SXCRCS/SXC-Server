@@ -27,19 +27,6 @@ public sealed class SimulationResetStore(string connectionString, string simulat
         return new SqlConnection(connectionString);
     }
 
-    private const string Admin = """
-        SELECT COUNT(1) FROM dbo.T_SYS_USER_ROLE ur
-        JOIN dbo.T_SYS_ROLE r ON ur.ROLE_ID=r.ROLE_ID
-        JOIN dbo.T_SYS_USER u ON u.USER_ID=ur.USER_ID
-        WHERE ur.USER_ID=@userId AND r.ROLE_NAME=N'立库管理员'
-        """;
-
-    public async Task<bool> IsAdminAsync(int userId, CancellationToken ct)
-    {
-        await using var db = OpenLocal();
-        return await db.ExecuteScalarAsync<int>(new CommandDefinition(Admin, new { userId }, cancellationToken: ct)) > 0;
-    }
-
     // RMS 旧表没有 site_id，多场地环境禁止执行。保留模式仅允许尚未执行的任务重新绑定。
     private const string Check = """
         SELECT CASE
@@ -81,7 +68,6 @@ public sealed class SimulationResetStore(string connectionString, string simulat
             SELECT COUNT_BIG(*) FROM dbo.rms_tasks WITH (TABLOCKX,HOLDLOCK);
             SELECT COUNT_BIG(*) FROM dbo.rms_instructions WITH (TABLOCKX,HOLDLOCK);
             """));
-        if (await db.ExecuteScalarAsync<int>(Cmd(Admin)) == 0) throw new ResetRejectedException("管理员权限已失效。");
         var reason = await db.ExecuteScalarAsync<string>(Cmd(Check));
         if (reason != "") throw new ResetRejectedException(reason);
 

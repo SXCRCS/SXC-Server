@@ -14,9 +14,8 @@ public sealed record SimulationResetResult(bool Committed, bool Started, string 
 public sealed class SimulationResetService(KernelHost host, KernelOptions options,
     IKernelSessionFactory factory, ISimulationResetStore store, ILogger<SimulationResetService> log)
 {
-    public async Task<SimulationResetResult> RunAsync(int userId, bool full, CancellationToken ct)
+    public async Task<SimulationResetResult> RunAsync(bool full, CancellationToken ct)
     {
-        if (!await store.IsAdminAsync(userId, ct)) throw new UnauthorizedAccessException();
         if (options.Mode != KernelMode.Active || !options.AutoRegisterVehicles)
             throw new ResetRejectedException("重置需要 Active 模式和车辆自动登记。");
         if (!await host.LifecycleGate.WaitAsync(0, ct))
@@ -39,8 +38,9 @@ public sealed class SimulationResetService(KernelHost host, KernelOptions option
                 string backup;
                 try
                 {
-                    backup = await store.ResetAsync(site, full, userId, CancellationToken.None);
-                    log.LogWarning("模拟重置已提交，场地 {Site}，用户 {UserId}，完整重置 {Full}，备份 {Backup}", site, userId, full, backup);
+                    backup = await store.ResetAsync(site, full, 0, CancellationToken.None);
+                    log.LogWarning("模拟重置已提交，场地 {Site}，操作入口 {Entry}，完整重置 {Full}，备份 {Backup}",
+                        site, "local-reset-ui", full, backup);
                 }
                 catch (Exception ex)
                 {
@@ -57,7 +57,7 @@ public sealed class SimulationResetService(KernelHost host, KernelOptions option
                 {
                     try
                     {
-                        var session = await factory.BuildAsync(options.Mode, $"simulation-reset/{userId}", CancellationToken.None);
+                        var session = await factory.BuildAsync(options.Mode, "simulation-reset/local-reset-ui", CancellationToken.None);
                         if (waitForVehicles) session.WaitForRegistration();
                         if (host.Attach(session)) return true;
                         await session.DisposeAsync();
