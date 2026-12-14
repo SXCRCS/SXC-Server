@@ -83,6 +83,12 @@ namespace Kean.Domain.Kernel.Services
             await BroadcastCellAsync(hint).ConfigureAwait(false);
         }
 
+        public async Task SetCellLoadedAsync(string cellCode, bool loaded)
+        {
+            var hint = await uow.Execute((repo, _) => repo.SetCellLoadedAsync(cellCode, loaded)).ConfigureAwait(false);
+            await BroadcastCellAsync(hint).ConfigureAwait(false);
+        }
+
         public Task FinishAsync(BusinessTask task, int rmsId) =>
             uow.Execute(async (repo, interfaces) =>
             {

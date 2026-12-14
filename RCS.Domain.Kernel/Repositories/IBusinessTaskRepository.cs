@@ -29,6 +29,8 @@ namespace Kean.Domain.Kernel.Repositories
         Task<bool> TryMarkStartedAsync(long taskNo, DateTime startTime);
         Task<CellBroadcastHint> UpdateCellsForPickupAsync(BusinessTask task);
         Task<CellBroadcastHint> UpdateCellsForDropoffAsync(BusinessTask task);
+        /// <summary>只改普通货位的有货状态（人工取 / 放货）；货位不存在时抛异常</summary>
+        Task<CellBroadcastHint> SetCellLoadedAsync(string cellCode, bool loaded);
         Task CompleteTaskAndAdvanceInstructionsAsync(BusinessTask task);
         Task CancelTaskRecordsAsync(BusinessTask task);
     }

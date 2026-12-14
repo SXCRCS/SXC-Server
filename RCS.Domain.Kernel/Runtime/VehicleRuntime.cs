@@ -21,7 +21,8 @@ internal sealed class ResidualRoute {
 /// yzc: 【章节8.3-Shk-车辆状态机】E-10 §8.13 ②′ 两段式人工登记的待确认项：请求号（与适配层确认事件对应）、登记格、超时拍、操作人。
 /// yzc: 待确认期间车已置"已请求取消"（不再签发、规划视图永久投影、对后车算阻塞方异常），占用与状态都不变
 /// </summary>
-internal sealed record PendingRegistration(string RequestId, int Cell, int DeadlineTick, string? Operator);
+/// <param name="MustMatchStopCell">登记格取自车的上报（不是人到现场填的）：确认时车已停到别的格就作罢，不按旧格登记</param>
+internal sealed record PendingRegistration(string RequestId, int Cell, int DeadlineTick, string? Operator, bool MustMatchStopCell = false);
 
 /// <summary>
 /// yzc: 单车运行态（方案 §8.3、§8.4，T3/T4）。v0.7 的核心：

@@ -184,6 +184,15 @@ namespace Kean.Infrastructure.Repository
                 : new CellBroadcastHint(true, end.cell_code, 1);
         }
 
+        /// <summary>人工取 / 放货：只改普通货位（cell_type = 1）的有货状态，状态已一致时不写</summary>
+        public async Task<CellBroadcastHint> SetCellLoadedAsync(string cellCode, bool loaded)
+        {
+            var cell = await cells.GetCellFromZXY(cellCode).ConfigureAwait(false);
+            if (cell is not { cell_type: 1 }) throw new InvalidOperationException($"WCS_CELL 中没有普通货位 {cellCode}");
+            await cells.UpdateAsyncCellStatus(cell.cell_code, 1, loaded ? 1 : 0).ConfigureAwait(false);
+            return new CellBroadcastHint(true, cell.cell_code, loaded ? 1 : 0);
+        }
+
         /// <summary>完成任务：删除小任务与 rms_tasks 行，并推进关联设备指令状态与路径负载</summary>
         public async Task CompleteTaskAndAdvanceInstructionsAsync(BusinessTask task)
         {

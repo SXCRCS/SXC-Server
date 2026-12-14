@@ -20,7 +20,8 @@ namespace Kean.Domain.Kernel.CommandHandlers
         ICommandBus commandBus,                      // 命令总线
         KernelHost host,                             // 内核持有者（单例）
         KernelOptions options,                       // Kernel 配置（场地号）
-        IKernelUserOpLog userOps                     // 人工操作记录（wcs_user_op）
+        IKernelUserOpLog userOps,                    // 人工操作记录（wcs_user_op）
+        IBusinessTaskPort business                   // 货位有货状态回写（人工取 / 放货）
     ) : CommandHandler<KernelManualCommand>
     {
         private readonly record struct ManualOutcome(
@@ -55,7 +56,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
 
             var opId = Guid.NewGuid();
             var requested = DateTime.UtcNow;
-            var r = await ExecuteAsync(command, cancellationToken).ConfigureAwait(false);
+            var r = await ExecuteAsync(command).ConfigureAwait(false);
             Output(nameof(command.Done), r.Done);
             Output(nameof(command.Message), r.Message);
             Output(nameof(command.OperationId), opId);
@@ -91,7 +92,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
         }
 
         /// <summary>shk：按动作执行；返回执行结果（含拒绝时的 Notify 元数据）【迁移方案§2.3.12 E-4】</summary>
-        private async Task<ManualOutcome> ExecuteAsync(KernelManualCommand c, CancellationToken cancellationToken)
+        private async Task<ManualOutcome> ExecuteAsync(KernelManualCommand c)
         {
             var s = host.Session;
             if (s == null)
@@ -221,11 +222,25 @@ namespace Kean.Domain.Kernel.CommandHandlers
                         var msg = $"车 {rms} 当前处于{stateLabel}状态，需空闲且停稳后才能执行{label}";
                         return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, msg, msg, nameof(ErrorCode.Conflict));
                     }
+                    int at = v.LastConfirmed.CellIdx;
+                    var cellType = s.Publication.Map.Cells[at].Type;
+                    bool wasCarrying = ManualCargo.IsCarrying(v);
+                    if (ManualCargo.RejectReason(isPickUp, wasCarrying) is { } bad)
+                        return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, $"{rms}：{bad}", $"车 {rms} 不能{label}：{bad}", nameof(ErrorCode.Conflict));
                     var kind = isPickUp ? MoveKind.PickUp : MoveKind.DropOff;
-                    var res = await s.Gateway.ServiceAsync(rms, kind).WaitAsync(cancellationToken).ConfigureAwait(false);
-                    return res.Ok
-                        ? ManualOutcome.Ok($"车 {rms} 原地{label}已完成")
-                        : ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, res.Reason, $"车 {rms} 原地{label}失败：{res.Reason}");
+                    var res = await s.Gateway.ServiceAsync(rms, kind).ConfigureAwait(false);
+                    if (!res.Ok)
+                        return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, res.Reason, $"车 {rms} 原地{label}失败：{res.Reason}");
+                    // 载货遥测与完成证据来自同一帧且先投递，这里查到的就是动作完成时的载货状态
+                    var after = (await rt.QueryAsync().ConfigureAwait(false)).Vehicles.FirstOrDefault(x => x.RmsId == rms);
+                    string done = $"车 {rms} 原地{label}已完成";
+                    if (ManualCargo.CellLoadedAfter(isPickUp, wasCarrying, after?.Load) is not bool loaded)
+                        return ManualOutcome.Ok(done + (isPickUp ? "，但没有检测到货物，货位状态未改" : "，车上原本没有货，货位状态未改"));
+                    // 通道、输送口、提升机口等不是货位，内核不记有货状态：放货后要提醒人工处理
+                    if (cellType != CellType.Cell)
+                        return ManualOutcome.Ok(done + (loaded ? "，但此处不是货位，系统不会记录这里有货，请尽快人工处理" : ""));
+                    string note = await SyncCellLoadedAsync(s, at, loaded).ConfigureAwait(false);
+                    return ManualOutcome.Ok(done + note);
                 }
                 case KernelManualAction.CancelJob:
                 {
@@ -263,6 +278,24 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 }
                 default:
                     return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.参数不合法, c.Action, $"不支持的人工动作 {c.Action}");
+            }
+        }
+
+        /// <summary>人工取 / 放货后同步货位有货状态：内核内存先改（影响载货车通行），再回写 WCS_CELL；写库失败不影响已完成的动作，但要提示人工核对</summary>
+        private async Task<string> SyncCellLoadedAsync(KernelSession s, int cell, bool loaded)
+        {
+            await s.Runtime.SetGoodsStateAsync(cell, loaded).ConfigureAwait(false);
+            string code = s.Publication.Codes.CodeOf(cell) ?? $"Cell{cell}";
+            string state = loaded ? "有货" : "无货";
+            try
+            {
+                await business.SetCellLoadedAsync(code, loaded).ConfigureAwait(false);
+                return $"，货位 {code} 已改为{state}";
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(DomainParameter.LogEventId, ex, "人工取放货后回写货位 {Cell} = {State} 失败，需人工核对。", code, state);
+                return $"，但货位 {code} 的{state}状态写库失败，请人工核对并修改货位状态";
             }
         }
 

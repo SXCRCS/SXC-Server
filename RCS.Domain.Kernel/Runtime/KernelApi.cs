@@ -168,7 +168,7 @@ public abstract record ManualCommand {
     /// <summary>人工登记车的位置（车被搬走后），车转"定位中"</summary>
     // yzc: 【章节8.3-Shk-车辆状态机】E-10：状态类人工命令增可选操作人（进状态写组与审计，§8.13 追责）
     public sealed record RegisterPosition(int RmsId, int CellIdx, string? Operator = null) : ManualCommand;
-    /// <summary>一键登记：所有车按各自最近上报的格人工登记（本次运行没收到过上报的车跳过）</summary>
+    /// <summary>一键登记：需要登记的车按各自最近上报的格人工登记；人工维护、离线、没收到过上报、正常作业或有排队请求的车跳过</summary>
     public sealed record RegisterAllPositions(string? Operator = null) : ManualCommand;
     /// <summary>故障 / 维护车退出处置，车转"定位中"，等第一条 Confirmed</summary>
     public sealed record ExitMaintenance(int RmsId, string? Operator = null) : ManualCommand;

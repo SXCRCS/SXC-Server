@@ -184,6 +184,19 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         if (loadChanged) await CheckRouteAfterLoadChangeAsync(v).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 一键登记要跳过的车及原因（null = 可以登记）。登记会让车退出维护、结束路线并清掉排队请求，批量做时只该动真正卡住的车；
+    /// 确需处理被跳过的车时，用单车"人工登记位置"
+    /// </summary>
+    private static string? BulkRegisterSkipReason(VehicleRuntime v) {
+        if (v.Life == VehicleLife.Maintenance && v.StateCause == VehicleStateCause.ManualEnterMaintenance) return "人工停用 / 维护中";
+        if (!v.Online) return "车不在线，上次报的位置可能已过时";
+        if (v.LastReportedCell < 0) return "本次运行还没收到车上报的位置";
+        if (v.State == VehicleState.Working && !v.HoldsIndefinitely) return "正在作业";
+        if (v.State == VehicleState.Idle && (v.Pending != null || v.Continuation != null) && !RequestTracker.IsManualRequired(v)) return "有排队中的移车请求";
+        return null;
+    }
+
     /// <summary>初始化全场地货位有货状态（异步入口，供启动命令等异步上下文 await）</summary>
     public Task SetInitialGoodsStateAsync(IEnumerable<int> loadedCells) {
         var list = loadedCells as IReadOnlyList<int> ?? loadedCells.ToList();
@@ -553,27 +566,28 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
             }
             case ManualCommand.RegisterAllPositions ra: {
                 // 一键登记：每台车按自己最近上报的格走人工登记（同一条路径：校验 / 作废命令 / 结束路线 / 占用收成一格 / 释放资源）。
+                // 只处理需要登记的车：人工维护、离线、正常作业和有排队请求的车跳过（见 BulkRegisterSkipReason）。
                 // 车 A 报的格可能还压在车 B 的旧占用里，B 登记后才腾出来：被拒的车在有进展时再试，直到一轮没有新成功
                 var todo = new List<VehicleRuntime>();
                 var lines = new List<string>();
-                int ok = 0, skip = 0;
+                int ok = 0, pending = 0, skip = 0;
                 foreach (var v in _vehicles.Values.OrderBy(x => x.RmsId)) {
-                    if (v.LastReportedCell < 0) { lines.Add($"车{v.RmsId}：本次运行还没收到车上报的位置，跳过"); skip++; }
+                    if (BulkRegisterSkipReason(v) is { } reason) { lines.Add($"车{v.RmsId}：{reason}，跳过"); skip++; }
                     else todo.Add(v);
                 }
                 var why = new Dictionary<int, string>();
                 for (bool progress = true; progress && todo.Count > 0;) {
                     progress = false;
                     foreach (var v in todo.ToList()) {
-                        var r = await _life.ManualRegisterPositionAsync(v, v.LastReportedCell, ra.Operator).ConfigureAwait(false);
-                        if (r.Accepted) { lines.Add($"车{v.RmsId}：{r.Message}"); ok++; todo.Remove(v); progress = true; }
+                        var r = await _life.ManualRegisterPositionAsync(v, v.LastReportedCell, ra.Operator, fromReport: true).ConfigureAwait(false);
+                        if (r.Accepted) { lines.Add($"车{v.RmsId}：{r.Message}"); if (r.Outcome == ManualOutcome.Pending) pending++; else ok++; todo.Remove(v); progress = true; }
                         else why[v.RmsId] = r.Message;
                     }
                 }
                 foreach (var v in todo) lines.Add($"车{v.RmsId}：{why[v.RmsId]}");
-                string summary = $"一键登记：成功 {ok} 台，失败 {todo.Count} 台，跳过 {skip} 台。" + string.Join("；", lines);
+                string summary = $"一键登记：成功 {ok} 台，等待停稳确认 {pending} 台，失败 {todo.Count} 台，跳过 {skip} 台。" + string.Join("；", lines);
                 Raise(AlarmLevel.Info, AlarmKind.ManualAction, null, summary);
-                res = ok > 0 ? ManualResult.Ok(summary) : ManualResult.No(summary);
+                res = ok + pending > 0 ? ManualResult.Ok(summary) : ManualResult.No(summary);
                 break;
             }
             case ManualCommand.ExitMaintenance em when _vehicles.TryGetValue(em.RmsId, out var v): {

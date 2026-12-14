@@ -253,7 +253,8 @@ internal sealed class VehicleLifecycle
     /// yzc: ③④ 提交见 CommitRegistration。任何一步不过，占用与状态都不变
     /// </summary>
     /// <param name="invalidate">车没有路线也要先让适配层作废命令（执行器侧还有没结束的任务时）</param>
-    public async Task<ManualResult> ManualRegisterPositionAsync(VehicleRuntime v, int cell, string? op, bool invalidate = false) {
+    /// <param name="fromReport">登记格取自车的上报（自动恢复 / 一键登记）：等作废确认期间车停到别的格就作罢</param>
+    public async Task<ManualResult> ManualRegisterPositionAsync(VehicleRuntime v, int cell, string? op, bool invalidate = false, bool fromReport = false) {
         if (v.PendingRegistration is { } pr)
             return RejectManual(v, Locating, VehicleStateCause.ManualRegister, StateRejectKind.ManualPrecondition,
                                 $"上一条人工登记（Cell{pr.Cell}，请求 {pr.RequestId}）正等适配层确认作废，请等确认或超时后再登记", op);
@@ -272,7 +273,7 @@ internal sealed class VehicleLifecycle
         if (!async) return await CommitRegistrationAsync(v, cell, op).ConfigureAwait(false);
 
         // yzc: 待确认：不再签发、规划视图永久投影、对后车算阻塞方异常（都由"已请求取消"表达）；占用与状态不变
-        v.PendingRegistration = new PendingRegistration(requestId, cell, _ticks.Now + _cfg.InvalidateAckTimeoutTicks, op);
+        v.PendingRegistration = new PendingRegistration(requestId, cell, _ticks.Now + _cfg.InvalidateAckTimeoutTicks, op, fromReport || op == AutoOperator);
         // yzc: 【章节10-Shk-指令与任务状态机】E-11："已请求取消"改为派生量（待确认登记本身即算）；路线同时经唯一入口置取消属性并同步落库——
         // yzc: 作废命令已发出，登记被拒 / 超时后路线仍是取消中（不续跑、跨重启保持），等停稳证据或再次登记。适配层已收到作废命令，不再另发取消
         if (v.Route != null) await _routes.RequestRouteCancelAsync(v, CancelMode.Immediate, RouteStateCause.ManualRegister, $"人工登记待确认（请求 {requestId}）", notifyAdapter: false).ConfigureAwait(false);
@@ -355,9 +356,9 @@ internal sealed class VehicleLifecycle
         if (!e.Success)
             RejectManual(v, Locating, VehicleStateCause.ManualRegister, StateRejectKind.InvalidateNotConfirmed,
                          $"拒绝人工登记到 Cell{pr.Cell}：适配层报告作废失败（{e.Detail ?? "无说明"}）；占用与状态不变", pr.Operator);
-        else if (pr.Operator == AutoOperator && e.Cell is int now && now != pr.Cell)
+        else if (pr.MustMatchStopCell && e.Cell is int now && now != pr.Cell)
             RejectManual(v, Locating, VehicleStateCause.ManualRegister, StateRejectKind.ManualPrecondition,
-                         $"自动恢复登记到 Cell{pr.Cell} 作罢：等确认期间车已停到 Cell{now}，按新位置重来；占用与状态不变", pr.Operator);
+                         $"{(pr.Operator == AutoOperator ? "自动恢复" : "一键")}登记到 Cell{pr.Cell} 作罢：等确认期间车已停到 Cell{now}，{(pr.Operator == AutoOperator ? "按新位置重来" : "请重新登记")}；占用与状态不变", pr.Operator);
         else if (ValidateRegisterCell(v, pr.Cell) is { } bad)
             RejectManual(v, Locating, VehicleStateCause.ManualRegister, StateRejectKind.ManualPrecondition,
                          $"拒绝人工登记到 Cell{pr.Cell}：确认到达时复核不通过（{bad}）；占用与状态不变", pr.Operator);
