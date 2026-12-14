@@ -21,6 +21,8 @@ namespace Kean.Domain.Kernel.Commands
         QuarantineCell,
         ReleaseCell,
         RegisterPosition,
+        /// <summary>一键登记：所有车按各自最近上报的格登记位置</summary>
+        RegisterAllPositions,
         Move,
         PickUp,
         DropOff,

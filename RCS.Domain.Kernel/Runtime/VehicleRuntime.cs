@@ -244,6 +244,8 @@ internal sealed class VehicleRuntime {
 
     /// <summary>最近一次空闲证据的拍与当时带货情况（null = 说不清）</summary>
     public int IdleAtTick = int.MinValue / 2;
+    /// <summary>车最近一次上报的格（全局格号，迟到的旧事件不算）；-1 = 本次运行还没收到。只在内存，一键登记按它登记</summary>
+    public int LastReportedCell = -1;
     public bool? IdleCarrying;
     /// <summary>做作业时出问题、靠自动恢复解开的连续次数：到上限转人工；走完一段路线或人工处置后清零</summary>
     public int IdleRecoverCount;

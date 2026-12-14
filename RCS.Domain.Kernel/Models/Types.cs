@@ -165,7 +165,7 @@ public record KernelConfig(
     bool RequireStore = false,
     // 自动恢复：true = 掉线不转维护，重启前的路线不续跑，停滞只告警；掉线 / 故障 / 收尾 / 重启待续的车报空闲且停稳（IdleConfirmed）后，
     // 按所在格自动登记（等同人工登记位置）。人工转的维护不受影响。false = 原语义（掉线超时转维护、故障等人工）
-    bool AutoRecoverOnReconnect = false)
+    bool AutoRecoverOnReconnect = true)
 {
     /// <summary>
     /// shk：生产宿主推荐配置——在给定配置（默认 demo 配置）上打开宿主异步模式、设备与落库超时、禁用 ResetAll、强制持久化；

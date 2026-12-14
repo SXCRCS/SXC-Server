@@ -21,7 +21,7 @@ namespace Kean.Application.Command.Interfaces
         Task<(bool Stopped, Failure Failure)> Stop(CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// shk：内核人工命令（action 取 Disable / Enable / Reset / CancelRoute / SelfRecover / QuarantineCell / ReleaseCell / RegisterPosition / Move / CancelJob / ClearOrphan / PauseDispatch / ResumeDispatch）；
+        /// shk：内核人工命令（action 取 Disable / Enable / Reset / CancelRoute / SelfRecover / QuarantineCell / ReleaseCell / RegisterPosition / RegisterAllPositions / Move / CancelJob / ClearOrphan / PauseDispatch / ResumeDispatch）；
         /// shk：返回 (是否执行, 说明, 操作号, 失败通知)。只在内核 Active 时执行【迁移方案§2.3.12 E-4】
         /// </summary>
         Task<(bool Done, string Message, Guid OperationId, Failure Failure)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId);

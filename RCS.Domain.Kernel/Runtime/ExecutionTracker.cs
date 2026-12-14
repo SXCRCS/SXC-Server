@@ -621,6 +621,7 @@ internal sealed class ExecutionTracker
     /// yzc: 不对称是有意的：作业中窗外 = 越界 → 故障；空闲 / 定位中窗外 = 不自洽 → 维护。两者都只扩大占用、不缩小
     /// </summary>
     public Task<ApplyOutcome> ApplyPositionAsync(VehicleRuntime v, PositionInput input, LocateResult r) {
+        if (r.Kind != LocateKind.Stale) v.LastReportedCell = input.E.Pose.CellIdx;   // 一键登记用：记下车自己报的位置
         switch (v.State) {
             case VehicleState.Fault or VehicleState.Maintenance:
                 return ApplyHandledAsync(v, input, r);
@@ -755,6 +756,7 @@ internal sealed class ExecutionTracker
         if (!_vehicles.TryGetValue(e.RmsId, out var v)) return;
         v.IdleAtTick = _ticks.Now;
         v.IdleCarrying = e.Carrying;
+        v.LastReportedCell = e.Cell;
         if (!_cfg.AutoRecoverOnReconnect || v.PendingRegistration != null || v.PersistFaulted || !NeedsIdleRecovery(v, e)) return;
         string state = v.Life is VehicleLife.Fault or VehicleLife.Maintenance ? $"{v.State}（{v.StateDetail}）"
             : v.AwaitsIdle ? "重启待续" : v.IsClosing ? "收尾中" : v.CancelPending ? "取消中" : v.IsStalled ? "停滞" : v.State.ToString();
