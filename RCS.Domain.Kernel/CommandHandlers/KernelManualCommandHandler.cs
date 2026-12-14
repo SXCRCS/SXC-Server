@@ -104,7 +104,8 @@ namespace Kean.Domain.Kernel.CommandHandlers
             string reason = string.IsNullOrWhiteSpace(c.Reason) ? $"人工 {c.Action}（{op}）" : c.Reason!;
 
             bool needVehicle = c.Action is not (KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.SetCellGoods
-                or KernelManualAction.CancelJob or KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch);
+                or KernelManualAction.CancelJob or KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch
+                or KernelManualAction.RegisterAllPositions);
             VehicleView? v = null;
             if (needVehicle)
             {
@@ -161,10 +162,22 @@ namespace Kean.Domain.Kernel.CommandHandlers
                         return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, c.Cell, why);
                     return Result(await rt.ManualAsync(new ManualCommand.RegisterPosition(rms, cell, op)).ConfigureAwait(false), nameof(c.Cell), c.Cell);
                 }
+                case KernelManualAction.RegisterAllPositions:
+                {
+                    var r = await rt.ManualAsync(new ManualCommand.RegisterAllPositions(op)).ConfigureAwait(false);
+                    // 内核说明里是全局格号 Cell{n}，换成格码给操作员看
+                    string msg = System.Text.RegularExpressions.Regex.Replace(r.Message, @"Cell(\d+)",
+                        m => s.Publication.Codes.CodeOf(int.Parse(m.Groups[1].Value)) ?? m.Value);
+                    return r.Accepted ? ManualOutcome.Ok(msg) : ManualOutcome.Reject(nameof(c.Action), ErrorEnum.内核拒绝, msg, msg);
+                }
                 case KernelManualAction.Move:
                 {
                     if (!TryCell(s, c.Cell, out int cell, out var why))
-                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, c.Cell, why);
+                    {
+                        // 前端显示"目标格不存在 · 附带值"：格码非空时说明处理办法（地图只在内核启动时读 WCS_CELL）
+                        object? attempted = string.IsNullOrWhiteSpace(c.Cell) ? c.Cell : $"{c.Cell}（WCS_CELL 中没有该格，补齐后需重启内核）";
+                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, attempted, why);
+                    }
                     // shk：车有作业认领时不许人工移车（先取消作业），避免与派车执行器抢车
                     var claimed = s.Jobs?.All().FirstOrDefault(j => j.ClaimedBy == rms && JobRules.IsActive(j.Status));
                     if (claimed != null)
@@ -236,7 +249,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
             cell = -1;
             why = "";
             if (string.IsNullOrWhiteSpace(code)) { why = "格码不允许空"; return false; }
-            if (!s.Publication.Codes.TryGetCell(code, out cell)) { why = $"格码 {code} 不在已发布地图上"; return false; }
+            if (!s.Publication.Codes.TryGetCell(code, out cell)) { why = $"格码 {code} 不存在（WCS_CELL 中没有该格，补齐后需重启内核）"; return false; }
             return true;
         }
     }

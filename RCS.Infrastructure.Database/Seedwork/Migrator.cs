@@ -1,6 +1,8 @@
 ﻿using FluentMigrator.Runner;
 using FluentMigrator.Runner.Initialization;
+using FluentMigrator.Runner.Processors;
 using FluentMigrator.Runner.VersionTableInfo;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using System;
@@ -53,11 +55,48 @@ namespace Kean.Infrastructure.Database
                         .AddFluentMigratorCore()
                         .AddScoped<IVersionTableMetaData, VersionMetaData>()
                         .ConfigureRunner(builder => addDatabase(builder).WithGlobalConnectionString(item["ConnectionString"]).ScanIn(Assembly.GetExecutingAssembly()).For.Migrations().For.EmbeddedResources())
-                        .Configure<RunnerOptions>(options => options.Tags = [item.Key]);
+                        .Configure<RunnerOptions>(options => options.Tags = [item.Key])
+                        // FluentMigrator 判断版本表是否存在时会吞掉超时异常并当作“不存在”，进而重复 CREATE TABLE __VERSION；
+                        // 加长命令超时，避免库元数据被短暂锁住时误判
+                        .Configure<ProcessorOptions>(options => options.Timeout = MigrationTimeout);
                     var serviceProvider = serviceCollection.BuildServiceProvider(false);
                     using var scope = serviceProvider.CreateScope();
-                    serviceProvider.GetRequiredService<IMigrationRunner>().MigrateUp();
+                    // SQL Server：多个程序实例同时启动时用应用锁串行迁移，防止一个实例迁移中、另一个实例误判版本表不存在
+                    using var migrationLock = item["MigrationType"].StartsWith("SqlServer") ? AcquireSqlServerLock(item["ConnectionString"]) : null;
+                    scope.ServiceProvider.GetRequiredService<IMigrationRunner>().MigrateUp();
                 }
+            }
+        }
+
+        /// <summary>
+        /// 迁移命令超时
+        /// </summary>
+        private static readonly TimeSpan MigrationTimeout = TimeSpan.FromMinutes(10);
+
+        /// <summary>
+        /// 获取 SQL Server 迁移应用锁（会话级，连接释放即解锁）
+        /// </summary>
+        private static SqlConnection AcquireSqlServerLock(string connectionString)
+        {
+            var connection = new SqlConnection(connectionString);
+            try
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = 'RCS_FLUENT_MIGRATOR', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = @timeout; SELECT @r;";
+                command.Parameters.AddWithValue("@timeout", (int)MigrationTimeout.TotalMilliseconds);
+                command.CommandTimeout = (int)MigrationTimeout.TotalSeconds + 30;
+                var result = Convert.ToInt32(command.ExecuteScalar());
+                if (result < 0)
+                {
+                    throw new Exception($"获取数据库迁移锁失败（sp_getapplock 返回 {result}），可能有其他程序实例长时间占用迁移。");
+                }
+                return connection;
+            }
+            catch
+            {
+                connection.Dispose();
+                throw;
             }
         }
     }

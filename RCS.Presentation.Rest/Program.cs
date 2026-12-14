@@ -35,6 +35,14 @@ namespace Kean.Presentation.Rest
 
 
             ExcelPackage.LicenseContext = LicenseContext.NonCommercial;
+            // 响应体超过内存阈值时 ASP.NET Core 会写临时文件（默认 %TEMP%），本机 %TEMP% 偶发拒绝访问导致接口中断、前端报“无法连接到服务”；
+            // 未显式配置 ASPNETCORE_TEMP 时改用程序目录下的 temp 目录
+            if (string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("ASPNETCORE_TEMP")))
+            {
+                var tempPath = System.IO.Path.Combine(System.AppContext.BaseDirectory, "temp");
+                System.IO.Directory.CreateDirectory(tempPath);
+                System.Environment.SetEnvironmentVariable("ASPNETCORE_TEMP", tempPath);
+            }
             CreateHostBuilder(args).Build().Run();
         }
 

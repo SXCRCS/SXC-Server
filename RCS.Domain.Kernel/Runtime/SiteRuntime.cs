@@ -551,6 +551,31 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
                 res = await _life.ManualRegisterPositionAsync(v, rp.CellIdx, rp.Operator).ConfigureAwait(false);
                 break;
             }
+            case ManualCommand.RegisterAllPositions ra: {
+                // 一键登记：每台车按自己最近上报的格走人工登记（同一条路径：校验 / 作废命令 / 结束路线 / 占用收成一格 / 释放资源）。
+                // 车 A 报的格可能还压在车 B 的旧占用里，B 登记后才腾出来：被拒的车在有进展时再试，直到一轮没有新成功
+                var todo = new List<VehicleRuntime>();
+                var lines = new List<string>();
+                int ok = 0, skip = 0;
+                foreach (var v in _vehicles.Values.OrderBy(x => x.RmsId)) {
+                    if (v.LastReportedCell < 0) { lines.Add($"车{v.RmsId}：本次运行还没收到车上报的位置，跳过"); skip++; }
+                    else todo.Add(v);
+                }
+                var why = new Dictionary<int, string>();
+                for (bool progress = true; progress && todo.Count > 0;) {
+                    progress = false;
+                    foreach (var v in todo.ToList()) {
+                        var r = await _life.ManualRegisterPositionAsync(v, v.LastReportedCell, ra.Operator).ConfigureAwait(false);
+                        if (r.Accepted) { lines.Add($"车{v.RmsId}：{r.Message}"); ok++; todo.Remove(v); progress = true; }
+                        else why[v.RmsId] = r.Message;
+                    }
+                }
+                foreach (var v in todo) lines.Add($"车{v.RmsId}：{why[v.RmsId]}");
+                string summary = $"一键登记：成功 {ok} 台，失败 {todo.Count} 台，跳过 {skip} 台。" + string.Join("；", lines);
+                Raise(AlarmLevel.Info, AlarmKind.ManualAction, null, summary);
+                res = ok > 0 ? ManualResult.Ok(summary) : ManualResult.No(summary);
+                break;
+            }
             case ManualCommand.ExitMaintenance em when _vehicles.TryGetValue(em.RmsId, out var v): {
                 res = await _life.ManualExitAsync(v, em.Operator).ConfigureAwait(false);   // yzc: 【章节8.3-Shk-车辆状态机】§8.3.5：只接受故障 / 维护车，带附加冻结格拒绝
                 break;
