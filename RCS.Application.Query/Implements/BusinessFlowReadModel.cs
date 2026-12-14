@@ -11,7 +11,8 @@ using System.Threading.Tasks;
 namespace Kean.Application.Query.Implements;
 
 // 旧控制单、设备段没有 site_id。只支持 WMS 与 Default 共用的单站 SQL Server。
-// 在现有事务上走参数化、可取消的 Dapper 只读查询；避免每单、每段各发一次查询。
+// 在现有事务上走参数化、可取消的 Dapper 只读查询；实时优先读 T_DEVICE_TASK，
+// 完成后自动回退读 business_flow_segment，并关联 business_flow_trace 补齐入库 PLC 扫码时间。
 internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
 {
     internal const int DeviceLimit = 12;
@@ -22,11 +23,14 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
           SELECT CONTROL_ID AS Id, CONTROL_TASK_TYPE AS Kind, CONTROL_STATUS AS State,
                  START_WAREHOUSE_CODE AS Wh1, START_DEVICE_CODE AS Point1,
                  END_WAREHOUSE_CODE AS Wh2, END_DEVICE_CODE AS Point2,
+                 STOCK_BARCODE AS Barcode, MANAGE_ID AS ManageId,
+                 MATERIALNAME AS MaterialName, ERROR_TEXT AS ErrorText,
                  CONTROL_BEGIN_TIME AS Began, CONTROL_END_TIME AS Ended, 0 AS Archive
           FROM dbo.IO_CONTROL WHERE CONTROL_ID IS NOT NULL
           UNION ALL
           SELECT h.CONTROL_ID, h.CONTROL_TASK_TYPE, h.CONTROL_STATUS,
                  h.START_WAREHOUSE_CODE,h.START_DEVICE_CODE,h.END_WAREHOUSE_CODE,h.END_DEVICE_CODE,
+                 h.STOCK_BARCODE, h.MANAGE_ID, h.MATERIALNAME, h.ERROR_TEXT,
                  COALESCE(TRY_CONVERT(datetime2(7), t.B, 126), TRY_CONVERT(datetime2(7), t.B, 121), TRY_CONVERT(datetime2(7), t.B, 111)),
                  COALESCE(TRY_CONVERT(datetime2(7), t.E, 126), TRY_CONVERT(datetime2(7), t.E, 121), TRY_CONVERT(datetime2(7), t.E, 111)), 1
           FROM dbo.IO_CONTROL_HIS h
@@ -46,9 +50,10 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
             COALESCE(Ended,Began) DESC, Id DESC) AS SortKey
           FROM ranked WHERE rn=1 ORDER BY SortKey
         )
-        SELECT p.Id,p.Kind,p.State,p.Wh1,p.Point1,p.Wh2,p.Point2,p.Ended,p.Archive,p.Copies,
-               d.TASK_ID AS DeviceId,d.TASK_ORDER AS Ord,d.TASK_NUMBER AS Number,d.TASK_STATUS AS DeviceState,
-               d.TASK_START_DEVICE AS StartDevice,d.TASK_END_DEVICE AS EndDevice,
+        SELECT p.Id,p.Kind,p.State,p.Wh1,p.Point1,p.Wh2,p.Point2,p.Barcode,p.ManageId,p.MaterialName,p.ErrorText,p.Began,p.Ended,p.Archive,p.Copies,
+               ft.plc_scan_at_local AS PlcScanAt, ft.plc_scan_device AS PlcScanDevice, ft.wms_received_at_local AS WmsReceivedAt,
+               d.DeviceId,d.Ord,d.TaskType,d.Number,d.DeviceState,
+               d.StartDevice,d.EndDevice,d.TaskTime,d.StartTime,d.EndTime,d.SavedJobId,d.FromSnapshot,
                d.SameNumber,t.Bindings,CASE WHEN t.BoundGroup=p.Id THEN t.BoundId END AS BoundId,t.Created,
                j.job_id AS JobId,j.kind AS JobKind,j.status AS JobState,j.claim_version AS Claim,
                j.claimed_by AS ClaimedBy,j.request_id AS CurrentRequest,j.order_time_utc AS OrderUtc,
@@ -59,22 +64,51 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
                CASE WHEN v.confirmed_route_id=r.route_id THEN v.confirmed_step END AS Confirmed,
                CASE WHEN v.granted_route_id=r.route_id THEN v.granted_step END AS Granted
         FROM page p
+        LEFT JOIN dbo.business_flow_trace ft ON ft.control_id = p.Id
         OUTER APPLY (
-          SELECT TOP (@DeviceRows) a.TASK_ID,a.TASK_ORDER,a.TASK_NUMBER,a.TASK_STATUS,
-                 a.TASK_START_DEVICE,a.TASK_END_DEVICE,
-                 COUNT_BIG(*) OVER (PARTITION BY a.TASK_NUMBER) AS SameNumber
-          FROM dbo.T_DEVICE_TASK a WHERE p.Archive=0 AND p.Copies=1 AND a.TASK_GROUP=p.Id
-          ORDER BY a.TASK_ORDER,a.TASK_ID
+          SELECT TOP (@DeviceRows)
+                 x.DeviceId, x.Ord, x.TaskType, x.Number, x.DeviceState,
+                 x.StartDevice, x.EndDevice, x.TaskTime, x.StartTime, x.EndTime,
+                 x.SavedJobId, x.FromSnapshot,
+                 COUNT_BIG(*) OVER (PARTITION BY x.Number) AS SameNumber
+          FROM (
+            SELECT a.TASK_ID AS DeviceId, a.TASK_ORDER AS Ord, a.TASK_TYPE AS TaskType,
+                   a.TASK_NUMBER AS Number, a.TASK_STATUS AS DeviceState,
+                   a.TASK_START_DEVICE AS StartDevice, a.TASK_END_DEVICE AS EndDevice,
+                   a.TASK_TIME AS TaskTime, a.START_TIME AS StartTime, a.END_TIME AS EndTime,
+                   CAST(NULL AS NVARCHAR(64)) AS SavedJobId, 0 AS FromSnapshot
+            FROM dbo.T_DEVICE_TASK a
+            WHERE p.Archive = 0 AND p.Copies = 1 AND a.TASK_GROUP = p.Id
+            UNION ALL
+            SELECT s.task_id AS DeviceId, s.task_order AS Ord, s.task_type AS TaskType,
+                   s.task_number AS Number, s.status AS DeviceState,
+                   s.start_device AS StartDevice, s.end_device AS EndDevice,
+                   s.created_at_local AS TaskTime, s.started_at_local AS StartTime, s.ended_at_local AS EndTime,
+                   s.job_id AS SavedJobId, 1 AS FromSnapshot
+            FROM dbo.business_flow_segment s
+            WHERE p.Copies = 1 AND s.control_id = p.Id
+              AND NOT EXISTS (
+                SELECT 1 FROM dbo.T_DEVICE_TASK live
+                WHERE p.Archive = 0 AND live.TASK_GROUP = p.Id
+              )
+          ) x
+          ORDER BY x.Ord, x.DeviceId
         ) d
         OUTER APPLY (
           SELECT COUNT_BIG(*) AS Bindings, MAX(b.Relative_task_no) AS BoundGroup,
                  MAX(b.job_id) AS BoundId, MAX(b.create_time) AS Created
           FROM dbo.rms_tasks b
-          WHERE d.TASK_NUMBER>0 AND b.Task_no=d.TASK_NUMBER
+          WHERE d.FromSnapshot = 0 AND d.Number > 0 AND b.Task_no = d.Number
         ) t
-        LEFT JOIN dbo.kernel_job j ON t.Bindings=1 AND t.BoundGroup=p.Id AND d.SameNumber=1
-          AND j.site_id=@Site AND j.site_id COLLATE Latin1_General_100_BIN2 = @Site
-          AND DATALENGTH(j.site_id) = DATALENGTH(@Site) AND j.job_id=t.BoundId
+        LEFT JOIN dbo.kernel_job j ON j.site_id=@Site AND j.site_id COLLATE Latin1_General_100_BIN2 = @Site
+          AND DATALENGTH(j.site_id) = DATALENGTH(@Site) AND d.SameNumber = 1
+          AND (
+            (d.FromSnapshot = 0 AND t.Bindings = 1 AND t.BoundGroup = p.Id AND j.job_id = t.BoundId)
+            OR (d.FromSnapshot = 0 AND t.Bindings = 0 AND d.DeviceState = N'Completed'
+                AND d.TaskType = N'LanewayVirtual' AND d.Number > 0
+                AND j.job_id = N'RMS-' + CAST(d.Number AS NVARCHAR(32)))
+            OR (d.FromSnapshot = 1 AND d.SavedJobId IS NOT NULL AND j.job_id = d.SavedJobId)
+          )
         OUTER APPLY (
           SELECT TOP (@MoveRows) a.request_id,a.rms_id,a.segment,a.state,a.outcome,a.submitted_at_utc,
                  a.updated_at_utc,a.current_route_id,a.expected_build_id,a.expected_config_version
@@ -91,7 +125,7 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
           AND DATALENGTH(v.site_id) = DATALENGTH(@Site) AND v.job_id=j.job_id
           AND v.claim_version=j.claim_version AND v.rms_id=r.rms_id AND v.current_route_id=r.route_id
           AND v.active_request_id=m.request_id
-        ORDER BY p.SortKey,d.TASK_ORDER,d.TASK_ID,m.segment,m.submitted_at_utc,m.request_id;
+        ORDER BY p.SortKey,d.Ord,d.DeviceId,m.segment,m.submitted_at_utc,m.request_id;
         """;
 
     internal async Task<IReadOnlyList<TraceRow>> ReadAsync(string site, int limit, CancellationToken stop)
@@ -116,15 +150,29 @@ internal sealed class TraceRow
     public string? Point1 { get; set; }
     public string? Wh2 { get; set; }
     public string? Point2 { get; set; }
+    public string? Barcode { get; set; }
+    public string? ManageId { get; set; }
+    public string? MaterialName { get; set; }
+    public string? ErrorText { get; set; }
+    public DateTime? Began { get; set; }
     public DateTime? Ended { get; set; }
     public int Archive { get; set; }
     public long Copies { get; set; }
+    public DateTime? PlcScanAt { get; set; }
+    public string? PlcScanDevice { get; set; }
+    public DateTime? WmsReceivedAt { get; set; }
     public int? DeviceId { get; set; }
     public int? Ord { get; set; }
+    public string? TaskType { get; set; }
     public int? Number { get; set; }
     public string? DeviceState { get; set; }
     public string? StartDevice { get; set; }
     public string? EndDevice { get; set; }
+    public DateTime? TaskTime { get; set; }
+    public DateTime? StartTime { get; set; }
+    public DateTime? EndTime { get; set; }
+    public string? SavedJobId { get; set; }
+    public int FromSnapshot { get; set; }
     public long? SameNumber { get; set; }
     public long Bindings { get; set; }
     public string? BoundId { get; set; }

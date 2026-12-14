@@ -82,12 +82,13 @@ namespace Kean.Presentation.Rest.Jobs
 
 
                     //item["Warehouse"] Update KUn 4.0 库区 
-                    //在这插入成功了
+                    //在这插入成功了（透传 ScanTime 保留 IO_CONTROL_APPLY.CREATE_TIME，避免 ApplyDelete 后丢失 PLC 扫码时间）
+                    var scanTimeText = item.Value<DateTime?>("Timestamp")?.ToString("yyyy-MM-dd HH:mm:ss") ?? string.Empty;
                     await interfaceService.Input(
                         scope: "WCS",
                         function: strFunction,
                         unique: item.Value<string>("Unique"),
-                        message: $"{{\"Type\":{item["Type"]},\"Warehouse\":\"{item["Warehouse"]}\",\"Device\":\"{item["Device"]}\",\"Barcode\":\"{item["Barcode"]}\",\"Parameter\":\"{item["Parameter"]}\",\"RequestTHeight\":\"{item["RequestTHeight"]}\",\"weight\":\"{item["weight"]}\"}}",
+                        message: $"{{\"Type\":{item["Type"]},\"Warehouse\":\"{item["Warehouse"]}\",\"Device\":\"{item["Device"]}\",\"Barcode\":\"{item["Barcode"]}\",\"Parameter\":\"{item["Parameter"]}\",\"RequestTHeight\":\"{item["RequestTHeight"]}\",\"weight\":\"{item["weight"]}\",\"ScanTime\":\"{scanTimeText}\"}}",
                         data: item,
                         async: true,
                         timeout:1080000

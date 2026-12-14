@@ -111,6 +111,8 @@ namespace Kean.Infrastructure.Interface
             jmsg = JToken.Parse(Message);
 
             var strartNode1 = jmsg.Value<string>("Device");
+            var plcScanTimeText = jmsg.Value<string>("ScanTime");
+            var plcScanTime = DateTime.TryParse(plcScanTimeText, out var parsedScan) ? parsedScan : Timestamp;
 
             if (Convert.ToInt32(strartNode1) == 12111)
             {
@@ -185,7 +187,9 @@ namespace Kean.Infrastructure.Interface
                         ["level"] = level,
                         ["batchNo"] = batchNo,
                         ["materialCode"] = materialCode,
-                        ["materialName"] = materialName
+                        ["materialName"] = materialName,
+                        ["_scanTime"] = plcScanTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                        ["_scanDevice"] = strartNode
                     };
                     if (cONTROL_TASK_TYPE == 0 || string.IsNullOrWhiteSpace(startDevice))
                     {
@@ -312,7 +316,9 @@ namespace Kean.Infrastructure.Interface
                                              { "endNode", endError },
                                              { "batchNo", "mmb" },
                                              { "materialCode", "mmb" },
-                                             { "materialName", "mmb" }
+                                             { "materialName", "mmb" },
+                                             { "_scanTime", plcScanTime.ToString("yyyy-MM-dd HH:mm:ss") },
+                                             { "_scanDevice", strartNode }
                                          };
 
 
@@ -353,6 +359,8 @@ namespace Kean.Infrastructure.Interface
                             : "";
 
                         data["endNode"] = endD2;
+                        data["_scanTime"] = plcScanTime.ToString("yyyy-MM-dd HH:mm:ss");
+                        data["_scanDevice"] = strartNode;
                         //安迈下重复任务号
                         //var MANAGE_ID = data.Value<string>("taskId");
                         //var counSBAM = await wmsClient.GetManageID(MANAGE_ID);

@@ -1,4 +1,5 @@
-﻿using Google.Protobuf.WellKnownTypes;
+﻿using Dapper;
+using Google.Protobuf.WellKnownTypes;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Wms;
 using Kean.Infrastructure.Database.Repository.Wms.Entities;
@@ -740,6 +741,13 @@ namespace Kean.Infrastructure.Interface.Wms
                              CONTROL_BEGIN_TIME = DateTime.Parse(timestamp.ToString("yyyy-MM-dd HH:mm:ss")),
                              CONTROL_REMARK = device
                          });
+                var controlId = aa != null ? Convert.ToInt32(aa) : 0;
+                if (controlId > 0)
+                {
+                    await UpsertBusinessFlowTraceAsync(
+                        controlId, type, parameter.Value<string>("barcode"), "0",
+                        null, null, DateTime.Parse(timestamp.ToString("yyyy-MM-dd HH:mm:ss")));
+                }
             }
             catch (Exception ex)
             {
@@ -832,13 +840,67 @@ namespace Kean.Infrastructure.Interface.Wms
 
 
 
+            int controlId = a != null ? Convert.ToInt32(a) : 0;
             int intbb = 0;
-            if (Convert.ToInt32(a) !=0)
+            if (controlId != 0)
             {
                 intbb = 1;
+                DateTime? scanAt = DateTime.TryParse(parameter.Value<string>("_scanTime"), out var parsedScanAt)
+                    ? parsedScanAt : null;
+                var scanDevice = parameter.Value<string>("_scanDevice");
+                await UpsertBusinessFlowTraceAsync(
+                    controlId, type, parameter.Value<string>("containerCode"), MANAGE_ID,
+                    scanAt, scanDevice, DateTime.Parse(timestamp.ToString("yyyy-MM-dd HH:mm:ss")));
             }
             return intbb;
 
+        }
+
+        private async Task UpsertBusinessFlowTraceAsync(
+            int controlId, int taskKind, string barcode, string manageId,
+            DateTime? plcScanAtLocal, string plcScanDevice, DateTime? wmsReceivedAtLocal)
+        {
+            try
+            {
+                const string sql = """
+                    IF OBJECT_ID(N'dbo.business_flow_trace', N'U') IS NOT NULL
+                    BEGIN
+                        IF EXISTS (SELECT 1 FROM dbo.business_flow_trace WHERE control_id = @ControlId)
+                            UPDATE dbo.business_flow_trace
+                            SET task_kind = COALESCE(@TaskKind, task_kind),
+                                barcode = COALESCE(@Barcode, barcode),
+                                manage_id = COALESCE(@ManageId, manage_id),
+                                plc_scan_at_local = COALESCE(@PlcScanAt, plc_scan_at_local),
+                                plc_scan_device = COALESCE(@PlcScanDevice, plc_scan_device),
+                                wms_received_at_local = COALESCE(@WmsReceivedAt, wms_received_at_local),
+                                updated_at_utc = SYSUTCDATETIME()
+                            WHERE control_id = @ControlId;
+                        ELSE
+                            INSERT INTO dbo.business_flow_trace
+                                (control_id, task_kind, barcode, manage_id, plc_scan_at_local, plc_scan_device, wms_received_at_local)
+                            VALUES
+                                (@ControlId, @TaskKind, @Barcode, @ManageId, @PlcScanAt, @PlcScanDevice, @WmsReceivedAt);
+                    END
+                    """;
+                var ctx = database.Context;
+                await ctx.Connection.ExecuteAsync(
+                    sql,
+                    new
+                    {
+                        ControlId = controlId,
+                        TaskKind = taskKind,
+                        Barcode = string.IsNullOrWhiteSpace(barcode) ? null : barcode.Trim(),
+                        ManageId = string.IsNullOrWhiteSpace(manageId) ? null : manageId.Trim(),
+                        PlcScanAt = plcScanAtLocal,
+                        PlcScanDevice = string.IsNullOrWhiteSpace(plcScanDevice) ? null : plcScanDevice.Trim(),
+                        WmsReceivedAt = wmsReceivedAtLocal
+                    },
+                    ctx.Transaction);
+            }
+            catch
+            {
+                // 追溯辅助留痕失败不得阻塞主业务入库/出库建单
+            }
         }
 
 

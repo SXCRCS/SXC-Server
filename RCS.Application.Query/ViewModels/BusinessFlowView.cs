@@ -9,8 +9,11 @@ public sealed record BusinessFlowPage(DateTime GeneratedAtUtc, IReadOnlyList<Bus
 {
     public string Mode => "Business";
 }
-public sealed record BusinessStep(string Id, string Title, string State, DateTime? BeganAtUtc,
-    DateTime? FinishedAtUtc, string? Reason, string Evidence);
+public sealed record BusinessStep(
+    string Id, string Title, string State, DateTime? BeganAtUtc,
+    DateTime? FinishedAtUtc, string? Reason, string Evidence,
+    string? BeganAtLocal = null, string? FinishedAtLocal = null,
+    string? Category = null);
 public sealed record BusinessEvent(DateTime AtUtc, string Type, string Message);
 public sealed record BusinessEta(int? Seconds, string Reason, string? Target);
 public sealed record BusinessRecovery(bool Allowed, string? Action, string Reason, string? Revision);
@@ -19,7 +22,10 @@ public sealed record BusinessFlow(
     string? CompletedAtLocal, string Kind, string Status, string? Source, string? Destination,
     string? JobId, string? ClaimVersion, int? AssignedVehicle, string? RequestId, string? RouteId,
     int? ConfirmedStep, int? GrantedStep, int? LastStep, DateTime? UpdatedAtUtc,
-    IReadOnlyList<BusinessStep> Steps, IReadOnlyList<BusinessEvent> Events)
+    IReadOnlyList<BusinessStep> Steps, IReadOnlyList<BusinessEvent> Events,
+    string? Barcode = null, string? ManageId = null, string? MaterialName = null,
+    string? BeganAtLocal = null, string? ErrorText = null,
+    string? ScannedAtLocal = null, string? ScanDevice = null, string? FlowPattern = null)
 {
     public string FlowId => "CTRL:" + ControlId;
     public string Scope => "Business";
