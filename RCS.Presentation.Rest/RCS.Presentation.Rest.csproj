@@ -44,7 +44,7 @@
 		<ProjectReference Include="..\RCS.Infrastructure.Hangfire\RCS.Infrastructure.Hangfire.csproj" />
 		<ProjectReference Include="..\RCS.Infrastructure.Interface\RCS.Infrastructure.Interface.csproj" />
 		<ProjectReference Include="..\RCS.Infrastructure.Repository\RCS.Infrastructure.Repository.csproj" />
-		<ProjectReference Include="..\RCS.Infrastructure.Signalr\RCS.Infrastructure.SignalR.csproj" />
+		<ProjectReference Include="..\RCS.Infrastructure.SignalR\RCS.Infrastructure.SignalR.csproj" />
 		<ProjectReference Include="..\RCS.Infrastructure.Utilities\RCS.Infrastructure.Utilities.csproj" />
 	</ItemGroup>
 

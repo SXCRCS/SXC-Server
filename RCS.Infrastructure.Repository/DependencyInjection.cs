@@ -52,6 +52,7 @@ namespace Kean.Infrastructure.Repository
             services.AddScoped<Domain.Kernel.Repositories.IKernelProjectionRepository, KernelProjectionRepository>();
             services.AddScoped<Domain.Kernel.Repositories.IKernelAuditRepository, KernelAuditRepository>();
             services.AddScoped<Domain.Kernel.Repositories.IKernelUserOpRepository, KernelUserOpRepository>();
+            services.AddScoped<Domain.Kernel.TaskFlow.IFlowHistory, FlowHistoryRepository>();
         }
     }
 }
