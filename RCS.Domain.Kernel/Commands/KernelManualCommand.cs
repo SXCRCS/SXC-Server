@@ -8,6 +8,7 @@ namespace Kean.Domain.Kernel.Commands
     /// shk：Disable 停用车 = 进维护；Enable 启用车 = 退出维护；Reset 复位 = 恢复请求（清待人工）+ 故障 / 维护车退出维护；
     /// shk：CancelRoute 取消路线（Immediate = 立即，车型支持时网关自动发急停帧；否则走完当前段）；SelfRecover 自恢复（人工填回退距离）；
     /// shk：QuarantineCell / ReleaseCell 隔离 / 解除格；RegisterPosition 人工登记位置；Move 人工移车（车号 + 目标格码，可跨层）；
+    /// shk：PickUp / DropOff 原地单步顶升取货 / 放下放货（仅空闲且无活动作业时经网关下发）；
     /// shk：CancelJob 取消作业（复用 CancelJob）；ClearOrphan 清孤儿；PauseDispatch / ResumeDispatch 暂停 / 恢复派新作业（旧"一键禁用"）【迁移方案§2.3.12 E-4】
     /// </summary>
     public enum KernelManualAction
@@ -21,6 +22,8 @@ namespace Kean.Domain.Kernel.Commands
         ReleaseCell,
         RegisterPosition,
         Move,
+        PickUp,
+        DropOff,
         CancelJob,
         ClearOrphan,
         PauseDispatch,

@@ -55,7 +55,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
 
             var opId = Guid.NewGuid();
             var requested = DateTime.UtcNow;
-            var r = await ExecuteAsync(command).ConfigureAwait(false);
+            var r = await ExecuteAsync(command, cancellationToken).ConfigureAwait(false);
             Output(nameof(command.Done), r.Done);
             Output(nameof(command.Message), r.Message);
             Output(nameof(command.OperationId), opId);
@@ -91,7 +91,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
         }
 
         /// <summary>shk：按动作执行；返回执行结果（含拒绝时的 Notify 元数据）【迁移方案§2.3.12 E-4】</summary>
-        private async Task<ManualOutcome> ExecuteAsync(KernelManualCommand c)
+        private async Task<ManualOutcome> ExecuteAsync(KernelManualCommand c, CancellationToken cancellationToken)
         {
             var s = host.Session;
             if (s == null)
@@ -182,6 +182,37 @@ namespace Kean.Domain.Kernel.CommandHandlers
                     if (m.Accepted) return ManualOutcome.Ok($"已下发移车到 {c.Cell}");
                     // 前端按错误码显示标题，attemptedValue 只带具体原因。规划失败时 Message 已包含原因。
                     return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.内核拒绝, m.Message, $"内核拒绝移车：{m.Message}");
+                }
+                case KernelManualAction.PickUp:
+                case KernelManualAction.DropOff:
+                {
+                    bool isPickUp = c.Action == KernelManualAction.PickUp;
+                    string label = isPickUp ? "取货（顶升）" : "放货（放下）";
+                    var claimed = s.Jobs?.All().FirstOrDefault(j => j.ClaimedBy == rms && JobRules.IsActive(j.Status));
+                    if (claimed != null)
+                    {
+                        var msg = $"车 {rms} 有作业 {claimed.JobId}（{claimed.Status}），请先取消作业再执行{label}";
+                        return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, $"{rms}：作业 {claimed.JobId}（{claimed.Status}）", msg, nameof(ErrorCode.Conflict));
+                    }
+                    if (v!.State != VehicleState.Idle)
+                    {
+                        var stateLabel = v.State switch
+                        {
+                            VehicleState.Offline => "离线",
+                            VehicleState.Locating => "定位中",
+                            VehicleState.Working => "作业中",
+                            VehicleState.Fault => "故障",
+                            VehicleState.Maintenance => "维护",
+                            _ => v.State.ToString(),
+                        };
+                        var msg = $"车 {rms} 当前处于{stateLabel}状态，需空闲且停稳后才能执行{label}";
+                        return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, msg, msg, nameof(ErrorCode.Conflict));
+                    }
+                    var kind = isPickUp ? MoveKind.PickUp : MoveKind.DropOff;
+                    var res = await s.Gateway.ServiceAsync(rms, kind).WaitAsync(cancellationToken).ConfigureAwait(false);
+                    return res.Ok
+                        ? ManualOutcome.Ok($"车 {rms} 原地{label}已完成")
+                        : ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, res.Reason, $"车 {rms} 原地{label}失败：{res.Reason}");
                 }
                 case KernelManualAction.CancelJob:
                 {
