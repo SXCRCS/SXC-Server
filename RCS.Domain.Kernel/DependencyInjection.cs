@@ -33,6 +33,7 @@ namespace Kean.Domain.Kernel
 
             // shk：宿主层配置默认值；E-1 改为 TryAdd：Startup 先按 appsettings 的 Kernel 节注册绑定好的实例，这里只在没注册时兜底（默认 Mode=Off，主程序行为不变）【迁移方案§2.3.12 E-1】
             services.TryAddSingleton(new KernelOptions());
+            services.AddScoped<TaskFlow.IManualFlowSnapshot, TaskFlow.ManualFlowSnapshot>();
 
             // 车辆实时上行反馈（进程级单例，经 Domain.Shared 供连接层无锁直投各车邮箱）
             services.AddSingleton<Shared.IKernelVehicleFeed, Services.KernelVehicleFeed>();

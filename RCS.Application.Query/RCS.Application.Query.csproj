@@ -15,6 +15,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\RCS.Infrastructure.Database\RCS.Infrastructure.Database.csproj" />
+		<ProjectReference Include="..\RCS.Domain.Kernel\RCS.Domain.Kernel.csproj" />
 		<ProjectReference Include="..\RCS.Infrastructure.NoSql\RCS.Infrastructure.NoSql.csproj" />
 		<ProjectReference Include="..\RCS.Infrastructure.Utilities\RCS.Infrastructure.Utilities.csproj" />
 	</ItemGroup>
