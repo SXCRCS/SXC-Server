@@ -26,7 +26,6 @@ namespace Kean.Infrastructure.Repository
          */
         public async Task<IEnumerable<Device>> GetDevices()
         {
-            var a = await database.From<T_DEVICE_MAIN>().Select();
             return mapper.Map<IEnumerable<Device>>(await database.From<T_DEVICE_MAIN>().Select());
         }
 

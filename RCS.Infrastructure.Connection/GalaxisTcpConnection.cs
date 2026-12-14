@@ -755,10 +755,10 @@ namespace Kean.Infrastructure.Connection
                 }
             }
             /// <summary>
-            /// 报文序号校验（Galaxis 的 frame[4]，1 字节循环序号 0~255）：
+            /// 报文序号校验（Galaxis 的 frame[4]，心跳序号 1~255，0 是独立应答）：
             ///   差值 1~127 → 前进，接受（可检测跳号）
             ///   差值 0     → 重复，拒绝
-            ///   差值 128~255 → 回退/迟到旧报文，拒绝
+            ///   差值 128~254 → 回退/迟到旧报文，拒绝
             ///   换连接（重连）→ 自动复位，接受第一条
             /// </summary>
             /// <param name="gapCount">返回中间缺了几帧（0 = 连续）</param>
@@ -769,7 +769,7 @@ namespace Kean.Infrastructure.Connection
                     rebased = false;
                     if (!ReferenceEquals(_seqSocket, socket))
                     {
-                        // 新连接 = 新的一轮序号，复位（重连后 seq 从 0 重新开始）
+                        // 新连接 = 新的一轮序号，首个非零心跳重建基准
                         _seqSocket = socket;
                         _lastSeq = -1;
                         _regressCount = 0;
@@ -784,7 +784,7 @@ namespace Kean.Infrastructure.Connection
                     }
                     if (_lastSeq >= 0)
                     {
-                        int diff = (seq - _lastSeq + 256) % 256;
+                        int diff = (seq - _lastSeq + 255) % 255;
                         if (diff == 0)
                         {
                             return false;          // 重复 → 调用方丢弃
