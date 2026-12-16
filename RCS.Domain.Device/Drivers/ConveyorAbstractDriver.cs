@@ -23,6 +23,12 @@ namespace Kean.Domain.Device.Drivers
          */
         public virtual Task<Instruction[]> GenerateInstructions(KeyValuePair<string, Models.Device> device, KeyValuePair<string, Models.Device> forward)
         {
+            // shk：下一站是穿梭车时，由穿梭车用自身输送机对接取货（穿梭车驱动生成取货指令），输送机这里不再单独下"送出"。
+            // 若现场 PLC 要求输送机也收到送出命令，在穿梭车参数里配 "conveyorSend": true。
+            if (forward.Value?.Type == DeviceType.Rgv && forward.Value.Parameter?.Value<bool?>("conveyorSend") != true)
+            {
+                return Task.FromResult(Array.Empty<Instruction>());
+            }
             return Task.FromResult(new Instruction[]
             {
                 // 送出

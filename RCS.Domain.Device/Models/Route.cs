@@ -39,5 +39,15 @@
         /// 是否可用
         /// </summary>
         public bool Enabled { get; set; }
+
+        /// <summary>
+        /// shk：发送检测表达式（ROUTE_CHECK），写法见 Checks/SendCheck
+        /// </summary>
+        public string Check { get; set; }
+
+        /// <summary>
+        /// shk：动作配方（ROUTE_ACTION），写法见 Checks/RouteAction；为空按驱动默认拆分
+        /// </summary>
+        public string Action { get; set; }
     }
 }

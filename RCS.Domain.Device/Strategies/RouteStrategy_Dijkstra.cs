@@ -1,4 +1,5 @@
-﻿using Kean.Domain.Device.Models;
+﻿using Kean.Domain.Device.Enums;
+using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
 using System.Collections.Generic;
 using System.Linq;
@@ -90,6 +91,12 @@ namespace Kean.Domain.Device.Strategies
             {
                 return [];
             }
+            // shk：不可穿越的设备（巷道 Laneway 默认不可穿越，其它设备参数 "passThrough": false）只能作路径的起点或终点，
+            // 不能从它中间穿过去。防止算出"进一层货架 → 四向车层内搬到另一台提升机 → 再提到别的层"这种绕圈路线。
+            var blocked = (await deviceRepository.GetDevices())
+                .Where(d => !(d.Parameter?.Value<bool?>("passThrough") ?? d.Type != DeviceType.Laneway))
+                .Select(d => d.Id)
+                .ToHashSet();
             weight[original] = 0;
             while (flag.Values.Any(boolean => !boolean))
             {
@@ -108,6 +115,11 @@ namespace Kean.Domain.Device.Strategies
                     break;
                 }
                 flag[node] = true;
+                if (node != original && blocked.Contains(node.TrimEnd('*')))
+                {
+                    // 不可穿越：到这里为止，不再往外扩展
+                    continue;
+                }
                 foreach (var item in graph[node])
                 {
                     if (!flag[item.Next] && weight[item.Next] > weight[node] + item.Weight)

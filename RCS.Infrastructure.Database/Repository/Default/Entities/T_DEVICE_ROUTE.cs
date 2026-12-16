@@ -41,6 +41,16 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         public bool ROUTE_FLAG { get; set; }
 
         /// <summary>
+        /// shk：发送检测表达式（Version_008 加的列）
+        /// </summary>
+        public string ROUTE_CHECK { get; set; }
+
+        /// <summary>
+        /// shk：动作配方（Version_009 加的列）
+        /// </summary>
+        public string ROUTE_ACTION { get; set; }
+
+        /// <summary>
         /// 创建时间
         /// </summary>
         public DateTime CREATE_TIME { get; set; }

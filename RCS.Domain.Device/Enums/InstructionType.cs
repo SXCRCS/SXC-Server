@@ -11,6 +11,21 @@
         Customize = 0,
 
         /// <summary>
+        /// （穿梭车）取货：到目标输送机取货（命令字 2）
+        /// </summary>
+        RgvPickup = 1102,
+
+        /// <summary>
+        /// （穿梭车）送货：到目标输送机送货（命令字 3）
+        /// </summary>
+        RgvSend = 1103,
+
+        /// <summary>
+        /// （穿梭车）运动：空车运动到目标输送机位置（命令字 7）
+        /// </summary>
+        RgvMove = 1107,
+
+        /// <summary>
         /// （输送线）正转
         /// </summary>
         ConveyorForward = 1201,

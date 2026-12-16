@@ -25,7 +25,8 @@ namespace Kean.Domain.Device.Drivers
                     OriginalDevice = device.Value.Id,
                     OriginalCoordinate = device.Key,
                     DestinationDevice = forward.Value.Id,
-                    DestinationCoordinate = forward.Value.Type == DeviceType.Laneway ? forward.Key : (forward.Value.Parameter.Value<string>("coordinate") ?? forward.Value.Parameter.Value<string>($"coord{device.Value.Id}"))
+                    // shk：去接驳口时用四向车的放货格（dropCoordinate，没配用 coordinate）
+                    DestinationCoordinate = forward.Value.Type == DeviceType.Laneway ? forward.Key : (StationCoordinate.Drop(forward.Value) ?? forward.Value.Parameter.Value<string>($"coord{device.Value.Id}"))
                 }
             });
         }

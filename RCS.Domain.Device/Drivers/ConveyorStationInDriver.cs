@@ -31,7 +31,8 @@ namespace Kean.Domain.Device.Drivers
         {
             // 巷道内堆垛机指令
             var laneway = Factory.CreateDriverInstance(forward.Value.Driver, serviceProvider);
-            return await laneway.GenerateInstructions(new(device.Value.Parameter.Value<string>("coordinate"), forward.Value), new(forward.Key, forward.Value));
+            // shk：四向车在接驳口的取货格（pickCoordinate，没配用 coordinate）
+            return await laneway.GenerateInstructions(new(StationCoordinate.Pick(device.Value), forward.Value), new(forward.Key, forward.Value));
         }
 
     }

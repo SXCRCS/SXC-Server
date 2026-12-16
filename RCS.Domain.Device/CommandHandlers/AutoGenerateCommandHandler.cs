@@ -164,12 +164,62 @@ namespace Kean.Domain.Device.CommandHandlers
 
                 // 拆分指令
                 var instructions = new List<Instruction>();
+                // shk：路径上的上一台设备（穿梭车取货要知道货从哪台输送机来）
+                Models.Device backward = null;
+                Route backwardRoute = null;
+                // shk：上一条边是否按动作配方（ROUTE_ACTION）生成
+                var backwardByAction = false;
 
                 foreach (var item in routes)
                 {
                     //* 老咕噜棒子  类似
                     var device = await deviceRepository.GetDevice(item.Start.TrimEnd('*'));
                     var driver = Factory.CreateDriverInstance(device.Driver, serviceProvider);
+
+                    // shk：动作配方。边上配了 ROUTE_ACTION 就按配方生成，不走驱动；
+                    // 上一条边按配方生成过（例如已配了车取货），而这条边从穿梭车出发又没配，就只补一条送货，避免驱动再生成一次取货。
+                    var action = !string.IsNullOrWhiteSpace(item.Action) ? item.Action
+                        : backwardByAction && device.Type == DeviceType.Rgv ? "S3" : null;
+                    if (action != null)
+                    {
+                        var built = Checks.RouteAction.Build(item, device, await deviceRepository.GetDevice(item.End.TrimEnd('*')), action, out var actionError);
+                        if (built == null)
+                        {
+                            await commandBus.Notify("Task", $"路由边 {item.Start}→{item.End} 的动作配方 {action} 有误：{actionError}", id,
+                                cancellationToken: cancellationToken);
+                            return;
+                        }
+                        instructions.AddRange(built);
+                        if (item.Id > 0)
+                        {
+                            await deviceRepository.LoadRoute(item.Id, 1);
+                        }
+                        backward = device;
+                        backwardRoute = item;
+                        backwardByAction = !string.IsNullOrWhiteSpace(item.Action);
+                        continue;
+                    }
+                    backwardByAction = false;
+
+                    if (driver is IBackwardAwareDriver backwardAware)
+                    {
+                        instructions.AddRange((await backwardAware.GenerateInstructions(new(original.Key, device), new(destination.Key, await deviceRepository.GetDevice(item.End.TrimEnd('*'))), backward))
+                            .Select(i =>
+                            {
+                                // 目标是上一站的指令（穿梭车取货）属于上一条边（如 12020→11001），发送检测按那条边的 ROUTE_CHECK 查
+                                i.Route = backward != null && backwardRoute != null && i.DestinationDevice == backward.Id ? backwardRoute.Id : item.Id;
+                                return i;
+                            }));
+                        if (item.Id > 0)
+                        {
+                            await deviceRepository.LoadRoute(item.Id, 1);
+                        }
+                        backward = device;
+                        backwardRoute = item;
+                        continue;
+                    }
+                    backward = device;
+                    backwardRoute = item;
 
                     //var b = await driver.GenerateInstructions(new(original.Key, device), new(destination.Key, await deviceRepository.GetDevice(item.End.TrimEnd('*'))));
                     //var c = (await driver.GenerateInstructions(new(original.Key, device), new(destination.Key, await deviceRepository.GetDevice(item.End.TrimEnd('*'))))).Select(i =>

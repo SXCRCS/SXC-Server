@@ -6,6 +6,11 @@
     public enum DeviceType
     {
         /// <summary>
+        /// 轨道穿梭车（RGV，如 11001、31001）
+        /// </summary>
+        Rgv = 11,
+
+        /// <summary>
         /// 输送机
         /// </summary>
         Conveyor = 12,

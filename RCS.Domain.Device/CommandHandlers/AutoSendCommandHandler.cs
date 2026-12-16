@@ -293,6 +293,21 @@ namespace Kean.Domain.Device.CommandHandlers
                 //2.instruction.Task > 0  当当前指令属于某个任务组时，发送该任务组的所有相关指令，按索引顺序排列
                 //3.instruction.Task <= 0 group仅包含当前指令（[instruction]是数组语法，创建只含一个元素的数组）。
                 var group = instruction.Task > 0 ? (await instructionRepository.GetInstructions((nameof(Instruction.Task), instruction.Task))).OrderBy(i => i.Index).ToArray() : [instruction];
+
+                // shk：发送检测。路由边配了 ROUTE_CHECK 用配的，没配用统一规则（输送：自己有货空闲、下一节没货；
+                // 穿梭车取货：起点有货空闲、终点没货空闲无逻辑有货；送货：终点空闲没货）。见 Checks/SendCheckRules、Checks/SendCheck。
+                var checkExpression = await Checks.SendCheckRules.Build(instruction, group, deviceRepository.GetRoute, deviceRepository.GetDevice);
+                if (checkExpression.Length > 0)
+                {
+                    var failed = await new Checks.SendCheck(serviceProvider).Evaluate(checkExpression);
+                    if (failed.Count > 0)
+                    {
+                        var reason = $"发送检测不满足：{string.Join("；", failed)}";
+                        await commandBus.Notify("Device", reason, device.Id, cancellationToken: cancellationToken);
+                        await eventBus.Publish("Device.Unsent", (instruction.Id, reason), cancellationToken);
+                        return;
+                    }
+                }
                 //1. invalid   - 指令索引排序
                 //2. interrupt - group（发送整个指令组）
                 (var interrupt, var invalid) = await driver.SendingInstruction([.. group], instruction.Index)

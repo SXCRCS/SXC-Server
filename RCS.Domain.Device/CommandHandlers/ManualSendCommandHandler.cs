@@ -169,7 +169,7 @@ namespace Kean.Domain.Device.CommandHandlers
                             {
                                 instruction.Original = device.Id;
                                 instruction.OriginalDevice = device.Id;
-                                instruction.OriginalCoordinate = device.Parameter.Value<string>("coordinate") ?? string.Empty;
+                                instruction.OriginalCoordinate = StationCoordinate.Pick(device) ?? string.Empty;
                             }
                             else
                             {
@@ -199,7 +199,7 @@ namespace Kean.Domain.Device.CommandHandlers
                             {
                                 instruction.Destination = device.Id;
                                 instruction.DestinationDevice = device.Id;
-                                instruction.DestinationCoordinate = device.Parameter.Value<string>("coordinate") ?? string.Empty;
+                                instruction.DestinationCoordinate = StationCoordinate.Drop(device) ?? string.Empty;
                             }
                             else
                             {

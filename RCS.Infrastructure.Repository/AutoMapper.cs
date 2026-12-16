@@ -320,6 +320,8 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(entity => entity.ROUTE_LOAD, options => options.MapFrom(model => model.Load))
                 .ForMember(entity => entity.ROUTE_STATUS, options => options.MapFrom(model => model.Healthy))
                 .ForMember(entity => entity.ROUTE_FLAG, options => options.MapFrom(model => model.Enabled))
+                .ForMember(entity => entity.ROUTE_CHECK, options => options.MapFrom(model => model.Check))
+                .ForMember(entity => entity.ROUTE_ACTION, options => options.MapFrom(model => model.Action))
                 .ReverseMap();
 
 
