@@ -18,6 +18,10 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
     internal const int DeviceLimit = 12;
     internal const int MoveLimit = 4;
 
+    // 两种范围共用一份 SQL：最近窗口（监控页需关注面板）或指定控制单号（业务单据页当前页）。
+    private static readonly string Recent = Sql.Replace("/*SCOPE*/", "IS NOT NULL");
+    private static readonly string Selected = Sql.Replace("/*SCOPE*/", "IN @Ids");
+
     private const string Sql = """
         ;WITH controls AS (
           SELECT CONTROL_ID AS Id, CONTROL_TASK_TYPE AS Kind, CONTROL_STATUS AS State,
@@ -26,7 +30,7 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
                  STOCK_BARCODE AS Barcode, MANAGE_ID AS ManageId,
                  MATERIALNAME AS MaterialName, ERROR_TEXT AS ErrorText,
                  CONTROL_BEGIN_TIME AS Began, CONTROL_END_TIME AS Ended, 0 AS Archive
-          FROM dbo.IO_CONTROL WHERE CONTROL_ID IS NOT NULL
+          FROM dbo.IO_CONTROL WHERE CONTROL_ID /*SCOPE*/
           UNION ALL
           SELECT h.CONTROL_ID, h.CONTROL_TASK_TYPE, h.CONTROL_STATUS,
                  h.START_WAREHOUSE_CODE,h.START_DEVICE_CODE,h.END_WAREHOUSE_CODE,h.END_DEVICE_CODE,
@@ -36,7 +40,7 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
           FROM dbo.IO_CONTROL_HIS h
           CROSS APPLY (SELECT NULLIF(LTRIM(RTRIM(h.CONTROL_BEGIN_TIME)), N'') AS B,
                               NULLIF(LTRIM(RTRIM(h.CONTROL_END_TIME)), N'') AS E) t
-          WHERE h.CONTROL_ID IS NOT NULL AND (h.INTERFACE2 IS NULL OR h.INTERFACE2 <> '2')
+          WHERE h.CONTROL_ID /*SCOPE*/ AND (h.INTERFACE2 IS NULL OR h.INTERFACE2 <> '2')
             AND NOT EXISTS (SELECT 1 FROM dbo.IO_CONTROL a WHERE a.CONTROL_ID=h.CONTROL_ID)
         ), ranked AS (
           SELECT c.*, COUNT_BIG(*) OVER (PARTITION BY Id) AS Copies,
@@ -128,13 +132,19 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
         ORDER BY p.SortKey,d.Ord,d.DeviceId,m.segment,m.submitted_at_utc,m.request_id;
         """;
 
-    internal async Task<IReadOnlyList<TraceRow>> ReadAsync(string site, int limit, CancellationToken stop)
+    internal Task<IReadOnlyList<TraceRow>> ReadRecentAsync(string site, int limit, CancellationToken stop) =>
+        ReadAsync(Recent, new { Site = WebReadSite.SiteKey(site), Limit = limit, DeviceRows = DeviceLimit + 1, MoveRows = MoveLimit + 1 }, stop);
+
+    internal Task<IReadOnlyList<TraceRow>> ReadSelectedAsync(string site, IReadOnlyCollection<int> controlIds, CancellationToken stop) =>
+        ReadAsync(Selected, new { Site = WebReadSite.SiteKey(site), Ids = controlIds, Limit = controlIds.Count,
+            DeviceRows = DeviceLimit + 1, MoveRows = MoveLimit + 1 }, stop);
+
+    private async Task<IReadOnlyList<TraceRow>> ReadAsync(string sql, object parameters, CancellationToken stop)
     {
         stop.ThrowIfCancellationRequested();
         var local = database.Context;
         await WebReadSite.RequireSharedDatabaseAsync(wms.Context, local, stop).ConfigureAwait(false);
-        var command = new CommandDefinition(WebReadSite.SiteGuard + Sql, new { Site = WebReadSite.SiteKey(site), Limit = limit,
-            DeviceRows = DeviceLimit + 1, MoveRows = MoveLimit + 1 }, local.Transaction,
+        var command = new CommandDefinition(WebReadSite.SiteGuard + sql, parameters, local.Transaction,
             commandTimeout: 5, commandType: CommandType.Text, cancellationToken: stop);
         return (await local.Connection.QueryAsync<TraceRow>(command).ConfigureAwait(false)).AsList();
     }

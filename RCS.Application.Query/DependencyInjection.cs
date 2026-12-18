@@ -26,6 +26,7 @@ namespace Kean.Application.Query
             services.AddScoped<IInterfaceService, InterfaceService>();
             services.AddScoped<IMessageService, MessageService>();
             services.AddScoped<IKernelQueryService, KernelQueryService>();
+            services.AddScoped<IKernelDeviceTaskQuery, KernelDeviceTaskQuery>();
             services.AddScoped<IWebReadSite, WebReadSite>();
             services.AddScoped<IAlarmRecordsQuery, AlarmRecordsQuery>();
             services.AddScoped<IAlarmAnalysisReadModel, AlarmAnalysisReadModel>();

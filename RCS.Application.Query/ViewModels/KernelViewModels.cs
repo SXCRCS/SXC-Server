@@ -31,6 +31,8 @@ namespace Kean.Application.Query.ViewModels
         public byte LoadState { get; set; }
         public int LastLayer { get; set; }
         public int LastCellIdx { get; set; }
+        /// <summary>当前位置格码（按站点当前地图还原）</summary>
+        public string CurrentCell { get; set; }
         public string CurrentRouteId { get; set; }
         public int ConfirmedStep { get; set; }
         public int GrantedStep { get; set; }
@@ -80,8 +82,16 @@ namespace Kean.Application.Query.ViewModels
         public int Priority { get; set; }
         public int PickupLayer { get; set; }
         public int PickupCellIdx { get; set; }
+        /// <summary>取货格码（按站点当前地图还原）</summary>
+        public string PickupCellCode { get; set; }
         public int DropoffLayer { get; set; }
         public int DropoffCellIdx { get; set; }
+        /// <summary>放货格码（按站点当前地图还原）</summary>
+        public string DropoffCellCode { get; set; }
+        /// <summary>所属业务控制单号（经 rms_tasks.job_id 反查）</summary>
+        public long? ControlId { get; set; }
+        /// <summary>托盘条码（经 rms_tasks.job_id 反查）</summary>
+        public string Barcode { get; set; }
         public int Segment { get; set; }
         public int? ClaimedBy { get; set; }
         public string RequestId { get; set; }
@@ -122,5 +132,26 @@ namespace Kean.Application.Query.ViewModels
         public string Reason { get; set; }
         public string AuthorizationState { get; set; }
         public DateTime RequestedAtUtc { get; set; }
+    }
+
+    /// <summary>四向车物理动作帧（dbo.device_task）查询视图，格码按该帧所属路线的地图版本还原</summary>
+    public sealed class KernelDeviceTaskView
+    {
+        /// <summary>帧号（雪花式 bigint，超出 JS 安全整数，按字符串输出）</summary>
+        public string TaskId { get; set; }
+        public int RmsId { get; set; }
+        public string JobId { get; set; }
+        public string RouteId { get; set; }
+        public int Seq { get; set; }
+        public string Kind { get; set; }
+        public string State { get; set; }
+        public bool Active { get; set; }
+        public int FromStep { get; set; }
+        public int ToStep { get; set; }
+        public string FromCell { get; set; }
+        public string ToCell { get; set; }
+        public string WireCommandId { get; set; }
+        public DateTime CreatedAtUtc { get; set; }
+        public DateTime? FinishedAtUtc { get; set; }
     }
 }

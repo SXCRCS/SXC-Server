@@ -15,11 +15,20 @@ namespace Kean.Application.Query.Implements;
 
 public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusinessFlowQuery
 {
-    public async Task<BusinessFlowPage> GetAsync(string site, TimeZoneInfo zone, int limit, CancellationToken stop)
+    public Task<BusinessFlowPage> GetRecentAsync(string site, TimeZoneInfo zone, int limit, CancellationToken stop) =>
+        limit is < 1 or > 100 ? throw new ArgumentOutOfRangeException(nameof(limit)) :
+        ProjectAsync(site, zone, model => model.ReadRecentAsync(site, limit, stop), stop);
+
+    public Task<BusinessFlowPage> GetSelectedAsync(string site, TimeZoneInfo zone, IReadOnlyCollection<int> controlIds,
+        CancellationToken stop) =>
+        controlIds.Count is < 1 or > 100 ? throw new ArgumentOutOfRangeException(nameof(controlIds)) :
+        ProjectAsync(site, zone, model => model.ReadSelectedAsync(site, controlIds, stop), stop);
+
+    private async Task<BusinessFlowPage> ProjectAsync(string site, TimeZoneInfo zone,
+        Func<BusinessFlowReadModel, Task<IReadOnlyList<TraceRow>>> read, CancellationToken stop)
     {
-        if (limit is < 1 or > 100 || Code(site) != site || string.IsNullOrWhiteSpace(site))
-            throw new ArgumentException("Invalid site or window.");
-        var rows = await new BusinessFlowReadModel(wms, database).ReadAsync(site, limit, stop).ConfigureAwait(false);
+        if (Code(site) != site || string.IsNullOrWhiteSpace(site)) throw new ArgumentException("Invalid site.");
+        var rows = await read(new BusinessFlowReadModel(wms, database)).ConfigureAwait(false);
         stop.ThrowIfCancellationRequested();
         var items = rows.GroupBy(r => r.Id).Select(g => Project(site, zone, g)).ToArray();
         return new(DateTime.UtcNow, items);

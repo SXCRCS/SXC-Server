@@ -361,7 +361,7 @@
             调度内核运维与查询接口（严格经应用层命令服务 / 查询服务调用，不直接依赖 Domain.Kernel 内部对象）
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.KernelController.#ctor(Kean.Application.Command.Interfaces.IKernelService,Kean.Application.Query.Interfaces.IKernelQueryService)">
+        <member name="M:Kean.Presentation.Rest.Controllers.KernelController.#ctor(Kean.Application.Command.Interfaces.IKernelService,Kean.Application.Query.Interfaces.IKernelQueryService,Kean.Application.Query.Interfaces.IKernelDeviceTaskQuery,Kean.Application.Query.Interfaces.IIdentityService)">
             <summary>
             调度内核运维与查询接口（严格经应用层命令服务 / 查询服务调用，不直接依赖 Domain.Kernel 内部对象）
             </summary>
@@ -1451,6 +1451,56 @@
             <summary>
             记录数据
             </summary>
+        </member>
+        <member name="T:Kean.Presentation.Rest.MenuAttribute">
+            <summary>
+            指示 Action 需要当前用户拥有其中任一菜单的访问权（由 MenuFilter 统一校验）
+            </summary>
+            <param name="urls">菜单地址，与 T_SYS_MENU.MENU_PARAM 一致</param>
+        </member>
+        <member name="M:Kean.Presentation.Rest.MenuAttribute.#ctor(System.String[])">
+            <summary>
+            指示 Action 需要当前用户拥有其中任一菜单的访问权（由 MenuFilter 统一校验）
+            </summary>
+            <param name="urls">菜单地址，与 T_SYS_MENU.MENU_PARAM 一致</param>
+        </member>
+        <member name="P:Kean.Presentation.Rest.MenuAttribute.Urls">
+            <summary>
+            菜单地址（任一有权即放行）
+            </summary>
+        </member>
+        <member name="T:Kean.Presentation.Rest.MenuFilter">
+            <summary>
+            全局菜单授权过滤器：对标记了 MenuAttribute 的 Action，校验当前用户拥有其中任一菜单
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.MenuFilter.#ctor(Kean.Application.Command.Interfaces.IIdentityService)">
+            <summary>
+            全局菜单授权过滤器：对标记了 MenuAttribute 的 Action，校验当前用户拥有其中任一菜单
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.MenuFilter.OnAuthorizationAsync(Microsoft.AspNetCore.Mvc.Filters.AuthorizationFilterContext)">
+            <summary>
+            在授权阶段发生
+            </summary>
+            <param name="context">授权上下文</param>
+        </member>
+        <member name="T:Kean.Presentation.Rest.Menus">
+            <summary>
+            接口授权用到的菜单地址（与 T_SYS_MENU.MENU_PARAM 一致）
+            </summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.Monitor">
+            <summary>监控</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.Alarms">
+            <summary>报警</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.Dispatch">
+            <summary>四向车调度台</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.Orders">
+            <summary>业务单据</summary>
         </member>
         <member name="T:Kean.Presentation.Rest.ServerErrorFallbackAttribute">
             <summary>

@@ -14,7 +14,9 @@ namespace Kean.Presentation.Rest.Controllers
     [ApiController, Route("api/kernel")]
     public class KernelController(
         IKernelService kernelCommandService,
-        IKernelQueryService kernelQueryService
+        IKernelQueryService kernelQueryService,
+        IKernelDeviceTaskQuery deviceTaskQuery,
+        Application.Query.Interfaces.IIdentityService identityQueryService
     ) : ControllerBase
     {
         public sealed class ManualRequest
@@ -26,7 +28,6 @@ namespace Kean.Presentation.Rest.Controllers
             public int? BackMm { get; set; }
             public bool Immediate { get; set; }
             public string Reason { get; set; }
-            public string OperatorId { get; set; }
         }
 
         [HttpGet("status")]
@@ -41,26 +42,28 @@ namespace Kean.Presentation.Rest.Controllers
             return traffic is null ? StatusCode(503, new { message = "内核未运行" }) : Ok(traffic);
         }
 
-        [HttpPost("start")]
+        [HttpPost("start"), Menu(Menus.Dispatch)]
         public async Task<IActionResult> Start(CancellationToken ct)
         {
             var (started, reason, failure) = await kernelCommandService.Start(ct);
             return failure == null ? StatusCode(200, new { started, reason }) : FailureResult(failure);
         }
 
-        [HttpPost("stop")]
+        [HttpPost("stop"), Menu(Menus.Dispatch)]
         public async Task<IActionResult> Stop(CancellationToken ct)
         {
             var (stopped, failure) = await kernelCommandService.Stop(ct);
             return failure == null ? StatusCode(200, new { stopped }) : FailureResult(failure);
         }
 
-        [HttpPost("manual")]
-        public async Task<IActionResult> Manual([FromBody] ManualRequest req)
+        [HttpPost("manual"), Menu(Menus.Dispatch, Menus.Monitor)]
+        public async Task<IActionResult> Manual([FromBody] ManualRequest req, [FromMiddleware] int session)
         {
             if (req == null) return BadRequest(new { done = false, message = "请求体不能为空" });
+            // 操作人取当前登录账号，不采信客户端自报，保证人工操作留痕可追溯到人
+            var user = await identityQueryService.GetUser(session);
             var (done, message, operationId, failure) = await kernelCommandService.Manual(
-                req.Action, req.Vehicle, req.Cell, req.JobId, req.BackMm, req.Immediate, req.Reason, req.OperatorId);
+                req.Action, req.Vehicle, req.Cell, req.JobId, req.BackMm, req.Immediate, req.Reason, user.Account);
             return failure == null ? StatusCode(200, new { done, message, operationId }) : FailureResult(failure);
         }
 
@@ -90,6 +93,13 @@ namespace Kean.Presentation.Rest.Controllers
         [HttpGet("jobs")]
         public async Task<IActionResult> GetJobs([FromQuery] string siteId = null, [FromQuery] bool activeOnly = true, [FromQuery] int? limit = 200) =>
             Ok(await kernelQueryService.GetJobs(siteId, activeOnly, limit));
+
+        [HttpGet("device-tasks")]
+        public async Task<IActionResult> GetDeviceTasks([FromQuery] string siteId = null, [FromQuery] string jobId = null, [FromQuery] string routeId = null,
+            [FromQuery] int? rmsId = null, [FromQuery] int limit = 50) =>
+            limit is < 1 or > 200
+                ? BadRequest(new { message = "limit 须在 1~200 之间" })
+                : Ok(await deviceTaskQuery.GetAsync(siteId, jobId, routeId, rmsId, limit));
 
         [HttpGet("alarms")]
         public async Task<IActionResult> GetAlarms([FromQuery] string siteId = null, [FromQuery] int? rmsId = null, [FromQuery] int? limit = 100) =>

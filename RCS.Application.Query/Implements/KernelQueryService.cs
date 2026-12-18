@@ -1,5 +1,6 @@
 using Kean.Application.Query.Interfaces;
 using Kean.Application.Query.ViewModels;
+using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using System;
@@ -41,8 +42,9 @@ namespace Kean.Application.Query.Implements
             var schema = database.From<vehicle_runtime>();
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             if (rmsId.HasValue) schema = schema.Where(x => x.rms_id == rmsId.Value);
-            var rows = await schema.Select();
-            return rows.OrderBy(x => x.rms_id).Select(r => new KernelVehicleView
+            var rows = (await schema.Select()).OrderBy(x => x.rms_id).ToList();
+            var codes = await CellCodesBySite(rows.Select(r => (r.site_id, r.last_layer, r.last_cell_idx)));
+            return rows.Select(r => new KernelVehicleView
             {
                 SiteId = r.site_id,
                 RmsId = r.rms_id,
@@ -53,6 +55,7 @@ namespace Kean.Application.Query.Implements
                 LoadState = r.load_state,
                 LastLayer = r.last_layer,
                 LastCellIdx = r.last_cell_idx,
+                CurrentCell = codes[r.site_id].Code(r.last_layer, r.last_cell_idx),
                 CurrentRouteId = r.current_route_id,
                 ConfirmedStep = r.confirmed_step,
                 GrantedStep = r.granted_step,
@@ -124,10 +127,13 @@ namespace Kean.Application.Query.Implements
             var schema = database.From<kernel_job>();
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             if (activeOnly) schema = schema.Where(x => x.active == true);
-            var rows = await schema.Select();
-            var ordered = rows.OrderByDescending(x => x.updated_at_utc);
-            var sliced = limit is > 0 ? ordered.Take(limit.Value) : ordered;
-            return sliced.Select(r => new KernelJobView
+            var rows = (await schema.OrderBy(x => x.updated_at_utc, Order.Descending).Take(Window(limit, 200)).Select()).ToList();
+            var codes = await CellCodesBySite(rows.SelectMany(r => new[]
+            {
+                (r.site_id, r.pickup_layer, r.pickup_cell_idx), (r.site_id, r.dropoff_layer, r.dropoff_cell_idx)
+            }));
+            var origins = await new KernelJobOriginReadModel(database).ReadAsync(rows.Select(r => r.job_id));
+            return rows.Select(r => new KernelJobView
             {
                 SiteId = r.site_id,
                 JobId = r.job_id,
@@ -137,8 +143,12 @@ namespace Kean.Application.Query.Implements
                 Priority = r.priority,
                 PickupLayer = r.pickup_layer,
                 PickupCellIdx = r.pickup_cell_idx,
+                PickupCellCode = codes[r.site_id].Code(r.pickup_layer, r.pickup_cell_idx),
                 DropoffLayer = r.dropoff_layer,
                 DropoffCellIdx = r.dropoff_cell_idx,
+                DropoffCellCode = codes[r.site_id].Code(r.dropoff_layer, r.dropoff_cell_idx),
+                ControlId = origins.TryGetValue(r.job_id, out var origin) ? origin.ControlId : null,
+                Barcode = origin?.Barcode,
                 Segment = r.segment,
                 ClaimedBy = r.claimed_by,
                 RequestId = r.request_id,
@@ -152,10 +162,8 @@ namespace Kean.Application.Query.Implements
             var schema = database.From<vehicle_alarm>();
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             if (rmsId.HasValue) schema = schema.Where(x => x.rms_id == rmsId.Value);
-            var rows = await schema.Select();
-            var ordered = rows.OrderByDescending(x => x.at_utc);
-            var sliced = limit is > 0 ? ordered.Take(limit.Value) : ordered;
-            return sliced.Select(r => new KernelAlarmView
+            var rows = await schema.OrderBy(x => x.at_utc, Order.Descending).Take(Window(limit, 100)).Select();
+            return rows.Select(r => new KernelAlarmView
             {
                 AlarmId = r.alarm_id,
                 SiteId = r.site_id,
@@ -177,10 +185,8 @@ namespace Kean.Application.Query.Implements
         {
             var schema = database.From<wcs_user_op>();
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
-            var rows = await schema.Select();
-            var ordered = rows.OrderByDescending(x => x.op_id);
-            var sliced = limit is > 0 ? ordered.Take(limit.Value) : ordered;
-            return sliced.Select(r => new KernelUserOpView
+            var rows = await schema.OrderBy(x => x.op_id, Order.Descending).Take(Window(limit, 100)).Select();
+            return rows.Select(r => new KernelUserOpView
             {
                 OpId = r.op_id,
                 SiteId = r.site_id,
@@ -193,6 +199,25 @@ namespace Kean.Application.Query.Implements
                 AuthorizationState = r.authorization_state,
                 RequestedAtUtc = DateTime.SpecifyKind(r.requested_at_utc, DateTimeKind.Utc),
             }).ToList();
+        }
+
+        private const int MaxWindow = 500;
+
+        // 查询窗口在 SQL 侧截断，未传或越界时取默认/上限，避免整表读入内存。
+        private static int Window(int? limit, int fallback) => limit is > 0 ? Math.Min(limit.Value, MaxWindow) : fallback;
+
+        // 按站点当前地图版本翻译格码（结果按站点分组，通常只有一个站点）。
+        private async Task<Dictionary<string, CellCodeMap>> CellCodesBySite(IEnumerable<(string Site, int Layer, int CellIdx)> keys)
+        {
+            var cells = new KernelCellCodeReader(database);
+            var result = new Dictionary<string, CellCodeMap>();
+            foreach (var group in keys.GroupBy(k => k.Site))
+            {
+                result[group.Key] = await cells.CurrentBuildAsync(group.Key) is long build
+                    ? await cells.LoadAsync(group.Key, build, group.Select(k => (k.Layer, k.CellIdx)))
+                    : CellCodeMap.Empty;
+            }
+            return result;
         }
     }
 }

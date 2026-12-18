@@ -149,6 +149,7 @@ namespace Kean.Presentation.Rest
                 })
                 .AddControllers(options =>
                 {
+                    options.Filters.Add<MenuFilter>();
                     options.Filters.Add<ActionFilter>();
                     options.Filters.Add<ExceptionFilter>();
                     options.InputFormatters.Add(new TextPlainInputFormatter());
