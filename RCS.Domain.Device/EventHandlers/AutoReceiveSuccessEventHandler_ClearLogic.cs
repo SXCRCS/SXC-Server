@@ -26,8 +26,10 @@ namespace Kean.Domain.Device.EventHandlers
     {
         public override async Task Handle(AutoReceiveSuccessEvent @event, CancellationToken cancellationToken)
         {
-            // 运行：和原来一样每次上报都处理（清除只改 is_delete 还为 1 的格子，没有就不写库）；完成：只在状态变化时处理一次
-            if (!(@event.State == DeviceState.Running || (@event.State == DeviceState.Finished && @event.Device.State != DeviceState.Finished)))
+            // 运行：刚进入运行、或运行中换了指令号时处理一次（原来每次上报都执行一次 SQL）；完成：只在状态变化时处理一次
+            var runningChanged = @event.State == DeviceState.Running
+                && (@event.Device.State != DeviceState.Running || @event.Device.Instruction != @event.Instruction);
+            if (!(runningChanged || (@event.State == DeviceState.Finished && @event.Device.State != DeviceState.Finished)))
             {
                 return;
             }

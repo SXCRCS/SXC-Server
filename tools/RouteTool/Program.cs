@@ -260,25 +260,35 @@ static class Splitter
         var instructions = new List<Instruction>();
         Device backward = null;
         Route backwardRoute = null;
-        var backwardByAction = false;
+        string pickupWithoutSend = null;
         foreach (var item in path)
         {
             var device = devices[item.Start.TrimEnd('*')];
             var forward = devices[item.End.TrimEnd('*')];
             var driver = Kean.Domain.Device.Drivers.Factory.CreateDriverInstance(device.Driver ?? throw new InvalidOperationException($"{device.Id} 的 DEVICE_DRIVER 找不到"), services);
             var action = !string.IsNullOrWhiteSpace(item.Action) ? item.Action
-                : backwardByAction && device.Type == DeviceType.Rgv ? "S3" : null;
+                : device.Type == DeviceType.Rgv && pickupWithoutSend == device.Id ? "S3" : null;
             if (action != null)
             {
                 var built = Kean.Domain.Device.Checks.RouteAction.Build(item, device, forward, action, out var actionError)
                     ?? throw new InvalidOperationException($"路由边 {item.Start}→{item.End} 的动作配方 {action} 有误：{actionError}");
                 instructions.AddRange(built);
+                foreach (var b in built)
+                {
+                    if (b.Type == InstructionType.RgvPickup)
+                    {
+                        pickupWithoutSend = b.OriginalDevice;
+                    }
+                    else if (b.Type == InstructionType.RgvSend && b.OriginalDevice == pickupWithoutSend)
+                    {
+                        pickupWithoutSend = null;
+                    }
+                }
                 backward = device;
                 backwardRoute = item;
-                backwardByAction = !string.IsNullOrWhiteSpace(item.Action);
                 continue;
             }
-            backwardByAction = false;
+            pickupWithoutSend = null;
             if (driver is Kean.Domain.Device.Drivers.IBackwardAwareDriver backwardAware)
             {
                 foreach (var i in await backwardAware.GenerateInstructions(new(originalKey, device), new(destinationKey, forward), backward))

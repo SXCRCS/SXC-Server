@@ -38,6 +38,13 @@ namespace Kean.Domain.Device.EventHandlers
             {
                 return;
             }
+            park = park.Trim();
+            if (!uint.TryParse(park, out _))
+            {
+                // 协议目标是 4 字节设备号，非数字下发时会出错，这里直接不避让并提示改配置
+                logger.LogWarning(DomainParameter.LogEventId, "穿梭车避让：设备【{Device}】参数 park【{Park}】不是设备号，不生成避让指令。", @event.Device.Id, park);
+                return;
+            }
             // 刚完成的是送货（避让指令自己完成时已被删掉，这里查不到）
             var finished = await instructionRepository.GetInstruction((nameof(Instruction.Number), @event.Instruction.Value));
             if (finished == null || finished.Type != InstructionType.RgvSend || finished.OriginalDevice != @event.Device.Id)

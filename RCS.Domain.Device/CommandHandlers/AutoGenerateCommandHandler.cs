@@ -167,8 +167,10 @@ namespace Kean.Domain.Device.CommandHandlers
                 // shk：路径上的上一台设备（穿梭车取货要知道货从哪台输送机来）
                 Models.Device backward = null;
                 Route backwardRoute = null;
-                // shk：上一条边是否按动作配方（ROUTE_ACTION）生成
-                var backwardByAction = false;
+                // shk：按动作配方（ROUTE_ACTION）生成了取货、还没生成送货的穿梭车（下一条边从它出发且没配方时自动补 S3）
+                string pickupWithoutSend = null;
+                // shk：本次已占用负载的路由边（配方出错提前返回时退回）
+                var loadedRoutes = new List<int>();
 
                 foreach (var item in routes)
                 {
@@ -177,29 +179,53 @@ namespace Kean.Domain.Device.CommandHandlers
                     var driver = Factory.CreateDriverInstance(device.Driver, serviceProvider);
 
                     // shk：动作配方。边上配了 ROUTE_ACTION 就按配方生成，不走驱动；
-                    // 上一条边按配方生成过（例如已配了车取货），而这条边从穿梭车出发又没配，就只补一条送货，避免驱动再生成一次取货。
+                    // 上一条边按配方给这台穿梭车生成了取货、还没送货，而这条边从这台车出发又没配，就只补一条送货，避免驱动再生成一次取货。
+                    // （上一边只配了运动 7 或 0 时不补）
                     var action = !string.IsNullOrWhiteSpace(item.Action) ? item.Action
-                        : backwardByAction && device.Type == DeviceType.Rgv ? "S3" : null;
+                        : device.Type == DeviceType.Rgv && pickupWithoutSend == device.Id ? "S3" : null;
                     if (action != null)
                     {
-                        var built = Checks.RouteAction.Build(item, device, await deviceRepository.GetDevice(item.End.TrimEnd('*')), action, out var actionError);
+                        var end = await deviceRepository.GetDevice(item.End.TrimEnd('*'));
+                        string actionError = null;
+                        var built = end == null
+                            ? null
+                            : Checks.RouteAction.Build(item, device, end, action, out actionError);
                         if (built == null)
                         {
-                            await commandBus.Notify("Task", $"路由边 {item.Start}→{item.End} 的动作配方 {action} 有误：{actionError}", id,
-                                cancellationToken: cancellationToken);
+                            var reason = end == null
+                                ? $"路由边 {item.Start}→{item.End} 的终点设备 {item.End} 不存在"
+                                : $"路由边 {item.Start}→{item.End} 的动作配方 {action} 有误：{actionError}";
+                            // 前面已经占用的路由负载退回去，否则任务没生成、负载却一直挂着
+                            foreach (var loaded in loadedRoutes)
+                            {
+                                await deviceRepository.LoadRoute(loaded, -1);
+                            }
+                            await commandBus.Notify("Task", reason, id, cancellationToken: cancellationToken);
                             return;
                         }
                         instructions.AddRange(built);
+                        // 记下"已取货、待送货"的穿梭车：取货置位，同一台车送货清掉
+                        foreach (var b in built)
+                        {
+                            if (b.Type == InstructionType.RgvPickup)
+                            {
+                                pickupWithoutSend = b.OriginalDevice;
+                            }
+                            else if (b.Type == InstructionType.RgvSend && b.OriginalDevice == pickupWithoutSend)
+                            {
+                                pickupWithoutSend = null;
+                            }
+                        }
                         if (item.Id > 0)
                         {
                             await deviceRepository.LoadRoute(item.Id, 1);
+                            loadedRoutes.Add(item.Id);
                         }
                         backward = device;
                         backwardRoute = item;
-                        backwardByAction = !string.IsNullOrWhiteSpace(item.Action);
                         continue;
                     }
-                    backwardByAction = false;
+                    pickupWithoutSend = null;
 
                     if (driver is IBackwardAwareDriver backwardAware)
                     {
@@ -213,6 +239,7 @@ namespace Kean.Domain.Device.CommandHandlers
                         if (item.Id > 0)
                         {
                             await deviceRepository.LoadRoute(item.Id, 1);
+                            loadedRoutes.Add(item.Id);
                         }
                         backward = device;
                         backwardRoute = item;
@@ -240,8 +267,9 @@ namespace Kean.Domain.Device.CommandHandlers
                     if (item.Id > 0)
                     {
                         await deviceRepository.LoadRoute(item.Id, 1);
+                        loadedRoutes.Add(item.Id);
                     }
-                    //Update KUn 3.0  增加提升机锁 
+                    //Update KUn 3.0  增加提升机锁
                     if (instructions.Any() && task_kind == 5 && instructions.First().Type == InstructionType.ElevatorPickup)
                     {
                         //判断当前提升机是否有换层锁，有的话 当前提升机需要等锁清了才行

@@ -172,6 +172,10 @@ namespace Kean.Domain.Device.Drivers
                     await Instructions.DeleteInstruction(parks);
                 }
             }
+            if (!uint.TryParse(instruction.DestinationDevice, out _))
+            {
+                throw new SendingInstructionException($"穿梭车{self.Id}指令目标【{instruction.DestinationDevice}】不是设备号，无法下发");
+            }
             if (self.Data?.Value<bool?>("onlineStop") == true)
             {
                 throw new SendingInstructionException($"穿梭车{self.Id}处于联机停车状态");

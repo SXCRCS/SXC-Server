@@ -17,7 +17,7 @@ namespace Kean.Domain.Device.Checks
     /// 每一项：字母 + 可选 "-"（取反）+ 设备号 + 可选 ".字节.位"；多项用 ";" 连接，全部满足才发。
     ///   D12001.4.0   第 4 字节 .0 = 1（有货）            D-12001.4.0   该位 = 0（没货）
     ///   T12001.4.1   第 4 字节 .1 = 1（顶升高位）        T-12001.4.1   该位 = 0（低位）
-    ///   I12001       空闲                               I-12001       不空闲
+    ///   I12001       空闲（空闲或完成，即没在执行）     I-12001       不空闲
     ///   L12001       逻辑有货（WCS_CELL）               L-12001       没有逻辑有货
     ///   J12001       空闲且没货                         J-12001       不满足"空闲且没货"
     /// ".字节.位"：读标签里的第几个字节（从 0 数）、第几位（0~7）。
@@ -124,18 +124,34 @@ namespace Kean.Domain.Device.Checks
                         ? BitOf(term.Device, snap, position.Value.Item1, position.Value.Item2)
                         : (false, $"{term.Device}（{snap.Device.Type}）没有默认顶升位，要写 .字节.位");
                 case 'I':
-                    return (snap.State == DeviceState.Idle, $"{term.Device} 状态 {snap.State}");
+                    return (IsFree(snap.State), $"{term.Device} 状态 {snap.State}");
                 case 'L':
-                    var cell = await serviceProvider.GetRequiredService<ICellCommonRepository>().SelectCellByCellWMS(term.Device);
-                    var logic = !string.IsNullOrEmpty(cell?.cell_code);
-                    return (logic, logic ? $"{term.Device} 有逻辑有货" : $"{term.Device} 没有逻辑有货");
+                    {
+                        string cellCode;
+                        try
+                        {
+                            cellCode = (await serviceProvider.GetRequiredService<ICellCommonRepository>().SelectCellByCellWMS(term.Device))?.cell_code;
+                        }
+                        catch (Exception ex)
+                        {
+                            // 查库失败按"不满足"处理（取反也不满足），不让异常打断发送流程
+                            return (term.Not, $"{term.Device} 查逻辑有货失败：{ex.GetBaseException().Message}");
+                        }
+                        var logic = !string.IsNullOrEmpty(cellCode);
+                        return (logic, logic ? $"{term.Device} 有逻辑有货" : $"{term.Device} 没有逻辑有货");
+                    }
                 case 'J':
                     var (loaded, loadedText) = Loaded(term, snap);
-                    return (snap.State == DeviceState.Idle && !loaded, $"{term.Device} 状态 {snap.State}，{loadedText}");
+                    return (IsFree(snap.State) && !loaded, $"{term.Device} 状态 {snap.State}，{loadedText}");
                 default:
                     return (false, "未知检测类型");
             }
         }
+
+        /// <summary>
+        /// 空闲：空闲或完成都算（完成 = 上一条做完等应答，设备没在动；以前驱动里的站台检查也是这么判的）
+        /// </summary>
+        private static bool IsFree(DeviceState state) => state is DeviceState.Idle or DeviceState.Finished;
 
         /// <summary>
         /// 有货：写了位按位；没写位按设备类型默认位；没有默认位用驱动解析出的载货

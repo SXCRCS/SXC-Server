@@ -39,6 +39,9 @@ namespace Kean.Domain.Device.CommandHandlers
 
         private static Dictionary<int, int> _oppositeRoute; // 反向路径
 
+        // shk：每条指令上一次的发送检测失败原因；原因没变就不再重复通知、不重复写库（每轮发送都会检测一次）
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, string> _checkFailures = new();
+
         /// <summary>
         /// 处理程序
         /// </summary>
@@ -69,8 +72,9 @@ namespace Kean.Domain.Device.CommandHandlers
                             // 2. 确保编号唯一：如果初始编号已被使用（存在于numbers集合中）
                             while (numbers.Contains(i.Number))
                             {
-                                // 则自增编号，若达到最大值则循环到1（这里假设MIN=1，若MIN≠1可能需要调整）
-                                i.Number = i.Number == NUMBER_MAX ? 1 : ++i.Number;
+                                // 则自增编号，达到最大值回到 NUMBER_MIN
+                                // shk：原来回到 1，而查重集合只收 >= NUMBER_MIN 的号，回绕后 1、2… 不查重，可能两条指令同号
+                                i.Number = i.Number >= NUMBER_MAX ? NUMBER_MIN : i.Number + 1;
                             }
                             // 3. 将分配的唯一编号加入已使用集合，标记为已占用
                             numbers.Add(i.Number);
@@ -303,11 +307,21 @@ namespace Kean.Domain.Device.CommandHandlers
                     if (failed.Count > 0)
                     {
                         var reason = $"发送检测不满足：{string.Join("；", failed)}";
-                        await commandBus.Notify("Device", reason, device.Id, cancellationToken: cancellationToken);
-                        await eventBus.Publish("Device.Unsent", (instruction.Id, reason), cancellationToken);
+                        if (!_checkFailures.TryGetValue(instruction.Id, out var last) || last != reason)
+                        {
+                            if (_checkFailures.Count > 1000)
+                            {
+                                // 已删除指令的残留记录，攒多了清一次
+                                _checkFailures.Clear();
+                            }
+                            _checkFailures[instruction.Id] = reason;
+                            await commandBus.Notify("Device", reason, device.Id, cancellationToken: cancellationToken);
+                            await eventBus.Publish("Device.Unsent", (instruction.Id, reason), cancellationToken);
+                        }
                         return;
                     }
                 }
+                _checkFailures.TryRemove(instruction.Id, out _);
                 //1. invalid   - 指令索引排序
                 //2. interrupt - group（发送整个指令组）
                 (var interrupt, var invalid) = await driver.SendingInstruction([.. group], instruction.Index)
