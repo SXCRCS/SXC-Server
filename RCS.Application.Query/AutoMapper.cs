@@ -164,7 +164,6 @@ namespace Kean.Application.Query
                .ForMember(viewmodel => viewmodel.endZ, options => options.MapFrom(entity => entity.End_Z))
                .ForMember(viewmodel => viewmodel.errorSplitStatus, options => options.MapFrom(entity => entity.Error_SplitStatus))
                .ForMember(viewmodel => viewmodel.cannelVehical, options => options.MapFrom(entity => entity.CannelVehical))
-               .ForMember(viewmodel => viewmodel.ChangerLayerLockedOut, options => options.MapFrom(entity => entity.ChangerLayerLockedOut))
                .ForMember(viewmodel => viewmodel.rmsStatus, options => options.MapFrom(entity => entity.rms_status))
                .ForMember(viewmodel => viewmodel.Instructions_status, options => options.MapFrom(entity => entity.instructions_status));
 

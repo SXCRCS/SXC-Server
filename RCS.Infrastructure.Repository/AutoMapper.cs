@@ -104,8 +104,6 @@ namespace Kean.Infrastructure.Repository
             .ForMember(entity => entity.End_Z, options => options.MapFrom(model => model.End_Z))
             .ForMember(entity => entity.Start_Z, options => options.MapFrom(model => model.Start_Z))
             .ForMember(entity => entity.Error_SplitStatus, options => options.MapFrom(model => model.Error_SplitStatus))
-            .ForMember(entity => entity.ChangerLayerLockedOut, options => options.MapFrom(model => model.ChangerLayerLockedOut))
-            .ForMember(entity => entity.ChangerLayerLockedIn, options => options.MapFrom(model => model.ChangerLayerLockedIn))
             .ForMember(entity => entity.CannelVehical, options => options.MapFrom(model => model.CannelVehical))
             .ForMember(entity => entity.remarkGuid, options => options.MapFrom(model => model.RemarkGuid))
             .ReverseMap();
@@ -402,11 +400,6 @@ namespace Kean.Infrastructure.Repository
                  .ForMember(model => model.Routes, options => options.MapFrom(entity => JsonHelper.Deserialize<int[]>($"[{entity.DEVICE_ROUTES}]")));
 
 
-            CreateMap<Domain.Device.Models.RmsChangeLayer, T_FORCECHANGELAYER>()
-                .ForMember(entity => entity.VehicleNumberID, options => options.MapFrom(model => model.VehicleNumberID))
-                .ForMember(entity => entity.ChangeLayerLocked, options => options.MapFrom(model => model.ChangeLayerLocked))
-                .ForMember(entity => entity.LockedLift, options => options.MapFrom(model => model.LockedLift))
-                .ReverseMap();
 
 
             //查询main表 通过视图不锁表

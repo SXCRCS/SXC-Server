@@ -673,41 +673,6 @@ namespace Kean.Infrastructure.Repository
 
 
 
-        /// <summary>
-        /// 换层出车应答锁
-        /// </summary>
-        /// <param name="taskNo"></param>
-        /// <returns></returns>
-        public async Task<bool> updateChangerLayerLockedOut(long taskNo)
-        {
-            var num = await database.From<rms_tasks>().Where(s => s.Task_no == taskNo)
-                   .Update(new { ChangerLayerLockedOut = 6 });
-            bool result = false;
-            if (num != 0)
-            {
-                result = true;
-            }
-            return result;
-
-        }
-
-        /// <summary>
-        /// 换层入车锁
-        /// </summary>
-        /// <param name="taskNo"></param>
-        /// <returns></returns>
-        public async Task<bool> updateChangerLayerLockedIn(long taskNo)
-        {
-            var num = await database.From<rms_tasks>().Where(s => s.Task_no == taskNo)
-                     .Update(new { ChangerLayerLockedOut = 5 });
-            bool result = false;
-            if (num != 0)
-            {
-                result = true;
-            }
-            return result;
-
-        }
 
 
 

@@ -508,6 +508,12 @@ internal sealed class PathPlanner {
             actions.Add(i == 0 ? null : n.ActionIn);
             if (n.NeedsIn != null) foreach (var r in n.NeedsIn) needs.Add(new ResourceNeed(i, r));
         }
+        // shk：换层（2026-12-18 重构）：路线里有乘提升机，就在第 1 步声明需要这台提升机——路线一开始就占住提升机，执行器随即下发取车（提升机等车）
+        for (int i = 1; i <= k && k >= 1; i++) {
+            if (actions[i]?.Kind != MoveKind.ChangeLayer || LiftAt(map, poses[i].CellIdx) is not int liftId) continue;
+            var res = Resource.Lift(liftId);
+            if (!needs.Any(x => x.Step == 1 && x.Resource == res)) needs.Add(new ResourceNeed(1, res));
+        }
         double duration = (arrive[k] - startTick) * tickSec;
         double cost = duration + waitPenalty * tickSec;
         if (!(Math.Abs(cost - goal.G) < 1e-6)) throw new PlannerInvariantException("顺推代价与搜索代价不一致");   // yzc: 编排层：规划器自检失败抛异常（不用 Debug.Assert 直接终止进程），由 SiteRuntime.PlanRoute 告警并按规划失败处理
@@ -515,6 +521,16 @@ internal sealed class PathPlanner {
             TotalDuration: duration,
             TotalCost: cost,
             Success: true);
+    }
+
+    /// <summary>shk：全局格号所属的提升机编号（不属于任何提升机返回 null）</summary>
+    private static int? LiftAt(SiteMap map, int cell) {
+        foreach (var f in map.Facilities ?? Array.Empty<FacilityResource>()) {
+            if (f.Kind != ResourceKind.Lift) continue;
+            foreach (var c in f.Cells)
+                if (map.HasLayer(c.Layer) && map.GlobalOf(c.Layer, c.CellIdx) == cell) return f.Id;
+        }
+        return null;
     }
 
     private static Route Fail(string routeId, RouteFailReason reason) =>

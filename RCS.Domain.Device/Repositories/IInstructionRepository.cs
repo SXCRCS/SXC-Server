@@ -29,13 +29,6 @@ namespace Kean.Domain.Device.Repositories
         Task<Instruction> GetInstructionByDeviceID(string device);
 
         /// <summary>
-        /// 判断除了自己之外的执行了的提升机任务
-        /// </summary>
-        /// <param name="device"></param>
-        /// <param name="taskGroup"></param>
-        /// <returns></returns>
-        Task<IEnumerable<Instruction>> GetInstructionElevatorTask(string device, int taskGroup);
-        /// <summary>
         /// 获取出所有四向车的任务 
         /// 任务状态都是
         /// </summary>

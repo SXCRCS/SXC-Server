@@ -24,6 +24,10 @@ public interface ISiteMapService
         Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
 
     /// <summary>读 T_DEVICE_MAIN 中的提升机设备（设备号 + 参数）</summary>
+    /// <summary>shk：按设备号读 T_DEVICE_MAIN 的设备（设备号 + 参数）</summary>
+    Task<IReadOnlyList<KernelLiftDeviceModel>> LoadDevicesAsync(IReadOnlyCollection<string> ids) =>
+        Task.FromResult<IReadOnlyList<KernelLiftDeviceModel>>(Array.Empty<KernelLiftDeviceModel>());
+
     Task<IReadOnlyList<KernelLiftDeviceModel>> LoadLiftDevicesAsync() =>
         Task.FromResult<IReadOnlyList<KernelLiftDeviceModel>>(Array.Empty<KernelLiftDeviceModel>());
 

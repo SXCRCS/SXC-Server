@@ -580,7 +580,6 @@ namespace Kean.Domain.Device.CommandHandlers
                                         }
                                         //}
 
-                                        //给换层任务 电气提升机加锁和解锁
 
                                         #region 电量保护  切点事件
                                         if ((devinfo.BatteryStatus >= 95 || devinfo.FullBattery == 1) && devinfo.ChargeStatus == 1)
@@ -802,121 +801,6 @@ namespace Kean.Domain.Device.CommandHandlers
             if (instr != null)
             {
 
-                #region  换层任务 给提升机解锁
-                //加锁考虑在车任务完成时候加
-                //1.判断当前任务类型是换层任务
-                //2.取出换层的提升机编号  判断当前任务的起点和终点  肯定有一个是提升机 确定提升机号  
-                //3.判断当前任务是进提升机 还是出提升机  进提升机 判断当前位置是不是在提升机  在提升机  给提升机写 5-入车完成信号
-                //4.出提升机，判断车不在提升机内 给提升机写 6-出车完成信号
-                if (instr.CommandType == 5)
-                {
-
-                    //查出当前小任务号对应的大任务
-
-                    var rmsTaskChangeLayer = await rMSTaskRepository.GetRMSTaskNo(instr.task_no);
-
-                    //当前小任务的起点
-                    string strStartCell = instr.start_cell;
-
-                    string strEndCell = instr.end_cell;
-                    int intVehical = instr.rms_no;
-                    //判断下层  当前任务层  就取当前任务层提升机
-                    int intLayer = Convert.ToInt32(strStartCell.Substring(0, 2));
-                    //取出提升机对应层
-                    string strCoord = $"coord{intLayer}";
-                    //车当前位置
-                    string strCurrentCellChangeLayer = strRealCellCode;
-                    //  var deviceHoist = (await deviceRepository.GetDevices()).Where(d => d.Parameter.Value<string>("connection") == command.ConnectionType).ToDictionary(d => d.Id, d => d);
-                    //任务起点是提升机
-                    //var sdeviceHoist = (await deviceRepository.GetDevices()).Where(d => d.Type == DeviceType.Elevator && (d.Parameter.Value<string>(strCoord) == strStartCell)).ToList();
-                    //有没有当前换层任务的提升机
-                    var sdeviceHoist = (await deviceRepository.GetDevices(DeviceType.Elevator)).Where(d => d.Parameter.Value<string>(strCoord) == strStartCell).ToList();
-                    //任务终点是提升机 
-                  //  var edeviceHoist = (await deviceRepository.GetDevices()).Where(d => d.Type == DeviceType.Elevator && (d.Parameter.Value<string>(strCoord) == strEndCell)).ToList();
-                    //出提升机
-                    if (sdeviceHoist?.Any() == true)
-                    {
-                        //提升机号
-                        int intLiftNumber = Convert.ToInt32((sdeviceHoist.First()).Id);
-
-                        string strConveyor = $"conveyor{intLayer}";
-                        //当前提升机的站台号
-                        string  strCurLiftCoorNo = sdeviceHoist.First().Parameter.Value<string>(strConveyor);
-                        //当前提升机层号对应的码值
-                        string strCurLiftCoor = sdeviceHoist.First().Parameter.Value<string>(strCoord);
-
-                        //除掉层 因为提升机只有一层的码值  
-                        if (strCurrentCellChangeLayer != strCurLiftCoor && strCurrentCellChangeLayer.Substring(2) != strCurLiftCoor.Substring(2))
-                        {
-                            if (rmsTaskChangeLayer.ChangerLayerLockedOut != 6)
-                            {
-                                //给当前提升机写 6  
-                                // 获取设备信息
-                                var device = await deviceRepository.GetDevice(intLiftNumber.ToString());
-                                if (device == null)
-                                {
-                                    return false;
-                                }
-                                // 写入下位机   不await  不影响主线程  
-                                _ = (serviceProvider.GetService(Assembly.GetExecutingAssembly().GetType($"{typeof(IDeviceConnection).Namespace}.{device.Parameter.Value<string>("connection")}")) as IDeviceConnection)
-                                    .Write(device.Id, await Factory.CreateDriverInstance(device.Driver, serviceProvider).EncodeOutput(device, null, InstructionHeader.Flag6))
-                                    .ContinueWith(t => {
-                                        if (t.IsFaulted)
-                                        {
-                                            logger.LogInformation("出提升机解锁异常" + t.Exception.ToString());
-                                        }
-                                    });
-
-                                //更新当前大任务提升机出车锁
-                                await rMSTaskRepository.updateChangerLayerLockedOut(rmsTaskChangeLayer.Task_no);
-                            }
-
-                        }
-                    }
-
-                    #region  注释
-                    //进提升机  进车
-                    //if (edeviceHoist?.Any() == true)
-                    //{
-                    //    //提升机号
-                    //    int intLiftNumber = Convert.ToInt32((edeviceHoist.First()).Id);
-                    //    //当前提升机的站台号
-                    //    string strCurLiftCoor = edeviceHoist.First().Parameter.Value<string>(strCoord);
-                    //    if (strCurrentCellChangeLayer != strCurLiftCoor)
-                    //    {
-                    //        if (rmsTaskChangeLayer.ChangerLayerLockedIn != 5)
-                    //        {
-                    //            //给当前提升机写 5
-                    //            var device = await deviceRepository.GetDevice(intLiftNumber.ToString());
-                    //            if (device == null)
-                    //            {
-                    //                return false;
-                    //            }
-                    //            // 写入下位机
-                    //            _ = (serviceProvider.GetService(Assembly.GetExecutingAssembly().GetType($"{typeof(IDeviceConnection).Namespace}.{device.Parameter.Value<string>("connection")}")) as IDeviceConnection)
-                    //                 .Write(device.Id, await Factory.CreateDriverInstance(device.Driver, serviceProvider).EncodeOutput(device, null, InstructionHeader.Flag5))
-                    //                 .ContinueWith(t => {
-                    //                     if (t.IsFaulted)
-                    //                     {
-                    //                         logger.LogInformation("出提升机解锁异常" + t.Exception.ToString());
-                    //                     }
-                    //                 });
-                    //            //if (exception != null)
-                    //            //{
-                    //            //    logger.LogInformation("出提升机解锁异常" + exception.ToString());
-                    //            //}
-                    //            //更新当前大任务提升机出车锁
-                    //            await rMSTaskRepository.updateChangerLayerLockedIn(rmsTaskChangeLayer.Task_no);
-                    //        }
-
-                    //    }
-                    //}
-                    #endregion
-
-                }
-
-
-                #endregion
 
                 //var lockedCell = instr.locked_cell;  
                 var lockedCell = string.Join(";",instr.locked_cell.Split(';', StringSplitOptions.RemoveEmptyEntries));

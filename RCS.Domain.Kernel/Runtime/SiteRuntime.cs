@@ -29,6 +29,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
     private readonly Action<VehicleFaulted> _onFaulted;
     private readonly Action<VehicleTelemetry> _onTelemetry;
     private readonly Action<VehicleIdleConfirmed> _onIdle;
+    private readonly Action<VehicleLiftReleased> _onLiftReleased;   // shk：换层结束 → 释放提升机租约（2026-12-18 换层重构）
     private readonly Action<VehicleCommandsInvalidated> _onInvalidated;   // yzc: 【章节8.3-Shk-车辆状态机】E-10 R5：作废全部命令的异步确认
 
     private readonly ReservationTable _table = new();
@@ -142,6 +143,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         _onTelemetry = e => Post(e, () => OnTelemetryAsync(e));
         _onInvalidated = e => Post(e, () => _life.OnCommandsInvalidatedAsync(e));   // yzc: 【章节8.3-Shk-车辆状态机】E-10 R5
         _onIdle = e => Post(e, () => _exec.OnIdleConfirmedAsync(e));
+        _onLiftReleased = e => Post(e, () => { if (_vehicles.TryGetValue(e.RmsId, out var lv)) _leases.OnLiftReleased(lv, e.LiftId); return Task.CompletedTask; });
         eventPort.PositionChanged += _onPosition;
         eventPort.TaskProgress += _onProgress;
         eventPort.Offline += _onOffline;
@@ -150,6 +152,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         eventPort.Telemetry += _onTelemetry;
         eventPort.CommandsInvalidated += _onInvalidated;
         eventPort.IdleConfirmed += _onIdle;
+        eventPort.LiftReleased += _onLiftReleased;
         StartLoop();   // yzc: 【章节13-编排层】启动单写者循环（构造期间投递的消息排在队列里，循环启动后依次处理）
     }
 

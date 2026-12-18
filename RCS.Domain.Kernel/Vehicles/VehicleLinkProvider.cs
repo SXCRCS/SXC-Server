@@ -14,13 +14,17 @@ public interface IVehicleLinkProvider {
 }
 
 /// <summary>
-/// shk：提升机乘梯端口提供者：按内核提升机配置（Kernel:Map:Lifts）建 ILiftPort，交给内核启动组装；作用逻辑同 IVehicleLinkProvider：内核领域不引用 Domain.Device，
-/// shk：由 Domain.Device 实现（复用原提升机驱动与 OPC UA 连接）并在其 DependencyInjection 注册【TCP车辆链路补齐方案 L3】
+/// shk：提升机换层提供者（2026-12-18 换层重构，替换 ILiftPortProvider）：按内核提升机清单建换层服务 ILiftService 与换层指令组台账 ILiftTaskLog，交给内核启动组装；内核领域不引用 Domain.Device，
+/// shk：由基础设施连接层实现（提升机服务 LiftService + T_DEVICE_TASK）并在其 DependencyInjection 注册
 /// </summary>
-public interface ILiftPortProvider {
-    /// <summary>shk：没配提升机、或配置的提升机设备都找不到时返回 null（含换层段的路线报 LiftUnavailable）</summary>
-    Task<ILiftPort?> CreateAsync(IReadOnlyList<Models.LiftOptions> lifts, CancellationToken ct = default);
+public interface ILiftServiceProvider {
+    /// <summary>shk：没有一台配了设备号的提升机时返回 null（含换层段的路线报 LiftUnavailable、内核不允许换层）</summary>
+    Task<LiftBinding?> CreateAsync(IReadOnlyList<Models.LiftOptions> lifts, CancellationToken ct = default);
 }
+
+/// <summary>shk：换层服务与换层指令组台账</summary>
+public sealed record LiftBinding(ILiftService Service, ILiftTaskLog Log);
+
 
 /// <summary>
 /// shk：一次链路会话：链路 + 车号表 + 打开 / 关闭方法；作用逻辑：组装方只依赖这几个成员，协议与连接细节留在提供者里【迁移方案§2.3.12 E-1】

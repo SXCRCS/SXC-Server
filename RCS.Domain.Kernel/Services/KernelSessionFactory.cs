@@ -38,7 +38,7 @@ public sealed class KernelSessionFactory(
     IKernelAuditSink audit,
     IVehicleLinkProvider links,
     IVehicleModelProvider vehicleModels,
-    ILiftPortProvider liftPorts,
+    ILiftServiceProvider liftPorts,
     IBusinessTaskPort business,
     IKernelProjectionSink projection,
     IKernelPolicyFactory policies,
@@ -109,13 +109,12 @@ public sealed class KernelSessionFactory(
             StopEvidenceTimeoutMs = g.StopEvidenceTimeoutMs, PermitRetryMs = g.PermitRetryMs, TelemetryPeriodMs = g.TelemetryPeriodMs,
             MaxSegmentCells = g.MaxSegmentCells, TimerMs = g.TimerMs, Shadow = mode == KernelMode.Shadow,
             MailboxWarnDepth = g.MailboxWarnDepth, NoProgressMs = g.NoProgressMs,
-            LiftEntryTimeoutMs = g.LiftEntryTimeoutMs, LiftRideTimeoutMs = g.LiftRideTimeoutMs,
         };
         var model = vehicleModels.CreateAdapter();
         var clock = new MonotonicClock();
         var lift = await liftPorts.CreateAsync(mapOptions.Lifts, ct).ConfigureAwait(false);
         if (lift == null && mapOptions.Lifts.Count > 0)
-            logger.LogWarning(DomainParameter.LogEventId, "T_DEVICE_MAIN 有 {Count} 台提升机，但一台都没接上（检查设备驱动与参数 connection），本次不允许换层。", mapOptions.Lifts.Count);
+            logger.LogWarning(DomainParameter.LogEventId, "T_DEVICE_MAIN 有 {Count} 台提升机，但一台都没配设备号，本次不允许换层。", mapOptions.Lifts.Count);
         var gateway = new TcpVehicleGateway(map, model, codec, link.Link, stores.DeviceTasks, clock, gwOptions, lift: lift,
             log: s => logger.LogInformation(DomainParameter.LogEventId, "车辆网关：{Message}", s),
             warn: s => logger.LogWarning(DomainParameter.LogEventId, "车辆网关：{Message}", s));

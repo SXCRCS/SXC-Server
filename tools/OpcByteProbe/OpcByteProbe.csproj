@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- shk：提升机 OPC 单字节节点探测。默认只读；加 write-same 参数才把头字节原值写回一次（不改变 PLC 数据）。 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <NoWarn>$(NoWarn);NU1903</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\RCS.Infrastructure.Network\RCS.Infrastructure.Network.csproj" />
+  </ItemGroup>
+
+</Project>

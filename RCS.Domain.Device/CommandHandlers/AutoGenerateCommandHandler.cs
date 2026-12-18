@@ -32,7 +32,6 @@ namespace Kean.Domain.Device.CommandHandlers
         IInstructionRepository instructionRepository,   // 指令仓库
         IRMSTaskRepository rMSTaskRepository,            //四向车大任务
         IInterfaceService interfaceService ,             // 接口域共享服务
-        IRmsChangeLayerRepository rmsChangeLayer,
         ICellCommonRepository cellCommonRepository
     ) : CommandHandler<AutoGenerateCommand>
     {
@@ -115,26 +114,18 @@ namespace Kean.Domain.Device.CommandHandlers
                 var destination = await warehouseRepository.GetDeviceCode(task.Value<string>("Destination"));
                 var remark = task.Value<string>("Remark");
                 var priority = int.TryParse(task.Value<string>("Priority"), out var p) ? p : 0;
-                //换层任务一次只让走一个 通过接口取出IO_CONTROL表信息
+                //通过接口取出IO_CONTROL表信息（任务类型）
                 var IOControlMessage = await interfaceService.SyncOutput("WMS", "Get", null, null, id) as JObject;
 
                 //取值为空 设置为3  管理把这任务删了这种
                 var task_kind = IOControlMessage?.Value<int>("Type") ?? 100;
 
+                // shk 2026-12-18：旧 WMS 换层任务（IO_CONTROL Type = 5）不再接收：换层由内核产生（跨层作业、层均衡、跨层充电、手动换层），
+                // shk：提升机只由内核提升机端口控制，旧路径建了换层任务也走不通
                 if (task_kind == 5)
                 {
-                    //判断当前5任务类型有没有不等于0的 并且小于900的   有就不获取  
-                    var ChangelayerTask = await interfaceService.SyncOutput("WMS", "ChangeLayerTask", null, null, id) as JObject;
-                    if (ChangelayerTask != null && Convert.ToInt32(ChangelayerTask) != 0)
-                    {
-                        return;
-                    }
-                    //add for KUn 3.0 增加判断是否存在当前车的任务
-                    var curVehicleTask = await rMSTaskRepository.GetCurrentVehicleTask(Convert.ToInt32(remark));
-                    if (curVehicleTask.Any())
-                    {
-                        return;
-                    }
+                    logger.LogWarning(DomainParameter.LogEventId, "WMS 任务 {Id} 是旧换层任务（Type = 5），不再接收，换层由内核执行。", id);
+                    return;
                 }
 
                 //Update KUn 4.0 防止下错任务
@@ -268,20 +259,6 @@ namespace Kean.Domain.Device.CommandHandlers
                     {
                         await deviceRepository.LoadRoute(item.Id, 1);
                         loadedRoutes.Add(item.Id);
-                    }
-                    //Update KUn 3.0  增加提升机锁
-                    if (instructions.Any() && task_kind == 5 && instructions.First().Type == InstructionType.ElevatorPickup)
-                    {
-                        //判断当前提升机是否有换层锁，有的话 当前提升机需要等锁清了才行
-                        var lockedLift = await rmsChangeLayer.selectSingleChangerLayerLockedLift(int.Parse(remark));
-                        if (lockedLift is  { } && instructions.Count <3)
-                        {
-                            //当前任务不能获取拆分
-                            return;
-                        }
-                        //更新T_FORCECHANGELAYER    remark 是车 ChangeLayerLocked =》 0，1  LockedLift 写提升机
-                        await rmsChangeLayer.UpdateVehicleLocked(Convert.ToInt32(remark), 1, Convert.ToInt32(instructions.First().OriginalDevice));
-
                     }
                 }
 

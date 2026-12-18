@@ -324,6 +324,13 @@ public sealed class DispatchCoordinator
         return string.Join(",", jobs) + "|" + string.Join(",", waiting) + "|" + string.Join(",", idle) + "|" + string.Join(",", InterruptibleCharging().Select(j => j.ClaimedBy));
     }
 
+    /// <summary>shk 2026-12-18：该层是否配了自由避让点（人工按层移车用，与层均衡同一配置）</summary>
+    public bool LayerParkingConfigured(int layer) => LayerParking.Configured(_cfg.Layer, layer);
+
+    /// <summary>shk 2026-12-18：人工按层移车选停车格：取一次策略快照，按层均衡同一规则（LayerParking.Pick）选；没有可用格返回 null</summary>
+    public async Task<PoseGoal?> LayerParkingGoalAsync(int layer) =>
+        LayerParking.Pick(await _builder.BuildAsync().ConfigureAwait(false), _map, _cfg.Layer, layer);
+
     // shk：传入策略配置，试算才按 AllowChangeLayer 做跨层估算（本层 → 梯口 + 乘梯 + 目标层梯口 → 终点）【TCP车辆链路补齐方案 L5】
     public ITrialPlanner PlannerFor(StrategySnapshot snap, CancellationToken stop = default) => new SnapshotTrialPlanner(_map, _models, snap, _cfg.Charging.EffectivePower, _cfg, _reach, stop);
 

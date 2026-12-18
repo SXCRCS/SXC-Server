@@ -42,7 +42,7 @@ namespace Kean.Domain.Device.EventHandlers
                 return;
             }
             var instruction = await instructionRepository.GetInstruction((nameof(Instruction.Number), @event.Instruction.Value));
-            if (instruction == null || instruction.Task <= 0)
+            if (instruction == null || instruction.Task <= 0 || Lifts.LiftChangeRows.Is(instruction))   // shk：换层指令组的行旧接收路径不碰
             {
                 return;
             }

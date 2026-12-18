@@ -7,7 +7,7 @@ namespace Kean.Domain.Kernel.Commands
     /// shk：内核人工动作（用户 2026-12-09 确认按内核现有能力映射）：
     /// shk：Disable 停用车 = 进维护；Enable 启用车 = 退出维护；Reset 复位 = 恢复请求（清待人工）+ 故障 / 维护车退出维护；
     /// shk：CancelRoute 取消路线（Immediate = 立即，车型支持时网关自动发急停帧；否则走完当前段）；SelfRecover 自恢复（人工填回退距离）；
-    /// shk：QuarantineCell / ReleaseCell 隔离 / 解除格；RegisterPosition 人工登记位置；Move 人工移车（车号 + 目标格码，可跨层）；
+    /// shk：QuarantineCell / ReleaseCell 隔离 / 解除格；RegisterPosition 人工登记位置；Move 人工移车（车号 + 目标格码，可跨层）；MoveToLayer 人工按层移车（车号 + 目标层，系统选停车格）；
     /// shk：PickUp / DropOff 原地单步顶升取货 / 放下放货（仅空闲且无活动作业时经网关下发）；
     /// shk：CancelJob 取消作业（复用 CancelJob）；ClearOrphan 清孤儿；PauseDispatch / ResumeDispatch 暂停 / 恢复派新作业（旧"一键禁用"）【迁移方案§2.3.12 E-4】
     /// </summary>
@@ -31,6 +31,8 @@ namespace Kean.Domain.Kernel.Commands
         PauseDispatch,
         ResumeDispatch,
         SetCellGoods,
+        /// <summary>shk 2026-12-18：人工按层移车（手动换层开关关）：车号 + 目标层（Layer），系统按层均衡的选点规则（LayerParking）在目标层选停车格后同 Move 提交。放末尾，不改已有动作的数值</summary>
+        MoveToLayer,
     }
 
     /// <summary>
@@ -46,6 +48,9 @@ namespace Kean.Domain.Kernel.Commands
 
         /// <summary>shk：格码（隔离 / 解除 / 登记位置 / 移车目标，WCS_CELL.cell_code）</summary>
         public string? Cell { get; set; }
+
+        /// <summary>shk 2026-12-18：目标层号（MoveToLayer 必填）</summary>
+        public int? Layer { get; set; }
 
         /// <summary>shk：作业号（CancelJob）</summary>
         public string? JobId { get; set; }
@@ -81,7 +86,7 @@ namespace Kean.Domain.Kernel.Commands
 
         /// <summary>命令日志</summary>
         CommandLogger ICommand.Log() =>
-            new(DomainParameter.LogEventId, "内核人工命令【{Action}】，车【{Vehicle}】，格【{Cell}】，作业【{JobId}】，操作人【{Operator}】。",
-                Action, Vehicle, Cell, JobId, Operator);
+            new(DomainParameter.LogEventId, "内核人工命令【{Action}】，车【{Vehicle}】，格【{Cell}】，层【{Layer}】，作业【{JobId}】，操作人【{Operator}】。",
+                Action, Vehicle, Cell, Layer, JobId, Operator);
     }
 }

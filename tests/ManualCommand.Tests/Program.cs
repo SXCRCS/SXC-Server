@@ -5,6 +5,7 @@ using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Strategies;
 using Kean.Infrastructure.Connection.Kernel.FourWay;
 
 static void Check(bool ok, string what)
@@ -61,6 +62,37 @@ Check(result.Message.Contains("等待停稳确认 1 台") && (await View(6)).Pen
 // 6 号车停到了下一格：不能再按旧格登记
 io.ConfirmInvalidated(6, At(1, 6));
 Check((await View(6)) is { PendingRegisterCell: null } v6 && v6.State != VehicleState.Locating && v6.RouteId != null, "停到别的格后不按旧格登记，占用保持");
+// ---------- 人工按层移车（手动换层开关关）的停车格选点：与层均衡共用 LayerParking ----------
+// 两层 10 × 4，提升机在第 2 层 (0,0)；第 2 层自由避让点 (2,0) 禁停、(3,1) 距 4、(5,0) 距 5、(6,1) 充电格、(9,3) 距 12；第 1 层没配避让点
+{
+    const int PW = 10, PH = 4;
+    int G(int layer, int x, int y) => (layer - 1) * PW * PH + y * PW + x;
+    var cells = Enumerable.Range(0, 2 * PW * PH).Select(i =>
+    {
+        int local = i % (PW * PH), x = local % PW, y = local / PW;
+        var type = i == G(2, 6, 1) ? CellType.Charger : CellType.Road;
+        return new CellMeta(i, x, y, type, NoStop: i == G(2, 2, 0));
+    }).ToArray();
+    var pmap = new SiteMap(PW, PH, cells, Layers: [1, 2],
+        Facilities: [new FacilityResource(ResourceKind.Lift, 1, "L1", [new CellRef(1, 0), new CellRef(2, 0)])]);
+    var lc = new LayerConfig(FreeParkingCells: new Dictionary<int, IReadOnlyList<int>>
+    {
+        [2] = [G(2, 9, 3), G(2, 5, 0), G(2, 2, 0), G(2, 6, 1), G(2, 3, 1)],
+    });
+    StrategySnapshot Snap(IReadOnlyList<OccupancyWindow> occ, IReadOnlyList<int> blocked) =>
+        new("s", 1, 1, 100, DateTime.UtcNow, DateTime.UtcNow, 1000, SiteRunState.Running, [], [], [], [],
+            new Dictionary<string, int>(), occ, blocked, new DispatchBudget());
+
+    Check(!LayerParking.Configured(lc, 1) && LayerParking.Pick(Snap([], []), pmap, lc, 1) is null, "目标层没配自由避让点：不选格（人工按层移车拒绝）");
+    Check(LayerParking.Configured(lc, 2) && LayerParking.Pick(Snap([], []), pmap, lc, 2) is { Layer: 2 } p1 && p1.CellIdx == G(2, 3, 1),
+        "选离提升机最近的可停避让点，跳过禁停格和充电格");
+    Check(LayerParking.Pick(Snap([new OccupancyWindow(7, 2, G(2, 3, 1), 90, 110)], []), pmap, lc, 2)?.CellIdx == G(2, 5, 0), "被占用的格不选，换下一个");
+    Check(LayerParking.Pick(Snap([new OccupancyWindow(7, 2, G(2, 3, 1), 50, 100)], []), pmap, lc, 2)?.CellIdx == G(2, 3, 1), "占用已结束的格照常可选");
+    Check(LayerParking.Pick(Snap([new OccupancyWindow(7, 1, G(2, 3, 1), 90, 110)], []), pmap, lc, 2)?.CellIdx == G(2, 3, 1), "别的层的占用不影响本层");
+    Check(LayerParking.Pick(Snap([new OccupancyWindow(7, 2, G(2, 3, 1), 90, 110)], [G(2, 5, 0)]), pmap, lc, 2)?.CellIdx == G(2, 9, 3), "隔离格不选");
+    Check(LayerParking.Pick(Snap([new OccupancyWindow(7, 2, G(2, 3, 1), 90, 110), new OccupancyWindow(8, 2, G(2, 9, 3), 0, Tick.Forever)], [G(2, 5, 0)]), pmap, lc, 2) is null,
+        "全部不可用时不选格（人工按层移车拒绝：暂无可用停车格）");
+}
 Console.WriteLine("人工命令检查通过。");
 
 sealed class FakeVehicles : IVehicleCommandPort, IVehicleEventPort

@@ -41,5 +41,25 @@ namespace Kean.Domain.Kernel.Legacy
             await scope.Service.Execute(command).ConfigureAwait(false);
             return (command.Done, command.Message ?? "");
         }
+
+        /*
+         * 实现 Kean.Domain.Shared.IKernelManualPort.MoveToLayer 方法（shk 2026-12-18：手动换层开关关，系统选停车格）
+         */
+        public async Task<(bool Done, string Message)> MoveToLayer(int vehicle, int layer, string reason, string operatorId)
+        {
+            var command = new KernelManualCommand { Action = KernelManualAction.MoveToLayer, Vehicle = vehicle, Layer = layer, Reason = reason, Operator = operatorId };
+            using var scope = commandBusFactory.Create();
+            await scope.Service.Execute(command).ConfigureAwait(false);
+            return (command.Done, command.Message ?? "");
+        }
+
+        /*
+         * 实现 Kean.Domain.Shared.IKernelManualPort.EndLiftChange 方法
+         * shk：只在 Active 时可用：车是否停稳、是否在轿厢里由车辆网关（本车执行器）判断
+         */
+        public Task<(bool Done, string Message)> EndLiftChange(int vehicle, int liftId) =>
+            host.Session is { Mode: KernelMode.Active } s
+                ? s.Gateway.EndLiftAsync(vehicle, liftId)
+                : Task.FromResult((false, "内核没有以 Active 运行，无法确认车已停稳，不能删除 / 完成换层任务"));
     }
 }

@@ -13,7 +13,7 @@ namespace Kean.Infrastructure.Connection
     /// <summary>
     /// 与西门子 PLC 的通讯连接
     /// </summary>
-    public class SiemensPlcConnection(ILogger<SiemensPlcConnection> logger, IConfiguration configuration) : Domain.Device.Connections.SiemensPlcConnection
+    public class SiemensPlcConnection(ILogger<SiemensPlcConnection> logger, IConfiguration configuration) : Domain.Device.Connections.SiemensPlcConnection, Lifts.IOpcTagIo
     {
         private const int OPC_NAMESPACE_INDEX = 3;
 
@@ -254,6 +254,35 @@ namespace Kean.Infrastructure.Connection
                 var tag = Device[device].Value<string>("writeTag");
                 await _opcUaClient[server].WriteNode($"ns={OPC_NAMESPACE_INDEX};s={server}.{tag}", data);
             }
+        }
+
+        /*
+         * shk：实现 Kean.Infrastructure.Connection.Lifts.IOpcTagIo.WriteTagsAsync：一次请求写多个字节标签（提升机按字节地址写，如 DB1.227,b,1）
+         */
+        public async Task WriteTagsAsync(string server, IReadOnlyList<KeyValuePair<string, byte[]>> tags, System.Threading.CancellationToken ct = default)
+        {
+            if (!_opcUaClient.TryGetValue(server, out var client))
+            {
+                throw new InvalidOperationException($"OPC 连接 {server} 不存在（设备字典里没有用它的设备）");
+            }
+            var nodes = new Dictionary<string, byte[]>(tags.Count);
+            foreach (var tag in tags)
+            {
+                nodes.Add($"ns={OPC_NAMESPACE_INDEX};s={server}.{tag.Key}", tag.Value);
+            }
+            await client.WriteNodes(nodes).WaitAsync(ct);
+        }
+
+        /*
+         * shk：实现 Kean.Infrastructure.Connection.Lifts.IOpcTagIo.ReadTagAsync：读一个字节标签
+         */
+        public async Task<byte[]> ReadTagAsync(string server, string tag, System.Threading.CancellationToken ct = default)
+        {
+            if (!_opcUaClient.TryGetValue(server, out var client))
+            {
+                throw new InvalidOperationException($"OPC 连接 {server} 不存在（设备字典里没有用它的设备）");
+            }
+            return await client.ReadNode<byte[]>($"ns={OPC_NAMESPACE_INDEX};s={server}.{tag}").WaitAsync(ct);
         }
     }
 }

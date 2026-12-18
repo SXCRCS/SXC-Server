@@ -40,6 +40,8 @@ public interface IVehicleEventPort {
     event Action<VehicleCommandsInvalidated>? CommandsInvalidated { add { } remove { } }
     // 车空闲证据：成立期间约每秒报一次，内核据此自动解除故障 / 收尾 / 重启待续；默认空访问器，不实现的适配层不受影响
     event Action<VehicleIdleConfirmed>? IdleConfirmed { add { } remove { } }
+    // shk：换层结束（已写出车完成 6、车已离开层间线）：内核据此释放提升机租约；默认空访问器
+    event Action<VehicleLiftReleased>? LiftReleased { add { } remove { } }
 }
 
 /// <summary>

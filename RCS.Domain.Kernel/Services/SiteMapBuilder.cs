@@ -115,7 +115,10 @@ public static class SiteMapBuilder
                     .ToList();
                 double Num(string n) => pj.RootElement.TryGetProperty(n, out var v) ? v.GetDouble() : 0;
                 bool loaded = pj.RootElement.TryGetProperty("carriesLoaded", out var cl) && cl.GetBoolean();
-                return new FacilityResource(ResourceKind.Lift, r.ResourceId, r.Name, cellsRef, Num("secPerLayer"), Num("fixedSec"), loaded);
+                var approach = pj.RootElement.TryGetProperty("approach", out var ap) && ap.ValueKind == JsonValueKind.Array
+                    ? ap.EnumerateArray().Select(e => new CellRef(e.GetProperty("layer").GetInt32(), e.GetProperty("cell_idx").GetInt32())).ToList()
+                    : new List<CellRef>();
+                return new FacilityResource(ResourceKind.Lift, r.ResourceId, r.Name, cellsRef, Num("secPerLayer"), Num("fixedSec"), loaded, approach);
             })
             .ToList();
 
@@ -262,7 +265,12 @@ public static class SiteMapBuilder
                 served.Add(new CellRef(z, (c.Y - 1) * w + (c.X - 1)));
             }
             if (served.Count < 2) throw new InvalidOperationException($"提升机 {lo.Code} 只在 {served.Count} 层有出入口，至少要两层");
-            lifts.Add(new FacilityResource(ResourceKind.Lift, lo.Id, lo.Code, served, lo.SecPerLayer, lo.FixedSec, lo.CarriesLoaded));
+            // shk：层间线格（conveyor{层} 设备的取货 / 放货格）：格不存在或是墙就跳过（只少了一项释放判定，不阻止发布）
+            var approach = new List<CellRef>();
+            foreach (var a in lo.Approach ?? [])
+                if (byPos.TryGetValue((a.Layer, a.X, a.Y), out var ac) && types[ac] != CellType.Wall)
+                    approach.Add(new CellRef(a.Layer, (ac.Y - 1) * w + (ac.X - 1)));
+            lifts.Add(new FacilityResource(ResourceKind.Lift, lo.Id, lo.Code, served, lo.SecPerLayer, lo.FixedSec, lo.CarriesLoaded, approach));
             resources.Add(new SiteResourceModel
             {
                 Layer = -1,
@@ -272,7 +280,7 @@ public static class SiteMapBuilder
                 Policy = "Exclusive",
                 Capacity = 1,
                 CellsJson = JsonSerializer.Serialize(served.Select(s => new { layer = s.Layer, cell_idx = s.CellIdx })),
-                ParamsJson = JsonSerializer.Serialize(new { secPerLayer = lo.SecPerLayer, fixedSec = lo.FixedSec, carriesLoaded = lo.CarriesLoaded }),
+                ParamsJson = JsonSerializer.Serialize(new { secPerLayer = lo.SecPerLayer, fixedSec = lo.FixedSec, carriesLoaded = lo.CarriesLoaded, approach = approach.Select(s => new { layer = s.Layer, cell_idx = s.CellIdx }) }),
             });
         }
         foreach (var c in cells.Where(c => types[c] == CellType.Charger))

@@ -284,7 +284,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
                 #region  牧原二期换层终点变更  换层车到达位置 固定程序写死 
                 //add for KUn 3.0 
-                if ((task_kind == 5|| task_kind == 100) && end_cell?.Length > 3 && end_cell.Substring(3) == "04-18")
+                if (task_kind == 100 && end_cell?.Length > 3 && end_cell.Substring(3) == "04-18")
                 {
                     string suffix = "06-18";
                     if (start_celltemp?.Length > 3)

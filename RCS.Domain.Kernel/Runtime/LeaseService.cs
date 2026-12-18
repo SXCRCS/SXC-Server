@@ -108,18 +108,31 @@ internal sealed class LeaseService
         foreach (var l in owned.ToList()) {
             bool keep = l.Resource.Kind switch {
                 ResourceKind.Lane => moving && occ.Overlaps(_catalog.CellsOf(l.Resource)),
-                ResourceKind.Lift or ResourceKind.ChargingPoint => occ.Overlaps(_catalog.CellsOf(l.Resource)),
+                // shk：提升机（2026-12-18 换层重构）：路线开始就经 Route.Needs 占住；车压着梯格、或执行器还没报"换层结束"（车离开层间线并写过出车完成 6）就不释放
+                ResourceKind.Lift => occ.Overlaps(_catalog.CellsOf(l.Resource)) || !v.LiftsReleased.Contains(l.Resource.Id),
+                ResourceKind.ChargingPoint => occ.Overlaps(_catalog.CellsOf(l.Resource)),
                 _ => false,
             };
             if (keep) continue;
             // yzc: 【章节8.2-Shk-两层占用】释放写入异步（只缩小，丢了重启重扫）。被它挡住的许可由每拍 Reevaluate 重判；
             // yzc: 设施释放会改变规划投影（多格设施的成员格，§7.3），场地变化版本加一，让排队请求重试；巷道锁不进规划，不动版本
             if (_ledger.Release(l.LeaseId) is not { } rel) continue;
+            if (rel.Resource.Kind == ResourceKind.Lift) v.LiftsReleased.Remove(rel.Resource.Id);   // shk：下次再占这台提升机时重新等执行器报换层结束
             _io.ObserveAsyncWrite(_store.SaveLeaseAsync(rel), -1, "租约释放");   // shk：释放墓碑异步写失败入观测队列告警（重启重扫仍会补齐）【迁移方案§5-C-2】
             if (rel.Resource.IsFacility) _state.ChangeVersion++;
         }
     }
 
+
+    /// <summary>
+    /// shk：执行器报"换层结束"（已写出车完成 6，车已离开提升机格和层间线格；或人工结束换层）：记下后按释放规则判一次。
+    /// shk：本车没持有这台提升机的租约就不记（防止残留标记让下次占用一拿到就被释放）
+    /// </summary>
+    public void OnLiftReleased(VehicleRuntime v, int liftId) {
+        if (!_ledger.Holds(v.RmsId, Resource.Lift(liftId).Normalize())) return;
+        v.LiftsReleased.Add(liftId);
+        ReconcileLeases(v);
+    }
     /// <summary>
     /// yzc: 【章节8.1-Shk-资源类型】全场扫描（每拍兜底、重启后）：每台车判一次释放规则；持有车不存在的无主租约直接释放并告警（车不存在 = 没有物理占用）
     /// </summary>
@@ -136,6 +149,7 @@ internal sealed class LeaseService
 
     /// <summary>yzc: 【章节8.3-Shk-车辆状态机】§8.13 ③ 释放该车全部资源持有（不论车是否仍在资源范围内）；同步写释放（人工处置要可追溯）</summary>
     public async Task ReleaseAllLeasesAsync(VehicleRuntime v) {
+        v.LiftsReleased.Clear();
         foreach (var l in _ledger.OwnedBy(v.RmsId).ToList())
             if (_ledger.Release(l.LeaseId) is { } rel) await _io.WaitStoreAsync(_store.SaveLeaseAsync(rel), "SaveLeaseAsync").ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
     }

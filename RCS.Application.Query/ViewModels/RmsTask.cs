@@ -78,7 +78,6 @@ namespace Kean.Application.Query.ViewModels
 
         public int? cannelVehical { get; set; }
 
-        public int? ChangerLayerLockedOut { get; set; }
 
 
         public int rmsStatus { get; set; }

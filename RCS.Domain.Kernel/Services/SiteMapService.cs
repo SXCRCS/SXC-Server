@@ -157,6 +157,9 @@ namespace Kean.Domain.Kernel.Services
         /// <summary>
         /// 读 T_DEVICE_MAIN 中的提升机设备
         /// </summary>
+        public async Task<IReadOnlyList<KernelLiftDeviceModel>> LoadDevicesAsync(IReadOnlyCollection<string> ids) =>
+            await repository.GetDevicesAsync(ids).ConfigureAwait(false);
+
         public async Task<IReadOnlyList<KernelLiftDeviceModel>> LoadLiftDevicesAsync() =>
             await repository.GetLiftDevicesAsync().ConfigureAwait(false);
 

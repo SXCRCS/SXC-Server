@@ -76,7 +76,6 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
 
         public int? CannelVehical { get; set; }
 
-        public int? ChangerLayerLockedOut { get; set; }
 
         public int rms_status { get; set; }
 

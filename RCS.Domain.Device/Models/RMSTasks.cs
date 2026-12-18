@@ -165,14 +165,6 @@ namespace Kean.Domain.Device.Models
         /// 完善思路 车送货送不了时候 RMS 判断无法送货的任务 标记此字段  统一向WMS申请改终点
         /// </summary>
         public int Error_SplitStatus { get; set;}
-        /// <summary>
-        /// 换层进车锁
-        /// </summary>
-        public int ChangerLayerLockedIn { get; set;}
-        /// <summary>
-        /// 换层出车锁
-        /// </summary>
-        public int ChangerLayerLockedOut { get; set;}
 
 
 

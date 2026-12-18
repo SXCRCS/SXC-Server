@@ -60,6 +60,13 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<List<KernelLiftDeviceModel>>(rows);
         }
 
+        public async Task<List<KernelLiftDeviceModel>> GetDevicesAsync(IReadOnlyCollection<string> ids)
+        {
+            var set = new HashSet<string>(ids ?? []);
+            var rows = await database.From<T_DEVICE_MAIN>().Select().ConfigureAwait(false);
+            return mapper.Map<List<KernelLiftDeviceModel>>(rows.Where(d => set.Contains(d.DEVICE_ID?.Trim())));
+        }
+
         public async Task<SiteConfigModel?> GetLatestConfigForUpdateAsync(string siteId)
         {
             var row = await database.From<site_config>()

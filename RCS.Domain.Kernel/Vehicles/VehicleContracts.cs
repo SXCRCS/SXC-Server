@@ -4,7 +4,7 @@ using Kean.Domain.Kernel.Adapters;
 using Kean.Domain.Kernel.Runtime;
 namespace Kean.Domain.Kernel.Vehicles;
 
-// shk：线 D 车辆网关的协议无关契约：链路（收发帧）、车型编解码（帧 ↔ 规范化状态 / 命令）、提升机乘梯端口、网关参数。
+// shk：线 D 车辆网关的协议无关契约：链路（收发帧）、车型编解码（帧 ↔ 规范化状态 / 命令）、提升机换层服务与换层指令组台账、网关参数。
 // shk：执行语义（切段、问许可、先库后发、重发、取消、停稳证据、上报事件）只写一份在 VehicleExecutor；以后料箱车 / S7 车另写 Link + Codec 即可【迁移方案§2.3.11 第二节】
 
 /// <summary>
@@ -71,18 +71,47 @@ public interface IVehicleCodec {
 }
 
 /// <summary>
-/// shk：提升机乘梯端口（线 D 只留接口，由线 E 的提升机适配器实现；用户确认 D-8）。提升机不是 TCP 协议（走原来的 OPC UA，复用现有 ElevatorDriver），本接口与协议无关，
-/// shk：TCP 网关不碰提升机通信（2026-12-07 用户明确，2026-12-10 再次确认）。一次换层 = 进梯许可 → 车驶入梯格 → 乘梯 → 发"设置坐标" → 车驶出 → 出梯完成，
-/// shk：门控与旧程序一致（进车：层到位、梯内无货、允许进车；出车：层到位、允许出车；车离开后写出车完成）。层号 = 内核地图层号；liftId = Kernel:Map:Lifts 的 Id。
-/// shk：未接入（网关里为 null）时换层段报失败并告警【迁移方案§2.3.11 D-8；TCP车辆链路补齐方案 L1】
+/// <summary>shk：提升机换层单步结果：Ok = 写成功 / 条件满足；否则 Reason 说明，Fault = 提升机故障码（0 = 不是提升机故障：没配置、写失败、被取消等）</summary>
+public sealed record LiftStepResult(bool Ok, string? Reason = null, int Fault = 0);
+
+/// <summary>
+/// shk：提升机换层服务（2026-12-18 换层重构，替换原 ILiftPort）：无状态单步操作，由基础设施的 LiftService 实现（唯一写提升机 DB1 的地方）。
+/// shk：liftId = 内核提升机编号（Kernel 提升机清单的 Id）；layer = 内核地图层号。换层的先后顺序由内核路线决定，服务不记进度。
+/// shk：等待类单步没有超时，只随 ct 取消结束；提升机报故障时立即返回故障（执行器标故障、报警，稍后再等）。设计见 docs/提升机换层重构设计.md 第五节
 /// </summary>
-public interface ILiftPort {
-    /// <summary>shk：进梯许可：叫梯到 layer 并等进车门控满足；true = 车可以驶入梯格，false / 异常 = 不能进（换层失败）；ct 取消 = 超时</summary>
-    Task<bool> RequestEntryAsync(int rmsId, int liftId, int layer, CancellationToken ct = default);
-    /// <summary>shk：乘梯：车已停在梯内 → 送到 toLayer 并等出车门控满足；true = 可以发"设置坐标"、车可驶出，false / 异常 = 乘梯失败；ct 取消 = 超时</summary>
-    Task<bool> RideAsync(int rmsId, int liftId, int fromLayer, int toLayer, CancellationToken ct = default);
-    /// <summary>shk：出梯完成：车已驶离梯格并停稳（或拿到许可后没进梯就放弃）→ 通知提升机（旧程序写出车完成 Flag6）并释放；失败只记日志</summary>
-    Task ExitDoneAsync(int rmsId, int liftId, CancellationToken ct = default);
+public interface ILiftService {
+    /// <summary>shk：取车：命令 2、任务号、起始层层间线设备号，再头写 1</summary>
+    Task<LiftStepResult> SendPickupAsync(int liftId, int layer, int taskNo, CancellationToken ct = default);
+    /// <summary>shk：等进车：取车完成则头写 2 应答；再等进车门控（空闲 + .0 无物 + .1 到位 + .2 允许进车）</summary>
+    Task<LiftStepResult> WaitEntryReadyAsync(int liftId, int taskNo, CancellationToken ct = default);
+    /// <summary>shk：进车完成并送车：确认 .0 有物，写字节 8 = 5，再写送车命令（3、任务号、目标层层间线设备号）、头写 1</summary>
+    Task<LiftStepResult> EntryDoneAndSendAsync(int liftId, int toLayer, int taskNo, CancellationToken ct = default);
+    /// <summary>shk：等出车：送车完成则头写 2 应答；再等出车门控（.1 到位 + .3 允许出车）</summary>
+    Task<LiftStepResult> WaitExitReadyAsync(int liftId, int taskNo, CancellationToken ct = default);
+    /// <summary>shk：出车完成：只写字节 9 = 6（提升机解锁；取消 / 结束换层也用它）</summary>
+    Task<LiftStepResult> ExitDoneAsync(int liftId, CancellationToken ct = default);
+}
+
+/// <summary>shk：换层的 4 步（T_DEVICE_TASK 一组 4 行的顺序）</summary>
+public enum LiftStep { Pickup = 0, Enter = 1, Send = 2, Exit = 3 }
+
+/// <summary>shk：换层一步的状态（对应设备指令状态：等待 = Created、进行 = Running、完成 = Completed、故障 = Error）</summary>
+public enum LiftStepState { Waiting, Running, Done, Fault }
+
+/// <summary>shk：一次换层的设备指令组：组号（TASK_GROUP）、取车任务号、送车任务号（提升机协议任务号 1~1000）</summary>
+public sealed record LiftTaskGroup(int Group, int PickupTaskNo, int SendTaskNo);
+
+/// <summary>
+/// shk：换层设备指令组台账（实现写旧设备指令表 T_DEVICE_TASK，一组 4 行：取车 → 车进提升机 → 送车 → 车出提升机；用户 2026-12-18 确认）。
+/// shk：界面（任务中心）直接看；人工"重发 / 完成指令组 / 删除指令组"由设备域处理（转调提升机服务 / 内核结束换层）。
+/// </summary>
+public interface ILiftTaskLog {
+    /// <summary>shk：建组：4 行，取车行为进行中、其余等待；分配取车、送车任务号（1~1000，避开在用的）</summary>
+    Task<LiftTaskGroup> CreateAsync(int rmsId, int liftId, int fromLayer, int toLayer, CancellationToken ct = default);
+    /// <summary>shk：改一步的状态（note = 故障 / 说明，写进错误信息列）</summary>
+    Task MarkAsync(LiftTaskGroup group, LiftStep step, LiftStepState state, string? note = null, CancellationToken ct = default);
+    /// <summary>shk：换层结束（已写出车完成 6）：删除整组</summary>
+    Task FinishAsync(LiftTaskGroup group, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -117,8 +146,4 @@ public sealed class VehicleGatewayOptions {
     public int MailboxWarnDepth { get; set; } = 50;
     /// <summary>shk：T6 无进展超时（毫秒）：任务已回执（Accepted）后车不动、不在任务中、也不报完成，超过这么久报故障、任务标结果不明交人工；0 = 不检查</summary>
     public int NoProgressMs { get; set; } = 60000;
-    /// <summary>shk：L2 进梯许可最长等待（毫秒）：叫梯 + 等进车门控；超时本条路线按换层失败结束；0 = 不限时</summary>
-    public int LiftEntryTimeoutMs { get; set; } = 120000;
-    /// <summary>shk：L2 乘梯最长等待（毫秒）：送到目标层 + 等出车门控；超时按乘梯失败进停车流程（车在梯内，提升机保持占用）；0 = 不限时</summary>
-    public int LiftRideTimeoutMs { get; set; } = 180000;
 }

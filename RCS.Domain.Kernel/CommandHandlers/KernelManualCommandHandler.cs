@@ -60,8 +60,8 @@ namespace Kean.Domain.Kernel.CommandHandlers
             Output(nameof(command.Done), r.Done);
             Output(nameof(command.Message), r.Message);
             Output(nameof(command.OperationId), opId);
-            logger.LogInformation(DomainParameter.LogEventId, "内核人工命令 {Action}（车 {Vehicle}、格 {Cell}、作业 {Job}，操作人 {Operator}）：{Result} {Message}",
-                command.Action, command.Vehicle, command.Cell, command.JobId, command.Operator, r.Done ? "已执行" : "被拒", r.Message);
+            logger.LogInformation(DomainParameter.LogEventId, "内核人工命令 {Action}（车 {Vehicle}、格 {Cell}、层 {Layer}、作业 {Job}，操作人 {Operator}）：{Result} {Message}",
+                command.Action, command.Vehicle, command.Cell, command.Layer, command.JobId, command.Operator, r.Done ? "已执行" : "被拒", r.Message);
             try
             {
                 var (targetType, targetId) = command.Action switch
@@ -73,7 +73,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 };
                 string evidence = JsonSerializer.Serialize(new
                 {
-                    action = command.Action.ToString(), vehicle = command.Vehicle, cell = command.Cell, jobId = command.JobId, backMm = command.BackMm,
+                    action = command.Action.ToString(), vehicle = command.Vehicle, cell = command.Cell, layer = command.Layer, jobId = command.JobId, backMm = command.BackMm,
                     immediate = command.Immediate, done = r.Done, message = r.Message,
                 });
                 await userOps.AppendAsync(new KernelUserOp(opId, options.SiteId, command.Action.ToString(), targetType, targetId,
@@ -179,23 +179,31 @@ namespace Kean.Domain.Kernel.CommandHandlers
                         object? attempted = string.IsNullOrWhiteSpace(c.Cell) ? c.Cell : $"{c.Cell}（WCS_CELL 中没有该格，补齐后需重启内核）";
                         return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, attempted, why);
                     }
-                    // shk：车有作业认领时不许人工移车（先取消作业），避免与派车执行器抢车
-                    var claimed = s.Jobs?.All().FirstOrDefault(j => j.ClaimedBy == rms && JobRules.IsActive(j.Status));
-                    if (claimed != null)
-                    {
-                        var msg = $"车 {rms} 有作业 {claimed.JobId}（{claimed.Status}），请先取消作业再移车";
-                        return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, $"{rms}：作业 {claimed.JobId}（{claimed.Status}）", msg, nameof(ErrorCode.Conflict));
-                    }
-                    // shk：【P0-A】人工移车同样经内核准入（来源 Manual：不要求认领、可去充电位、不校验依据），不再是绕过入口
-                    var m = await rt.SubmitMoveAsync(MoveAdmission.Manual, rms, cell, requestId: $"MAN-{rms}-{Guid.NewGuid():N}").ConfigureAwait(false);
-                    // 排队时尚未下发（Accepted=false），内核会自动重试，不能提示操作员重复提交。
-                    if (m.Queued)
-                        return ManualOutcome.Ok(m.FailReason == RouteFailReason.GoalOccupied
-                            ? $"目标格 {c.Cell} 被占用，车辆 {rms} 的移车请求已排队，目标腾空后自动重试"
-                            : $"移车到 {c.Cell} 已受理，{m.Message}");
-                    if (m.Accepted) return ManualOutcome.Ok($"已下发移车到 {c.Cell}");
-                    // 前端按错误码显示标题，attemptedValue 只带具体原因。规划失败时 Message 已包含原因。
-                    return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.内核拒绝, m.Message, $"内核拒绝移车：{m.Message}");
+                    if (ClaimedReject(s, rms) is { } busy) return busy;
+                    return await SubmitManualMoveAsync(rt, rms, cell, c.Cell!, nameof(c.Cell)).ConfigureAwait(false);
+                }
+                case KernelManualAction.MoveToLayer:
+                {
+                    // shk 2026-12-18：手动换层开关关：人只给目标层，系统按层均衡同一规则（LayerParking）在目标层选停车格，再同 Move 提交
+                    var map = s.Publication.Map;
+                    if (c.Layer is not int layer || !map.HasLayer(layer))
+                        return ManualOutcome.Reject(nameof(c.Layer), ErrorEnum.参数不合法, c.Layer,
+                            c.Layer is null ? "目标层不允许空" : $"第 {c.Layer} 层不在内核地图上");
+                    if (v!.LastConfirmed.Layer == layer)
+                        return ManualOutcome.Reject(nameof(c.Layer), ErrorEnum.参数不合法, $"{rms}：第 {layer} 层",
+                            $"车 {rms} 已在第 {layer} 层，不需要换层；要在本层移车请打开\"人工指定目标格\"填目标格");
+                    if (s.Coordinator == null)
+                        return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, "派车执行器未运行，系统无法选停车格", nameof(ErrorCode.Precondition));
+                    if (ClaimedReject(s, rms) is { } busy) return busy;
+                    if (!s.Coordinator.LayerParkingConfigured(layer))
+                        return ManualOutcome.Reject(nameof(c.Layer), ErrorEnum.内核拒绝, $"第 {layer} 层没有自由避让点",
+                            $"第 {layer} 层没有配自由避让点（字典\"X层自由避让点\"没配或格码不在地图上），系统选不了停车格；请打开\"人工指定目标格\"填目标格");
+                    var goal = await s.Coordinator.LayerParkingGoalAsync(layer).ConfigureAwait(false);
+                    if (goal is null)
+                        return ManualOutcome.Reject(nameof(c.Layer), ErrorEnum.内核拒绝, $"第 {layer} 层暂无可用停车格",
+                            $"第 {layer} 层的自由避让点都被占用、隔离或不可停车，暂时没有可用停车格；请稍后再试或打开\"人工指定目标格\"填目标格", nameof(ErrorCode.Conflict));
+                    string code = s.Publication.Codes.CodeOf(goal.CellIdx) ?? $"Cell{goal.CellIdx}";
+                    return await SubmitManualMoveAsync(rt, rms, goal.CellIdx, $"{code}（第 {layer} 层停车格，系统选）", nameof(c.Layer)).ConfigureAwait(false);
                 }
                 case KernelManualAction.PickUp:
                 case KernelManualAction.DropOff:
@@ -297,6 +305,30 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 logger.LogError(DomainParameter.LogEventId, ex, "人工取放货后回写货位 {Cell} = {State} 失败，需人工核对。", code, state);
                 return $"，但货位 {code} 的{state}状态写库失败，请人工核对并修改货位状态";
             }
+        }
+
+        /// <summary>shk：车有作业认领时不许人工移车（先取消作业），避免与派车执行器抢车；Move / MoveToLayer 共用</summary>
+        private static ManualOutcome? ClaimedReject(KernelSession s, int rms)
+        {
+            var claimed = s.Jobs?.All().FirstOrDefault(j => j.ClaimedBy == rms && JobRules.IsActive(j.Status));
+            if (claimed == null) return null;
+            var msg = $"车 {rms} 有作业 {claimed.JobId}（{claimed.Status}），请先取消作业再移车";
+            return ManualOutcome.Reject(nameof(KernelManualCommand.Vehicle), ErrorEnum.内核拒绝, $"{rms}：作业 {claimed.JobId}（{claimed.Status}）", msg, nameof(ErrorCode.Conflict));
+        }
+
+        /// <summary>shk：人工移车提交（Move / MoveToLayer 共用）；label = 给操作员看的目标说明</summary>
+        private static async Task<ManualOutcome> SubmitManualMoveAsync(ISiteRuntime rt, int rms, int cell, string label, string property)
+        {
+            // shk：【P0-A】人工移车同样经内核准入（来源 Manual：不要求认领、可去充电位、不校验依据），不再是绕过入口
+            var m = await rt.SubmitMoveAsync(MoveAdmission.Manual, rms, cell, requestId: $"MAN-{rms}-{Guid.NewGuid():N}").ConfigureAwait(false);
+            // 排队时尚未下发（Accepted=false），内核会自动重试，不能提示操作员重复提交。
+            if (m.Queued)
+                return ManualOutcome.Ok(m.FailReason == RouteFailReason.GoalOccupied
+                    ? $"目标格 {label} 被占用，车辆 {rms} 的移车请求已排队，目标腾空后自动重试"
+                    : $"移车到 {label} 已受理，{m.Message}");
+            if (m.Accepted) return ManualOutcome.Ok($"已下发移车到 {label}");
+            // 前端按错误码显示标题，attemptedValue 只带具体原因。规划失败时 Message 已包含原因。
+            return ManualOutcome.Reject(property, ErrorEnum.内核拒绝, m.Message, $"内核拒绝移车：{m.Message}");
         }
 
         private static ManualOutcome Result(ManualResult r, string property, object? attempted)

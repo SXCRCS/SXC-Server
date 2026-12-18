@@ -55,6 +55,14 @@
         /// </summary>
         ElevatorChangeLayer = 1505,
         /// <summary>
+        /// （提升机换层）车进提升机：车从层间线驶入轿厢（换层指令组第 2 步，不下发给提升机）
+        /// </summary>
+        ElevatorCarEnter = 1506,
+        /// <summary>
+        /// （提升机换层）车出提升机：车驶出轿厢、离开层间线后写出车完成 6（换层指令组第 4 步）
+        /// </summary>
+        ElevatorCarExit = 1507,
+        /// <summary>
         /// （巷道）虚拟
         /// </summary>
         LanewayVirtual = 1800,

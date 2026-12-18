@@ -86,7 +86,12 @@ public sealed class LiftOptions
     public bool CarriesLoaded { get; set; }
     /// <summary>shk：L4：提升机的设备号 = 原程序提升机设备的 DEVICE_ID（T_DEVICE_MAIN，如 15001；旧 OPC UA 连接的设备字典按它取），提升机适配器按它找原驱动和连接；0 = 未配，这台提升机不能乘梯【TCP车辆链路补齐方案 L4】</summary>
     public int DeviceId { get; set; }
+    /// <summary>shk：各层层间线格（conveyor{层} 设备的 pickCoordinate 取货格、dropCoordinate 放货格），只用于本车租约释放与出车完成判定，不加入成员格（2026-12-18 换层重构）</summary>
+    public List<LiftApproachCell> Approach { get; set; } = new();
 }
+
+/// <summary>shk：提升机一个层间线格：层、X、Y（WCS_CELL 的 f_z / f_x / f_y）</summary>
+public sealed record LiftApproachCell(int Layer, int X, int Y);
 
 /// <summary>
 /// 业务源货位领域模型（映射 WCS_CELL）

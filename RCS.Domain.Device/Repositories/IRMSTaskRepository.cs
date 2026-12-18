@@ -352,9 +352,6 @@ namespace Kean.Domain.Device.Repositories
         Task<bool> updateRmsStatusAndCancle(RMSTasks taskId);
 
 
-        Task<bool> updateChangerLayerLockedOut(long taskNo);
-
-        Task<bool> updateChangerLayerLockedIn(long taskNo);
 
         /// <summary>
         /// 更新任务状态 通过状态 条码  和 车号

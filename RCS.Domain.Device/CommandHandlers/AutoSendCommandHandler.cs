@@ -158,20 +158,6 @@ namespace Kean.Domain.Device.CommandHandlers
                 }
 
 
-
-                ///3.提升机任务发送时候 判断有没有 提升机的   ElevatorPickup  和 ElevatorSend  除了自己的任务存在   是当前车号    TASK_GROUP不是自己的  
-                ///4.任务号小的先发  并且  有状态不是ready 和 create的存咋当前 ElevatorPickup 不能发送
-                if (instruction.Type == InstructionType.ElevatorPickup)
-                {
-                    var changeLayerTask = await instructionRepository.GetInstructionElevatorTask(device.Id, instruction.Task);
-                    if (changeLayerTask.Any())
-                    {
-                        await commandBus.Notify("Device", ErrorEnum.设备不空闲, device.Id, cancellationToken: cancellationToken);
-                        await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.设备不空闲), cancellationToken);
-                        return;
-                    }
-                }
-
                 //创建驱动
                 //测试玩的
                 //var a = Domain.Device.Drivers.Factory.LoadDriverType("ConveyorStandardDriver");
@@ -198,96 +184,6 @@ namespace Kean.Domain.Device.CommandHandlers
                         await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.设备不空闲), cancellationToken);
                         return;
                     }
-
-
-
-                    //取Base表的开关
-                    //var startSensor = device.Parameter["instrSensor"]?.Value<byte?>(((int)instruction.Type % 10).ToString());
-                    //var b = (int)instruction.Type % 10;
-                    //var a =  device.Parameter["instructionSensor"]?.Value<byte?>(b.ToString());
-                    //var startSensor = device.Parameter["instructionSensor"]?.Value<byte?>(((int)instruction.Type % 10).ToString());
-                    //if (startSensor.HasValue)
-                    //{
-                    //    var sensor = data["raw"].Value<byte>("sensor");
-                    //    if (sensor != startSensor)
-                    //    {
-                    //        await commandBus.Notify("Sensor", ErrorEnum.设备状态不合法, sensor, cancellationToken: cancellationToken);
-                    //        await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.设备状态不合法), cancellationToken);
-                    //        return;
-                    //    }
-                    //}
-
-                    var sensorToken = device.Parameter["instructionSensor"]?[((int)instruction.Type % 10).ToString()];
-                    if (sensorToken != null)
-                    {
-                        List<byte> allowedSensors = sensorToken.Type == JTokenType.Array
-                            ? sensorToken.ToObject<List<byte>>()      // 数组：[0,2]
-                            : new List<byte> { sensorToken.ToObject<byte>() }; // 单个值：3
-
-                        // 实际传感器值
-                        var sensor = data["raw"].Value<byte>("sensor");
-
-
-                        int faultCode1 = Convert.ToInt32(sensor);
-                        int[] bits1 = new int[8];
-
-
-                        // 从0开始循环，正确获取每一位
-                        for (int i = 0; i < 8; i++)
-                        {
-                            int mask = 1 << i;  // 使用i作为位移量，从0开始
-                            bits1[i] = (faultCode1 & mask) != 0 ? 1 : 0;
-                        }
-                        if (!allowedSensors.Contains(sensor))
-                        {
-                            int faultCode11 = Convert.ToInt32(allowedSensors.FirstOrDefault());
-                            int[] bits11 = new int[8];
-
-
-                            // 从0开始循环，正确获取每一位
-                            for (int k = 0; k < 8; k++)
-                            {
-                                int mask = 1 << k;  // 使用i作为位移量，从0开始
-                                bits11[k] = (faultCode11 & mask) != 0 ? 1 : 0;
-                            }
-                            if (bits11[0] != bits1[0])
-                            {
-                                await commandBus.Notify("Sensor", ErrorEnum.有货光电未遮挡, sensor, cancellationToken);
-                                await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.有货光电未遮挡), cancellationToken);
-                                return;
-                            }
-                            if (bits11[1] != bits1[1])
-                            {
-                                await commandBus.Notify("Sensor", ErrorEnum.允许取货, sensor, cancellationToken);
-                                await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.允许取货), cancellationToken);
-                                return;
-                            }
-                            if (bits11[3] != bits1[3])
-                            {
-                                await commandBus.Notify("Sensor", ErrorEnum.允许放货, sensor, cancellationToken);
-                                await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.允许放货), cancellationToken);
-                                return;
-                            }
-                            if (bits11[4] != bits1[4])
-                            {
-                                //string a = $"{instruction.Type}4";
-                                await commandBus.Notify("Sensor", ErrorEnum.提升机未上报入车完成, sensor, cancellationToken);
-                                await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.提升机未上报入车完成), cancellationToken);
-                                return;
-                            }
-                        }
-
-
-
-                        if (!allowedSensors.Contains(sensor))
-                        {
-                            await commandBus.Notify("Sensor", ErrorEnum.设备状态不合法, sensor, cancellationToken);
-                            await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.设备状态不合法), cancellationToken);
-                            return;
-                        }
-                    }
-
-
                 }
 
 

@@ -42,6 +42,13 @@ namespace Kean.Domain.Device.CommandHandlers
                     return;
                 }
 
+                // shk：换层指令组（2026-12-18 换层重构）：完成指令组 / 对"车出提升机"完成 = 结束换层（转内核，写 6），其余单条拒绝
+                if (Lifts.LiftChangeRows.Is(instruction))
+                {
+                    await LiftChangeManual.EndAsync(instruction, command.Id < 0, true, kernelManual, instructionRepository, commandBus, logger, nameof(command.Id), cancellationToken);
+                    return;
+                }
+
                 // E-4：涉及内核以 Active 管理的车时，人工完成直接拒绝（用户 2026-12-09 确认）
                 if (kernelManual.IsActive && await TouchesKernelVehicleAsync(instruction, command.Id < 0))
                 {
@@ -83,31 +90,6 @@ namespace Kean.Domain.Device.CommandHandlers
                             if (item.Route > 0)
                             {
                                 await deviceRepository.LoadRoute(item.Route, -1);
-
-
-
-                                //增加提升机负载清除
-                                var elevator = item switch
-                                {
-                                    { OriginalDevice: "12002" or "12005" or "12010" or "12013", DestinationDevice: "12024" } => "15001",
-                                    { OriginalDevice: "12002" or "12005" or "12010" or "12013", DestinationDevice: "12029" } => "15002",
-                                    { OriginalDevice: "12114" or "22101" or "32101" } => "15101",
-                                    { OriginalDevice: "12113" or "22101" or "32201" } => "15201",
-                                    _ => null
-                                };
-
-                                if (elevator != null)
-                                {
-                                    if (!(await instructionRepository.GetInstructions((nameof(Instruction.Task), item.Task)))
-                                        .Any(i => i.Id == item.Id && i.Route == item.Route && i.State != InstructionState.Completed))
-                                    {
-                                        foreach (var item1 in await deviceRepository.GetRoutes(elevator))
-                                        {
-                                            await deviceRepository.LoadRoute(item1.Id, -1);
-                                        }
-                                    }
-                                }
-
 
 
 
@@ -180,34 +162,6 @@ namespace Kean.Domain.Device.CommandHandlers
                         if (instruction.Route > 0 && !group.Any(i => i.Id != instruction.Id && i.Route == instruction.Route && i.State != InstructionState.Completed))
                         {
                             await deviceRepository.LoadRoute(instruction.Route, -1);
-
-                            //增加提升机负载清除
-                            var elevator = instruction switch
-                            {
-                                { OriginalDevice: "12002" or "12005" or "12010" or "12013", DestinationDevice: "12024" } => "15001",
-                                { OriginalDevice: "12002" or "12005" or "12010" or "12013", DestinationDevice: "12029" } => "15002",
-                                { OriginalDevice: "12114" or "22101" or "32101" } => "15101",
-                                { OriginalDevice: "12113" or "22101" or "32201" } => "15201",
-                                _ => null
-                            };
-
-                            if (elevator != null)
-                            {
-                                if (!(await instructionRepository.GetInstructions((nameof(Instruction.Task), instruction.Task)))
-                                    .Any(i => i.Id == instruction.Id && i.Route == instruction.Route && i.State != InstructionState.Completed))
-                                {
-                                    foreach (var item1 in await deviceRepository.GetRoutes(elevator))
-                                    {
-                                        await deviceRepository.LoadRoute(item1.Id, -1);
-                                    }
-                                }
-                            }
-
-
-
-
-
-
 
                         }
                     }

@@ -12,10 +12,10 @@ namespace Kean.Domain.Device.Checks
     /// 写这条边要生成的动作，";" 分隔，按顺序生成 T_DEVICE_TASK；动作码 = 协议命令字：
     ///   输送机：1 正转（自己到自己）、2 反转、6 送出
     ///   穿梭车：2 取货、3 送货、7 运动
-    ///   提升机：2 取货、3 送货（提升机课题再细化）
+    ///   提升机：不配（换层走内核提升机端口，运货 PLC 自控）
     ///   0      这条边不生成指令
     /// 谁执行：
-    ///   不写前缀 → 边两端谁是关键设备（穿梭车、提升机）谁执行；两端都不是 → 起点执行；两端都是 → 必须写前缀
+    ///   不写前缀 → 边两端谁是关键设备（穿梭车）谁执行；两端都不是 → 起点执行；两端都是 → 必须写前缀
     ///   S 前缀 → 起点设备执行；E 前缀 → 终点设备执行
     /// 命令目标：执行的是起点 → 目标是终点；执行的是终点 → 目标是起点；起终点是同一台（自己到自己）→ 目标是自己。
     /// 例：12020→11001 配 "2" 或 "7;2"（车先运动再取货 @12020）；11001→12004 配 "3" 或 "7;3"；12015→12020 配 "6"；两端都动 "S6;E2"。
@@ -36,15 +36,13 @@ namespace Kean.Domain.Device.Checks
             (DeviceType.Rgv, 2) => InstructionType.RgvPickup,
             (DeviceType.Rgv, 3) => InstructionType.RgvSend,
             (DeviceType.Rgv, 7) => InstructionType.RgvMove,
-            (DeviceType.Elevator, 2) => InstructionType.ElevatorPickup,
-            (DeviceType.Elevator, 3) => InstructionType.ElevatorSend,
             _ => null
         };
 
         /// <summary>
         /// 关键设备（不写前缀时由它执行）
         /// </summary>
-        public static bool IsKey(Models.Device device) => device.Type is DeviceType.Rgv or DeviceType.Elevator;
+        public static bool IsKey(Models.Device device) => device.Type is DeviceType.Rgv;
 
         /// <summary>
         /// 按配方生成这条边的指令；配方写错返回 null 并给出 error

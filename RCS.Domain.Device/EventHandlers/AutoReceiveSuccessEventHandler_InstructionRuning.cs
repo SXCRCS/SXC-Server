@@ -36,7 +36,8 @@ namespace Kean.Domain.Device.EventHandlers
             if (@event.Instruction > 0 && @event.State == DeviceState.Running)
             {
                 var instruction = await instructionRepository.GetInstruction((nameof(Instruction.Number), @event.Instruction.Value));
-                if (instruction != null)
+                // shk：换层指令组的行（提升机任务号 1~1000）只归提升机服务 / 内核管，旧接收路径不碰（2026-12-18 换层重构）
+                if (instruction != null && !Lifts.LiftChangeRows.Is(instruction))
                 {
                     switch (@event.State)
                     {

@@ -86,13 +86,6 @@ namespace Kean.Infrastructure.Repository
         }
 
 
-        public async Task<IEnumerable<Instruction>> GetInstructionElevatorTask(string device,int taskGroup)
-        {
-
-            var schema = database.From<T_DEVICE_TASK>().Where(a => a.TASK_START_DEVICE == device &&( a.TASK_STATUS != nameof(InstructionState.Ready) && a.TASK_STATUS != nameof(InstructionState.Created)) && a.TASK_GROUP != taskGroup &&( a.TASK_TYPE == nameof(InstructionType.ElevatorPickup) || a.TASK_TYPE == nameof(InstructionType.ElevatorSend)));
-            return mapper.Map<IEnumerable<Instruction>>(await schema.Select());
-        }
-
 
         /// <summary>
         /// 获取JOBject类型的所有状态小于sent的T_DEVICE_TASK任务

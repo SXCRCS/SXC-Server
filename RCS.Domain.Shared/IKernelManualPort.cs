@@ -22,5 +22,18 @@ namespace Kean.Domain.Shared
         /// shk：cell 为格码；返回是否执行与说明
         /// </summary>
         Task<(bool Done, string Message)> Execute(string action, int? vehicle, string cell, string reason, string operatorId);
+
+        /// <summary>
+        /// shk 2026-12-18：人工按层移车（手动换层开关关）：人只给目标层，内核按层均衡的选点规则在目标层选停车格后人工移车（同 Move：车有作业认领时拒绝）；返回是否执行与说明
+        /// </summary>
+        Task<(bool Done, string Message)> MoveToLayer(int vehicle, int layer, string reason, string operatorId) =>
+            Task.FromResult((false, "内核没有实现按层移车"));
+
+        /// <summary>
+        /// shk：人工结束换层（任务中心对换层指令组"完成指令组 / 删除指令组"，2026-12-18 换层重构）：车没停稳 / 在轿厢里拒绝；
+        /// shk：否则写出车完成 6、该车路线按失败结束（车交人工）、释放提升机租约。liftId = 内核提升机编号。返回是否执行与说明（拒绝原因）
+        /// </summary>
+        Task<(bool Done, string Message)> EndLiftChange(int vehicle, int liftId) =>
+            Task.FromResult((false, "内核没有实现结束换层"));
     }
 }

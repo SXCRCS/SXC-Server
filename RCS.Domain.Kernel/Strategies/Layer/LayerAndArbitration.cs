@@ -135,23 +135,15 @@ public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap m
                 .OrderByDescending(v => SocOf(v) ?? 0).ThenBy(v => v.RmsId).FirstOrDefault();
         IEnumerable<StrategyVehicle> OnLayer(int l) => snap.Vehicles.Where(v => v.Pose.Layer == l);
 
-        // ---------- 目标层的停车格：自由避让点里没被占、没被隔离、不是充电 / 禁停格的，离提升机最近的一个 ----------
+        // ---------- 目标层的停车格：选点规则见 LayerParking（人工按层移车共用）----------
         PoseGoal? ParkingGoal(int layer)
         {
-            if (c.FreeParkingCells is not { } all || !all.TryGetValue(layer, out var cells) || cells.Count == 0)
+            if (!LayerParking.Configured(c, layer))
             {
                 Warn($"park:{layer}", $"第 {layer} 层没有可用的自由避让点（字典\"X层自由避让点\"没配或格码不在地图上），不向该层调车");
                 return null;
             }
-            var blocked = snap.BlockedCells.ToHashSet();
-            var busy = snap.Occupancy.Where(o => o.Layer == layer && o.To > snap.NowTick).Select(o => o.CellIdx).ToHashSet();
-            var liftCells = (map.Facilities ?? Array.Empty<FacilityResource>()).Where(f => f.Kind == ResourceKind.Lift)
-                .SelectMany(f => f.Cells).Where(r => r.Layer == layer).Select(r => map.Cells[r.CellIdx]).ToList();
-            int Dist(int cell) => liftCells.Count == 0 ? 0 : liftCells.Min(lc => Math.Abs(lc.X - map.Cells[cell].X) + Math.Abs(lc.Y - map.Cells[cell].Y));
-            var pick = cells.Where(cell => !blocked.Contains(cell) && !busy.Contains(cell)
-                    && map.Cells[cell] is { Type: not CellType.Charger, NoStop: false })
-                .OrderBy(cell => Dist(cell)).ThenBy(cell => cell).Cast<int?>().FirstOrDefault();
-            return pick is int g ? new PoseGoal(layer, g) : null;
+            return LayerParking.Pick(snap, map, c, layer);
         }
 
         // ---------- 候选（按优先序）：① 零车层优先 ② 普通目标层；每层只出 1 个候选，终点没有空停车格就换下一个 ----------
@@ -214,6 +206,32 @@ public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap m
             return new LayerRebalanceResult(new LayerRebalanceAdvice(cand.V.RmsId, cand.V.Pose.Layer, cand.To, goal, cand.Why), warnings);
         }
         return None();
+    }
+}
+
+/// <summary>
+/// shk 2026-12-18：层的停车格选点（从层均衡 DefaultLayerRebalancePolicy.ParkingGoal 抽出，层均衡与人工按层移车 MoveToLayer 共用，规则不变）：
+/// shk：该层自由避让点（字典"X层自由避让点"）里没被占（占用投影窗还没结束）、没被隔离、不是充电 / 禁停格的，离本层提升机格最近（曼哈顿距离）的一个；同距离取格号小的。
+/// </summary>
+public static class LayerParking
+{
+    /// <summary>该层是否配了自由避让点（没配时层均衡告警、人工按层移车拒绝）</summary>
+    public static bool Configured(LayerConfig c, int layer) =>
+        c.FreeParkingCells is { } all && all.TryGetValue(layer, out var cells) && cells.Count > 0;
+
+    /// <summary>选该层的停车格；没配避让点或全部不可用时返回 null</summary>
+    public static PoseGoal? Pick(StrategySnapshot snap, SiteMap map, LayerConfig c, int layer)
+    {
+        if (c.FreeParkingCells is not { } all || !all.TryGetValue(layer, out var cells) || cells.Count == 0) return null;
+        var blocked = snap.BlockedCells.ToHashSet();
+        var busy = snap.Occupancy.Where(o => o.Layer == layer && o.To > snap.NowTick).Select(o => o.CellIdx).ToHashSet();
+        var liftCells = (map.Facilities ?? Array.Empty<FacilityResource>()).Where(f => f.Kind == ResourceKind.Lift)
+            .SelectMany(f => f.Cells).Where(r => r.Layer == layer).Select(r => map.Cells[r.CellIdx]).ToList();
+        int Dist(int cell) => liftCells.Count == 0 ? 0 : liftCells.Min(lc => Math.Abs(lc.X - map.Cells[cell].X) + Math.Abs(lc.Y - map.Cells[cell].Y));
+        var pick = cells.Where(cell => !blocked.Contains(cell) && !busy.Contains(cell)
+                && map.Cells[cell] is { Type: not CellType.Charger, NoStop: false })
+            .OrderBy(cell => Dist(cell)).ThenBy(cell => cell).Cast<int?>().FirstOrDefault();
+        return pick is int g ? new PoseGoal(layer, g) : null;
     }
 }
 

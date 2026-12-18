@@ -22,7 +22,7 @@ namespace Kean.Domain.Device.CommandHandlers
         IDeviceRepository deviceRepository,          // 设备仓库
         ICellCommonRepository cellCommonRepository,
         CommonOption com,
-        IRmsChangeLayerRepository rmsChangeLayerRepository
+        Lifts.ILiftOperator lifts                   // shk：提升机复位转提升机服务（只写头字节，先 0 后 4）
     ) : CommandHandler<ManualResetCommand>
     {
         /// <summary>
@@ -49,16 +49,20 @@ namespace Kean.Domain.Device.CommandHandlers
                     await cellCommonRepository.UpdateCellClearLogic(command.Device, false);
                 }
 
-                //Update KUn 4.0 提升机锁清除
+                // shk：提升机（2026-12-18 换层重构）：复位只写头字节，先 0 后 4，由提升机服务写，不动 5、6
                 if (device.Type == DeviceType.Elevator)
                 {
-                    //清除提升机锁
-                  await rmsChangeLayerRepository.UpdateVehicleClearLocked(Convert.ToInt32(command.Device));
+                    var reset = await lifts.ResetAsync(device.Id, cancellationToken);
+                    if (!reset.Ok)
+                    {
+                        await commandBus.Notify(nameof(Exception), ErrorEnum.数据写入失败, reset.Reason, cancellationToken: cancellationToken);
+                        return;
+                    }
+                    logger.LogInformation(DomainParameter.LogEventId, "手动复位提升机：设备【{Device}】（头字节先 0 后 4）。", command.Device);
+                    return;
                 }
 
-
-
-                // 写入下位机
+                // 写入下位机（先写 0，1 秒后写 4 复位）
                 var driver = Factory.CreateDriverInstance(device.Driver, serviceProvider);
                 var connection = (serviceProvider.GetService(Assembly.GetExecutingAssembly().GetType($"{typeof(IDeviceConnection).Namespace}.{device.Parameter.Value<string>("connection")}")) as IDeviceConnection);
                 var exception = await connection.Write(device.Id, await driver.EncodeOutput(device, null, InstructionHeader.Clear))

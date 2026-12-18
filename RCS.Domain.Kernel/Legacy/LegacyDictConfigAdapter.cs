@@ -88,11 +88,18 @@ public sealed class LegacyDictConfigAdapter(
                 continue;
             }
             var coords = new SortedDictionary<int, (int X, int Y)>();
+            var conveyors = new Dictionary<int, string>();   // shk：层 → 层间线设备号（conveyor{层}），用来取层间线格
             try
             {
                 using var doc = System.Text.Json.JsonDocument.Parse(string.IsNullOrWhiteSpace(d.Params) ? "{}" : d.Params);
                 foreach (var p in doc.RootElement.EnumerateObject())
                 {
+                    if (p.Name.StartsWith("conveyor", StringComparison.OrdinalIgnoreCase) && int.TryParse(p.Name.AsSpan(8), out var cl))
+                    {
+                        var cv = (p.Value.ValueKind == System.Text.Json.JsonValueKind.String ? p.Value.GetString() : p.Value.ToString())?.Trim();
+                        if (!string.IsNullOrEmpty(cv)) conveyors[cl] = cv;
+                        continue;
+                    }
                     if (!p.Name.StartsWith("coord", StringComparison.OrdinalIgnoreCase) || !int.TryParse(p.Name.AsSpan(5), out var layer)) continue;
                     var parts = (p.Value.ValueKind == System.Text.Json.JsonValueKind.String ? p.Value.GetString() : p.Value.ToString())?.Split('-') ?? [];
                     if (parts.Length == 3 && int.TryParse(parts[0], out var z) && int.TryParse(parts[1], out var x) && int.TryParse(parts[2], out var y) && z == layer)
@@ -129,11 +136,48 @@ public sealed class LegacyDictConfigAdapter(
                 FixedSec = LiftFixedSec,
                 CarriesLoaded = LiftCarriesLoaded,
                 DeviceId = deviceId,
+                Approach = await BuildApproachAsync(deviceId, coords.Keys, conveyors).ConfigureAwait(false),
             });
         }
         logger.LogInformation(DomainParameter.LogEventId, "内核提升机清单（T_DEVICE_MAIN）：{Count} 台 {Lifts}。", lifts.Count,
             string.Join(", ", lifts.Select(l => $"{l.Code}@X{l.X}-Y{l.Y} 层[{string.Join(',', l.Layers!)}]")));
         return lifts;
+    }
+
+    /// <summary>
+    /// shk：提升机各层层间线格（2026-12-18 换层重构）：conveyor{层} 设备（T_DEVICE_MAIN）参数的 pickCoordinate（取货格，列-03）和 dropCoordinate（放货格，列-02），
+    /// shk：格码"层-X-Y"、层号要与本层一致；取不到的层只告警（那一层车停在层间线时会被当成已离开）
+    /// </summary>
+    private async Task<List<LiftApproachCell>> BuildApproachAsync(int liftDeviceId, IEnumerable<int> layers, IReadOnlyDictionary<int, string> conveyors)
+    {
+        var result = new List<LiftApproachCell>();
+        var devices = (await maps.LoadDevicesAsync(conveyors.Values.Distinct().ToList()).ConfigureAwait(false))
+            .Where(x => x.DeviceId != null).GroupBy(x => x.DeviceId!.Trim()).ToDictionary(g => g.Key, g => g.First());
+        foreach (var layer in layers)
+        {
+            if (!conveyors.TryGetValue(layer, out var conveyor) || !devices.TryGetValue(conveyor, out var dev))
+            {
+                logger.LogWarning(DomainParameter.LogEventId, "提升机 {DeviceId}：第 {Layer} 层的 conveyor{Layer} 没配或 T_DEVICE_MAIN 里找不到，这一层没有层间线格。", liftDeviceId, layer, layer);
+                continue;
+            }
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(string.IsNullOrWhiteSpace(dev.Params) ? "{}" : dev.Params);
+                foreach (var key in new[] { "pickCoordinate", "dropCoordinate" })
+                {
+                    var parts = doc.RootElement.TryGetProperty(key, out var v) ? (v.ToString() ?? "").Split('-') : [];
+                    if (parts.Length == 3 && int.TryParse(parts[0], out var z) && int.TryParse(parts[1], out var x) && int.TryParse(parts[2], out var y) && z == layer)
+                        result.Add(new LiftApproachCell(layer, x, y));
+                    else
+                        logger.LogWarning(DomainParameter.LogEventId, "提升机 {DeviceId}：层间线设备 {Conveyor} 的 {Key} 不是本层“层-X-Y”格码，忽略。", liftDeviceId, conveyor, key);
+                }
+            }
+            catch (System.Text.Json.JsonException ex)
+            {
+                logger.LogWarning(DomainParameter.LogEventId, ex, "提升机 {DeviceId}：层间线设备 {Conveyor} 的 DEVICE_PARAMS 不是合法 JSON。", liftDeviceId, conveyor);
+            }
+        }
+        return result;
     }
 
     public async Task<ChargingConfig> BuildChargingConfigAsync(ChargingConfig baseline)

@@ -145,14 +145,6 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// </summary>
         public int Error_SplitStatus { get; set; }
 
-        /// <summary>
-        /// 换层进车锁
-        /// </summary>
-        public int ChangerLayerLockedIn { get; set; }
-        /// <summary>
-        /// 换层出车锁
-        /// </summary>
-        public int ChangerLayerLockedOut { get; set; }
 
 
         public int CannelVehical { get; set; }

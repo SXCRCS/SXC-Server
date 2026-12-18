@@ -342,8 +342,10 @@ public readonly record struct CellRef(int Layer, int CellIdx);
 // shk：多层（§2.3.10）：Cells 的 CellIdx 是该层的本层格号，由地图换算成全局格号。提升机参数：
 // shk：LiftSecPerLayer / LiftFixedSec = 换层耗时（固定 + 层差 × 每层秒数，不乘单车倍率）；CarriesLoaded = 能否载载货车（用户确认：不能，默认 false）。
 // shk：只有成员格分布在不同层时才产生换层动作（同层多口的提升机只作独占资源，行为与改造前一致）【迁移方案§2.3.10】
+// shk：Approach = 提升机各层层间线格（conveyor{层} 设备的取货格、放货格），不是成员格：只用于本车的租约释放与出车完成判定（2026-12-18 换层重构）
 public record FacilityResource(ResourceKind Kind, int Id, string Code, IReadOnlyList<CellRef> Cells,
-                               double LiftSecPerLayer = 0, double LiftFixedSec = 0, bool CarriesLoaded = false);
+                               double LiftSecPerLayer = 0, double LiftFixedSec = 0, bool CarriesLoaded = false,
+                               IReadOnlyList<CellRef>? Approach = null);
 
 /// <summary>
 /// yzc: 资源账本记录（方案 §8.2）：删除了 FromTick/ToTick、SuspectSinceUtc、SuspendReason（v0.7）。
@@ -449,6 +451,8 @@ public record VehicleFaulted(int RmsId, string Code, string Message);
 /// Clean = 执行器侧也没有路线 / 任务 / 待对账项；Carrying = 车上是否带货（顶升在上位且有货 = true，顶升在下位 = false，说不清 = null）
 /// </summary>
 public record VehicleIdleConfirmed(int RmsId, int Cell, bool Clean, bool? Carrying);
+// shk：换层结束：车已离开提升机格和层间线格并停稳（或路线终点就在层间线格），执行器已写出车完成 6 → 内核可释放该提升机租约（2026-12-18 换层重构）
+public record VehicleLiftReleased(int RmsId, int LiftId);
 public record VehicleOffline(int RmsId);
 public record VehicleOnline(int RmsId);   // yzc: v0.7 新增：重新上线，随后应上报一条 Confirmed
 // yzc: 【章节8.3-Shk-车辆状态机】E-10 §8.13 ②′：适配层对"作废全部命令"（InvalidateCommandsAsync）的确认。RequestId 与请求一一对应（迟到 / 不匹配的确认丢弃）；

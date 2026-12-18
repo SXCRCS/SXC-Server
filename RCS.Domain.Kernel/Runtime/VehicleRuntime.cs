@@ -56,6 +56,8 @@ internal sealed class VehicleRuntime {
     public PendingRegistration? PendingRegistration;
     // yzc: 【章节8.3-Shk-车辆状态机】E-10 R3：重建时库里写组为"不在线"的离线起点；恢复超时置离线时沿用它，离线超时跨重启连续计
     public DateTime? RestoredOfflineSinceUtc;
+    // shk：执行器已报"换层结束"（写过出车完成 6）的提升机编号：提升机租约要等它报了才释放（不落库：重启后由人工删除 / 完成换层指令组或人工登记兜底）
+    public readonly HashSet<int> LiftsReleased = new();
 
     /// <summary>
     /// yzc: 【章节8.3-Shk-车辆状态机】§8.3.1 对外状态投影：定位中 + 不在线 = 离线；可调度 + 有路线 = 作业中、无路线 = 空闲（由路线派生，单一真源）；

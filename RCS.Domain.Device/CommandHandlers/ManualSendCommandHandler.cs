@@ -25,12 +25,9 @@ namespace Kean.Domain.Device.CommandHandlers
         ICommandBus commandBus,                         // 命令总线
         IDeviceRepository deviceRepository,             // 设备仓库
         IInstructionRepository instructionRepository,    // 指令仓库
-        IRMSTaskRepository rMSTaskRepository,
-        IInterfaceService interfaceService,
         CommonOption common,
-        AutoBettey autoBettey,
-        IRmsvehiclesRepository rmsvehiclesRepository,
-        IKernelManualPort kernelManual          // 旧人工入口转调内核（E-4）
+        IKernelManualPort kernelManual,         // 手动换层转调内核
+        Lifts.ILiftOperator lifts               // shk：换层指令组重发转提升机服务
     ) : CommandHandler<ManualSendCommand>
     {
         /// <summary>
@@ -38,10 +35,29 @@ namespace Kean.Domain.Device.CommandHandlers
         /// </summary>
         public override async Task Handle(ManualSendCommand command, CancellationToken cancellationToken)
         {
-            // E-4：内核以 Active 管理该车时，手动换层转为内核人工移车到目标层的格（不再手动建 task_kind = 5 的 rms_tasks）
-            if (command.ValidationResult.IsValid && command.Id == 0 && command.Type == InstructionType.ElevatorChangeLayer
-                && int.TryParse(command.Device, out var kernelVehicle) && kernelManual.Manages(kernelVehicle))
+            // shk 2026-12-18：手动换层只走内核：内核人工移车到目标层的格，路上经提升机端口换层（叫梯 → 层间线复查 → 进梯 → 乘梯 → 出梯）。
+            // shk：旧的"手动建 task_kind = 5 的 rms 换层任务"已删（旧路径不再控制提升机，建了也走不通）；内核没接管这台车时直接提示，不建任务。
+            if (command.ValidationResult.IsValid && command.Id == 0 && command.Type == InstructionType.ElevatorChangeLayer)
             {
+                if (!int.TryParse(command.Device, out var kernelVehicle) || !kernelManual.Manages(kernelVehicle))
+                {
+                    await commandBus.Notify(nameof(command.Device), ErrorEnum.内核人工命令未执行, $"{command.Device}：内核没有接管这台车，手动换层只能对内核管理的车下发",
+                        cancellationToken: cancellationToken);
+                    return;
+                }
+                // shk 2026-12-18：手动换层开关（任务中心"人工指定目标格"）关：前端只填目标层号（1~2 位数字）→ 内核按层均衡的选点规则在目标层选停车格（MoveToLayer）；
+                // shk：开：填 8 位目标格码，照旧人工移车（Move）
+                var dest = command.DestinationCoordinate?.Trim();
+                if (dest is { Length: >= 1 and <= 2 } && dest.All(char.IsAsciiDigit))
+                {
+                    var (done, message) = await kernelManual.MoveToLayer(kernelVehicle, int.Parse(dest), "手动换层（系统选停车格）", KernelManualRoute.Operator);
+                    if (!done)
+                    {
+                        await commandBus.Notify(nameof(command.DestinationCoordinate), ErrorEnum.内核人工命令未执行, $"{command.Device} → 第 {dest} 层：{message}",
+                            cancellationToken: cancellationToken);
+                    }
+                    return;
+                }
                 var target = command.DestinationCoordinate?.Length == 8 ? common.GetCellFromZXY(command.DestinationCoordinate) : null;
                 if (target == null)
                 {
@@ -50,7 +66,7 @@ namespace Kean.Domain.Device.CommandHandlers
                     return;
                 }
                 await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, "Move", kernelVehicle, target.cell_code,
-                    "旧界面手动换层", nameof(command.Device), command.Device, cancellationToken);
+                    "手动换层", nameof(command.Device), command.Device, cancellationToken);
                 return;
             }
             if (command.ValidationResult.IsValid)
@@ -61,92 +77,6 @@ namespace Kean.Domain.Device.CommandHandlers
                     // 手动创建指令
                     if (command.Id.Value == 0)
                     {
-                        if (command.Type ==InstructionType.ElevatorChangeLayer)
-                        {
-                             var vehicleListCheack =  await rmsvehiclesRepository.GetRmsVehicle(Convert.ToInt32(command.Device));
-                            //if (command.Device == null && !"1001,1002,1003,1004,1005,1006".Contains(command.Device))
-                            if (command.Device == null && vehicleListCheack is not { })
-                            {
-                                await commandBus.Notify(nameof(command.Device), ErrorEnum.四向车号不存在, command.Device,
-                                    cancellationToken: cancellationToken);
-                                return;
-                            }
-                            var vehicleId = command.Device;
-                            var RmstaskCount = await rMSTaskRepository.GetCurrentVehicleTask(Convert.ToInt32(vehicleId));
-                            //查下IO_control没换层任务
-                            var IOControlMessage = await interfaceService.SyncOutput("WMS", "ChangeLayer", null, null, vehicleId);
-
-                            if (RmstaskCount.Count() == 0 && (IOControlMessage == null || Convert.ToInt32(IOControlMessage) == 0))
-                            {
-                                //if (command.OriginalCoordinate != command.DestinationCoordinate && command.OriginalCoordinate.Length ==8 && command.DestinationCoordinate.Length == 8)
-                                if (command.DestinationCoordinate.Length == 8)
-                                {
-                                   var vehicleInfo = await rmsvehiclesRepository.GetRmsVehicle(Convert.ToInt32(vehicleId));
-                                    if (vehicleInfo != null)
-                                    {
-                                        //int fromLayer = Convert.ToInt32(command.OriginalCoordinate.Substring(0, 2));
-                                        int fromLayer = Convert.ToInt32(vehicleInfo.current_layer);
-                                        int toLayer = Convert.ToInt32(command.DestinationCoordinate.Substring(0, 2));
-                                        if (fromLayer == toLayer)
-                                        {
-                                            await commandBus.Notify(nameof(command.Device), ErrorEnum.四向车更换楼层和当前楼层一致, command.Device,
-                                                     cancellationToken: cancellationToken);
-                                            return;
-
-                                        }
-                                        string SeDevice = $"{180}{fromLayer}";
-                                        string EnDevice = $"{180}{toLayer}";
-                                        //var strStartCell = command.OriginalCoordinate;
-                                        //Update KUn 2.0
-                                        var strStartCell = vehicleInfo.current_cell;
-                                        var strEndCell = command.DestinationCoordinate;
-                                        var bean = new RMSTasks
-                                        {
-                                            Task_no = await common.GetRmsTaskNo(serviceProvider),
-                                            Relative_task_no = -1,
-                                            Start_Device = Convert.ToInt32(SeDevice),
-                                            End_Device = Convert.ToInt32(EnDevice),
-                                            Start_cell = strStartCell,
-                                            Current_Cell = "0",
-                                            End_Cell = strEndCell,
-                                            Rms_Id = Convert.ToInt32(vehicleId),
-                                            Rms_no = Convert.ToInt32(vehicleId),
-                                            pallet_barcode = vehicleId,
-                                            status = 1,
-                                            origin_pallet_barcode = "-",
-                                            deal_flag = 0,
-                                            task_level = 0,
-                                            remark = "手动换层任务",
-                                            task_kind = 5,
-                                            br_back = 0,
-                                            create_time = DateTime.Now,
-                                            Start_Z = fromLayer,
-                                            End_Z = toLayer,
-                                            Error_SplitStatus = 0
-                                        };
-
-                                        await autoBettey.CreateCrossBetteyTaskAsync(bean);
-                                        logger.LogInformation(1, "AutoChangeLayerTaskCommandHandler****增加换层****车号:" + vehicleId + "起始层：" + fromLayer + "终止层:" + toLayer);
-                                    }
-                                }
-                                else
-                                {
-                                    await commandBus.Notify(nameof(command.Device), ErrorEnum.四向车起点或终点坐标不正确, command.Device,
-                                   cancellationToken: cancellationToken);
-                                    return;
-                                }
-
-
-                            }
-                            else
-                            {
-                                await commandBus.Notify(nameof(command.Device), ErrorEnum.四向车存在换层任务, command.Device,
-                                   cancellationToken: cancellationToken);
-                                return;
-                            }
-
-                        }
-                        else
                         {
 
                             var instruction = new Instruction
@@ -243,6 +173,12 @@ namespace Kean.Domain.Device.CommandHandlers
                                 cancellationToken: cancellationToken);
                             return;
                         }
+                        // shk：换层指令组的行（2026-12-18 换层重构）：不走驱动编码，转提升机服务用同一任务号重发
+                        if (Lifts.LiftChangeRows.Is(instruction))
+                        {
+                            await ResendLiftAsync(instruction, cancellationToken);
+                            return;
+                        }
                         // 仅允许针对已下达且未完成的指令
                         if (instruction.Number == 0 || instruction.State == InstructionState.Completed)
                         {
@@ -321,6 +257,53 @@ namespace Kean.Domain.Device.CommandHandlers
                 await commandBus.Notify(command.ValidationResult,
                     cancellationToken: cancellationToken);
             }
+        }
+
+        /// <summary>
+        /// shk：重发换层指令组的一行：取车行 = 同一任务号、同一层间线设备重写取车命令；送车行 = 确认轿厢有车（.0，最多等 10 秒）后重写入车完成 5 和送车命令（同一任务号）；
+        /// shk：车进 / 车出提升机由内核执行，不能重发。已完成的行不能重发
+        /// </summary>
+        private async Task ResendLiftAsync(Instruction instruction, CancellationToken cancellationToken)
+        {
+            string attempted = $"重发换层指令 #{instruction.Id}";
+            string why = null;
+            Lifts.LiftResult r = null;
+            if (instruction.State == InstructionState.Completed)
+            {
+                why = "这一步已完成，不能重发";
+            }
+            else if (instruction.Type == InstructionType.ElevatorPickup)
+            {
+                r = uint.TryParse(instruction.DestinationDevice, out var target)
+                    ? await lifts.ResendAsync(instruction.OriginalDevice, Protocols.ElevatorCommand.Pickup, instruction.Number, target, cancellationToken)
+                    : Lifts.LiftResult.Fail($"取车行的目标设备 {instruction.DestinationDevice} 不是层间线设备号");
+            }
+            else if (instruction.Type == InstructionType.ElevatorSend)
+            {
+                int toLayer = 0;
+                try { toLayer = Newtonsoft.Json.Linq.JObject.Parse(instruction.Parameters ?? "{}").Value<int?>("to") ?? 0; } catch (Exception) { }
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                cts.CancelAfter(TimeSpan.FromSeconds(10));
+                r = toLayer > 0
+                    ? await lifts.EntryDoneAndSendAsync(instruction.OriginalDevice, toLayer, instruction.Number, cts.Token)
+                    : Lifts.LiftResult.Fail("送车行没有目标层");
+                if (!r.Ok && cts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                {
+                    r = Lifts.LiftResult.Fail("10 秒内轿厢没检测到车（.0 无物），不能重发送车");
+                }
+            }
+            else
+            {
+                why = "车进 / 车出提升机由调度内核执行，不能重发（结束换层请对这组用完成指令组或删除指令组）";
+            }
+            why ??= r is { Ok: false } ? r.Reason : null;
+            if (why != null)
+            {
+                await commandBus.Notify(nameof(ManualSendCommand.Id), ErrorEnum.内核人工命令未执行, $"{attempted}：{why}", cancellationToken: cancellationToken);
+                return;
+            }
+            logger.LogInformation(DomainParameter.LogEventId, "手动重发换层指令 #{Id}：提升机【{Device}】，{Type}，任务号【{Number}】，目标设备【{Forward}】。",
+                instruction.Id, instruction.OriginalDevice, instruction.Type, instruction.Number, instruction.DestinationDevice);
         }
     }
 }

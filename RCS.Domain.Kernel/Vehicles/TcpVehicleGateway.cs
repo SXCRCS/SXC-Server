@@ -45,9 +45,9 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     private Action<PermitPush>? _onPermit;
 
     public TcpVehicleGateway(SiteMap map, IVehicleAdapter model, IVehicleCodec codec, IVehicleLink link, IDeviceTaskStore store,
-                             IClock clock, VehicleGatewayOptions? options = null, ILiftPort? lift = null, Action<string>? log = null, Action<string>? warn = null)
+                             IClock clock, VehicleGatewayOptions? options = null, LiftBinding? lift = null, Action<string>? log = null, Action<string>? warn = null)
     {
-        Map = map; Model = model; Codec = codec; Link = link; Store = store; Clock = clock; Options = options ?? new(); Lift = lift; _log = log; _warn = warn;
+        Map = map; Model = model; Codec = codec; Link = link; Store = store; Clock = clock; Options = options ?? new(); Lift = lift?.Service; LiftLog = lift?.Log; _log = log; _warn = warn;
         _shutdownToken = _shutdownCts.Token;
         // shk：设备任务号：毫秒时间戳 × 1000 起步、进程内递增；重启后从新的时间戳起，不与库里旧号冲突（库里 task_id 是主键）
         _taskId = DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond * 1000;
@@ -63,7 +63,9 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     public IVehicleLink Link { get; }
     public IDeviceTaskStore Store { get; }
     public ISegmentPermitPort? Permits => _permits;
-    public ILiftPort? Lift { get; set; }
+    public ILiftService? Lift { get; set; }
+    /// <summary>shk：换层设备指令组台账（T_DEVICE_TASK）；与 Lift 同时为 null 或同时有</summary>
+    public ILiftTaskLog? LiftLog { get; set; }
     public IClock Clock { get; }
     public VehicleGatewayOptions Options { get; }
     public SiteMap Map { get; }
@@ -190,6 +192,18 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
         return tcs.Task;
     }
 
+    /// <summary>
+    /// shk：人工结束换层（设备任务界面对换层指令组"完成指令组 / 删除指令组"，2026-12-18 用户确认）：投进该车邮箱，
+    /// shk：车没停稳 / 在轿厢里拒绝；否则写出车完成 6、该车路线按失败结束（车交人工）、报换层结束释放提升机租约。返回是否执行与说明
+    /// </summary>
+    public Task<(bool Done, string Message)> EndLiftAsync(int rmsId, int liftId) {
+        if (_disposed) return Task.FromResult((false, "网关已关闭"));
+        if (!_exec.TryGetValue(rmsId, out var e)) return Task.FromResult((false, $"车 {rmsId} 未登记到网关"));
+        var tcs = new TaskCompletionSource<(bool, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!TryPost(rmsId, () => e.EndLiftAsync(liftId, tcs), out var reason)) tcs.TrySetResult((false, $"车 {rmsId} 结束换层被拒：{reason}"));
+        return tcs.Task;
+    }
+
     /// <summary>shk：订阅段许可端口（问询 + 推送）</summary>
     public void AttachPermitPort(ISegmentPermitPort permits) {
         if (_disposed) return;
@@ -276,6 +290,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     public event Action<VehicleTelemetry>? Telemetry;
     public event Action<VehicleCommandsInvalidated>? CommandsInvalidated;
     public event Action<VehicleIdleConfirmed>? IdleConfirmed;
+    public event Action<VehicleLiftReleased>? LiftReleased;
 
     // shk：【TCP车辆链路补齐方案 T7/C3】逐订阅者隔离：一个订阅者抛异常只记日志，不影响后面的订阅者
     private void Raise<T>(Action<T>? h, T e, int rmsId) {
@@ -293,6 +308,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     void IExecutorHost.RaiseTelemetry(VehicleTelemetry e) => Raise(Telemetry, e, e.RmsId);
     void IExecutorHost.RaiseInvalidated(VehicleCommandsInvalidated e) => Raise(CommandsInvalidated, e, e.RmsId);
     void IExecutorHost.RaiseIdleConfirmed(VehicleIdleConfirmed e) => Raise(IdleConfirmed, e, e.RmsId);
+    void IExecutorHost.RaiseLiftReleased(VehicleLiftReleased e) => Raise(LiftReleased, e, e.RmsId);
 
     /// <summary>
     /// shk：关停屏障：① 与登记互斥地置关闭标记（之后执行器一律不发帧、端口拒投、AddVehicle 不再建邮箱）② 退订外部事件 ③ 取消在途外部等待（乘梯 / 进梯许可）
