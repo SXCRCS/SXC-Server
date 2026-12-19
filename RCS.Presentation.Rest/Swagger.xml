@@ -224,28 +224,6 @@
             西门子 PLC 通讯后台（OPC UA Client）
             </summary>
         </member>
-        <member name="T:Kean.Presentation.Rest.Controllers.ChargeStationController">
-            <summary>
-            设备服务
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.ChargeStationController.#ctor(Kean.Application.Query.Interfaces.IDeviceService,Kean.Application.Command.Interfaces.IDeviceService)">
-            <summary>
-            设备服务
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.ChargeStationController.GetList(System.String,System.String,System.String,System.String,System.Nullable{System.Int32},System.Nullable{System.Int32})">
-            <summary>
-            获取设备列表
-            </summary>
-            <response code="200">成功</response>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.ChargeStationController.UpdateCellStatus(System.String,System.Boolean)">
-            <summary>
-            获取故障列表
-            </summary>
-            <response code="200">成功</response>
-        </member>
         <member name="T:Kean.Presentation.Rest.Controllers.DevicesController">
             <summary>
             设备服务

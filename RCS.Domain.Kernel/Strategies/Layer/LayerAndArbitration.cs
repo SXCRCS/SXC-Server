@@ -32,181 +32,129 @@ public sealed class DefaultLayerChangePolicy(StrategyConfig config) : ILayerChan
     }
 }
 
-// shk：【TCP车辆链路补齐方案 L6】层均衡（旧 AutoChangeLayerTaskCommandHandler 的内核版，用户 2026-12-10 要求本版做）：
-// shk：【TCP车辆链路补齐方案 L6】纯决策——只读快照 + 防抖记忆，给出"这一轮让哪台车去哪一层的哪个停车格"，每轮最多 1 台；
-// shk：【TCP车辆链路补齐方案 L6】执行（建意图作业、认领、经 KernelMoveGateway 提交、到位收尾）由 DispatchCoordinator 完成，跨层路线由内核运行时规划、经提升机完成。
-// shk：【TCP车辆链路补齐方案 L6】不单独设开关：LayerConfig.LayerRebalanceEnabled 由 StartKernel 与 AllowChangeLayer（提升机端口是否接上）设成一致。
+// 自动调车（层均衡）：能派的任务由派车直接叫车（可跨层），不用等这里；这里只管两种情况：
+// 某层有任务但现在还不能派（起终点被占、前置没满足），先放车过去等着；保留车层没车了，补 1 台。
+// 不按历史来单预先调车：仿真（tests/LayerStrategy.Tests）里那样只增加乘梯次数，等待时间没有变短。
+// 纯决策：只读快照 + 内存记忆，给出让哪几台车去哪一层的哪个停车格；建作业、认领、提交、到位收尾由 DispatchCoordinator 完成。
 
-/// <summary>shk：【TCP车辆链路补齐方案 L6】层均衡建议：RmsId 这台车从 FromLayer 调到 ToLayer，终点 = 目标层的一个停车格（Goal）</summary>
+/// <summary>自动调车建议：RmsId 这台车从 FromLayer 调到 ToLayer，终点 = 目标层的一个停车格（Goal）</summary>
 public sealed record LayerRebalanceAdvice(int RmsId, int FromLayer, int ToLayer, PoseGoal Goal, string Reason);
 
-/// <summary>shk：【TCP车辆链路补齐方案 L6】一次评估的结果：Advice 为空 = 本轮不换层；Warnings = 需要告警的配置 / 现场问题（按键去重，同一问题只出一次）</summary>
-public sealed record LayerRebalanceResult(LayerRebalanceAdvice? Advice, IReadOnlyList<string> Warnings);
+/// <summary>一次评估的结果：Advices 为空 = 本轮不调车；Warnings = 需要告警的配置问题（同一问题只出一次）</summary>
+public sealed record LayerRebalanceResult(IReadOnlyList<LayerRebalanceAdvice> Advices, IReadOnlyList<string> Warnings);
 
-/// <summary>
-/// shk：【TCP车辆链路补齐方案 L6】层均衡的内存记忆（由执行器持有、策略读写；旧代码把防抖时间存 D 盘文件，这里改为内存，重启后重新计时）：
-/// shk：【TCP车辆链路补齐方案 L6】FirstSeen = (层, 是否目标层) 连续满足条件的起始时刻；Warned = 已发过的告警键。
-/// </summary>
+/// <summary>自动调车的内存记忆（由执行器持有、策略读写），重启后重新计</summary>
 public sealed class LayerRebalanceMemory
 {
-    internal readonly Dictionary<(int Layer, bool IsTarget), DateTime> FirstSeen = new();
+    internal readonly Dictionary<int, DateTime> ShortSince = new();                 // 层 → 从何时起连续缺车
+    internal readonly Dictionary<int, (int Layer, DateTime Since)> OnLayer = new(); // 车 → 所在层、何时到的
+    internal readonly Dictionary<int, DateTime> AdvisedAt = new();                  // 车 → 上次被调的时间（提交失败时不马上再挑同一台）
     internal readonly HashSet<string> Warned = new(StringComparer.Ordinal);
 }
 
 public interface ILayerRebalancePolicy
 {
-    /// <summary>shk：【TCP车辆链路补齐方案 L6】changeInFlight = 已有层均衡作业在途（全局互斥：一次只换一台，在途时整轮跳过，不更新防抖记忆）</summary>
-    LayerRebalanceResult Advise(StrategySnapshot snap, LayerRebalanceMemory memory, bool changeInFlight);
+    /// <summary>inFlight = 正在途中的自动调车数</summary>
+    LayerRebalanceResult Advise(StrategySnapshot snap, LayerRebalanceMemory memory, int inFlight);
 }
 
 /// <summary>
-/// shk：【TCP车辆链路补齐方案 L6】默认层均衡策略，口径照旧 AutoChangeLayerTaskCommandHandler：
-/// shk：【TCP车辆链路补齐方案 L6】每层统计 任务数 / 总车数 / 空闲车 → 负载率 → 目标层（缺车）与源层（多车）→ 防抖 → 零车层优先 → 普通目标层按上限与需求取 1 台。
-/// shk：【TCP车辆链路补齐方案 L6】与旧代码的差异：源层的"安全区"条件取不到（旧代码读 19001 号设备的实时信号，内核没有）而跳过；车辆互斥锁（T_FORCECHANGELAYER）不存在；
-/// shk：【TCP车辆链路补齐方案 L6】终点不再写死 {层}-04-18，改为目标层的自由避让点中离提升机最近的空闲格。
+/// 默认自动调车策略：先按各层未完成的任务数把全部可用车分一遍（应有几台），再让多车层的空闲车去缺车层。
+///   分车 = 保留车层先各 1 台；其余一台一台分，每次给"任务数 ÷（已分台数 + 1）"最大的层，一层的车不多于任务数，直到车分完。
+///          多层同时缺车时由此按任务数分，不会都涌向一层；车比层少时，任务少的层分不到车，等派车跨层叫车。
+/// 防止来回跑：缺车要连续满 DebounceSeconds；车到一层后至少停 MinStaySeconds；本层原有的车分车时按 1.5 倍任务数算，别层明显更忙才调走；
+///            同时在途不超过 MaxConcurrentMoves 台。
 /// </summary>
 public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap map) : ILayerRebalancePolicy
 {
-    private const double VeryHighLoad = 1000;   // 无空闲车但有任务 = 极高负载（旧代码此处会算出 ∞ / NaN）
+    private const double KeepFactor = 1.5;   // 本层原有的车分车时任务数按几倍算
 
-    public LayerRebalanceResult Advise(StrategySnapshot snap, LayerRebalanceMemory memory, bool changeInFlight)
+    public LayerRebalanceResult Advise(StrategySnapshot snap, LayerRebalanceMemory memory, int inFlight)
     {
         var c = config.Layer;
         var warnings = new List<string>();
         void Warn(string key, string msg) { if (memory.Warned.Add(key)) warnings.Add(msg); }
-        LayerRebalanceResult None() => new(null, warnings);
+        LayerRebalanceResult None() => new(Array.Empty<LayerRebalanceAdvice>(), warnings);
 
-        if (!c.LayerRebalanceEnabled || changeInFlight) return None();
-        // shk：【TCP车辆链路补齐方案 L6】换层电量 / 允许换层任务数没有缺省：取不到就不选车并告警（旧代码此处直接抛异常，等于整轮不换层）
-        if (c.AllowChangeLayerSoc is not double minSoc || c.AllowChangeLayerTaskLimit is not int taskLimit)
+        if (!c.LayerRebalanceEnabled) return None();
+        var layers = map.Layers is { Count: > 0 } ls ? ls.OrderBy(l => l).ToList() : new List<int> { map.Layer };
+        if (layers.Count < 2) return None();
+        var now = snap.NowUtc;
+        foreach (var v in snap.Vehicles)   // 各车何时到本层；第一次见到的车按早就在这一层算
+            if (!memory.OnLayer.TryGetValue(v.RmsId, out var on)) memory.OnLayer[v.RmsId] = (v.Pose.Layer, DateTime.MinValue);
+            else if (on.Layer != v.Pose.Layer) memory.OnLayer[v.RmsId] = (v.Pose.Layer, now);
+        if (c.AllowChangeLayerSoc is not double minSoc)
         {
-            Warn("params", "层均衡不选车：旧字典\"允许换层电量\" / \"允许换层\"没有有效值，请先配置");
+            Warn("params", "自动调车停用：旧字典\"允许换层电量\"没有有效值，请先配置");
             return None();
         }
-        var layers = map.Layers is { Count: > 0 } ls ? ls.ToList() : new List<int> { map.Layer };
-        layers.Sort();
-        if (layers.Count < 2) return None();
-        var reserved = c.EffectiveReservedLayers;
 
-        // ---------- 每层统计 ----------
-        // 任务数 = 起点在本层、还没取货的作业；入库数 = 终点在本层、未结束的作业（零车层判定用）
-        var tasks = layers.ToDictionary(l => l, l => snap.Jobs.Count(j => j.Pickup.Layer == l
-            && j.Status is JobStatus.New or JobStatus.Claimed or JobStatus.Queued or JobStatus.Dispatched));
-        var inbound = layers.ToDictionary(l => l, l => snap.Jobs.Count(j => j.Dropoff.Layer == l
-            && j.Status is JobStatus.New or JobStatus.Claimed or JobStatus.Queued or JobStatus.Dispatched or JobStatus.PickedUp));
-        // 本层总车数：扣除离线 / 未登记 / 维护（人工接管）车；"正在换到本层的车"不单算——在途时整轮跳过，没有这种情形
-        var total = layers.ToDictionary(l => l, l => snap.Vehicles.Count(v => v.Pose.Layer == l
-            && v.State is not (VehicleState.Offline or VehicleState.Unregistered or VehicleState.Maintenance)));
+        // ---------- 每层任务数、可用车 ----------
+        var demand = layers.ToDictionary(l => l, _ => 0);
+        foreach (var j in snap.Jobs.Where(j => j.Status is JobStatus.New or JobStatus.Claimed or JobStatus.Queued or JobStatus.Dispatched or JobStatus.PickedUp))
+        {
+            int at = j.Segment == 2 || j.Status == JobStatus.PickedUp ? j.Dropoff.Layer : j.Pickup.Layer;
+            if (demand.ContainsKey(at)) demand[at]++;
+        }
+
         double? SocOf(StrategyVehicle v) => EnergyEstimator.Of(v, snap, config.Charging).SocPercent;
-        // 空闲车：在线、自动、无故障、非充电、无作业 / 认领 / 路线（= 派车候选口径）、电量 > 允许换层电量
-        bool IsFree(StrategyVehicle v) => DispatchEligibility.IsCandidate(v) && v.ActivePurpose != DispatchPurpose.Charging
-            && SocOf(v) is double soc && soc > minSoc;
-        // 本层任务数超过"允许换层"时，本层不算有空闲车（旧代码同口径）
-        var idle = layers.ToDictionary(l => l, l => tasks[l] <= taskLimit
-            ? snap.Vehicles.Where(v => v.Pose.Layer == l && IsFree(v)).ToList() : new List<StrategyVehicle>());
-        // 负载率 = 任务数 / 空闲车数；无空闲车：有任务 → 极高负载，无任务 → 0
-        var load = layers.ToDictionary(l => l, l => idle[l].Count == 0 ? (tasks[l] > 0 ? VeryHighLoad : 0.0) : (double)tasks[l] / idle[l].Count);
+        // 可用车：在线、没故障、不在充电（闲充可叫走的不算在充电）、电量够接单；在途的算到要去的层
+        bool Usable(StrategyVehicle v) => v.State is VehicleState.Idle or VehicleState.Working && v.ActivePurpose != DispatchPurpose.Charging
+            && (v.Blocks & (VehicleBlock.ManualRequired | VehicleBlock.Frozen | VehicleBlock.DispatchUnknown)) == 0
+            && (!config.Charging.Enabled || SocOf(v) >= config.Charging.ChargeThreshold);
+        static int FinalLayer(StrategyVehicle v) => v.HeadingLayers is { Count: > 0 } h ? h[^1] : v.Pose.Layer;
+        var usable = snap.Vehicles.Where(Usable).ToList();
+        var have = layers.ToDictionary(l => l, l => usable.Count(v => FinalLayer(v) == l));
 
-        // ---------- 目标层（缺车）/ 源层（多车）----------
-        int Priority(int l) => tasks[l] >= c.PeakTaskLimit ? 3 : tasks[l] > c.CriticalTaskThreshold ? 2 : load[l] > c.HighLoadThreshold ? 1 : 0;
-        var rawTargets = layers.Where(l => load[l] > c.HighLoadThreshold || tasks[l] > c.CriticalTaskThreshold)
-            .OrderByDescending(l => Priority(l)).ThenByDescending(l => load[l]).ThenBy(l => l).ToList();
-        var rawSources = layers.Where(l => !rawTargets.Contains(l) && tasks[l] <= taskLimit
-                && (load[l] < c.LowLoadThreshold || idle[l].Count > c.MinIdleVehiclesOnTaskLayer)
-                && (tasks[l] == 0 || idle[l].Count > c.MinIdleVehiclesOnTaskLayer)
-                && (reserved.Contains(l) || idle[l].Count > c.SourceIdleVehicleThreshold))
-            .OrderBy(l => load[l]).ThenByDescending(l => idle[l].Count).ThenBy(l => l).ToList();
-
-        // ---------- 防抖：状态连续满 DebounceSeconds 才生效；中途不再满足就清掉重新计时 ----------
-        var now = snap.NowUtc;
-        var debounce = TimeSpan.FromSeconds(Math.Max(0, c.DebounceSeconds));
-        List<int> Settled(List<int> current, bool isTarget)
+        // ---------- 分车：每层应有几台 ----------
+        var capacity = new LayerCapacity(snap, c);
+        // 已有的 + 还能进的；没单独设上限的层，自动调车以 MaxVehiclesPerLayer 为限
+        var most = layers.ToDictionary(l => l, l => have[l] + (c.MaxVehicles?.ContainsKey(l) == true ? capacity.Room(l) : Math.Max(0, c.MaxVehiclesPerLayer - capacity.Count(l))));
+        var plan = layers.ToDictionary(l => l, _ => 0);
+        int left = have.Values.Sum();
+        foreach (int l in c.EffectiveReservedLayers.Where(l => plan.ContainsKey(l) && most[l] > 0).Distinct().Take(left).ToList()) { plan[l] = 1; left--; }
+        for (; left > 0; left--)
         {
-            foreach (var k in memory.FirstSeen.Keys.Where(key => key.IsTarget == isTarget && !current.Contains(key.Layer)).ToList()) memory.FirstSeen.Remove(k);
-            foreach (var l in current) memory.FirstSeen.TryAdd((l, isTarget), now);
-            return current.Where(l => now - memory.FirstSeen[(l, isTarget)] >= debounce).ToList();
+            int best = layers.Where(l => plan[l] < most[l] && demand[l] > plan[l])
+                .OrderByDescending(l => (double)demand[l] / (plan[l] + 1) * (plan[l] < have[l] ? KeepFactor : 1)).ThenBy(l => l).FirstOrDefault(int.MinValue);
+            if (best == int.MinValue) break;
+            plan[best]++;
         }
-        var targets = Settled(rawTargets, true);
-        var sources = Settled(rawSources, false);
 
-        // ---------- 选车：在线、空闲、非充电、无故障、不载货、电量够、车型能到目标层；按电量降序、车号升序 ----------
-        StrategyVehicle? Pick(IEnumerable<StrategyVehicle> pool, int toLayer) =>
-            pool.Where(v => IsFree(v) && v.Context.Load == LoadState.Empty && (v.Capability.ReachableLayers is not { } rl || rl.Contains(toLayer)))
-                .OrderByDescending(v => SocOf(v) ?? 0).ThenBy(v => v.RmsId).FirstOrDefault();
-        IEnumerable<StrategyVehicle> OnLayer(int l) => snap.Vehicles.Where(v => v.Pose.Layer == l);
+        // ---------- 缺车层防抖：连续满 DebounceSeconds 才调，中途不缺了就清掉重新计 ----------
+        var lacking = layers.Where(l => plan[l] > have[l]).ToList();
+        foreach (int l in memory.ShortSince.Keys.Where(l => !lacking.Contains(l)).ToList()) memory.ShortSince.Remove(l);
+        foreach (int l in lacking) memory.ShortSince.TryAdd(l, now);
 
-        // ---------- 目标层的停车格：选点规则见 LayerParking（人工按层移车共用）----------
-        PoseGoal? ParkingGoal(int layer)
+        // ---------- 选车：任务最多的缺车层先挑；从有多余车的层里挑最近的（乘梯时间按层数算），再看多余台数、电量 ----------
+        var spare = layers.ToDictionary(l => l, l => have[l] - plan[l]);
+        var advices = new List<LayerRebalanceAdvice>();
+        foreach (int to in lacking.OrderByDescending(l => (double)demand[l] / (have[l] + 1)).ThenBy(l => l))
         {
-            if (!LayerParking.Configured(c, layer))
+            if (inFlight + advices.Count >= c.MaxConcurrentMoves) break;
+            if ((now - memory.ShortSince[to]).TotalSeconds < c.DebounceSeconds) continue;
+            var v = usable.Where(v => DispatchEligibility.IsCandidate(v) && v.Context.Load == LoadState.Empty && spare.GetValueOrDefault(v.Pose.Layer) > 0
+                    && advices.All(a => a.RmsId != v.RmsId) && SocOf(v) > minSoc
+                    && (now - memory.OnLayer[v.RmsId].Since).TotalSeconds >= c.MinStaySeconds
+                    && (!memory.AdvisedAt.TryGetValue(v.RmsId, out var t) || (now - t).TotalSeconds >= c.MinStaySeconds)
+                    && (v.Capability.ReachableLayers is not { } rl || rl.Contains(to)))
+                .OrderBy(v => Math.Abs(v.Pose.Layer - to)).ThenByDescending(v => spare[v.Pose.Layer]).ThenByDescending(v => SocOf(v)).ThenBy(v => v.RmsId).FirstOrDefault();
+            if (v is null) continue;
+            if (!LayerParking.Configured(c, to))
             {
-                Warn($"park:{layer}", $"第 {layer} 层没有可用的自由避让点（字典\"X层自由避让点\"没配或格码不在地图上），不向该层调车");
-                return null;
+                Warn($"park:{to}", $"第 {to} 层没有可用的自由避让点（字典\"X层自由避让点\"没配或格码不在地图上），不向该层调车");
+                continue;
             }
-            return LayerParking.Pick(snap, map, c, layer);
+            if (LayerParking.Pick(snap, map, c, to) is not { } goal) continue;
+            advices.Add(new LayerRebalanceAdvice(v.RmsId, v.Pose.Layer, to, goal,
+                $"第 {to} 层缺车（任务 {demand[to]} 个、现有 {have[to]} 台、应有 {plan[to]} 台），第 {v.Pose.Layer} 层多 {spare[v.Pose.Layer]} 台"));
+            spare[v.Pose.Layer]--;
+            memory.AdvisedAt[v.RmsId] = now;
+            memory.ShortSince.Remove(to);   // 这一层下一台重新计时
         }
-
-        // ---------- 候选（按优先序）：① 零车层优先 ② 普通目标层；每层只出 1 个候选，终点没有空停车格就换下一个 ----------
-        IEnumerable<(StrategyVehicle V, int To, string Why)> Candidates()
-        {
-            foreach (var z in layers.Where(l => total[l] == 0 && inbound[l] > 0))
-            {
-                string head = $"零车层 {z}（有入库作业 {inbound[z]} 个）";
-                if (sources.Count > 0)
-                {
-                    // 有合格源层：从源层调（非保留层总车数需 > 1 且 > MinIdle；保留层调出后至少留 ReservedLayerKeepVehicles 台，不抽空保留层；源层要有空闲车）
-                    foreach (var src in sources)
-                    {
-                        if (reserved.Contains(src) ? total[src] <= c.ReservedLayerKeepVehicles : (total[src] <= 1 || total[src] <= c.MinIdleVehiclesOnTaskLayer)) continue;
-                        if (idle[src].Count == 0) continue;
-                        if (Pick(idle[src], z) is { } zv) { yield return (zv, z, $"{head}，从合格源层 {src} 调"); break; }
-                    }
-                }
-                else
-                {
-                    // 没有合格源层：从其他层按负载率升序、总车数降序挑（非保留层总车数需 > 门槛且 > MinIdle；保留层调出后至少留 ReservedLayerKeepVehicles 台）
-                    foreach (var src in layers.Where(l => l != z).OrderBy(l => load[l]).ThenByDescending(l => total[l]).ThenBy(l => l))
-                    {
-                        if (reserved.Contains(src) ? total[src] <= c.ReservedLayerKeepVehicles : (total[src] <= c.SourceIdleVehicleThreshold || total[src] <= c.MinIdleVehiclesOnTaskLayer)) continue;
-                        if (Pick(OnLayer(src), z) is { } fv) { yield return (fv, z, $"{head}，无合格源层，从总车数多的层 {src} 调"); break; }
-                    }
-                }
-            }
-            foreach (var tgt in targets)
-            {
-                if (total[tgt] == 0) continue;   // 零车层只走上面的分支
-                int cur = total[tgt];
-                bool scarce = load[tgt] > c.HighLoadThreshold || tasks[tgt] >= c.PeakTaskLimit || tasks[tgt] > c.CriticalTaskThreshold;
-                if (Math.Max((scarce ? c.MaxVehiclesPerLayer : c.MaxVehiclesPerLayerInScarce) - cur, 0) <= 0) continue;   // 目标层已达上限
-                bool need;
-                if (tasks[tgt] >= c.PeakTaskLimit && cur < c.MaxVehiclesPerLayer) need = true;
-                else if (tasks[tgt] > c.CriticalTaskThreshold && cur < c.MaxVehiclesPerLayerInScarce) need = true;
-                else need = cur < c.MaxVehiclesPerLayer && (int)Math.Ceiling(tasks[tgt] / c.HighLoadThreshold) - cur > cur;
-                if (!need) continue;
-                foreach (var src in sources)
-                {
-                    // 源层保留：保留层留 ReservedLayerKeepVehicles 台，有任务的层留 MinIdle 台，无任务的层不留
-                    int keep = reserved.Contains(src) ? c.ReservedLayerKeepVehicles : (tasks[src] > 0 ? c.MinIdleVehiclesOnTaskLayer : 0);
-                    if (total[src] - keep <= 0) continue;
-                    if (Pick(OnLayer(src), tgt) is { } tv)
-                    {
-                        yield return (tv, tgt, $"目标层 {tgt} 缺车（任务 {tasks[tgt]}、空闲 {idle[tgt].Count}、负载 {load[tgt]:F1}、总车 {cur}），从源层 {src} 调");
-                        break;
-                    }
-                }
-            }
-        }
-
-        foreach (var cand in Candidates())
-        {
-            var goal = ParkingGoal(cand.To);
-            if (goal is null) continue;
-            // 已出建议：涉及的两层状态变了，防抖重新计时
-            foreach (var l2 in new[] { cand.V.Pose.Layer, cand.To }) { memory.FirstSeen.Remove((l2, true)); memory.FirstSeen.Remove((l2, false)); }
-            return new LayerRebalanceResult(new LayerRebalanceAdvice(cand.V.RmsId, cand.V.Pose.Layer, cand.To, goal, cand.Why), warnings);
-        }
-        return None();
+        return new LayerRebalanceResult(advices, warnings);
     }
+
 }
 
 /// <summary>

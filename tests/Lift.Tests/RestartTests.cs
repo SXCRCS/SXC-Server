@@ -1,0 +1,463 @@
+#nullable enable
+using Kean.Domain;
+using Kean.Domain.Device.Enums;
+using Kean.Domain.Device.Lifts;
+using Kean.Domain.Device.Models;
+using Kean.Domain.Device.Repositories;
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Vehicles;
+using Kean.Infrastructure.Connection.Kernel;
+using Kean.Infrastructure.Connection.Kernel.FourWay;
+using Kean.Infrastructure.Connection.Lifts;
+using Microsoft.Extensions.Logging.Abstractions;
+using System.Reflection;
+using System.Text.Json;
+
+/// <summary>
+/// 换层做到一半服务重启：停掉内核和车辆网关，用同一份库（内核库、设备任务、T_DEVICE_TASK）、同一辆车、同一台 PLC 重新起一套，看是否沿用原组号 / 任务号接着做完。
+/// 地图 3 层，每层一行 8 格：x=0 提升机格，x=1、2 层间线，3~7 通道；车 1 从 1 层 x=5 去 2 层 x=5。
+/// </summary>
+static class RestartTests
+{
+    public static async Task RunAsync(Action<bool, string> check)
+    {
+        // 对照：不重启
+        await using (var w = await World.NewAsync())
+        {
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Arrived), "重启对照：不重启，换层做完" + w.Why());
+            check(w.Plc.Text == "取车1,写5,送车2,写6", $"重启对照：PLC 命令顺序正确（{w.Plc.Text}）");
+        }
+
+        // 1 车在层间线等提升机时重启
+        await using (var w = await World.NewAsync())
+        {
+            w.Plc.HoldPickup = true;
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Car.Cell == World.G(1, 1) && w.Plc.Text == "取车1"), "重启 1：取车已下发，车停在层间线等" + w.Why());
+            int group = w.Rows[0].Task;
+            await w.RestartAsync();
+            await w.Steps(15);
+            check(w.Rows.Count == 4 && w.Rows.All(r => r.Task == group) && w.Plc.Text == "取车1" && w.Car.Cell == World.G(1, 1) && w.LiftHeld,
+                "重启 1：重启后沿用原组，不重发取车，车继续在层间线等，提升机仍占着" + w.Why());
+            w.Plc.ReleasePickup();
+            check(await w.Until(() => w.Arrived) && w.Plc.Text == "取车1,写5,送车2,写6", "重启 1：提升机到位后接着换层做完，没有换号" + w.Why());
+        }
+
+        // 2 车正开进轿厢时重启（重启期间车自己走完）：还没写 5、没送车
+        await using (var w = await World.NewAsync())
+        {
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Car.Pending?.ToCell == World.G(1, 0), () => w.Car.Hold = w.Car.Cell == World.G(1, 1)), "重启 2：车收到进轿厢指令" + w.Why());
+            await w.StopAsync();
+            w.Car.Hold = false;
+            w.Car.Step();
+            check(w.Car.Cell == World.G(1, 0) && w.Plc.Text == "取车1", "重启 2：服务停着时车自己进了轿厢，送车没发过");
+            await w.StartAsync();
+            check(await w.Until(() => w.Arrived) && w.Plc.Text == "取车1,写5,送车2,写6", "重启 2：接着写 5、用原任务号送车，换层做完" + w.Why());
+        }
+
+        // 3 车在轿厢里、送车途中重启（连续重启两次）；同车另有一组更旧的残留
+        await using (var w = await World.NewAsync())
+        {
+            w.Repo.AddGroup(900, 901, 1, 3);
+            w.Plc.HoldSend = true;
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Plc.Text == "取车1,写5,送车2"), "重启 3：送车已下发，车在轿厢里" + w.Why());
+            await w.RestartAsync();
+            await w.Steps(15);
+            await w.RestartAsync();
+            await w.Steps(15);
+            check(w.Plc.Text == "取车1,写5,送车2" && w.Car.Cell == World.G(1, 0) && w.LiftHeld, "重启 3：重启两次都不重发送车，车在轿厢里等" + w.Why());
+            w.Plc.ReleaseSend();
+            check(await w.Until(() => w.Car.Cell == World.Goal && w.Rows.Count == 4) && w.Plc.Text == "取车1,写5,送车2,写6", "重启 3：到层后接着出车，换层做完" + w.Why());
+            check(w.Rows.All(r => r.Task == LiftChangeRows.GroupBase + 900 && r.State == InstructionState.Created), "重启 3：更旧的残留组不接着做、不改动，留给人处理");
+        }
+
+        // 4 车到目标层、坐标已设、还没驶出轿厢时重启（驶出指令车没收到）
+        await using (var w = await World.NewAsync())
+        {
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Car.Dropped > 0, () => w.Car.Drop = w.Car.Cell == World.G(2, 0)), "重启 4：车在目标层轿厢里，驶出指令没收到" + w.Why());
+            await w.StopAsync();
+            w.Car.Drop = false;
+            await w.StartAsync();
+            check(await w.Until(() => w.Arrived) && w.Plc.Text == "取车1,写5,送车2,写6", "重启 4：确认出车门控后驶出，换层做完" + w.Why());
+        }
+
+        // 5 车已出轿厢、还没写 6 时重启：补写 6
+        await using (var w = await World.NewAsync())
+        {
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Car.Pending is { Kind: VehicleCommandKind.Move } && w.Car.Cell == World.G(2, 0), () => w.Car.Hold = w.Car.Cell == World.G(2, 0)), "重启 5：车收到驶出指令" + w.Why());
+            await w.StopAsync();
+            w.Car.Hold = false;
+            w.Car.Step();
+            check(World.LayerOf(w.Car.Cell) == 2 && w.Car.Cell != World.G(2, 0) && w.Plc.Text == "取车1,写5,送车2", "重启 5：服务停着时车自己出了轿厢，6 没写");
+            await w.StartAsync();
+            check(await w.Until(() => w.Rows.Count == 0 && !w.LiftHeld) && w.Plc.Text == "取车1,写5,送车2,写6", "重启 5：补写 6，删组，释放提升机" + w.Why());
+        }
+
+        // 6 组已建、取车没发出去就重启：用原任务号补发
+        await using (var w = await World.NewAsync())
+        {
+            w.Plc.HoldPickup = true;
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Car.Cell == World.G(1, 1) && w.Plc.Text == "取车1"), "重启 6：准备" + w.Why());
+            await w.StopAsync();
+            w.Repo.Rows[0].State = InstructionState.Created;   // 改成"组建了、取车没写给 PLC"的样子
+            w.Plc.Forget();
+            w.Plc.HoldPickup = false;
+            await w.StartAsync();
+            check(await w.Until(() => w.Arrived) && w.Plc.Text == "取车1,写5,送车2,写6", "重启 6：取车没发过，用原任务号补发后做完" + w.Why());
+        }
+
+        // 7 轿厢里，重新算的路线目标层与原组不一致：标错误、不动
+        await using (var w = await World.NewAsync())
+        {
+            w.Plc.HoldSend = true;
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Plc.Text == "取车1,写5,送车2"), "重启 7：准备" + w.Why());
+            await w.StopAsync();
+            foreach (var r in w.Repo.Rows) r.Parameters = r.Parameters.Replace("\"to\":2", "\"to\":3");
+            await w.StartAsync();
+            await w.Steps(60);
+            check(w.Plc.Text == "取车1,写5,送车2" && w.Car.Cell == World.G(1, 0) && w.Rows.Any(r => r.State == InstructionState.Error && r.Error.Contains("不一致")) && w.LiftHeld,
+                "重启 7：目标层对不上，标错误、不动车、不写 PLC、提升机仍占着" + w.Why());
+        }
+
+        // 8 车在梯外，内核里已没有这条路线：等够时间按取消写 6
+        await using (var w = await World.NewAsync())
+        {
+            w.Plc.HoldPickup = true;
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Car.Cell == World.G(1, 1) && w.Plc.Text == "取车1"), "重启 8：准备" + w.Why());
+            await w.StopAsync();
+            w.ForgetKernel();
+            await w.StartAsync();
+            await w.Steps(40);
+            check(w.Plc.Text == "取车1" && w.Rows.Count == 4, "重启 8：没有路线先等着，不急着解锁" + w.Why());
+            check(await w.Until(() => w.Rows.Count == 0) && w.Plc.Text == "取车1,写6" && w.Car.Cell == World.G(1, 1), "重启 8：等不到路线，写 6 解锁、删组，车不动" + w.Why());
+        }
+
+        // 9 重启后人先把这组删了：不再写 PLC
+        await using (var w = await World.NewAsync())
+        {
+            w.Plc.HoldSend = true;
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Plc.Text == "取车1,写5,送车2"), "重启 9：准备" + w.Why());
+            await w.StopAsync();
+            w.ForgetKernel();
+            await w.StartAsync();
+            await w.Steps(5);
+            w.Repo.Rows.Clear();
+            await w.Steps(40);
+            check(w.Plc.Text == "取车1,写5,送车2" && w.Car.Cell == World.G(1, 0), "重启 9：组已被人删除，不再接着做、不写 PLC" + w.Why());
+        }
+    }
+
+    /// <summary>库、车、PLC 跨重启保留；内核和网关每次重启新建。时钟是假的：每步走 500 毫秒</summary>
+    private sealed class World : IAsyncDisposable
+    {
+        public const int W = 8;
+        public static int G(int layer, int x) => (layer - 1) * W + x;
+        public static int LayerOf(int cell) => cell / W + 1;
+        public static readonly int Goal = G(2, 5);
+
+        public readonly PlcSim Plc;
+        public readonly CarSim Car;
+        public readonly RepoFake Repo = new();
+        public readonly List<string> Logs = [];
+        private readonly FakeClock _clock = new();
+        private readonly TaskStore _tasks = new();
+        private InMemoryKernelStore _store = new();
+        private bool _registered;
+        private TcpVehicleGateway? _gateway;
+        private SiteRuntime? _runtime;
+
+        private World()
+        {
+            Car = new CarSim { Cell = G(1, 5) };
+            Plc = new PlcSim(Car);
+            Car.Plc = Plc;
+        }
+
+        public static async Task<World> NewAsync() { var w = new World(); await w.StartAsync(); await w.Steps(8); return w; }
+
+        public IReadOnlyList<RepoFake.Row> Rows => Repo.Snapshot();
+        public bool LiftHeld => _store.Leases.Values.ToList().Any(l => l.Resource.Kind == ResourceKind.Lift && l.Status == LeaseStatus.Held);
+        public bool Arrived => Car.Cell == Goal && Rows.Count == 0 && !LiftHeld;
+
+        // 真重启时进程内静态变量清零：换层任务号从头编（避开台账里在用的）
+        private static readonly FieldInfo LastNo = typeof(LiftServiceProvider).Assembly.GetType("Kean.Infrastructure.Connection.Kernel.LiftTaskLog")!
+            .GetField("_lastNo", BindingFlags.Static | BindingFlags.NonPublic)!;
+
+        public async Task StartAsync()
+        {
+            LastNo.SetValue(null, 0);
+            var map = new SiteMap(W, 1, Enumerable.Range(0, 3 * W).Select(i => new CellMeta(i, i % W, 0, CellType.Road)).ToArray(), Layers: [1, 2, 3],
+                Config: KernelConfig.ForProduction(new KernelConfig(RecoveryTimeoutTicks: 2)),
+                Facilities: [new FacilityResource(ResourceKind.Lift, 1, "L1", [new(1, 0), new(2, 0), new(3, 0)], 5, 5,
+                    Approach: [new(1, 1), new(1, 2), new(2, 1), new(2, 2), new(3, 1), new(3, 2)])]);
+            var lifts = new LiftService(NullLogger.Instance, new Dictionary<string, LiftService.Unit>
+            {
+                ["15001"] = new("15001", new S7LiftChannel(Plc.Io, "S7 connection_1", "DB1.226,b,16", "DB2.226,b,16"), new Dictionary<int, uint> { [1] = 12031, [2] = 22031, [3] = 32031 }),
+            }, pollMs: 2, resetGapMs: 0);
+            var binding = await new LiftServiceProvider(lifts, Repo, NullLoggerFactory.Instance).CreateAsync([new LiftOptions { Id = 1, Code = "L1", DeviceId = 15001 }]);
+            var model = new FourWayModelAdapter("m");
+            _gateway = new TcpVehicleGateway(map, model, new Codec(), Car, _tasks, _clock, new VehicleGatewayOptions { TimerMs = 3 }, binding,
+                s => { lock (Logs) Logs.Add(s); }, s => { lock (Logs) Logs.Add("!" + s); });
+            _gateway.AddVehicle(1);
+            _runtime = new SiteRuntime(map, [model], _gateway, _gateway, _clock, _store);
+            _gateway.AttachPermitPort(_runtime.PermitPort);
+            await _runtime.RecoverAsync();
+            await _gateway.RecoverAsync();
+            if (!_registered) { await _runtime.RegisterVehicleAsync(1, "m", new Pose(LayerOf(Car.Cell), Car.Cell, TravelAxis.Main)); _registered = true; }
+        }
+
+        public async Task StopAsync()
+        {
+            if (_gateway != null) await _gateway.DisposeAsync();
+            if (_runtime != null) await _runtime.DisposeAsync();
+            _gateway = null; _runtime = null;
+        }
+
+        public async Task RestartAsync() { await StopAsync(); await StartAsync(); }
+
+        /// <summary>内核库清空（车重新登记在当前格，没有路线、没有请求）</summary>
+        public void ForgetKernel() { _store = new(); _registered = false; }
+
+        public async Task SubmitAsync()
+        {
+            var r = await _runtime!.SubmitMoveAsync(MoveAdmission.Manual, 1, Goal, requestId: "REQ-1");
+            if (!r.Accepted && !r.Queued) throw new InvalidOperationException("移车没受理：" + r.Message);
+        }
+
+        private async Task StepAsync()
+        {
+            _clock.Advance(500);
+            Car.Step();
+            Plc.Publish();
+            _gateway!.PostStatus(1, Car.Status());
+            await _runtime!.PumpAsync();
+            await Task.Delay(5);   // 让邮箱、提升机轮询这些后台任务跑一跑
+        }
+
+        public async Task Steps(int n) { for (int i = 0; i < n; i++) await StepAsync(); }
+
+        public async Task<bool> Until(Func<bool> done, Action? each = null)
+        {
+            for (int i = 0; i < 500; i++)
+            {
+                each?.Invoke();
+                if (done()) return true;
+                await StepAsync();
+            }
+            return done();
+        }
+
+        /// <summary>现场说明（只在失败时有用）</summary>
+        public string Why()
+        {
+            if (Environment.GetEnvironmentVariable("LIFT_TRACE") != "1") return "";
+            lock (Logs) return $"\n    车 {Car.Cell}，PLC [{Plc.Text}]，行 [{string.Join(",", Rows.Select(r => $"{r.Task - LiftChangeRows.GroupBase}:{r.State}"))}]，占梯 {LiftHeld}\n      " + string.Join("\n      ", Logs.TakeLast(40));
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await StopAsync();
+            if (Car.Violation != null) throw new InvalidOperationException("车的动作不安全：" + Car.Violation + Why());
+        }
+    }
+
+    private sealed class FakeClock : IClock
+    {
+        private long _ticks = DateTime.UtcNow.Ticks;
+        public DateTime UtcNow => new(Interlocked.Read(ref _ticks), DateTimeKind.Utc);
+        public void Advance(int ms) => Interlocked.Add(ref _ticks, ms * TimeSpan.TicksPerMillisecond);
+    }
+
+    private sealed class TaskStore : IDeviceTaskStore
+    {
+        private readonly Dictionary<long, DeviceTask> _rows = [];
+        public Task SaveAsync(DeviceTask t) { lock (_rows) _rows[t.TaskId] = t; return Task.CompletedTask; }
+        public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.RmsId == rmsId).ToList()); }
+        public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.IsActive).ToList()); }
+        public Task ClearAsync() { lock (_rows) _rows.Clear(); return Task.CompletedTask; }
+    }
+
+    private sealed class Codec : IVehicleCodec
+    {
+        public string Protocol => "test";
+        public VehicleStatus? Decode(byte[] frame) => null;
+        public Task<EncodedCommand> EncodeAsync(int rmsId, VehicleCommand c) => Task.FromResult(new EncodedCommand(JsonSerializer.SerializeToUtf8Bytes(c), []));
+        public int NextTaskNo(int previous) => previous % 255 + 1;
+    }
+
+    /// <summary>假车：收到一条指令，下一步走完；Hold = 收到但不走，Drop = 没收到。顺带检查进出轿厢时提升机是不是真在这一层</summary>
+    private sealed class CarSim : IVehicleLink
+    {
+        private readonly object _lock = new();
+        private int _seq, _taskNo;
+        private VehicleTaskResult _result = VehicleTaskResult.Success;
+        public PlcSim Plc = null!;
+        public volatile int Cell;
+        public volatile bool Hold, Drop;
+        public int Dropped;
+        public string? Violation;
+        public VehicleCommand? Pending { get; private set; }
+        public event Action<int, byte[]>? FrameReceived { add { } remove { } }
+        public event Action<int>? Disconnected { add { } remove { } }
+
+        public Task SendAsync(int rmsId, byte[] frame, CancellationToken ct = default)
+        {
+            var c = JsonSerializer.Deserialize<VehicleCommand>(frame)!;
+            lock (_lock)
+            {
+                if (Drop) { Dropped++; return Task.CompletedTask; }
+                if (c.TaskNo == _taskNo) return Task.CompletedTask;   // 重复
+                Pending = c; _taskNo = c.TaskNo; _result = VehicleTaskResult.Received;
+            }
+            return Task.CompletedTask;
+        }
+
+        public void Step()
+        {
+            lock (_lock)
+            {
+                if (Pending is not { } c || Hold) return;
+                int from = World.LayerOf(Cell), to = World.LayerOf(c.ToCell);
+                if (c.Kind == VehicleCommandKind.Move && to != from) Violation = $"行驶跨层 {Cell}→{c.ToCell}";
+                if (c.Kind == VehicleCommandKind.Move && c.ToCell % World.W == 0 && !Plc.CanEnter(to)) Violation = $"提升机没在 {to} 层等车就进轿厢";
+                if (c.Kind == VehicleCommandKind.Move && Cell % World.W == 0 && !Plc.CanLeave(from)) Violation = $"提升机不在 {from} 层就出轿厢";
+                if (c.Kind == VehicleCommandKind.SetPosition && !Plc.CanLeave(to)) Violation = $"提升机没到 {to} 层就设坐标";
+                Cell = c.ToCell; Pending = null; _result = VehicleTaskResult.Success;
+            }
+        }
+
+        public VehicleStatus Status()
+        {
+            lock (_lock)
+                return new(++_seq, _taskNo, _result, Cell, Cell, Pending == null ? VehicleRunState.Ready : VehicleRunState.Busy, Pending != null,
+                    LoadState.Empty, false, false, 80, [], 0, 1);
+        }
+    }
+
+    /// <summary>假 PLC：记录收到的命令；HoldPickup / HoldSend = 命令收到但还在执行</summary>
+    private sealed class PlcSim
+    {
+        private readonly object _lock = new();
+        private readonly CarSim _car;
+        private readonly List<string> _log = [];
+        private byte _state;
+        private int _no, _layer = 3, _target, _cmd;
+        private bool _enter, _exit;
+        public readonly FakePlc Io = new(226);
+        public volatile bool HoldPickup, HoldSend;
+
+        public PlcSim(CarSim car)
+        {
+            _car = car;
+            Io.OnWrite = (off, v) =>
+            {
+                lock (_lock)
+                {
+                    if (off == 8 && v == 5) _log.Add("写5");
+                    else if (off == 9 && v == 6) { _log.Add("写6"); _enter = _exit = false; Io.Db1[8] = Io.Db1[9] = 0; }
+                    else if (off == 0 && v == 2 && _state == 2) _state = 0;
+                    else if (off == 0 && v == 1)
+                    {
+                        _cmd = Io.Db1[1]; _no = (Io.Db1[2] << 8) | Io.Db1[3];
+                        _target = ((Io.Db1[4] << 24) | (Io.Db1[5] << 16) | (Io.Db1[6] << 8) | Io.Db1[7]) / 10000;
+                        _log.Add((_cmd == 2 ? "取车" : "送车") + _no);
+                        _state = 1; _enter = _exit = false;
+                        if (_cmd == 2 ? !HoldPickup : !HoldSend && Io.Db1[8] == 5) Finish();
+                    }
+                }
+                Publish();
+            };
+            Publish();
+        }
+
+        public string Text { get { lock (_lock) return string.Join(",", _log); } }
+        public bool CanEnter(int layer) { lock (_lock) return _layer == layer && _enter; }
+        public bool CanLeave(int layer) { lock (_lock) return _layer == layer && _exit; }
+        public void ReleasePickup() { HoldPickup = false; lock (_lock) Finish(); Publish(); }
+        public void ReleaseSend() { HoldSend = false; lock (_lock) Finish(); Publish(); }
+        /// <summary>当作没收到过命令</summary>
+        public void Forget() { lock (_lock) { _log.Clear(); _state = 0; _no = 0; _layer = 3; _enter = _exit = false; } Publish(); }
+        private void Finish() { _layer = _target; _state = 2; _enter = _cmd == 2; _exit = _cmd == 3; }
+
+        public void Publish()
+        {
+            lock (_lock)
+                Io.SetDb2(_state, _no, _layer, (byte)((_car.Cell % World.W == 0 ? 1 : 0) | (_state != 1 ? 2 : 0) | (_enter ? 4 : 0) | (_exit ? 8 : 0)));
+        }
+    }
+
+    /// <summary>内存里的 T_DEVICE_TASK：只实现换层台账用到的方法</summary>
+    private sealed class RepoFake : IScopeFactory<IInstructionRepository>
+    {
+        private int _id;
+        public readonly List<Row> Rows = [];
+        public sealed class Row : Instruction { public string Error = ""; }
+
+        public IScoped<IInstructionRepository> Create()
+        {
+            var p = DispatchProxy.Create<IInstructionRepository, Proxy>();
+            ((Proxy)(object)p).Owner = this;
+            return new Scoped(p);
+        }
+
+        public IReadOnlyList<Row> Snapshot() { lock (Rows) return Rows.ToList(); }
+
+        public void AddGroup(int pickupNo, int sendNo, int from, int to)
+        {
+            for (int i = 0; i < 4; i++)
+                Add(new Instruction
+                {
+                    Task = LiftChangeRows.GroupBase + pickupNo, Index = i, Type = LiftChangeRows.StepTypes[i], OriginalDevice = "15001", State = InstructionState.Created,
+                    Parameters = $"{{\"rms\":1,\"lift\":1,\"from\":{from},\"to\":{to}}}", Number = i == 0 ? pickupNo : i == 2 ? sendNo : 0,
+                });
+        }
+
+        private int Add(Instruction i)
+        {
+            lock (Rows)
+            {
+                Rows.Add(new Row { Id = ++_id, Task = i.Task, Index = i.Index, Type = i.Type, OriginalDevice = i.OriginalDevice, Number = i.Number, State = i.State, Parameters = i.Parameters });
+                return _id;
+            }
+        }
+
+        private sealed class Scoped(IInstructionRepository s) : IScoped<IInstructionRepository> { public IInstructionRepository Service => s; public void Dispose() { } }
+
+        public class Proxy : DispatchProxy
+        {
+            internal RepoFake Owner = null!;
+            protected override object? Invoke(MethodInfo? m, object?[]? a)
+            {
+                switch (m!.Name)
+                {
+                    case nameof(IInstructionRepository.GetInstructions):
+                        var filter = ((string property, object value)[])a![0]!;
+                        IEnumerable<Instruction> hit = Owner.Snapshot();
+                        foreach (var (p, v) in filter) hit = hit.Where(r => Equals(typeof(Instruction).GetProperty(p)!.GetValue(r), v));
+                        return Task.FromResult<IEnumerable<Instruction>>(hit.ToList());
+                    case nameof(IInstructionRepository.CreateInstruction):
+                        return Task.FromResult(Owner.Add((Instruction)a![0]!));
+                    case nameof(IInstructionRepository.UpdateState):
+                        lock (Owner.Rows) if (Owner.Rows.FirstOrDefault(r => r.Id == (int)a![0]!) is { } row) { row.State = (InstructionState)a![1]!; row.Error = (string?)a[2] ?? ""; }
+                        return Task.CompletedTask;
+                    case nameof(IInstructionRepository.DeleteInstruction):
+                        lock (Owner.Rows) Owner.Rows.RemoveAll(r => ((int[])a![0]!).Contains(r.Id));
+                        return Task.CompletedTask;
+                    default:
+                        throw new NotSupportedException(m.Name);
+                }
+            }
+        }
+    }
+}

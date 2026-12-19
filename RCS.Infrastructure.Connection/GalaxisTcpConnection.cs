@@ -350,11 +350,7 @@ namespace Kean.Infrastructure.Connection
         /*
          * 车载设备号优先取参数 tcpNo，没有则取 RCS 设备编码
          */
-        private static int ResolveVehicleNo(Domain.Device.Models.WCSDEVICE device)
-        {
-            var tcpNo = device.Parameter?.Value<int?>("tcpNo");
-            return tcpNo.GetValueOrDefault(device.DeviceNo);
-        }
+        private static int ResolveVehicleNo(Domain.Device.Models.WCSDEVICE device) => Domain.Device.Checks.FourWayVehicleCheck.VehicleNo(device);
 
         /*
          * 打开服务端，端口绑定失败只记日志，并在后台按固定间隔重试直到成功

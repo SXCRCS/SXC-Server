@@ -87,6 +87,8 @@ internal sealed class LivenessMonitor
     /// <summary>yzc: 段许可更新 待重评估车从哪一拍开始真正停着：进入清单时刻与到达许可末端时刻取较晚者</summary>
     public static int PendingWaitingSince(VehicleRuntime v) => Math.Max(v.PendingSinceTick, v.ConfirmedAtTick);
 
+    private HashSet<int>? _liftCells;
+
     /// <summary>
     /// yzc: 停滞检测（方案 §6.3 影响二、§9.4）：只有手里有许可（GrantedStep > ConfirmedStep）才计停滞；
     /// yzc: 阈值 = ceil(下一动作拍数 × (1 + 缓冲)) + 观测补偿 ceil(上报周期 / 拍长) + 附加拍。超阈值 → 故障，占用冻结。
@@ -101,6 +103,8 @@ internal sealed class LivenessMonitor
             int c = onResidual ? v.Residual!.Confirmed : v.ConfirmedStep;
             int e = onResidual ? v.EffectiveResidualStep() : v.EffectiveConfirmedStep();   // yzc: 【章节8.4-Shk-执行期占用】S1：有效确认步 c*
             // yzc: 【章节9.4-Shk-死锁与活性】L6：阈值计算抽成 StallThresholdTicks（停滞与完成滞留共用，逐步规则不变；缓冲比例加载货加成），详见该函数注释
+            // 下一步是进轿厢或乘梯：在等提升机，等多久都不算停滞（提升机坏了由人在任务中心结束换层）
+            if (e + 1 <= r.LastStep && (r.Actions[e + 1]?.Kind == MoveKind.ChangeLayer || (_liftCells ??= _map.LiftCells()).Contains(r.Poses[e + 1].CellIdx))) continue;
             int threshold = StallThresholdTicks(v, r, c, e);
             int since = Math.Max(v.ConfirmedAtTick, v.LastGrantTick);
             if (now - since <= threshold) continue;

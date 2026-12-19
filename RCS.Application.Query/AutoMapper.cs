@@ -88,22 +88,6 @@ namespace Kean.Application.Query
                 .ForMember(viewmodel => viewmodel.Enabled, options => options.MapFrom(entity => entity.DEVICE_FLAG))
                 .ForMember(viewmodel => viewmodel.Timestamp, options => options.MapFrom(entity => entity.DEVICE_STATUS_TIME));
 
-            CreateMap<V_DEVICE_MAIN, Device>()
-                .ForMember(viewmodel => viewmodel.Id, options => options.MapFrom(entity => entity.DEVICE_ID))
-                .ForMember(viewmodel => viewmodel.Type, options => options.MapFrom(entity => entity.DEVICE_TYPE))
-                .ForMember(viewmodel => viewmodel.Driver, options => options.MapFrom(entity => entity.DEVICE_DRIVER))
-                .ForMember(viewmodel => viewmodel.Parameter, options => options.MapFrom(entity => entity.DEVICE_PARAMS))
-                .ForMember(viewmodel => viewmodel.Routes, options => options.MapFrom(entity => entity.DEVICE_ROUTES))
-                .ForMember(viewmodel => viewmodel.Capacity, options => options.MapFrom(entity => entity.DEVICE_CAPACITY))
-                .ForMember(viewmodel => viewmodel.Loaded, options => options.MapFrom(entity => entity.DEVICE_LOADED))
-                .ForMember(viewmodel => viewmodel.State, options => options.MapFrom(entity => entity.DEVICE_STATUS))
-                .ForMember(viewmodel => viewmodel.Error, options => options.MapFrom(entity => entity.DEVICE_ERROR))
-                .ForMember(viewmodel => viewmodel.Instruction, options => options.MapFrom(entity => entity.DEVICE_TASK))
-                .ForMember(viewmodel => viewmodel.Locked, options => options.MapFrom(entity => entity.DEVICE_LOCK))
-                .ForMember(viewmodel => viewmodel.Data, options => options.MapFrom(entity => entity.DEVICE_DATA))
-                .ForMember(viewmodel => viewmodel.Enabled, options => options.MapFrom(entity => entity.DEVICE_FLAG))
-                .ForMember(viewmodel => viewmodel.Timestamp, options => options.MapFrom(entity => entity.DEVICE_STATUS_TIME));
-
             CreateMap<T_DEVICE_TASK, Instruction>()
                 .ForMember(viewmodel => viewmodel.Id, options => options.MapFrom(entity => entity.TASK_ID))
                 .ForMember(viewmodel => viewmodel.Task, options => options.MapFrom(entity => entity.TASK_GROUP))
@@ -183,13 +167,6 @@ namespace Kean.Application.Query
                 .ForMember(viewmodel => viewmodel.GuidNew, options => options.MapFrom(entity => entity.GuidNew))
                 .ForMember(viewmodel => viewmodel.pallet_barcode, options => options.MapFrom(entity => entity.pallet_barcode))
                 ;
-
-            CreateMap<RCS_CHARGE, V_ChargeStationStatus>()
-               .ForMember(viewmodel => viewmodel.DeviceId, options => options.MapFrom(entity => entity.DeviceId))
-               .ForMember(viewmodel => viewmodel.deviceName, options => options.MapFrom(entity => entity.device_name))
-               .ForMember(viewmodel => viewmodel.DEVCEDISABLE, options => options.MapFrom(entity => entity.DEVCE_DISABLE))
-               .ForMember(viewmodel => viewmodel.deviceType, options => options.MapFrom(entity => entity.deviceType));
-
 
             CreateMap<ForbiddenVehicles, V_DictData>()
             .ForMember(viewmodel => viewmodel.dictTypeId, options => options.MapFrom(entity => entity.dict_type_id))

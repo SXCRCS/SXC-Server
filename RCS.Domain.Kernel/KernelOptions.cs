@@ -100,6 +100,31 @@ namespace Kean.Domain.Kernel
         public int CooldownTicks { get; set; } = 60;
     }
 
+    /// <summary>换层参数（Kernel:Layer 节）：每层车数上限、派车时本层任务优先、自动调车。改完重启内核生效</summary>
+    public sealed class LayerOptions
+    {
+        /// <summary>没单独写上限的层最多几台车；0 = 不限。不限时任务集中在一层会把车全叫过去，大任务量压测里一层 4 台以上就会互相堵死，2 台产量最高</summary>
+        public int DefaultMaxVehicles { get; set; } = 2;
+
+        /// <summary>每层最多几台车：层号 → 台数，如 { "1": 3, "2": 2 }；没写的层按 DefaultMaxVehicles。派车、跨层充电、自动调车都不超过它，人工换层不受限</summary>
+        public Dictionary<string, int> MaxVehicles { get; set; } = new();
+
+        /// <summary>要别层的车过来做的单，派车排序时按晚下单这么多秒算（只在同优先级内），让车先做完本层的活再换层；0 = 严格按下单时间</summary>
+        public int CrossLayerOrderDelaySec { get; set; } = 120;
+
+        /// <summary>自动调车的评估周期（秒）</summary>
+        public int EvalPeriodSeconds { get; set; } = 20;
+
+        /// <summary>防抖：某层连续缺车多少秒才调车过去</summary>
+        public int DebounceSeconds { get; set; } = 60;
+
+        /// <summary>车到一层后至少停留多少秒才会被自动调走（派车不受限）</summary>
+        public int MinStaySeconds { get; set; } = 300;
+
+        /// <summary>同时最多几台车在自动调车途中</summary>
+        public int MaxConcurrentMoves { get; set; } = 2;
+    }
+
     /// <summary>派车参数（Kernel:Dispatch 节）：候选车数量、重试间隔、空闲占位车让位</summary>
     public sealed class DispatchOptions
     {
@@ -198,6 +223,9 @@ namespace Kean.Domain.Kernel
 
         /// <summary>派车参数（Active）</summary>
         public DispatchOptions Dispatch { get; set; } = new();
+
+        /// <summary>换层参数（每层车数上限、自动调车）</summary>
+        public LayerOptions Layer { get; set; } = new();
 
         /// <summary>shk：业务桥接参数（Kernel:Bridge 节）【迁移方案§2.3.12 E-3】</summary>
         public BridgeOptions Bridge { get; set; } = new();

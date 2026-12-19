@@ -122,15 +122,6 @@ namespace Kean.Application.Command.Interfaces
 
 
         /// <summary>
-        /// 充电站状态修改
-        /// </summary>
-        /// <param name="id"></param>
-        /// <param name="loaded"></param>
-        /// <returns></returns>
-        System.Threading.Tasks.Task ManualUpdateChargeStation(string id,bool loaded);
-
-
-        /// <summary>
         /// 禁用所有车辆
         /// </summary>
         /// <param name="loaded"></param>

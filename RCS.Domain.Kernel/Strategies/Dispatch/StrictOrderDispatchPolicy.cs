@@ -15,10 +15,10 @@ namespace Kean.Domain.Kernel.Strategies.Dispatch;
 /// <summary>
 /// yzc: 策略规格 §3 —— 默认派车策略 StrictOrder + MinSumCost（纯函数，无 I/O、不读壁钟/随机数）。
 ///      流程（§3.4）：
-///      ① 候选车硬过滤 + 作业准入（按作业键序最多 MaxJobsScanned 行）；
+///      ① 候选车硬过滤 + 作业准入（本层有车能做的单优先，见 OrderJobs）：按排队顺序一批一批看，车都配上就停；派不了的单不占 MaxJobsScanned；
 ///      ② 每行按时间下界初筛 K 车 → 两段时空整单试算（PlanJob）→ 电量硬项 → 只把 Ok 对连边；
 ///      ③ 第一级增广选行（保序），可选一次扩 K（Hall 瓶颈交替可达行集合）；
-///      ④ 第二级矩形最小 Σ 代价覆盖 + 平局规范化；
+///      ④ 第二级矩形最小 Σ 代价覆盖 + 平局规范化；同一轮进某层的车超过该层剩余名额时，按作业键序保留、去掉多余的再配一次；
 ///      ⑤ 输出建议（按统一优先序：优先级降序 → OrderTimeUtc 升序 → RmsId 升序），交执行器逐个认领提交。
 /// </summary>
 public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatchPolicy
@@ -33,6 +33,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         public SkipReason? FilterReason;                            // yzc: 无候选时的原因
         public int Tried;                                           // yzc: Ranked 中已安排试算的前缀长度
         public bool AnyUnknown, AnyEnergyFail, AnyUntriedBudget, AnyInfeasible;
+        public string? FullText;                                    // 有车能做但要去的层车数已到上限
     }
 
     private sealed record Trial(int Row, int Col);
@@ -54,10 +55,9 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         var energy = vehicles.ToDictionary(v => v.RmsId, v => EnergyEstimator.Of(v, snap, _cfg.Charging));
 
         // ---------- ① 作业准入（按作业键：优先级降序 → OrderTimeUtc 升序 → JobId）----------
-        var ordered = snap.Jobs
-            .Where(j => j.Status == JobStatus.New && j.Segment == 1)   // yzc: 段2续派不是新作业，不重新指派
-            .OrderByDescending(j => j.Priority).ThenBy(j => j.OrderTimeUtc).ThenBy(j => j.JobId, StringComparer.Ordinal)
-            .ToList();
+        var endpoints = new EndpointOccupancy(snap);
+        var capacity = new LayerCapacity(snap, _cfg.Layer);
+        var ordered = OrderJobs(snap, vehicles, energy, endpoints);
         var skipped = new List<SkippedJob>();
         var rows = new List<Row>();
         var scannedIds = new List<string>();
@@ -69,58 +69,59 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         var portUsed = new Dictionary<string, int>(StringComparer.Ordinal);
         var lanes = snap.Lanes.ToDictionary(l => l.LaneId);
         bool scanTruncated = false;
-        foreach (var job in ordered)
-        {
-            if (scannedIds.Count >= budget.MaxJobsScanned)
-            {
-                scanTruncated = true;
-                skipped.Add(new SkippedJob(job.JobId, SkipReason.NotScanned));
-                continue;
-            }
-            scannedIds.Add(job.JobId);
-            if (!job.PreconditionsMet) { skipped.Add(new SkippedJob(job.JobId, SkipReason.PreconditionNotMet)); continue; }
-            if (job.ServicePointKey is not null && spSeen.Contains(job.ServicePointKey))
-            { skipped.Add(new SkippedJob(job.JobId, SkipReason.ServicePointBusy, job.ServicePointKey)); continue; }
-            if (job.PortKey is not null)
-            {
-                int remain = snap.PortRemaining.TryGetValue(job.PortKey, out var r) ? r : int.MaxValue;
-                if (portUsed.GetValueOrDefault(job.PortKey) >= remain)
-                { skipped.Add(new SkippedJob(job.JobId, SkipReason.PortFull, job.PortKey)); continue; }
-            }
-            // yzc: 【章节12-Shk-策略模块】§3.2 巷道准入不做派车期容量限制：同一巷道可同时准入多单，冲突交执行期方向锁 / 判据①（ST-25）
+        int trialsUsed = 0, cursor = 0, evaluated = 0;
 
-            // yzc: 准入不刷新 OrderTimeUtc；被跳过的作业保持原位置下一轮按原键参与
-            if (job.ServicePointKey is not null) spSeen.Add(job.ServicePointKey);
-            if (job.PortKey is not null) portUsed[job.PortKey] = portUsed.GetValueOrDefault(job.PortKey) + 1;
-            rows.Add(new Row { Job = job });
-        }
-
-        // ---------- ② 边级过滤 + 时间下界排序（粗筛）----------
-        var endpoints = new EndpointOccupancy(snap);
-        for (int ri = 0; ri < rows.Count; ri++)
+        // 取下一批有车可试的单（粗筛过的行下标）。派不了的单（起终点被占、该层已满、前置没满足等）只记原因、不占名额，
+        // 免得排在前面的一串派不了的单把后面的全堵住；MaxJobsScanned 只限制真正要试算的单数
+        List<int> Admit(int want)
         {
-            var row = rows[ri];
-            var reasons = new List<SkipReason>();
-            row.Held = endpoints.Of(row.Job.Pickup, row.Job.Dropoff);
-            for (int ci = 0; ci < vehicles.Count; ci++)
+            var added = new List<int>();
+            while (added.Count < want && cursor < ordered.Count)
             {
-                var v = vehicles[ci];
-                var why = EdgeFilter(row.Job, v, energy[v.RmsId]);
-                if (why is not null) { reasons.Add(why.Value); continue; }
-                // 起终点被别的车占住：除占位车自己外谁去都不可行，不进试算（占位车自己能接就由它接）
-                if (row.Held.Quarantined || row.Held.Vehicles.Any(r => r != v.RmsId)) { reasons.Add(SkipReason.EndpointOccupied); continue; }
-                var lb = planner.JobLowerBoundTicks(Request(snap, row.Job, v));
-                if (lb is null) { reasons.Add(SkipReason.Infeasible); continue; }   // yzc: 拓扑确定不可达
-                row.Ranked.Add((ci, lb.Value));
+                if (evaluated >= budget.MaxJobsScanned || trialsUsed >= budget.MaxTrialsPerRound) { scanTruncated = true; break; }
+                var job = ordered[cursor++];
+                scannedIds.Add(job.JobId);
+                if (!job.PreconditionsMet) { skipped.Add(new SkippedJob(job.JobId, SkipReason.PreconditionNotMet)); continue; }
+                if (job.ServicePointKey is not null && spSeen.Contains(job.ServicePointKey))
+                { skipped.Add(new SkippedJob(job.JobId, SkipReason.ServicePointBusy, job.ServicePointKey)); continue; }
+                if (job.PortKey is not null)
+                {
+                    int remain = snap.PortRemaining.TryGetValue(job.PortKey, out var left) ? left : int.MaxValue;
+                    if (portUsed.GetValueOrDefault(job.PortKey) >= remain)
+                    { skipped.Add(new SkippedJob(job.JobId, SkipReason.PortFull, job.PortKey)); continue; }
+                }
+                // yzc: 【章节12-Shk-策略模块】§3.2 巷道准入不做派车期容量限制：同一巷道可同时准入多单，冲突交执行期方向锁 / 判据①（ST-25）
+
+                // yzc: 准入不刷新 OrderTimeUtc；被跳过的作业保持原位置下一轮按原键参与
+                if (job.ServicePointKey is not null) spSeen.Add(job.ServicePointKey);
+                if (job.PortKey is not null) portUsed[job.PortKey] = portUsed.GetValueOrDefault(job.PortKey) + 1;
+
+                // ---------- ② 边级过滤 + 时间下界排序（粗筛）----------
+                var row = new Row { Job = job, Held = endpoints.Of(job.Pickup, job.Dropoff) };
+                rows.Add(row);
+                var reasons = new List<SkipReason>();
+                for (int ci = 0; ci < vehicles.Count; ci++)
+                {
+                    var v = vehicles[ci];
+                    var why = EdgeFilter(job, v, energy[v.RmsId]);
+                    if (why is not null) { reasons.Add(why.Value); continue; }
+                    if (capacity.FullLayer(v.RmsId, LayersOf(job)) is int full) { reasons.Add(SkipReason.LayerFull); row.FullText = capacity.Text(full); continue; }
+                    // 起终点被别的车占住：除占位车自己外谁去都不可行，不进试算（占位车自己能接就由它接）
+                    if (row.Held.Quarantined || row.Held.Vehicles.Any(r => r != v.RmsId)) { reasons.Add(SkipReason.EndpointOccupied); continue; }
+                    var lb = planner.JobLowerBoundTicks(Request(snap, job, v));
+                    if (lb is null) { reasons.Add(SkipReason.Infeasible); continue; }   // yzc: 拓扑确定不可达
+                    row.Ranked.Add((ci, lb.Value));
+                }
+                if (row.Ranked.Count == 0) { row.FilterReason = MostSpecific(reasons); continue; }
+                // yzc: 平局 RmsId（列下标即 RmsId 升序）
+                row.Ranked.Sort((a, b) => a.Lb != b.Lb ? a.Lb.CompareTo(b.Lb) : a.Col.CompareTo(b.Col));
+                evaluated++;
+                added.Add(rows.Count - 1);
             }
-            // yzc: 平局 RmsId（列下标即 RmsId 升序）
-            row.Ranked.Sort((a, b) => a.Lb != b.Lb ? a.Lb.CompareTo(b.Lb) : a.Col.CompareTo(b.Col));
-            if (row.Ranked.Count == 0)
-                row.FilterReason = vehicles.Count == 0 ? SkipReason.NoCandidateVehicle : MostSpecific(reasons);
+            return added;
         }
 
         // ---------- ② 两段时空试算（预算：试算次数 / 单次节点 / 轮内展开总量）----------
-        int trialsUsed = 0;
         long expansionsUsed = 0;
         var edges = new List<MatchEdge>();
         var edgeInfo = new Dictionary<(int, int), (JobTrialResult Trial, AssignmentCost Cost)>();
@@ -166,52 +167,81 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
             }
         }
 
-        var first = new List<Trial>();
-        foreach (var (row, ri) in rows.Select((r, i) => (r, i)))
-        {
-            foreach (var (col, _) in row.Ranked.Take(d.K))
-            {
-                if (trialsUsed + first.Count >= budget.MaxTrialsPerRound) { row.AnyUntriedBudget = true; break; }
-                first.Add(new Trial(ri, col));
-                row.Tried++;
-            }
-        }
-        RunTrials(first);
-
         // ---------- ③ 第一级：增广选行 ----------
+        // 选行按行序贪心：车都配上以后，后面的单不可能再入选，也不影响前面的结果，所以不用看完所有单
         var ops = new OperationCounter(budget.MaxMatchingOperations);
-        var sel = RowSelector.Select(rows.Count, vehicles.Count, edges, ops);
-
-        // yzc: 扩 K（KMax>K 才启用，默认关闭）：从失败行的交替可达行集合 H 补试，增边后从首行重跑第一级；最多一次扩展轮
-        if (d.KMax > d.K && sel.SelectionComplete)
+        var sel = new RowSelectionResult(Array.Empty<int>(), new Dictionary<int, int>(), true, null);
+        var colOrder = Enumerable.Range(0, vehicles.Count).ToList();   // yzc: 列已按 RmsId 升序
+        bool expandedK = false;
+        CostAssignmentResult level2;
+        while (true)
         {
-            var selectedSet = sel.SelectedRows.ToHashSet();
-            var failed = Enumerable.Range(0, rows.Count).Where(r => !selectedSet.Contains(r) && rows[r].Ranked.Count > rows[r].Tried).ToList();
-            bool freeCol = vehicles.Count > sel.Matching.Count;
-            if (failed.Count > 0 && freeCol)
+            while (sel.SelectionComplete && sel.SelectedRows.Count < vehicles.Count)
             {
-                var h = RowSelector.AlternatingReachableRows(rows.Count, edges, sel.Matching, failed);
-                var extra = new List<Trial>();
-                foreach (int ri in h.OrderBy(x => x))
-                {
-                    var row = rows[ri];
-                    while (row.Tried < Math.Min(d.KMax, row.Ranked.Count))
+                var added = Admit(Math.Max(4, 2 * (vehicles.Count - sel.SelectedRows.Count)));
+                if (added.Count == 0) break;
+                var first = new List<Trial>();
+                foreach (int ri in added)
+                    foreach (var (col, _) in rows[ri].Ranked.Take(d.K))
                     {
-                        if (trialsUsed + extra.Count >= budget.MaxTrialsPerRound) { row.AnyUntriedBudget = true; break; }
-                        extra.Add(new Trial(ri, row.Ranked[row.Tried].Col));
-                        row.Tried++;
+                        if (trialsUsed + first.Count >= budget.MaxTrialsPerRound) { rows[ri].AnyUntriedBudget = true; break; }
+                        first.Add(new Trial(ri, col));
+                        rows[ri].Tried++;
                     }
-                }
-                RunTrials(extra);
-                if (extra.Count > 0) sel = RowSelector.Select(rows.Count, vehicles.Count, edges, ops);
+                RunTrials(first);
+                sel = RowSelector.Select(rows.Count, vehicles.Count, edges, ops);
             }
+
+            // yzc: 扩 K（KMax>K 才启用，默认关闭）：从失败行的交替可达行集合 H 补试，增边后从首行重跑第一级；最多一次扩展轮
+            if (!expandedK && d.KMax > d.K && sel.SelectionComplete && vehicles.Count > sel.Matching.Count)
+            {
+                var selectedSet = sel.SelectedRows.ToHashSet();
+                var failed = Enumerable.Range(0, rows.Count).Where(r => !selectedSet.Contains(r) && rows[r].Ranked.Count > rows[r].Tried).ToList();
+                if (failed.Count > 0)
+                {
+                    expandedK = true;
+                    var h = RowSelector.AlternatingReachableRows(rows.Count, edges, sel.Matching, failed);
+                    var extra = new List<Trial>();
+                    foreach (int ri in h.OrderBy(x => x))
+                    {
+                        var row = rows[ri];
+                        while (row.Tried < Math.Min(d.KMax, row.Ranked.Count))
+                        {
+                            if (trialsUsed + extra.Count >= budget.MaxTrialsPerRound) { row.AnyUntriedBudget = true; break; }
+                            extra.Add(new Trial(ri, row.Ranked[row.Tried].Col));
+                            row.Tried++;
+                        }
+                    }
+                    RunTrials(extra);
+                    if (extra.Count > 0) sel = RowSelector.Select(rows.Count, vehicles.Count, edges, ops);
+                }
+            }
+
+            // ---------- ④ 第二级：矩形最小 Σ 代价覆盖 ----------
+            level2 = sel.SelectedRows.Count == 0
+                ? new CostAssignmentResult(new Dictionary<int, int>(), 0, true, true)
+                : MinCostAssigner.Solve(sel.SelectedRows, colOrder, edges, sel.Matching, ops);
+            // 超员时每次至少去掉一条边，去掉后空出来的车接着往后看单，所以循环必定结束
+            if (!TrimOverfull(level2.Assignment)) break;
+            sel = RowSelector.Select(rows.Count, vehicles.Count, edges, ops);
         }
 
-        // ---------- ④ 第二级：矩形最小 Σ 代价覆盖 ----------
-        var colOrder = Enumerable.Range(0, vehicles.Count).ToList();   // yzc: 列已按 RmsId 升序
-        CostAssignmentResult level2 = sel.SelectedRows.Count == 0
-            ? new CostAssignmentResult(new Dictionary<int, int>(), 0, true, true)
-            : MinCostAssigner.Solve(sel.SelectedRows, colOrder, edges, sel.Matching, ops);
+        // 这一轮进某层的车超过剩余名额：按作业键序留下名额以内的，该层其余进层的边去掉；有超员返回 true
+        bool TrimOverfull(IReadOnlyDictionary<int, int> assignment)
+        {
+            var cap = new LayerCapacity(snap, _cfg.Layer);
+            var kept = new HashSet<(int Row, int Col)>();
+            var over = new HashSet<int>();
+            foreach (var (r, c) in assignment.OrderBy(x => x.Key))
+            {
+                var layers = LayersOf(rows[r].Job);
+                if (cap.FullLayer(vehicles[c].RmsId, layers) is int full) { over.Add(full); rows[r].FullText = cap.Text(full); }
+                else { cap.Enter(vehicles[c].RmsId, layers); kept.Add((r, c)); }
+            }
+            if (over.Count == 0) return false;
+            edges.RemoveAll(e => !kept.Contains((e.Row, e.Col)) && LayersOf(rows[e.Row].Job).Any(l => over.Contains(l) && vehicles[e.Col].Pose.Layer != l));
+            return true;
+        }
 
         // ---------- ⑤ 输出 ----------
         var assignments = new List<Assignment>();
@@ -229,21 +259,23 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
 
         var assignedRows = level2.Assignment.Keys.ToHashSet();
         bool anyIncompleteRow = false;
+        var rowsWithEdge = edges.Select(e => e.Row).ToHashSet();
         for (int ri = 0; ri < rows.Count; ri++)
         {
             if (assignedRows.Contains(ri)) continue;
             var row = rows[ri];
-            bool hasEdge = edges.Any(e => e.Row == ri);
+            bool hasEdge = rowsWithEdge.Contains(ri);
             bool untriedBeyondK = row.Ranked.Count > row.Tried;   // yzc: 粗筛外未查
             if (row.AnyUnknown || row.AnyUntriedBudget || untriedBeyondK) anyIncompleteRow = true;
             SkipReason reason =
                 row.FilterReason is SkipReason fr ? fr
+                : !hasEdge && row.FullText is not null ? SkipReason.LayerFull
                 : hasEdge ? (sel.StoppedAtRow is int stop && ri >= stop ? SkipReason.MatchingBudgetExhausted : SkipReason.NotSelected)
                 : row.AnyUntriedBudget ? SkipReason.TrialBudgetExhausted
                 : row.AnyUnknown ? SkipReason.TrialUnknown
                 : row.AnyEnergyFail ? SkipReason.EnergyInsufficient
                 : SkipReason.Infeasible;
-            var detail = new[] { row.Held.Text, untriedBeyondK ? $"K 外未查 {row.Ranked.Count - row.Tried} 车" : null }.Where(x => x is not null).ToList();
+            var detail = new[] { row.Held.Text, reason == SkipReason.LayerFull ? row.FullText : null, untriedBeyondK ? $"K 外未查 {row.Ranked.Count - row.Tried} 车" : null }.Where(x => x is not null).ToList();
             skipped.Add(new SkippedJob(row.Job.JobId, reason, detail.Count == 0 ? null : string.Join("；", detail), row.Held.Text is null ? null : row.Held.Vehicles));
         }
 
@@ -253,7 +285,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         var scope = new MatchingScope(scannedIds, sel.SelectedRows.Select(r => rows[r].Job.JobId).ToList(),
             vehicles.Select(v => v.RmsId).ToList(), graphHash);
         return new AssignmentResult(assignments, skipped, isComplete, selectionComplete,
-            selectionComplete && level2.CostOptimal, scope, trialsUsed, expansionsUsed, ops.Used, hash, deterministic);
+            selectionComplete && level2.CostOptimal, scope, trialsUsed, expansionsUsed, ops.Used, hash, deterministic, NotReached: ordered.Count - cursor);
     }
 
     #region 过滤 / 试算 / 代价
@@ -261,6 +293,40 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
     /// <summary>yzc: 候选车硬过滤（§3.2）：场地 Running 已在入口判；车 Idle、无路线/排队/续程/取消/下发未知；无活动认领。</summary>
     // yzc: 【章节12-Shk-策略模块】E-12：候选口径唯一映射（与快照 Blocks / 置脏签名同源）
     private static bool IsCandidate(StrategyVehicle v) => Rules.DispatchEligibility.IsCandidate(v);
+
+    private static int[] LayersOf(StrategyJob job) =>
+        job.Pickup.Layer == job.Dropoff.Layer ? new[] { job.Pickup.Layer } : new[] { job.Pickup.Layer, job.Dropoff.Layer };
+
+    /// <summary>
+    /// 新作业的排队顺序：优先级降序 → 下单时间升序 → JobId。
+    /// 层多车少时，严格按下单时间会让车做一单换一层，时间都花在提升机上。所以同优先级内，本层正好有车能做的单按原时间排，
+    /// 要别层的车过来做的单按晚下单 CrossLayerOrderDelaySec 秒排：车先做完本层的活再走，而别层的单最多被晚这么久的单插到前面，不会一直等。
+    /// 一层有几台能接单的车，就有几单算"本层能做"；同层各单的先后不变。
+    /// </summary>
+    private List<StrategyJob> OrderJobs(StrategySnapshot snap, List<StrategyVehicle> vehicles, IReadOnlyDictionary<int, EnergyEstimator.Available> energy, EndpointOccupancy endpoints)
+    {
+        var ordered = snap.Jobs
+            .Where(j => j.Status == JobStatus.New && j.Segment == 1)   // yzc: 段2续派不是新作业，不重新指派
+            .OrderByDescending(j => j.Priority).ThenBy(j => j.OrderTimeUtc).ThenBy(j => j.JobId, StringComparer.Ordinal)
+            .ToList();
+        int delay = _cfg.Layer.CrossLayerOrderDelaySec;
+        if (delay <= 0 || !_cfg.Layer.AllowChangeLayer) return ordered;
+        var free = vehicles.GroupBy(v => v.Pose.Layer).ToDictionary(g => g.Key, g => g.ToList());
+        var at = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        foreach (var j in ordered)
+        {
+            bool local = false;
+            if (j.PreconditionsMet && free.TryGetValue(j.Pickup.Layer, out var here)
+                && endpoints.Of(j.Pickup, j.Dropoff) is { Quarantined: false } held
+                && here.FirstOrDefault(v => EdgeFilter(j, v, energy[v.RmsId]) is null && held.Vehicles.All(r => r == v.RmsId)) is { } own)
+            {
+                here.Remove(own);
+                local = true;
+            }
+            at[j.JobId] = local ? j.OrderTimeUtc : j.OrderTimeUtc.AddSeconds(delay);
+        }
+        return ordered.OrderByDescending(j => j.Priority).ThenBy(j => at[j.JobId]).ThenBy(j => j.JobId, StringComparer.Ordinal).ToList();
+    }
 
     private SkipReason? EdgeFilter(StrategyJob job, StrategyVehicle v, EnergyEstimator.Available e)
     {
@@ -281,7 +347,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
     private static SkipReason MostSpecific(List<SkipReason> reasons)
     {
         // yzc: 多车各自原因不同时，取"最接近可行"的原因，便于业务判断留池等待
-        foreach (var r in new[] { SkipReason.EndpointOccupied, SkipReason.EnergyUnknown, SkipReason.EnergyInsufficient, SkipReason.Infeasible,
+        foreach (var r in new[] { SkipReason.EndpointOccupied, SkipReason.LayerFull, SkipReason.EnergyUnknown, SkipReason.EnergyInsufficient, SkipReason.Infeasible,
                      SkipReason.LayerChangeForbidden, SkipReason.CapabilityMismatch })
             if (reasons.Contains(r)) return r;
         return SkipReason.NoCandidateVehicle;

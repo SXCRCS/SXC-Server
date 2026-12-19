@@ -21,7 +21,7 @@ namespace Kean.Domain.Device.CommandHandlers
     /// TCP 设备连接命令处理程序
     /// </summary>
     /// <remarks>
-    /// 设备参数（WCS_DEVICE.Parameter）的 connection 等于连接类型的设备，都归这一个连接管理。
+    /// 设备参数（T_DEVICE_MAIN.DEVICE_PARAMS）的 connection 等于连接类型的设备，都归这一个连接管理。
     /// 每帧走快路：解码一次、推送监控、刷新内存状态、立即回 ack，不访问数据库；
     /// 然后每帧建独立 scope 执行 AutoReceiveTcpCommand（带 Changed）：Handler 每帧把状态推给调度内核（只入队），原业务只在状态变化时处理。
     /// 连接断开时也执行一次 AutoReceiveTcpCommand（State = Offline），让内核立即判离线。

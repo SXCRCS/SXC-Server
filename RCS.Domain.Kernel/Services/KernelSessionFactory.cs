@@ -108,7 +108,7 @@ public sealed class KernelSessionFactory(
             AckTimeoutMs = g.AckTimeoutMs, MaxResend = g.MaxResend, OfflineMs = g.OfflineMs, SettleFrames = g.SettleFrames, IdleFrames = g.IdleFrames, MinSettleIntervalMs = g.MinSettleIntervalMs,
             StopEvidenceTimeoutMs = g.StopEvidenceTimeoutMs, PermitRetryMs = g.PermitRetryMs, TelemetryPeriodMs = g.TelemetryPeriodMs,
             MaxSegmentCells = g.MaxSegmentCells, TimerMs = g.TimerMs, Shadow = mode == KernelMode.Shadow,
-            MailboxWarnDepth = g.MailboxWarnDepth, NoProgressMs = g.NoProgressMs,
+            MailboxWarnDepth = g.MailboxWarnDepth, NoProgressMs = g.NoProgressMs, LiftResumeWaitMs = g.LiftResumeWaitMs,
         };
         var model = vehicleModels.CreateAdapter();
         var clock = new MonotonicClock();
@@ -136,7 +136,7 @@ public sealed class KernelSessionFactory(
         var known = (await runtime.QueryAsync().ConfigureAwait(false)).Vehicles.Select(v => v.RmsId).ToHashSet();
         logger.LogInformation(DomainParameter.LogEventId, "内核恢复完成：库里车辆 {Vehicles} 台，取回活动设备任务 {Tasks} 条。", known.Count, adopted);
         foreach (var rms in known.Where(r => !link.DeviceNos.ContainsKey(r)))
-            logger.LogWarning(DomainParameter.LogEventId, "库里的车 {Rms} 不在当前链路配置里（WCS_DEVICE 未配或已删除），它不会再有上报。", rms);
+            logger.LogWarning(DomainParameter.LogEventId, "库里的车 {Rms} 不在当前链路配置里（T_DEVICE_MAIN 没配这台四向车或已删除），它不会再有上报。", rms);
 
         var session = new KernelSession(mode, pub, runtime, gateway, link, clock, storeScope,
             log: s => logger.LogWarning(DomainParameter.LogEventId, "{Message}", s));
@@ -171,6 +171,9 @@ public sealed class KernelSessionFactory(
         };
         var cfg = (baseCfg with { Dispatch = dispatch, Charging = charging, Layer = layer }).Validate();
         var chargers = ChargersOf(map, session.Publication.Codes);
+        if (cfg.Layer.MaxVehicles is { } caps && map.Layers is { Count: > 1 } ls && ls.All(caps.ContainsKey) && ls.Sum(l => caps[l]) <= session.Link.DeviceNos.Count)
+            logger.LogWarning(DomainParameter.LogEventId, "各层车数上限加起来是 {Sum} 台，不多于车数 {Count} 台：车停满后没有一层有空名额，车会换不了层，请调大。",
+                ls.Sum(l => caps[l]), session.Link.DeviceNos.Count);
         if (charging.Enabled && chargers.Count == 0)
             logger.LogWarning(DomainParameter.LogEventId, "内核充电已启用，但地图上没有充电格（Kernel:Map:ChargerDicts 未配或字典为空），车不会被派去充电。");
 
@@ -192,8 +195,8 @@ public sealed class KernelSessionFactory(
         logger.LogInformation(DomainParameter.LogEventId, "派车执行器已组装：加载未结束作业 {Jobs} 条（策略配置版本 {Version}，充电 {Charging}，触发 {Low}% / 结束 {Full}%，充电位 {Chargers} 个）。",
             loaded, cfg.Version, cfg.Charging.Enabled ? "开" : "关", cfg.Charging.ChargeThreshold, cfg.Charging.ResumeThreshold, chargers.Count);
         if (cfg.Layer.LayerRebalanceEnabled)
-            logger.LogInformation(DomainParameter.LogEventId, "层均衡已启用：评估周期 {Period} 秒，防抖 {Debounce} 秒，允许换层电量 {Soc}，允许换层任务数 {Limit}，有避让点的层 {Layers} 个。",
-                cfg.Layer.EvalPeriodSeconds, cfg.Layer.DebounceSeconds, cfg.Layer.AllowChangeLayerSoc?.ToString() ?? "未配", cfg.Layer.AllowChangeLayerTaskLimit?.ToString() ?? "未配",
+            logger.LogInformation(DomainParameter.LogEventId, "自动调车已启用：评估周期 {Period} 秒，防抖 {Debounce} 秒，到层后至少停留 {Stay} 秒，允许换层电量 {Soc}，有避让点的层 {Layers} 个。",
+                cfg.Layer.EvalPeriodSeconds, cfg.Layer.DebounceSeconds, cfg.Layer.MinStaySeconds, cfg.Layer.AllowChangeLayerSoc?.ToString() ?? "未配",
                 cfg.Layer.FreeParkingCells?.Count ?? 0);
     }
 

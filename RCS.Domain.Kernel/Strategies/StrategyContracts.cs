@@ -84,7 +84,8 @@ public sealed record StrategyVehicle(
     string? ActiveClaimJobId,         // yzc: 作业存储中的活动认领（作业/充电/移位），非空即不可派新单
     DispatchPurpose? ActivePurpose,
     double RemainingIntentEnergyWh = 0,   // yzc: 在途车剩余意图能耗估算（§4.2 在途处置）
-    Pose? RemainingIntentEndPose = null);
+    Pose? RemainingIntentEndPose = null,
+    IReadOnlyList<int>? HeadingLayers = null);   // 正在换层去的层（路线终点、排队目标、认领的作业 / 充电 / 移位），按先后，最后一个是最终层；不含当前层，没有为 null
 
 /// <summary>yzc: 快照中的作业（§2 Jobs）。</summary>
 public sealed record StrategyJob(
@@ -192,7 +193,7 @@ public interface ITrialPlanner
 
 public enum SkipReason
 {
-    NotScanned,            // yzc: 超出 MaxJobsScanned，本轮未看
+    NotScanned,            // 不再使用：本轮没看到的单只计数（AssignmentResult.NotReached），不逐单列
     PreconditionNotMet,
     ServicePointBusy,      // yzc: 同服务点/同货物本轮已有更前的一单
     PortFull,
@@ -200,6 +201,7 @@ public enum SkipReason
     NoCandidateVehicle,    // yzc: 无通过硬过滤的车
     CapabilityMismatch,
     LayerChangeForbidden,
+    LayerFull,             // 本层没有能接单的车，要去的层车数又已到上限（Kernel:Layer:MaxVehicles），别层的车不能进
     EnergyInsufficient,
     EnergyUnknown,
     EndpointOccupied,      // 起点或终点被别的车占住（或被隔离），谁去都不可行：挂起等它离开，不试算
@@ -239,7 +241,8 @@ public sealed record AssignmentResult(
     long MatchingOperationsUsed,
     string InputHash,
     bool Deterministic = true,        // yzc: 急停触发时为 false
-    string? RejectedReason = null);   // yzc: 整轮拒绝原因（预算不一致/非 Running 等）
+    string? RejectedReason = null,    // yzc: 整轮拒绝原因（预算不一致/非 Running 等）
+    int NotReached = 0);              // 排在后面、本轮没看的单数（车已配完，或试算预算用完）
 
 #endregion
 

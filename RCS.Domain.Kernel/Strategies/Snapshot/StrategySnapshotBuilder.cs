@@ -171,6 +171,17 @@ public sealed class StrategySnapshotBuilder
                 remainEnd = route.Poses[^1];
             }
 
+            // 正在去哪些层（每层车数上限用）：路线终点、排队目标（人工移车没有认领，只能从这两项看出来）、认领的作业
+            var heading = new List<int>();
+            if (remainEnd is { } re) heading.Add(re.Layer);
+            if (v.PendingGoal is int pg) heading.Add(_map.LayerOf(pg));
+            if (claim is not null)
+            {
+                if (claim.Segment == 1 && claim.Status != JobStatus.PickedUp) heading.Add(claim.Pickup.Layer);
+                heading.Add(claim.Dropoff.Layer);
+            }
+            heading = heading.Where(l => l != v.LastConfirmed.Layer).Distinct().ToList();
+
             var ctx = new MotionContext(v.LastConfirmed.Axis, v.Height, v.Load, true, prof.TimingMultiplier);
             // yzc: 局部代次：本车位姿/层、水位/路线、可派状态、请求、冻结、收尾、高度载货变化即变；他车变化不影响本车
             // shk：【P0-A】代次改为车辆依据指纹 VehicleBasis.Of（无状态纯函数）：内核在提交准入时按当前车辆视图重算比对，不再由本类维护计数器
@@ -180,7 +191,7 @@ public sealed class StrategySnapshotBuilder
 
             vehicles.Add(new StrategyVehicle(v.RmsId, v.ModelId, prof.TimingMultiplier, v.State, v.LastConfirmed, ctx, v.RouteId, v.RequestId, gen,
                 blocks, _telemetry.Latest(v.RmsId), cfg.Charging.EnergyModelVersion, prof.Capability ?? new VehicleCapability(),
-                claim?.JobId, purpose, remainWh, remainEnd));
+                claim?.JobId, purpose, remainWh, remainEnd, heading.Count > 0 ? heading : null));
 
             // ---- 占用投影 ----
             if (activeRoute)

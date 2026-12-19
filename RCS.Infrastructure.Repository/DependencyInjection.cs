@@ -41,7 +41,6 @@ namespace Kean.Infrastructure.Repository
             services.AddScoped<Domain.Device.Repositories.ICellCommonRepository, CellCommonRepository>();
             services.AddScoped<Domain.Device.Repositories.IRmsInstructionsRepository, RmsInstructionsRepository>();
             services.AddScoped<Domain.Device.Repositories.IWcsDevieRepository, WcsDevieRepository>();
-            services.AddScoped<Domain.Device.Repositories.IV_DeviceMainRepository, V_DeviceMainRepository>();
 
             services.AddScoped<Domain.Kernel.Repositories.ISiteMapRepository, SiteMapRepository>();
             services.AddScoped<Domain.Kernel.Repositories.IKernelRuntimeRepository, KernelRuntimeRepository>();

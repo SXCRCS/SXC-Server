@@ -129,22 +129,6 @@ namespace Kean.Application.Command.Implements
 
 
 
-        /// <summary>
-        /// 充电桩状态
-        /// </summary>
-        /// <param name="id"></param>
-        /// <param name="loaded"></param>
-        /// <returns></returns>
-        public async System.Threading.Tasks.Task ManualUpdateChargeStation(string id, bool loaded)
-        {
-
-            var command = new ManualUpdateChargeStationCommand();
-            command.Id = id;
-            command.cellStatus = loaded;
-            await commandBus.Execute(command);
-
-        }
-
        /// <summary>
        /// 禁用所有车
        /// </summary>

@@ -57,7 +57,8 @@ public sealed class LegacyDictConfigAdapter(
             EmptyNoEntryDicts = new() { "空载不能通行", "空载轨道的其他车也不能通行" },
             PolicyDicts = new()
             {
-                "一层自由避让点", "二层自由避让点", "三层自由避让点", "小黑屋1", "小黑屋2", "小黑屋3", "1层安全区", "2层安全区", "3层安全区",
+                "一层自由避让点", "二层自由避让点", "三层自由避让点", "四层自由避让点", "五层自由避让点", "六层自由避让点",
+                "七层自由避让点", "八层自由避让点", "九层自由避让点", "十层自由避让点", "十一层自由避让点", "小黑屋1", "小黑屋2", "小黑屋3", "1层安全区", "2层安全区", "3层安全区",
                 "不分配任务的电量", "完全不分配任务的电量", "空闲车电量", "允许换层电量", "MaxVehiclesPerLayer", "MaxVehiclesPerLayerInScarce",
                 "HighLoadThreshold", "LowLoadThreshold", "CriticalTaskThreshold", "PeakTaskLimit", "MinIdleVehiclesOnTaskLayer", "reservedVehicleLayer",
                 "每层入库口最大车辆数", "出库最大等待百分比", "空车权重增加",
@@ -203,16 +204,24 @@ public sealed class LegacyDictConfigAdapter(
         };
     }
 
+    /// <summary>
+    /// 某层自由避让点的字典名：一层自由避让点 … 十层自由避让点、十一层自由避让点 … 十九层自由避让点；超出 1~19 层没有对应的名字
+    /// </summary>
+    public static string? ParkingDictName(int layer) => layer switch
+    {
+        >= 1 and <= 10 => $"{"一二三四五六七八九十"[layer - 1]}层自由避让点",
+        > 10 and < 20 => $"十{"一二三四五六七八九"[layer - 11]}层自由避让点",
+        _ => null,
+    };
+
     public async Task<LayerConfig> BuildLayerConfigAsync(LayerConfig baseline, SiteMap map, CellCodeIndex codes)
     {
         var layers = map.Layers is { Count: > 0 } ls ? ls.ToList() : new List<int> { map.Layer };
-        string? ParkKey(int ly) => ly is >= 1 and <= 10 ? "一二三四五六七八九十"[ly - 1] + "层自由避让点" : null;
         var keys = new List<string>
         {
-            "允许换层电量", "允许换层", "MaxVehiclesPerLayerInScarce", "HighLoadThreshold", "LowLoadThreshold", "MaxVehiclesPerLayer",
-            "CriticalTaskThreshold", "MinIdleVehiclesOnTaskLayer", "PeakTaskLimit", "reservedVehicleLayer",
+            "允许换层电量", "MaxVehiclesPerLayer", "reservedVehicleLayer",
         };
-        foreach (var ly in layers) if (ParkKey(ly) is { } pk) keys.Add(pk);
+        foreach (var ly in layers) if (ParkingDictName(ly) is { } pk) keys.Add(pk);
         var dict = await maps.LoadDictAsync(keys).ConfigureAwait(false);
         string? Raw(string key) => dict.TryGetValue(key, out var rv) && !string.IsNullOrWhiteSpace(rv) ? rv.Trim() : null;
         int PosInt(string key, int def)
@@ -221,18 +230,12 @@ public sealed class LegacyDictConfigAdapter(
             logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 {Key} 没有有效值，按缺省 {Default}。", key, def);
             return def;
         }
-        double PosDouble(string key, double def)
-        {
-            if (double.TryParse(Raw(key), out var d) && d > 0) return d;
-            logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 {Key} 没有有效值，按缺省 {Default}。", key, def);
-            return def;
-        }
         Dictionary<int, IReadOnlyList<int>> Parking()
         {
             var parking = new Dictionary<int, IReadOnlyList<int>>();
             foreach (var ly in layers)
             {
-                if (ParkKey(ly) is not { } key)
+                if (ParkingDictName(ly) is not { } key)
                 {
                     logger.LogWarning(DomainParameter.LogEventId, "层均衡：第 {Layer} 层没有对应的自由避让点字典名，不向该层调车。", ly);
                     continue;
@@ -250,27 +253,33 @@ public sealed class LegacyDictConfigAdapter(
             }
             return parking;
         }
+        // 每层车数上限和派车排序不依赖提升机，先填好
+        var o = options.Layer;
+        var caps = o.DefaultMaxVehicles > 0 ? layers.ToDictionary(l => l, _ => o.DefaultMaxVehicles) : new Dictionary<int, int>();
+        foreach (var (key, n) in o.MaxVehicles)
+        {
+            if (int.TryParse(key, out int ly) && layers.Contains(ly) && n >= 0) caps[ly] = n;
+            else logger.LogWarning(DomainParameter.LogEventId, "Kernel:Layer:MaxVehicles 的 {Key} = {Value} 无效（层号不在地图上或台数为负），这一项不生效。", key, n);
+        }
+        foreach (var (ly, _) in caps.Where(x => x.Value == 0))
+            logger.LogWarning(DomainParameter.LogEventId, "第 {Layer} 层车数上限设成了 0：系统不会派车去这一层，这一层的任务要等本层的车做。", ly);
+        logger.LogInformation(DomainParameter.LogEventId, "每层车数上限：{Caps}。",
+            caps.Count == 0 ? "没有设置" : string.Join("，", caps.OrderBy(x => x.Key).Select(x => $"第 {x.Key} 层 {x.Value} 台")));
+        baseline = baseline with { MaxVehicles = caps.Count > 0 ? caps : null, CrossLayerOrderDelaySec = o.CrossLayerOrderDelaySec };
         // 自由避让点不只给层均衡用：满电离桩也停到这里，没有提升机时同样要读
         if (!baseline.LayerRebalanceEnabled) return baseline with { FreeParkingCells = Parking() };
         double? soc = null;
         if (double.TryParse(Raw("允许换层电量"), out var socV) && socV >= 0 && socV <= 100) soc = socV;
         else logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 允许换层电量 没有有效值（0~100），层均衡不选车，请先配置。");
-        int? limit = null;
-        if (int.TryParse(Raw("允许换层"), out var limitV) && limitV >= 0) limit = limitV;
-        else logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 允许换层 没有有效值，层均衡不选车，请先配置。");
         var reserved = (Raw("reservedVehicleLayer") ?? "").Split(new[] { ';', ',', '；', '，' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(x => int.TryParse(x, out var rn) ? rn : 0).Where(x => x > 0).Distinct().ToList();
         if (reserved.Count == 0) logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 reservedVehicleLayer 没有有效值，保留车层按第 1 层。");
         return baseline with
         {
-            AllowChangeLayerSoc = soc, AllowChangeLayerTaskLimit = limit,
-            MaxVehiclesPerLayerInScarce = PosInt("MaxVehiclesPerLayerInScarce", baseline.MaxVehiclesPerLayerInScarce),
-            HighLoadThreshold = PosDouble("HighLoadThreshold", baseline.HighLoadThreshold),
-            LowLoadThreshold = PosDouble("LowLoadThreshold", baseline.LowLoadThreshold),
+            AllowChangeLayerSoc = soc,
             MaxVehiclesPerLayer = PosInt("MaxVehiclesPerLayer", baseline.MaxVehiclesPerLayer),
-            CriticalTaskThreshold = PosInt("CriticalTaskThreshold", baseline.CriticalTaskThreshold),
-            MinIdleVehiclesOnTaskLayer = PosInt("MinIdleVehiclesOnTaskLayer", baseline.MinIdleVehiclesOnTaskLayer),
-            PeakTaskLimit = PosInt("PeakTaskLimit", baseline.PeakTaskLimit),
+            EvalPeriodSeconds = o.EvalPeriodSeconds, DebounceSeconds = o.DebounceSeconds, MinStaySeconds = o.MinStaySeconds,
+            MaxConcurrentMoves = o.MaxConcurrentMoves,
             ReservedLayers = reserved.Count > 0 ? reserved : null,
             FreeParkingCells = Parking(),
         };

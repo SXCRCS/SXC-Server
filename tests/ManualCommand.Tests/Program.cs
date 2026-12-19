@@ -3,6 +3,7 @@
 using Kean.Domain.Kernel.CommandHandlers;
 using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Legacy;
 using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Runtime;
 using Kean.Domain.Kernel.Strategies;
@@ -83,6 +84,9 @@ Check((await View(6)) is { PendingRegisterCell: null } v6 && v6.State != Vehicle
         new("s", 1, 1, 100, DateTime.UtcNow, DateTime.UtcNow, 1000, SiteRunState.Running, [], [], [], [],
             new Dictionary<string, int>(), occ, blocked, new DispatchBudget());
 
+    Check(LegacyDictConfigAdapter.ParkingDictName(1) == "一层自由避让点" && LegacyDictConfigAdapter.ParkingDictName(10) == "十层自由避让点"
+        && LegacyDictConfigAdapter.ParkingDictName(11) == "十一层自由避让点" && LegacyDictConfigAdapter.ParkingDictName(19) == "十九层自由避让点"
+        && LegacyDictConfigAdapter.ParkingDictName(0) is null && LegacyDictConfigAdapter.ParkingDictName(20) is null, "各层自由避让点的字典名，含 11 层");
     Check(!LayerParking.Configured(lc, 1) && LayerParking.Pick(Snap([], []), pmap, lc, 1) is null, "目标层没配自由避让点：不选格（人工按层移车拒绝）");
     Check(LayerParking.Configured(lc, 2) && LayerParking.Pick(Snap([], []), pmap, lc, 2) is { Layer: 2 } p1 && p1.CellIdx == G(2, 3, 1),
         "选离提升机最近的可停避让点，跳过禁停格和充电格");

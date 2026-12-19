@@ -166,6 +166,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
     // yzc: (层,格) → 他车占用窗；格键带层号，不同层同号格互不干扰（§5.2 要求 2）
     private readonly Dictionary<long, List<OccupancyWindow>> _windows = new();
     private readonly HashSet<long> _blocked = new();
+    private readonly List<OccupancyWindow> _forever = new();   // 没有结束时间的占用（停着的车、行驶车的终点）
     // yzc: 静态跳数缓存（反向 BFS，按目标格），线程安全：只读快照 + 锁保护的缓存
     private readonly Dictionary<long, int[]> _hops = new();
     private readonly object _hopLock = new();
@@ -190,6 +191,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             var k = Key(w.Layer, w.CellIdx);
             if (!_windows.TryGetValue(k, out var l)) _windows[k] = l = new List<OccupancyWindow>();
             l.Add(w);
+            if (w.To == Tick.Forever) _forever.Add(w);
         }
         foreach (var c in snap.BlockedCells) _blocked.Add(Key(map.LayerOf(c), c));   // 隔离格是全局格号，按它所在层登记（原来一律记成首层，其它层的隔离格不生效）
     }
@@ -320,6 +322,31 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         {
             if (_hops.TryGetValue(k, out var cached)) return cached;
         }
+        var dist = Flood(goalCell, null);
+        lock (_hopLock) { _hops[k] = dist; }
+        return dist;
+    }
+
+    /// <summary>
+    /// 避开本层停着不动的车（占用从 startTick 或更早开始、永久）和隔离格的跳数；本层没有这样的格返回 null，用静态跳数即可。
+    /// 出发格和目标格不算墙：车就在出发格上；目标格能不能停由终点判断决定
+    /// </summary>
+    private int[]? Detour(int selfRms, int startTick, Pose from, PoseGoal goal)
+    {
+        HashSet<int>? parked = null;
+        foreach (var w in _forever)
+            if (w.RmsId != selfRms && w.Layer == goal.Layer && w.From <= startTick) (parked ??= new()).Add(w.CellIdx);
+        foreach (int c in _snap.BlockedCells)
+            if (_map.LayerOf(c) == goal.Layer) (parked ??= new()).Add(c);
+        if (parked is null) return null;
+        parked.Remove(from.CellIdx);
+        parked.Remove(goal.CellIdx);
+        return parked.Count == 0 ? null : Flood(goal.CellIdx, parked);
+    }
+
+    /// <summary>从目标格反向铺开的跳数，walls = 另外不能走的格</summary>
+    private int[] Flood(int goalCell, HashSet<int>? walls)
+    {
         var dist = new int[_map.Cells.Count];
         Array.Fill(dist, Unreachable);
         var q = new Queue<int>();
@@ -337,12 +364,11 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
                 int nx = x + dx, ny = y + dy;
                 if (nx < 0 || ny < 0 || nx >= _map.Width || ny >= _map.Height) continue;
                 int n = layerBase + ny * _map.Width + nx;
-                if (_map.Cells[n].Type == CellType.Wall || dist[n] != Unreachable) continue;
+                if (_map.Cells[n].Type == CellType.Wall || dist[n] != Unreachable || walls?.Contains(n) == true) continue;
                 dist[n] = dist[c] + 1;
                 q.Enqueue(n);
             }
         }
-        lock (_hopLock) { _hops[k] = dist; }
         return dist;
     }
 
@@ -397,8 +423,19 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         if (useProjection && FirstForeverStart(selfRms, goal.Layer, goal.CellIdx) is int fs && (dwell is null || fs <= startTick))
             return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "终点被永久占用");
 
+        // 别的车从现在起一直停着的格，这次搜索里永远进不去，当墙处理：通路被停车堵死时立刻判不可行，
+        // 不用把整段时域搜完才放弃（原来要算满节点上限）；没堵死时按绕行后的真实距离估算，也少走弯路
+        if (useProjection && Detour(selfRms, startTick, from, goal) is { } detour)
+        {
+            hops = detour;
+            if (hops[from.CellIdx] >= Unreachable)
+                return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "通路被停着的车堵住");
+        }
+
         int minCell = MinCellTicks(model, baseCtx.TimingMultiplier, baseCtx.Height, baseCtx.Load);
         int horizon = (int)Math.Min((long)Tick.Forever - 2, (long)startTick + _snap.PlanHorizonTicks);
+        // 这一拍以后别的车都不再变化：再等也不会有新路，同一位姿只有最早到的那次有用，不必按时间一拍一拍推下去
+        int steady = useProjection ? SteadyFrom(selfRms, from.Layer, startTick) : startTick;
         var nodes = new List<Node>();
         var open = new PriorityQueue<int, (long F, int T, int Cell, int Axis, int Stopped, int Seq)>();
         var closed = new HashSet<(int, TravelAxis, bool, int)>();
@@ -416,7 +453,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         while (open.TryDequeue(out int idx, out _))
         {
             var cur = nodes[idx];
-            if (!closed.Add((cur.Cell, cur.Axis, cur.Stopped, cur.T))) continue;
+            if (!closed.Add((cur.Cell, cur.Axis, cur.Stopped, Math.Min(cur.T, steady)))) continue;
             var pose = new Pose(from.Layer, cur.Cell, cur.Axis);
             if (cur.Stopped && goal.Accepts(pose))
             {
@@ -429,7 +466,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             if (cur.T >= horizon) { horizonHit = true; continue; }
 
             // yzc: 等待 1 拍（只能在停稳状态下等待），占用当前格
-            if (cur.Stopped && IsFree(selfRms, from.Layer, cur.Cell, cur.T, cur.T + 1, useProjection, out _))
+            if (cur.Stopped && cur.T < steady && IsFree(selfRms, from.Layer, cur.Cell, cur.T, cur.T + 1, useProjection, out _))
                 Push(new Node { Cell = cur.Cell, Axis = cur.Axis, Stopped = true, T = cur.T + 1, Parent = idx, Kind = MoveKind.Wait, ActionTicks = 1 });
 
             var ctx = baseCtx with { Axis = cur.Axis, FromStandstill = cur.Stopped };
@@ -545,6 +582,16 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         if (unknown)
             return new TrialResult(TrialStatus.Unknown, 0, startTick, from, 0, used, "搜索节点预算截断（跨层）");
         return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, used, lastReason);
+    }
+
+    /// <summary>从哪一拍起，本层别的车的占用不再变化（有结束时间的都已结束，永久的都已开始）</summary>
+    private int SteadyFrom(int selfRms, int layer, int startTick)
+    {
+        int t = startTick;
+        foreach (var w in _snap.Occupancy)
+            if (w.RmsId != selfRms && w.Layer == layer)
+                t = Math.Max(t, w.To == Tick.Forever ? w.From : Tick.AddSaturating(w.To, _snap.MinFollowGapTicks));
+        return t;
     }
 
     private int? FirstForeverStart(int selfRms, int layer, int cell)

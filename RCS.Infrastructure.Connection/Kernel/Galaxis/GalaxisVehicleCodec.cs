@@ -17,7 +17,7 @@ namespace Kean.Infrastructure.Connection.Kernel.Galaxis;
 /// <summary>
 /// shk：Galaxis 车型编解码：状态帧 → 规范化状态、规范化命令 → 任务帧（字段填法见迁移方案 §2.3.11 第四节字段表）。
 /// shk：位置：curBarcode 非 0 时用条码坐标（实时）；逻辑坐标 curX / Y / Z 是"任务起点，完成后为终点"，只作停稳兜底【迁移方案§2.3.11 第三节 / F-3】
-/// 【TCP车辆链路补齐方案 §5】driverOf：车号 → 该车的原程序驱动（来源与上行一致：WCS_DEVICE.Driver），下行组帧交给驱动，本类只做地图换算。
+/// 【TCP车辆链路补齐方案 §5】driverOf：车号 → 该车的原程序驱动（来源与上行一致：T_DEVICE_MAIN.DEVICE_DRIVER），下行组帧交给驱动，本类只做地图换算。
 /// </summary>
 public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions options, Func<int, IDriver?> driverOf) : IVehicleCodec {
     public string Protocol => "Galaxis";

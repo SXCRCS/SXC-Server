@@ -214,6 +214,10 @@ public record SiteMap(
     // shk：【P0-A】场地配置版本（发布地图时的 ConfigVersion）：移动请求准入核对依据用，与策略配置版本同源
     long ConfigVersion = 1) {
 
+    /// <summary>全部提升机格（全局格号）。除了正常换层，车不许开进去：轿厢不一定在这一层</summary>
+    public HashSet<int> LiftCells() => (Facilities ?? Array.Empty<FacilityResource>()).Where(f => f.Kind == ResourceKind.Lift)
+        .SelectMany(f => f.Cells).Where(c => HasLayer(c.Layer)).Select(c => GlobalOf(c.Layer, c.CellIdx)).ToHashSet();
+
     /// <summary>shk：每层格数（Width × Height）【迁移方案§2.3.10】</summary>
     public int LayerSize => Width * Height;
 
@@ -453,6 +457,8 @@ public record VehicleFaulted(int RmsId, string Code, string Message);
 public record VehicleIdleConfirmed(int RmsId, int Cell, bool Clean, bool? Carrying);
 // shk：换层结束：车已离开提升机格和层间线格并停稳（或路线终点就在层间线格），执行器已写出车完成 6 → 内核可释放该提升机租约（2026-12-18 换层重构）
 public record VehicleLiftReleased(int RmsId, int LiftId);
+// shk：重启后接着换层：执行器认领了重启前没做完的换层组，车停稳在 Cell（轿厢里或梯外），请内核从这一格重新算路到原目标；没有路线前约每秒报一次（2026-12-18）
+public record VehicleLiftResume(int RmsId, int Cell, int LiftId);
 public record VehicleOffline(int RmsId);
 public record VehicleOnline(int RmsId);   // yzc: v0.7 新增：重新上线，随后应上报一条 Confirmed
 // yzc: 【章节8.3-Shk-车辆状态机】E-10 §8.13 ②′：适配层对"作废全部命令"（InvalidateCommandsAsync）的确认。RequestId 与请求一一对应（迟到 / 不匹配的确认丢弃）；

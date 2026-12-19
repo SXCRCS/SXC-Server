@@ -22,11 +22,21 @@ namespace Kean.Infrastructure.Repository
     ) : Domain.Device.Repositories.IDeviceRepository
     {
         /*
+         * 输送线设备。四向车也在 T_DEVICE_MAIN，但由调度内核管理：这里一律排除，
+         * 否则启停、路径、首次状态推送都会把车当成输送线设备处理
+         */
+        private ISchema<T_DEVICE_MAIN> Devices()
+        {
+            var vehicle = nameof(DeviceType.FourWayVehicle);
+            return database.From<T_DEVICE_MAIN>().Where(d => d.DEVICE_TYPE != vehicle);
+        }
+
+        /*
          * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetDevices 方法
          */
         public async Task<IEnumerable<Device>> GetDevices()
         {
-            return mapper.Map<IEnumerable<Device>>(await database.From<T_DEVICE_MAIN>().Select());
+            return mapper.Map<IEnumerable<Device>>(await Devices().Select());
         }
 
         /*
@@ -34,7 +44,7 @@ namespace Kean.Infrastructure.Repository
          */
         public async Task<IEnumerable<Device>> GetDevices(bool enabled)
         {
-            return mapper.Map<IEnumerable<Device>>(await database.From<T_DEVICE_MAIN>()
+            return mapper.Map<IEnumerable<Device>>(await Devices()
                 .Where(d => d.DEVICE_FLAG == enabled)
                 .Select());
         }
@@ -45,7 +55,7 @@ namespace Kean.Infrastructure.Repository
         public async Task<IEnumerable<Device>> GetDevices(DeviceType type)
         {
             var deviceType = type.ToString();
-            return mapper.Map<IEnumerable<Device>>(await database.From<T_DEVICE_MAIN>()
+            return mapper.Map<IEnumerable<Device>>(await Devices()
                 .Where(d => d.DEVICE_TYPE == deviceType)
                 .Select());
         }
@@ -56,7 +66,7 @@ namespace Kean.Infrastructure.Repository
         public async Task<IEnumerable<Device>> GetDevices(params DeviceState[] state)
         {
             var range = state.Select(s => s.ToString());
-            return mapper.Map<IEnumerable<Device>>(await database.From<T_DEVICE_MAIN>()
+            return mapper.Map<IEnumerable<Device>>(await Devices()
                 .Where(d => range.Contains(d.DEVICE_STATUS))
                 .Select());
         }
@@ -67,7 +77,7 @@ namespace Kean.Infrastructure.Repository
          */
         public async Task<Device> GetDevice(string id)
         {
-            return mapper.Map<Device>(await database.From<T_DEVICE_MAIN>()
+            return mapper.Map<Device>(await Devices()
                 .Where(d => d.DEVICE_ID == id)
                 .Single());
         }

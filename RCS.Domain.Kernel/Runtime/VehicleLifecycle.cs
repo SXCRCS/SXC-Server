@@ -322,13 +322,7 @@ internal sealed class VehicleLifecycle
         await _requests.SetPendingAsync(v, null).ConfigureAwait(false);                                   // yzc: 人工接管后原排队请求作废，由业务重新提交（编排层 #7：同步落库）
         await _requests.ClearContinuationAsync(v, "人工登记位置").ConfigureAwait(false);                   // yzc: 避让模块（§9.2）：人工登记位置撤销临时退让的续程
         if (v.ReqProgress != null) await _requests.SetReqProgressAsync(v, null).ConfigureAwait(false);    // yzc: 避让规格 §6.3：人工登记位置撤销原请求，进展记账一并结束
-        var regEdges = _map.Cells[cell].AllowedOut;
-        bool hasH = (regEdges & EdgeMask.Horizontal) != 0, hasV = (regEdges & EdgeMask.Vertical) != 0;
-        var regAxis = hasV && !hasH ? TravelAxis.Cross
-                    : hasH && !hasV ? TravelAxis.Main
-                    : v.LastConfirmed.Axis;
-        v.LastConfirmed = new Pose(_map.LayerOf(cell), cell, regAxis);   // shk：多层：层号按全局格号求（单层图恒为本层）【迁移方案§2.3.10】
-        v.TailCells.Clear();
+        PlaceAt(v, cell);
         ResetOrderBasis(v);   // yzc: 【章节6.3-Shk-位置事件】E-9：登记后排序基准 S/T 清零，与登记位置同一个位置组同步落库（§6.3 会话提供）
         // yzc: 人工登记的位置就是新的占用：位置组同步写；E-10 R2：失败不抛出（内存已是登记结果），进 PersistFault 按拍对账
         await _flags.TryPersistSyncAsync(v, () => _io.SaveProgressAsync(v, sync: true), "人工登记位置组").ConfigureAwait(false);
@@ -339,6 +333,56 @@ internal sealed class VehicleLifecycle
         await _io.TryDeviceAsync(ct => _cmd.RequestStatusReportAsync(v.RmsId, ct), "补报状态", AlarmKind.ManualAction, v.RmsId,
                                  ex => $"车{v.RmsId} 登记位置后请求补报位置失败：{ex.Message}（车下次报位时再确认）").ConfigureAwait(false);
         return ManualResult.Ok($"已登记到 Cell{cell}，等待定位确认");
+    }
+
+    /// <summary>把车放到 cell：写最后确认位姿（轴向按该格允许的出边定，两向都行时保持原轴）、清车尾格</summary>
+    private void PlaceAt(VehicleRuntime v, int cell) {
+        var regEdges = _map.Cells[cell].AllowedOut;
+        bool hasH = (regEdges & EdgeMask.Horizontal) != 0, hasV = (regEdges & EdgeMask.Vertical) != 0;
+        var regAxis = hasV && !hasH ? TravelAxis.Cross
+                    : hasH && !hasV ? TravelAxis.Main
+                    : v.LastConfirmed.Axis;
+        v.LastConfirmed = new Pose(_map.LayerOf(cell), cell, regAxis);   // shk：多层：层号按全局格号求（单层图恒为本层）【迁移方案§2.3.10】
+        v.TailCells.Clear();
+    }
+
+    /// <summary>
+    /// shk 2026-12-18：重启后接着换层：执行器认领了重启前没做完的换层组，车停稳在 e.Cell，重启前的路线不能续跑（执行器里已没有它）→
+    /// shk：同自动登记一样把占用收成脚下一格、结束旧路线，但**保留原请求和原目标**（转成排队请求，从这一格重新算路）、**不释放提升机租约**
+    /// shk：（PLC 还锁着给这辆车用，放掉会让别的车抢到同一台提升机）。只处理"重启待续"的车；不满足条件不动，由执行器到时按取消处理或告警交人工
+    /// </summary>
+    public async Task OnLiftResumeAsync(VehicleLiftResume e) {
+        if (!_vehicles.TryGetValue(e.RmsId, out var v) || !v.AwaitsIdle) return;
+        if (v.Route is not { } r || v.PendingRegistration != null || v.PersistFaulted || v.Life is Fault or Maintenance) return;
+        string? bad = v.AwaitsStopEvidence ? "原路线已取消或在收尾"
+            : r.Job is null ? "原路线没有作业上下文"
+            : r.Purpose == RoutePurpose.TemporaryEvasion || v.Continuation != null ? "原路线是临时退让"
+            : RequestTracker.IsManualRequired(v) ? "原请求已待人工"
+            : v.Pending != null && v.Pending.Job.RequestId != r.Job.RequestId ? "车上另有排队请求"
+            : _requests.Revoked(r.Job.RequestId, r.Job) ?? ValidateRegisterCell(v, e.Cell);
+        if (bad != null) {
+            if (v.ViolationAlarmed.Add($"lift-resume:{bad}"))
+                _journal.Raise(AlarmLevel.Warning, AlarmKind.KernelRecovery, v.RmsId, $"车{v.RmsId} 重启前换层没做完，但不能自动重新算路：{bad}");
+            return;
+        }
+        int goal = r.Poses[r.LastStep].CellIdx;
+        string detail = $"重启后接着换层，从 Cell{e.Cell} 重新算路";
+        await SetOnlineAsync(v, true, VehicleStateCause.CameOnline, "上报停稳位置").ConfigureAwait(false);
+        if (!await TransitAsync(v, Locating, VehicleStateCause.ManualRegister, detail, AutoOperator).ConfigureAwait(false)) return;
+        // 先排队再结束旧路线：同一请求一直在执行槽里，不会被当成已结束；崩在两步之间重启后同号排队还在，重来一遍即可
+        if (v.Pending == null) await _requests.SetPendingAsync(v, _requests.NewPending(goal, r.Job!, RouteFailReason.None, r.Purpose)).ConfigureAwait(false);
+        if (!await _routes.FinishRouteAsync(v, r.Poses[v.ConfirmedStep], RouteStatus.Cancelled, RouteStateCause.ManualRegister, detail).ConfigureAwait(false)) return;
+        v.AwaitIdleAfterRestart = false;
+        if (v.Residual != null) { _table.RemoveRoute(v.Residual.Route.RouteId); v.Residual = null; }
+        await ClearExtraCellsAsync(v).ConfigureAwait(false);
+        PlaceAt(v, e.Cell);
+        ResetOrderBasis(v);
+        await _flags.TryPersistSyncAsync(v, () => _io.SaveProgressAsync(v, sync: true), "重启接着换层位置组").ConfigureAwait(false);
+        _leases.ReconcileLeases(v);
+        _state.ChangeVersion++;
+        _journal.Raise(AlarmLevel.Info, AlarmKind.KernelRecovery, v.RmsId, $"车{v.RmsId} {detail}（提升机 {e.LiftId}），原目标 Cell{goal} 不变");
+        await _io.TryDeviceAsync(ct => _cmd.RequestStatusReportAsync(v.RmsId, ct), "补报状态", AlarmKind.KernelRecovery, v.RmsId,
+                                 ex => $"车{v.RmsId} 请求补报位置失败：{ex.Message}（车下次报位时再确认）").ConfigureAwait(false);
     }
 
     /// <summary>

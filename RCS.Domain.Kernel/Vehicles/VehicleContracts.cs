@@ -90,7 +90,12 @@ public interface ILiftService {
     Task<LiftStepResult> WaitExitReadyAsync(int liftId, int taskNo, CancellationToken ct = default);
     /// <summary>shk：出车完成：只写字节 9 = 6（提升机解锁；取消 / 结束换层也用它）</summary>
     Task<LiftStepResult> ExitDoneAsync(int liftId, CancellationToken ct = default);
+    /// <summary>shk：读一次提升机当前任务号（DB2）：重启后判断重启前的取车 / 送车命令 PLC 收到没有</summary>
+    Task<LiftTaskNoResult> ReadTaskNoAsync(int liftId, CancellationToken ct = default);
 }
+
+/// <summary>shk：提升机当前任务号读取结果：Ok = 读到；否则 Reason 说明</summary>
+public sealed record LiftTaskNoResult(bool Ok, int TaskNo = 0, string? Reason = null);
 
 /// <summary>shk：换层的 4 步（T_DEVICE_TASK 一组 4 行的顺序）</summary>
 public enum LiftStep { Pickup = 0, Enter = 1, Send = 2, Exit = 3 }
@@ -102,16 +107,26 @@ public enum LiftStepState { Waiting, Running, Done, Fault }
 public sealed record LiftTaskGroup(int Group, int PickupTaskNo, int SendTaskNo);
 
 /// <summary>
+/// shk：台账里还没结束的一组换层（重启后接着做，2026-12-18）：Steps 按 LiftStep 顺序放 4 步的状态；Order = 建组先后（大的新）。
+/// shk：Waiting 的取车 / 送车行 = 命令还没写给 PLC（命令写成功后才标 Running）
+/// </summary>
+public sealed record LiftOpenGroup(int RmsId, int LiftId, int FromLayer, int ToLayer, LiftTaskGroup Group, IReadOnlyList<LiftStepState> Steps, long Order) {
+    public LiftStepState StateOf(LiftStep step) => Steps[(int)step];
+}
+
+/// <summary>
 /// shk：换层设备指令组台账（实现写旧设备指令表 T_DEVICE_TASK，一组 4 行：取车 → 车进提升机 → 送车 → 车出提升机；用户 2026-12-18 确认）。
 /// shk：界面（任务中心）直接看；人工"重发 / 完成指令组 / 删除指令组"由设备域处理（转调提升机服务 / 内核结束换层）。
 /// </summary>
 public interface ILiftTaskLog {
-    /// <summary>shk：建组：4 行，取车行为进行中、其余等待；分配取车、送车任务号（1~1000，避开在用的）</summary>
+    /// <summary>shk：建组：4 行，都为等待（取车 / 送车命令写给 PLC 成功后执行器才标进行中，重启后据此判断发没发过）；分配取车、送车任务号（1~1000，避开在用的）</summary>
     Task<LiftTaskGroup> CreateAsync(int rmsId, int liftId, int fromLayer, int toLayer, CancellationToken ct = default);
     /// <summary>shk：改一步的状态（note = 故障 / 说明，写进错误信息列）</summary>
     Task MarkAsync(LiftTaskGroup group, LiftStep step, LiftStepState state, string? note = null, CancellationToken ct = default);
     /// <summary>shk：换层结束（已写出车完成 6）：删除整组</summary>
     Task FinishAsync(LiftTaskGroup group, CancellationToken ct = default);
+    /// <summary>shk：台账里全部还没结束的换层组，新的在前（重启后执行器按车号认领、接着做）；行不全或参数读不出的组不返回</summary>
+    Task<IReadOnlyList<LiftOpenGroup>> LoadOpenAsync(CancellationToken ct = default);
 }
 
 /// <summary>
@@ -144,6 +159,8 @@ public sealed class VehicleGatewayOptions {
     public bool Shadow { get; set; }
     /// <summary>shk：单车邮箱积压告警阈值（项）：内核处理（写库 / 发帧）跟不上上报时告警，10 秒内同车只告警一次；0 = 不告警</summary>
     public int MailboxWarnDepth { get; set; } = 50;
+    /// <summary>shk：重启后认领了没做完的换层组、车停在轿厢外，等内核重新算路的最长时间（毫秒）：到时还没有路线就写 6 解锁、结束这组；车在轿厢里不自动结束，只告警</summary>
+    public int LiftResumeWaitMs { get; set; } = 60000;
     /// <summary>shk：T6 无进展超时（毫秒）：任务已回执（Accepted）后车不动、不在任务中、也不报完成，超过这么久报故障、任务标结果不明交人工；0 = 不检查</summary>
     public int NoProgressMs { get; set; } = 60000;
 }

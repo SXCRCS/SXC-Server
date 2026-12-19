@@ -15,7 +15,7 @@ using System.Threading.Tasks;
 namespace Kean.Infrastructure.Connection.Lifts
 {
     /// <summary>
-    /// shk：提升机换层服务（无状态）：唯一写提升机 DB1 的地方。每个方法做完一步就返回，不记换层进度、不做重启恢复；
+    /// shk：提升机换层服务（无状态）：唯一写提升机 DB1 的地方。每个方法做完一步就返回，不记换层进度（重启后从哪一步接着做由车辆执行器判断）；
     /// shk：只保留同一台提升机的写串行化（每台一把锁，只在写的那一下持有，等待期间不持有，所以等待中也能人工复位 / 重发）。
     /// shk：提升机按设备号（T_DEVICE_MAIN.DEVICE_ID）找：设备参数 server / writeTag / readTag 建 S7 通道，conveyor{层} 为各层层间线设备号。
     /// shk：设备第一次用到时从 T_DEVICE_MAIN 加载；找不到的设备 10 秒内不重复查库。设计见 docs/提升机换层重构设计.md 第三、五、七节。
@@ -120,6 +120,17 @@ namespace Kean.Infrastructure.Connection.Lifts
                 _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：已写出车完成 6，提升机解锁。", lift);
                 return LiftResult.Success;
             });
+
+        public async Task<(LiftResult Result, ElevatorStatus Status)> ReadStatusAsync(string lift, CancellationToken ct = default)
+        {
+            ElevatorStatus status = null;
+            var r = await RunAsync(lift, "读状态", ct, async unit =>
+            {
+                status = await unit.Channel.ReadStatusAsync(ct).ConfigureAwait(false);
+                return status == null ? LiftResult.Fail($"提升机 {lift} 状态读不出来") : LiftResult.Success;
+            }).ConfigureAwait(false);
+            return (r, r.Ok ? status : null);
+        }
 
         public Task<LiftResult> ResetAsync(string lift, CancellationToken ct = default) =>
             RunAsync(lift, "复位", ct, async unit =>

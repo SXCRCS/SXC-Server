@@ -35,13 +35,6 @@ namespace Kean.Application.Query.Interfaces
         Task<IEnumerable<Device>> GetDeviceList(string id, string type, string state, string sort, int? offset, int? limit);
 
 
-        /// <summary>
-        /// update KUn 3.0
-        /// 通过设备类型获取出所有设备
-        /// </summary>
-        /// <param name="type"></param>
-        /// <returns></returns>
-        Task<IEnumerable<Device>> GetDeviceListByType(string? type);
 
 
         /// <summary>
@@ -158,11 +151,6 @@ namespace Kean.Application.Query.Interfaces
         Task<string> GetCellBarcodeList(string cellCode);
 
 
-        /// <summary>
-        /// 充电站可用不可用
-        /// </summary>
-        /// <returns></returns>
-        Task<JArray> GetChargeStatusList();
 
 
 

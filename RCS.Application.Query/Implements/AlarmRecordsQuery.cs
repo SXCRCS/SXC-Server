@@ -40,9 +40,17 @@ public sealed class AlarmRecordsQuery(IDefaultDb database) : IAlarmRecordsQuery
                 """)).Select(x => new AlarmItem(x.alarm_id, x.rms_id?.ToString(CultureInfo.InvariantCulture),
                     x.code, Utc(x.at_utc), Utc(x.cleared_at_utc), null, x.site_id, x.level, x.kind, x.message,
                     x.layer, x.cell_idx, x.route_id)),
-            "current" => (await Read<V_DEVICE_MAIN>("""
+            "current" => (await Read<T_DEVICE_MAIN>("""
                 SELECT TOP (@Take) DEVICE_ID, DEVICE_TYPE, DEVICE_ERROR, DEVICE_STATUS_TIME
-                FROM dbo.V_DEVICE_MAIN WHERE DEVICE_STATUS = 'Error'
+                FROM (
+                    SELECT DEVICE_ID, DEVICE_TYPE, DEVICE_ERROR, DEVICE_STATUS_TIME
+                    FROM dbo.T_DEVICE_MAIN WHERE DEVICE_STATUS = 'Error' AND DEVICE_TYPE <> 'FourWayVehicle'
+                    UNION ALL
+                    -- 四向车的实时状态在 rms_vehicles：已启用且 rms_status = 30 为故障，类型对前端仍是 Rgv
+                    SELECT m.DEVICE_ID, 'Rgv', 30, ISNULL(v.update_time, m.DEVICE_STATUS_TIME)
+                    FROM dbo.T_DEVICE_MAIN m JOIN dbo.rms_vehicles v ON v.rms_id = TRY_CAST(m.DEVICE_ID AS int)
+                    WHERE m.DEVICE_TYPE = 'FourWayVehicle' AND v.connected <> 0 AND v.rms_status = 30
+                ) d
                 ORDER BY DEVICE_STATUS_TIME DESC, DEVICE_ID;
                 """)).Select(x => new AlarmItem(x.DEVICE_ID, x.DEVICE_ID, x.DEVICE_ERROR,
                     Wall(x.DEVICE_STATUS_TIME), null, x.DEVICE_TYPE)),

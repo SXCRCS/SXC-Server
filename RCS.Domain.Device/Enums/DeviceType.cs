@@ -6,6 +6,11 @@
     public enum DeviceType
     {
         /// <summary>
+        /// 四向车（原 WCS_DEVICE 的车，如 1001）。由调度内核管理，IDeviceRepository 不返回，走 IWcsDevieRepository
+        /// </summary>
+        FourWayVehicle = 10,
+
+        /// <summary>
         /// 轨道穿梭车（RGV，如 11001、31001）
         /// </summary>
         Rgv = 11,

@@ -32,9 +32,7 @@ namespace Kean.Application.Query.Implements
          */
         public async Task<int> GetDeviceCount(string id, string type, string state)
         {
-            return (int)(await GetDeviceSchema(id, type, state)
-                .Single(d => new { Count = Function.Count(d.DEVICE_ID) }))
-                .Count;
+            return DeviceListView.Filter(await LoadDevices(), id, type, state).Count();
         }
 
         /*
@@ -42,24 +40,18 @@ namespace Kean.Application.Query.Implements
          */
         public async Task<IEnumerable<Device>> GetDeviceList(string id, string type, string state, string sort, int? offset, int? limit)
         {
-            return mapper.Map<IEnumerable<Device>>(await GetDeviceSchema(id, type, state)
-                .Sort<V_DEVICE_MAIN, Device>(sort, mapper)
-                .Page(offset, limit)
-                .Select());
+            return DeviceListView.SortAndPage(DeviceListView.Filter(await LoadDevices(), id, type, state), sort, offset, limit).ToList();
         }
 
-
-
-        public async Task<IEnumerable<Device>> GetDeviceListByType(string? type)
+        /*
+         * 全部设备：T_DEVICE_MAIN + 四向车实时状态（rms_vehicles）。一百多行，直接取回内存里拼
+         */
+        private async Task<List<Device>> LoadDevices()
         {
-          return mapper.Map<IEnumerable<Device>>(await GetDeviceListSchema( type).Select());
+            var devices = mapper.Map<List<Device>>(await database.From<T_DEVICE_MAIN>().Lock(Infrastructure.Database.Lock.NoLock).Select());
+            var vehicles = await database.From<rms_vehicles>().Lock(Infrastructure.Database.Lock.NoLock).Select();
+            return [.. DeviceListView.Compose(devices, vehicles)];
         }
-
-
-
-
-
-
 
         /// <summary>
         /// 获取四向车小任务
@@ -202,18 +194,6 @@ namespace Kean.Application.Query.Implements
 
 
 
-        public async Task<JArray> GetChargeStatusList()
-        {
-
-            var array = new JArray();
-            foreach (var item in await database.From<RCS_CHARGE>().Select())
-            {
-                array.Add(new JObject { ["id"] = item.device_name, ["loaded"] = item.DEVCE_DISABLE == 1 });
-            }
-            return array;
-        }
-
-
         public async Task<string> GetForbiddenVehicleList()
         {
             //var array = new JArray();
@@ -228,42 +208,6 @@ namespace Kean.Application.Query.Implements
             }
           
 
-        }
-
-
-        /*
-         * 组织 GetTask 相关方法的条件
-         */
-        private ISchema<V_DEVICE_MAIN> GetDeviceSchema(string id, string type, string state)
-        {
-            var schema = database.From<V_DEVICE_MAIN>();
-            if (id != null)
-            {
-                schema = schema.Where(d => d.DEVICE_ID == id);
-            }
-            if (type != null)
-            {
-                schema = schema.Where(d => d.DEVICE_TYPE == type);
-            }
-            if (state != null)
-            {
-                schema = schema.Where(d => d.DEVICE_STATUS == state);
-            }
-            return schema;
-        }
-
-
-
-        private ISchema<V_DEVICE_MAIN> GetDeviceListSchema(string type)
-        {
-            var schema = database.From<V_DEVICE_MAIN>();
-        
-            if (type != null)
-            {
-                schema = schema.Where(d => d.DEVICE_TYPE == type);
-            }
-        
-            return schema;
         }
 
 

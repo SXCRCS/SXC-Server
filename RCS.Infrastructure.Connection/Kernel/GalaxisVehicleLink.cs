@@ -23,7 +23,7 @@ namespace Kean.Infrastructure.Connection.Kernel
         private volatile bool _closed;
 
         /// <summary>
-        /// shk：deviceToRms = 设备 ID（WCS_DEVICE.DeviceId 的字符串，连接按它分车）→ 内核车号；为 null 时按"设备 ID 即内核车号"。
+        /// shk：deviceToRms = 设备 ID（T_DEVICE_MAIN.DEVICE_ID，连接按它分车）→ 内核车号；为 null 时按"设备 ID 即内核车号"。
         /// shk：epoch / activeEpoch 由 GalaxisVehicleLinkProvider 给（不给 = 不做代次校验，只认 Close）
         /// </summary>
         public GalaxisVehicleLink(GalaxisTcpBase connection, IReadOnlyDictionary<string, int> deviceToRms = null, long epoch = 0, Func<long> activeEpoch = null)

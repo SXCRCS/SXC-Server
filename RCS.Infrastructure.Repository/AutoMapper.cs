@@ -355,81 +355,13 @@ namespace Kean.Infrastructure.Repository
 
 
 
-            //替换的Device为WCSDevice 
-            CreateMap<Domain.Device.Models.WCSDEVICE, WCS_DEVICE>()
-                 .ForMember(entity => entity.DeviceId, options => options.MapFrom(model => model.DeviceId))
-                 .ForMember(entity => entity.DeviceNo, options => options.MapFrom(model => model.DeviceNo))
-                 .ForMember(entity => entity.device_kind, options => options.MapFrom(model => model.device_kind))
-                 .ForMember(entity => entity.device_name, options => options.MapFrom(model => model.device_name))
-                 .ForMember(entity => entity.plc_write_address, options => options.MapFrom(model => model.plc_write_address))
-                 .ForMember(entity => entity.wcs_write_address, options => options.MapFrom(model => model.wcs_write_address))
-                 .ForMember(entity => entity.plc_write_length, options => options.MapFrom(model => model.plc_write_length))
-                 .ForMember(entity => entity.wcs_write_length, options => options.MapFrom(model => model.wcs_write_length))
-                 .ForMember(entity => entity.plc_write_db_no, options => options.MapFrom(model => model.plc_write_db_no))
-                 .ForMember(entity => entity.wcs_write_db_no, options => options.MapFrom(model => model.wcs_write_db_no))
-                 .ForMember(entity => entity.key_device, options => options.MapFrom(model => model.key_device))
-                 .ForMember(entity => entity.read_subscription, options => options.MapFrom(model => model.read_subscription))
-                 .ForMember(entity => entity.comm_type, options => options.MapFrom(model => model.comm_type))
-                 .ForMember(entity => entity.double_fork, options => options.MapFrom(model => model.double_fork))
-                 .ForMember(entity => entity.error_code, options => options.MapFrom(model => model.error_code))
-                 .ForMember(entity => entity.have_goods, options => options.MapFrom(model => model.have_goods))
-                 .ForMember(entity => entity.lock_status, options => options.MapFrom(model => model.lock_status))
-                 .ForMember(entity => entity.error_task_no, options => options.MapFrom(model => model.error_task_no))
-                 .ForMember(entity => entity.max_send_count, options => options.MapFrom(model => model.max_send_count))
-                 .ForMember(entity => entity.send_interval, options => options.MapFrom(model => model.send_interval))
-                 .ForMember(entity => entity.local_ip, options => options.MapFrom(model => model.local_ip))
-                 .ForMember(entity => entity.local_port, options => options.MapFrom(model => model.local_port))
-                 .ForMember(entity => entity.remote_ip, options => options.MapFrom(model => model.remote_ip))
-                 .ForMember(entity => entity.remote_port, options => options.MapFrom(model => model.remote_port))
-                 .ForMember(entity => entity.pallet_barcode, options => options.MapFrom(model => model.pallet_barcode))
-                 .ForMember(entity => entity.connection_setting, options => options.MapFrom(model => model.connection_setting))
-                 .ForMember(entity => entity.update_time, options => options.MapFrom(model => model.update_time))
-                 .ForMember(entity => entity.device_status, options => options.MapFrom(model => model.device_status))
-                 .ForMember(entity => entity.BeDetected1, options => options.MapFrom(model => model.BeDetected1))
-                 .ForMember(entity => entity.BeDetected2, options => options.MapFrom(model => model.BeDetected2))
-                 .ForMember(entity => entity.BeDetected3, options => options.MapFrom(model => model.BeDetected3))
-                 .ForMember(entity => entity.BeDetected4, options => options.MapFrom(model => model.BeDetected4))
-                   .ForMember(entity => entity.DEVICE_PARAMS, options => options.MapFrom(model => model.Parameter.ToString(Formatting.None)))
-               //  .ForMember(entity => entity.DEVICE_PARAMS, options => options.MapFrom(model => model.DEVICE_PARAMS))
-                 // .ForMember(entity => entity.DEVICE_ROUTES, options => options.MapFrom(model => model.Routes))
-                 .ForMember(entity => entity.DEVCE_DISABLE, options => options.MapFrom(model => model.DEVCE_DISABLE))
-                 .ForMember(entity => entity.DEVICE_TYPE, options => options.MapFrom(model => model.DEVICE_TYPE))
-                  .ReverseMap()
-                 .ForMember(model => model.Parameter, options => options.MapFrom(entity => JObject.Parse(entity.DEVICE_PARAMS)))
-                 .ForMember(model => model.Driver, options => options.MapFrom(entity => Domain.Device.Drivers.Factory.LoadDriverType(entity.DEVICE_DRIVER)))
-                 .ForMember(model => model.Routes, options => options.MapFrom(entity => JsonHelper.Deserialize<int[]>($"[{entity.DEVICE_ROUTES}]")));
-
-
-
-
-            //查询main表 通过视图不锁表
-            CreateMap<Vdevice, V_DEVICE_MAIN>()
-              .ForMember(entity => entity.DEVICE_ID, options => options.MapFrom(model => model.Id))
-                .ForMember(entity => entity.DEVICE_TYPE, options => options.MapFrom(model => model.Type))
-                .ForMember(entity => entity.DEVICE_DRIVER, options => options.MapFrom(model => model.Driver.Name))
-                .ForMember(entity => entity.DEVICE_PARAMS, options => options.MapFrom(model => model.Parameter.ToString(Formatting.None)))
-                .ForMember(entity => entity.DEVICE_ROUTES, options => options.MapFrom(model => string.Join(',', model.Routes)))
-                .ForMember(entity => entity.DEVICE_CAPACITY, options => options.MapFrom(model => model.Capacity))
-                .ForMember(entity => entity.DEVICE_LOADED, options => options.MapFrom(model => model.Loaded))
-                .ForMember(entity => entity.DEVICE_STATUS, options => options.MapFrom(model => model.State))
-                .ForMember(entity => entity.DEVICE_ERROR, options => options.MapFrom(model => model.Error))
-                .ForMember(entity => entity.DEVICE_TASK, options => options.MapFrom(model => model.Instruction))
-                .ForMember(entity => entity.DEVICE_LOCK, options => options.MapFrom(model => string.Join(',', model.Locked)))
-                .ForMember(entity => entity.DEVICE_DATA, options => options.MapFrom(model => model.Data.ToString(Formatting.None)))
-                .ForMember(entity => entity.DEVICE_FLAG, options => options.MapFrom(model => model.Enabled))
-                .ForMember(entity => entity.DEVICE_STATUS_TIME, options => options.MapFrom(model => model.Timestamp))
-                .ReverseMap()
-                .ForMember(model => model.Driver, options => options.MapFrom(entity => Domain.Device.Drivers.Factory.LoadDriverType(entity.DEVICE_DRIVER)))
+            // 四向车：T_DEVICE_MAIN（DEVICE_TYPE = FourWayVehicle）-> WCSDEVICE。实时状态在 rms_vehicles 和内存里，不从这里取
+            CreateMap<T_DEVICE_MAIN, Domain.Device.Models.WCSDEVICE>(MemberList.None)
+                .ForMember(model => model.DeviceId, options => options.MapFrom(entity => int.Parse(entity.DEVICE_ID)))
+                .ForMember(model => model.DeviceNo, options => options.MapFrom(entity => int.Parse(entity.DEVICE_ID)))
+                .ForMember(model => model.Enabled, options => options.MapFrom(entity => entity.DEVICE_FLAG))
                 .ForMember(model => model.Parameter, options => options.MapFrom(entity => JObject.Parse(entity.DEVICE_PARAMS)))
-                .ForMember(model => model.Routes, options => options.MapFrom(entity => JsonHelper.Deserialize<int[]>($"[{entity.DEVICE_ROUTES}]")))
-                .ForMember(model => model.Locked, options => options.MapFrom(entity => JsonHelper.Deserialize<int[]>($"[{entity.DEVICE_LOCK}]")))
-                .ForMember(model => model.Data, options => options.MapFrom(entity => JObject.Parse(entity.DEVICE_DATA)));
-
-
-
-
-
-
+                .ForMember(model => model.Driver, options => options.MapFrom(entity => Domain.Device.Drivers.Factory.LoadDriverType(entity.DEVICE_DRIVER)));
 
             // ===== 内核（RCS.Domain.Kernel）模型映射 =====
             // 1. WCS_CELL（可空只读实体）-> KernelWcsCellModel

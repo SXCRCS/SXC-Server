@@ -24,6 +24,7 @@ internal sealed class EvasionService
     private readonly IEvasionScorer _evasionScorer;
     private readonly EvasionConfig _evasionCfg;
     private readonly IReadOnlySet<int> _keyCells;
+    private readonly HashSet<int> _liftCells;
     private readonly SiteTicks _ticks;
     private readonly KernelJournal _journal;
     private readonly RequestTracker _requests;
@@ -41,6 +42,7 @@ internal sealed class EvasionService
         _evasionScorer = ctx.EvasionScorer;
         _evasionCfg = ctx.EvasionCfg;
         _keyCells = ctx.KeyCells;
+        _liftCells = ctx.Map.LiftCells();
         _ticks = ctx.Ticks;
         _journal = ctx.Journal;
         _requests = requests;
@@ -72,6 +74,7 @@ internal sealed class EvasionService
         var othersOcc = new HashSet<int>(ctx.OtherOccupied);
         othersOcc.UnionWith(obstacleSet);
         othersOcc.UnionWith(_ledger.QuarantinedCells());
+        othersOcc.UnionWith(_liftCells);   // 不许躲进提升机格：轿厢不一定在这一层
         if (basis.GoodsBlocked is { Count: > 0 } goodsBlocked)
             othersOcc.UnionWith(goodsBlocked);
         // yzc: §16.1 第三关的起点驶入占格：新路线第 0 步 = 旧路线已许可步，起点 Entry 取旧路线进入该步的占格（与合法停点表同一口径）

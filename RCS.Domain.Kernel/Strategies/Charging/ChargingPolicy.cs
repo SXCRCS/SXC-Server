@@ -49,6 +49,7 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
         var advices = new List<ChargingAdvice>();
         if (!c.Enabled) return advices;
         var pending = new List<(StrategyVehicle V, ChargingLevel Level, double Eavail, double Soc, string Why, List<Option> Options)>();
+        var capacity = new LayerCapacity(snap, _cfg.Layer);   // 跨层充电也受每层车数上限限制
         var chargerCells = snap.Chargers.Select(ch => (ch.Layer, ch.CellIdx)).ToHashSet();
 
         foreach (var v in snap.Vehicles.OrderBy(v => v.RmsId))
@@ -122,6 +123,7 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
             foreach (var ch in ChargerReach.Usable(snap, c, v.RmsId))
             {
                 if (!cross && ch.Layer != v.Pose.Layer) continue;
+                if (capacity.FullLayer(v.RmsId, ch.Layer) is not null) continue;
                 var r = planner.StaticDuration(v.ModelId, v.TimingMultiplier, v.Pose, new PoseGoal(ch.Layer, ch.CellIdx, new[] { ch.EntryAxis }),
                     new MotionContext(v.Pose.Axis, v.Context.Height, LoadState.Empty, true, v.TimingMultiplier), new SearchLimit(snap.Budget.SearchNodeLimit));
                 if (ch.OccupiedByRmsId == v.RmsId) options.Add(new Option(ch, 0));
@@ -138,7 +140,7 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
                 .ToList();
             if (options.Count == 0)
             {
-                if (why is not null) Warn(ChargingLevel.Unreachable, null, null, cross ? "无正常可达充电位" : "本层无正常可达充电位（当前不允许跨层充电）");
+                if (why is not null) Warn(ChargingLevel.Unreachable, null, null, cross ? "无正常可达充电位（含别层车数已到上限的）" : "本层无正常可达充电位（当前不允许跨层充电）");
                 continue;
             }
             var best = options[0];
@@ -160,7 +162,8 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
         foreach (var p in pending.OrderBy(p => p.Level == ChargingLevel.MustCharge ? 0 : 1).ThenBy(p => p.Soc).ThenBy(p => p.V.RmsId))
         {
             // yzc: 本车自己停着的桩不算被占
-            var pick = p.Options.FirstOrDefault(o => load[o.Charger.Code] - (o.Charger.OccupiedByRmsId == p.V.RmsId ? 1 : 0) < 1 + c.MaxQueueLength);
+            var pick = p.Options.FirstOrDefault(o => load[o.Charger.Code] - (o.Charger.OccupiedByRmsId == p.V.RmsId ? 1 : 0) < 1 + c.MaxQueueLength
+                && capacity.FullLayer(p.V.RmsId, o.Charger.Layer) is null);
             if (pick is null)
             {
                 if (!Cooling(memory.LastUnreachableTick, p.V.RmsId, snap.NowTick, c.CooldownTicks))
@@ -168,6 +171,7 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
                 continue;
             }
             load[pick.Charger.Code]++;
+            capacity.Enter(p.V.RmsId, pick.Charger.Layer);
             bool full = !c.LeaveWhenFull || memory.ForceFull?.Contains(p.V.RmsId) == true;
             advices.Add(new ChargingAdvice(p.V.RmsId, p.Level, pick.Charger.Code, p.Eavail, pick.EtoWh + ChargerReach.QueueWh(pick.Charger, c), p.Why, full));
         }

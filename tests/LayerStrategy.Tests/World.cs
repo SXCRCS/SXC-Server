@@ -1,0 +1,41 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Strategies;
+
+/// <summary>测试用的快照、车、任务。每层 20 × 10 格。</summary>
+static class World
+{
+    public const int W = 20, H = 10;
+    public static int Cell(int layer, int i) => (layer - 1) * W * H + i;
+
+    public static SiteMap Map(int layers) => new(W, H,
+        Enumerable.Range(0, layers * W * H).Select(i => new CellMeta(i, i % (W * H) % W, i % (W * H) / W, CellType.Road)).ToArray(),
+        Layers: Enumerable.Range(1, layers).ToList(),
+        Facilities: [new FacilityResource(ResourceKind.Lift, 1, "L1", Enumerable.Range(1, layers).Select(l => new CellRef(l, 0)).ToList(), LiftSecPerLayer: 5, LiftFixedSec: 10)]);
+
+    public static StrategyVehicle Car(int id, int layer) => new(id, "m", 1, VehicleState.Idle, new Pose(layer, Cell(layer, 100 + id), TravelAxis.Main),
+        new MotionContext(TravelAxis.Main, HeightState.Low, LoadState.Empty, true, 1), null, null, 1, VehicleBlock.None, null, "t", new VehicleCapability(), null, null);
+
+    public static StrategyJob Job(string id, int layer, DateTime order) => new(id, 1, new PoseGoal(layer, Cell(layer, 30)), new PoseGoal(layer, Cell(layer, 50)),
+        0, order, null, 1, JobStatus.New, new JobRequirement());
+
+    public static StrategySnapshot Snap(DateTime now, IReadOnlyList<StrategyVehicle> cars, IReadOnlyList<StrategyJob> jobs) =>
+        new("s", 1, 1, 100, now, now, 1000, SiteRunState.Running, cars, jobs, [], [], new Dictionary<string, int>(), [], [], new DispatchBudget());
+}
+
+/// <summary>固定耗时的试算：本层到取货点 30 秒，跨层 = 到梯 30 + 乘梯 10 + 5 × 层差 + 出梯到取货点 30；送货 60 秒。</summary>
+sealed class FakePlanner : ITrialPlanner
+{
+    public static int Empty(int from, int to) => from == to ? 30 : 70 + 5 * Math.Abs(from - to);
+    public TrialResult Plan(int rmsId, Pose from, PoseGoal goal, MotionContext ctx, int startTick, SearchLimit limit) => Trip(from, goal, startTick);
+    public TrialResult StaticDuration(string modelId, double multiplier, Pose from, PoseGoal goal, MotionContext ctx, SearchLimit limit) => Trip(from, goal, 0);
+    private static TrialResult Trip(Pose from, PoseGoal goal, int start) =>
+        new(TrialStatus.Ok, Empty(from.Layer, goal.Layer), start + Empty(from.Layer, goal.Layer), new Pose(goal.Layer, goal.CellIdx, TravelAxis.Main), 1, 1);
+    public JobTrialResult PlanJob(JobTrialRequest r, SearchLimit limit)
+    {
+        int t1 = Empty(r.From.Layer, r.Pickup.Layer);
+        return new JobTrialResult(TrialStatus.Ok, t1, 0, 60, 0, r.StartTick + t1 + 60, new Pose(r.Dropoff.Layer, r.Dropoff.CellIdx, TravelAxis.Main), 1, 1);
+    }
+    public long? LowerBoundTicks(int rmsId, Pose from, PoseGoal goal, LoadState load) => Empty(from.Layer, goal.Layer);
+    public long? JobLowerBoundTicks(JobTrialRequest r) => Empty(r.From.Layer, r.Pickup.Layer) + 60;
+}

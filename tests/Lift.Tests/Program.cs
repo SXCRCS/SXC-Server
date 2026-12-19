@@ -159,6 +159,9 @@ Check(!(await svc.ExitDoneAsync("15001")).Ok, "写失败返回失败（不抛）
     Check((await s7.WaitEntryReadyAsync("15001", 24)).Ok, "场景 3：重发后取车完成，再等进车门控通过，换层继续");
 }
 
+// ---------- 重启后接着换层（真实内核 + 车辆网关 + 提升机服务，假车、假 PLC、内存台账）----------
+await RestartTests.RunAsync(Check);
+
 Console.WriteLine("全部通过");
 
 static LiftService NewService(FakePlc p) => new(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, new Dictionary<string, LiftService.Unit>

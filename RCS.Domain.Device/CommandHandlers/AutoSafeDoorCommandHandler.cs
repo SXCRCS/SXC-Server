@@ -31,7 +31,6 @@ namespace Kean.Domain.Device.CommandHandlers
     public sealed class AutoSafeDoorCommanddHandler(
         ILogger<AutoSafeDoorCommanddHandler> logger,     // 日志
         CommonOption com,
-        IV_DeviceMainRepository v_DeviceMainRepository,
         IRmsvehiclesRepository rmsvehiclesRepository,
         CGetInfo cGetInfo,
         IServiceProvider serviceProvider,
@@ -50,10 +49,10 @@ namespace Kean.Domain.Device.CommandHandlers
         {
 
             string device = "19001";
-            var deviceMain = await v_DeviceMainRepository.GetVDevices(device);
+            var deviceMain = await deviceRepository.GetDevice(device);
             if (deviceMain is { })
             {
-                var strAreaData = deviceMain.FirstOrDefault().Data;
+                var strAreaData = deviceMain.Data;
                 int flag = strAreaData.Value<int>("flag");
                 if (flag ==0)
                 {
@@ -72,10 +71,10 @@ namespace Kean.Domain.Device.CommandHandlers
                     {
                         bool iftrue = false;
                         string callBackValue = (int.Parse(device) + i+1).ToString();
-                        var deviceMaintemp = await v_DeviceMainRepository.GetVDevices(callBackValue);
+                        var deviceMaintemp = await deviceRepository.GetDevice(callBackValue);
                         if (deviceMaintemp is { })
                         {
-                            var strAreaDatatemp = deviceMaintemp.FirstOrDefault().Data;
+                            var strAreaDatatemp = deviceMaintemp.Data;
                             if (strAreaDatatemp is { })
                             {
                                 int valueT = strAreaDatatemp.Value<int>($"layer{i+1}");

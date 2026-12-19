@@ -1,3 +1,4 @@
+using Kean.Domain.Device.Checks;
 using Kean.Domain;
 using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
@@ -12,14 +13,14 @@ using GalaxisTcpBase = Kean.Domain.Device.Connections.GalaxisTcpConnection;
 namespace Kean.Infrastructure.Connection.Kernel
 {
     /// <summary>
-    /// shk：穿梭板链路提供者（实现内核的 IVehicleLinkProvider，E-1）：按 WCS_DEVICE.DEVICE_PARAMS.connection = "GalaxisTcpConnection" 取车，
+    /// shk：穿梭板链路提供者（实现内核的 IVehicleLinkProvider，E-1）：按 T_DEVICE_MAIN.DEVICE_PARAMS.connection = "GalaxisTcpConnection" 取车，
     /// shk：设备 ID 即内核车号，车载设备号取参数 tcpNo、没有则取 DeviceNo（与 GalaxisTcpConnection 分车规则一致，E-Q5）；建 GalaxisVehicleLink（只管下行）。
     /// shk：TCP 连接归原程序：本类不设置连接的设备表、不接管回调、不打开也不关闭连接；内核启动时连接没在监听就启动失败，由宿主按 StartRetrySec 重试。
     /// shk：作用逻辑：只在内核模式（Kernel:Mode ≠ Off）由 StartKernel 调用；Off 模式不会被解析，GalaxisTcpConnection 的原链路不变【迁移方案§2.3.12 E-1 / E-Q4】
     /// </summary>
     public sealed class GalaxisVehicleLinkProvider : IVehicleLinkProvider
     {
-        /// <summary>shk：WCS_DEVICE 参数里表示穿梭板连接的值</summary>
+        /// <summary>shk：四向车参数里表示穿梭板连接的值</summary>
         public const string ConnectionType = "GalaxisTcpConnection";
 
         private readonly GalaxisTcpBase _connection;
@@ -27,7 +28,7 @@ namespace Kean.Infrastructure.Connection.Kernel
         // shk：会话代次（单调递增）：每次 CreateAsync 分配新代次，旧会话的链路随即拒发（GalaxisVehicleLink.SendAsync 校验）
         private long _activeEpoch;
 
-        /// <summary>shk：容器构造：设备从 WCS_DEVICE 读（仓储是 Scoped，每次加载开一个作用域）</summary>
+        /// <summary>shk：容器构造：设备从 T_DEVICE_MAIN 读（仓储是 Scoped，每次加载开一个作用域）</summary>
         public GalaxisVehicleLinkProvider(GalaxisTcpBase connection, IScopeFactory<IWcsDevieRepository> repositories)
             : this(connection, async () =>
             {
@@ -43,7 +44,7 @@ namespace Kean.Infrastructure.Connection.Kernel
             _loadDevices = loadDevices;
         }
 
-        /// <summary>shk：验收用：设备清单由调用方给（不读 WCS_DEVICE，不往原库写车配置，E-Q5）</summary>
+        /// <summary>shk：验收用：设备清单由调用方给（不读库，不往原库写车配置，E-Q5）</summary>
         public static GalaxisVehicleLinkProvider ForDevices(GalaxisTcpBase connection, IEnumerable<WCSDEVICE> devices)
         {
             var list = devices.ToList();
@@ -61,10 +62,16 @@ namespace Kean.Infrastructure.Connection.Kernel
             if (devices.Count == 0)
             {
                 // shk：一台穿梭板都没配：内核启动失败并说明原因（没有车可观察 / 调度），宿主按 StartRetrySec 重试，配好车后自动起来
-                throw new InvalidOperationException($"WCS_DEVICE 里没有 connection = {ConnectionType} 的穿梭板，内核模式需要先配置 TCP 车（Q-8）。");
+                throw new InvalidOperationException($"T_DEVICE_MAIN 里没有 connection = {ConnectionType} 的四向车，内核模式需要先配置 TCP 车（Q-8）。");
+            }
+            // 车载号超范围或重复会让报文串车，内核不带着问题启动
+            var problems = FourWayVehicleCheck.Problems(devices.Values);
+            if (problems.Count > 0)
+            {
+                throw new InvalidOperationException($"T_DEVICE_MAIN 里的四向车配置有问题，内核不启动：{string.Join("；", problems)}。");
             }
             var deviceToRms = devices.ToDictionary(p => p.Key, p => p.Value.DeviceId, StringComparer.Ordinal);
-            var deviceNos = devices.Values.ToDictionary(d => d.DeviceId, d => d.Parameter?.Value<int?>("tcpNo") ?? d.DeviceNo);
+            var deviceNos = devices.Values.ToDictionary(d => d.DeviceId, FourWayVehicleCheck.VehicleNo);
 
             long epoch = Interlocked.Increment(ref _activeEpoch);
             var link = new GalaxisVehicleLink(_connection, deviceToRms, epoch, () => Interlocked.Read(ref _activeEpoch));

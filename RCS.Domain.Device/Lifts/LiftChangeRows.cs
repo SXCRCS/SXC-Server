@@ -32,14 +32,19 @@ namespace Kean.Domain.Device.Lifts
             && i.Type is InstructionType.ElevatorPickup or InstructionType.ElevatorCarEnter or InstructionType.ElevatorSend or InstructionType.ElevatorCarExit;
 
         /// <summary>shk：从行的 TASK_PARAMS 取车号、内核提升机编号；取不到返回 false</summary>
-        public static bool TryParse(Instruction i, out int rmsId, out int liftId)
+        public static bool TryParse(Instruction i, out int rmsId, out int liftId) => TryParse(i, out rmsId, out liftId, out _, out _);
+
+        /// <summary>shk：同上，另取起始层、目标层（没有为 0）</summary>
+        public static bool TryParse(Instruction i, out int rmsId, out int liftId, out int fromLayer, out int toLayer)
         {
-            rmsId = liftId = 0;
+            rmsId = liftId = fromLayer = toLayer = 0;
             try
             {
                 var p = string.IsNullOrWhiteSpace(i?.Parameters) ? null : JObject.Parse(i.Parameters);
                 rmsId = p?.Value<int?>("rms") ?? 0;
                 liftId = p?.Value<int?>("lift") ?? 0;
+                fromLayer = p?.Value<int?>("from") ?? 0;
+                toLayer = p?.Value<int?>("to") ?? 0;
             }
             catch (Exception)
             {

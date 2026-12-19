@@ -283,6 +283,7 @@ public sealed partial class SiteRuntime {
         _events.CommandsInvalidated -= _onInvalidated;
         _events.IdleConfirmed -= _onIdle;
         _events.LiftReleased -= _onLiftReleased;
+        _events.LiftResume -= _onLiftResume;
         _channel.Writer.TryComplete();
         _host.Complete();   // shk：关闭有序外发通道：已排队的推送 / 审计 / 告警发完后发布任务退出【迁移方案§5-C-7】
     }

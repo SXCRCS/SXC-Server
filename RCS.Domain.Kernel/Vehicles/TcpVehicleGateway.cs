@@ -213,14 +213,29 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
         permits.PermitAvailable += _onPermit;
     }
 
-    /// <summary>shk：重启对账：取回库里的活动设备任务，交各车执行器等第一帧判定（§2.3.11 第五节）；返回取回条数</summary>
+    /// <summary>shk：重启对账：取回库里的活动设备任务和没做完的换层组，交各车执行器等第一帧判定（§2.3.11 第五节）；返回取回的设备任务条数</summary>
     public async Task<int> RecoverAsync() {
         var active = await Store.LoadActiveAsync().ConfigureAwait(false);
         int n = 0;
         foreach (var t in active)
             if (_exec.TryGetValue(t.RmsId, out var e)) { var tt = t; Post(t.RmsId, () => { e.Adopt(tt); return Task.CompletedTask; }); n++; }
+        await AdoptLiftGroupsAsync().ConfigureAwait(false);
         await DrainAsync().ConfigureAwait(false);
         return n;
+    }
+
+    // shk 2026-12-18：重启前没做完的换层组按车号交给执行器接着做。同一台提升机 / 同一辆车有多组时只认最新的：旧的是残留，
+    // shk：照着它写 6 会把正在用的提升机解锁，只告警、留给人处理。读台账失败照常抛出（内核启动失败、宿主重试），不能当成没有换层
+    private async Task AdoptLiftGroupsAsync() {
+        if (Options.Shadow || Lift == null || LiftLog == null) return;
+        var lifts = new HashSet<int>(); var cars = new HashSet<int>();
+        foreach (var g in await LiftLog.LoadOpenAsync(_shutdownToken).ConfigureAwait(false)) {
+            bool newLift = lifts.Add(g.LiftId), newCar = cars.Add(g.RmsId);
+            if (!newLift || !newCar) { Warn(g.RmsId, $"重启对账：换层指令组 {g.Group.Group}（提升机 {g.LiftId}）比同提升机 / 同车的另一组旧，是残留，不接着做，请在任务中心核对"); continue; }
+            if (!_exec.TryGetValue(g.RmsId, out var e)) { WarnGateway($"重启对账：换层指令组 {g.Group.Group} 的车 {g.RmsId} 未登记，不能接着做，请在任务中心处理"); continue; }
+            var gg = g;
+            Post(g.RmsId, () => { e.AdoptLift(gg); return Task.CompletedTask; });
+        }
     }
 
     // ---------- 定时 ----------
@@ -291,6 +306,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     public event Action<VehicleCommandsInvalidated>? CommandsInvalidated;
     public event Action<VehicleIdleConfirmed>? IdleConfirmed;
     public event Action<VehicleLiftReleased>? LiftReleased;
+    public event Action<VehicleLiftResume>? LiftResume;
 
     // shk：【TCP车辆链路补齐方案 T7/C3】逐订阅者隔离：一个订阅者抛异常只记日志，不影响后面的订阅者
     private void Raise<T>(Action<T>? h, T e, int rmsId) {
@@ -309,6 +325,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     void IExecutorHost.RaiseInvalidated(VehicleCommandsInvalidated e) => Raise(CommandsInvalidated, e, e.RmsId);
     void IExecutorHost.RaiseIdleConfirmed(VehicleIdleConfirmed e) => Raise(IdleConfirmed, e, e.RmsId);
     void IExecutorHost.RaiseLiftReleased(VehicleLiftReleased e) => Raise(LiftReleased, e, e.RmsId);
+    void IExecutorHost.RaiseLiftResume(VehicleLiftResume e) => Raise(LiftResume, e, e.RmsId);
 
     /// <summary>
     /// shk：关停屏障：① 与登记互斥地置关闭标记（之后执行器一律不发帧、端口拒投、AddVehicle 不再建邮箱）② 退订外部事件 ③ 取消在途外部等待（乘梯 / 进梯许可）

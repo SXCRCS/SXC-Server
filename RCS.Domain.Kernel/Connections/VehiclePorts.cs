@@ -42,6 +42,8 @@ public interface IVehicleEventPort {
     event Action<VehicleIdleConfirmed>? IdleConfirmed { add { } remove { } }
     // shk：换层结束（已写出车完成 6、车已离开层间线）：内核据此释放提升机租约；默认空访问器
     event Action<VehicleLiftReleased>? LiftReleased { add { } remove { } }
+    // shk：重启后接着换层：请内核从车的实际位置重新算路；默认空访问器
+    event Action<VehicleLiftResume>? LiftResume { add { } remove { } }
 }
 
 /// <summary>

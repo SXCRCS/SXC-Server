@@ -63,6 +63,16 @@ namespace Kean.Infrastructure.Connection.Kernel
         public Task<LiftStepResult> ExitDoneAsync(int liftId, CancellationToken ct = default) =>
             Run(liftId, d => lifts.ExitDoneAsync(d, ct));
 
+        public async Task<LiftTaskNoResult> ReadTaskNoAsync(int liftId, CancellationToken ct = default)
+        {
+            if (!devices.TryGetValue(liftId, out var device))
+            {
+                return new LiftTaskNoResult(false, 0, $"内核提升机 {liftId} 没配设备号");
+            }
+            var (r, status) = await lifts.ReadStatusAsync(device, ct).ConfigureAwait(false);
+            return new LiftTaskNoResult(r.Ok, status?.TaskNo ?? 0, r.Reason);
+        }
+
         private async Task<LiftStepResult> Run(int liftId, Func<string, Task<LiftResult>> step)
         {
             if (!devices.TryGetValue(liftId, out var device))
@@ -126,7 +136,7 @@ namespace Kean.Infrastructure.Connection.Kernel
                         DestinationCoordinate = "",
                         Parameters = parameters,
                         Number = type switch { InstructionType.ElevatorPickup => pickupNo, InstructionType.ElevatorSend => sendNo, _ => 0 },
-                        State = index == 0 ? InstructionState.Running : InstructionState.Created,
+                        State = InstructionState.Created,
                         Timestamp = now,
                         remark = $"车{rmsId} 换层 {fromLayer}层→{toLayer}层",
                     }).ConfigureAwait(false);
@@ -166,6 +176,32 @@ namespace Kean.Infrastructure.Connection.Kernel
             var rows = (await scope.Service.GetInstructions((nameof(Instruction.Task), group.Group)).ConfigureAwait(false)).Select(i => i.Id).ToArray();
             await scope.Service.DeleteInstruction(rows).ConfigureAwait(false);
             logger.LogInformation(DomainParameter.LogEventId, "换层指令组 {Group} 完成，已删除。", group.Group);
+        }
+
+        public async Task<IReadOnlyList<LiftOpenGroup>> LoadOpenAsync(CancellationToken ct = default)
+        {
+            using var scope = instructions.Create();
+            var rows = (await scope.Service.GetInstructions().ConfigureAwait(false)).Where(LiftChangeRows.Is).ToList();
+            var open = new List<LiftOpenGroup>();
+            foreach (var g in rows.GroupBy(i => i.Task))
+            {
+                var steps = g.OrderBy(i => i.Index).ToList();
+                if (steps.Count != 4 || steps.Where((i, n) => i.Index != n || i.Type != LiftChangeRows.StepTypes[n]).Any()
+                    || !LiftChangeRows.TryParse(steps[0], out var rms, out var lift, out var from, out var to) || from <= 0 || to <= 0 || from == to)
+                {
+                    logger.LogWarning(DomainParameter.LogEventId, "换层指令组 {Group} 的行不全或参数读不出，不能接着做，请在任务中心处理。", g.Key);
+                    continue;
+                }
+                open.Add(new LiftOpenGroup(rms, lift, from, to, new LiftTaskGroup(g.Key, steps[0].Number, steps[2].Number),
+                    steps.Select(i => i.State switch
+                    {
+                        InstructionState.Running => LiftStepState.Running,
+                        InstructionState.Completed => LiftStepState.Done,
+                        InstructionState.Error => LiftStepState.Fault,
+                        _ => LiftStepState.Waiting,
+                    }).ToArray(), steps.Max(i => (long)i.Id)));
+            }
+            return open.OrderByDescending(o => o.Order).ToList();
         }
 
         private static int NextNo(HashSet<int> used)

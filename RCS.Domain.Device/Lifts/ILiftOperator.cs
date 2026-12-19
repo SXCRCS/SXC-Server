@@ -27,6 +27,9 @@ namespace Kean.Domain.Device.Lifts
         /// <summary>shk：出车完成：只写字节 9 = 6（提升机解锁；也用于取消 / 结束换层）</summary>
         Task<LiftResult> ExitDoneAsync(string lift, CancellationToken ct = default);
 
+        /// <summary>shk：只读一次 DB2 状态（重启后判断旧命令 PLC 收到没有）；读不到时 Result 失败、Status 为 null</summary>
+        Task<(LiftResult Result, ElevatorStatus Status)> ReadStatusAsync(string lift, CancellationToken ct = default);
+
         /// <summary>shk：复位：只写头字节，先 0 后 4；不动 5、6</summary>
         Task<LiftResult> ResetAsync(string lift, CancellationToken ct = default);
 

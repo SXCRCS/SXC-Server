@@ -157,6 +157,7 @@ public sealed class DispatchCoordinator
 
     /// <summary>shk：诊断列表（Reports / Alarms）最多保留条数，超出丢最旧的，防止长期运行内存无界增长【迁移方案§5-C-14】</summary>
     public int DiagnosticsKeep { get; init; } = 10000;
+    private const int ReportsKeep = 200;   // 派车报告每份可能带几百上千条没派的单，只留最近的
 
     /// <summary>shk：告警列表的线程安全副本（宿主 / 界面读这个，不要直接遍历 Alarms）【迁移方案§5-C-3】</summary>
     public IReadOnlyList<string> AlarmsSnapshot() { lock (_diagLock) return Alarms.ToList(); }
@@ -176,7 +177,7 @@ public sealed class DispatchCoordinator
         lock (_diagLock)
         {
             if (Alarms.Count > DiagnosticsKeep) Alarms.RemoveRange(0, Alarms.Count - DiagnosticsKeep);
-            if (Reports.Count > DiagnosticsKeep) Reports.RemoveRange(0, Reports.Count - DiagnosticsKeep);
+            if (Reports.Count > ReportsKeep) Reports.RemoveRange(0, Reports.Count - ReportsKeep);
         }
     }
 
@@ -321,7 +322,9 @@ public sealed class DispatchCoordinator
         var quarantined = ks.Leases.Where(l => l.Status == LeaseStatus.Quarantined && l.Resource.Kind == ResourceKind.Cell).Select(l => l.Resource.CellIdx).ToHashSet();
         string Held(int cell) => string.Join("+", StrategySnapshotBuilder.HoldersOf(ks, cell)) + (quarantined.Contains(cell) ? "Q" : "");
         var waiting = WaitingJobs().Where(w => w.Skip.Blockers is not null).Select(w => $"{w.Job.JobId}@{Held(w.Job.Pickup.CellIdx)}/{Held(w.Job.Dropoff.CellIdx)}");
-        return string.Join(",", jobs) + "|" + string.Join(",", waiting) + "|" + string.Join(",", idle) + "|" + string.Join(",", InterruptibleCharging().Select(j => j.ClaimedBy));
+        // 设了上限的层：车数变了（有车离开）就重新算，等名额的单不用等兜底间隔
+        var onLayer = (_cfg.Layer.MaxVehicles?.Keys ?? Enumerable.Empty<int>()).OrderBy(l => l).Select(l => ks.Vehicles.Count(v => v.LastConfirmed.Layer == l));
+        return string.Join(",", onLayer) + "|" + string.Join(",", jobs) + "|" + string.Join(",", waiting) + "|" + string.Join(",", idle) + "|" + string.Join(",", InterruptibleCharging().Select(j => j.ClaimedBy));
     }
 
     /// <summary>shk 2026-12-18：该层是否配了自由避让点（人工按层移车用，与层均衡同一配置）</summary>
@@ -501,6 +504,14 @@ public sealed class DispatchCoordinator
         if (_store.Get(a.JobId) is not { Status: JobStatus.New } pending || pending.Version != a.Basis.JobVersion)
         {
             notes.Add($"{a.JobId}→车{a.RmsId} 作业已变化，本行作废");
+            IsDirty = true;
+            return true;
+        }
+        // 计算期间可能有人工换层或别的车先进了该层：提交前按现状再查一次名额
+        var capacity = new LayerCapacity(cur, _cfg.Layer);
+        if (capacity.FullLayer(a.RmsId, pending.Pickup.Layer, pending.Dropoff.Layer) is int full)
+        {
+            notes.Add($"{a.JobId}→车{a.RmsId} 未提交：{capacity.Text(full)}");
             IsDirty = true;
             return true;
         }
@@ -819,6 +830,8 @@ public sealed class DispatchCoordinator
         var newIds = snap.Jobs.Where(j => j.Status == JobStatus.New && j.Segment == 1).Select(j => j.JobId).ToHashSet(StringComparer.Ordinal);
         foreach (var id in _newSince.Keys.Where(k => !newIds.Contains(k)).ToList()) { _newSince.Remove(id); _admissionAlarmed.Remove(id); _lastSkip.Remove(id); _blockedAlarmed.RemoveWhere(x => x.StartsWith(id + "|", StringComparison.Ordinal)); }
         foreach (var id in newIds) _newSince.TryAdd(id, snap.NowTick);
+        // 本轮没看到的单只是在排队等车：不留旧原因，也不逐单告警（几百上千单排队时会刷屏）
+        _lastSkip.Clear();
         foreach (var sk in result.Skipped) _lastSkip[sk.JobId] = sk;
         AlarmAdmissionWait(snap.NowTick);
     }
@@ -829,13 +842,19 @@ public sealed class DispatchCoordinator
     /// <summary>yzc: 【章节12-Shk-策略模块】每拍检查（不依赖派车轮：任务池"已确定不可行"时不会再置脏开轮，告警仍须按时发出）。</summary>
     private void AlarmAdmissionWait(int now)
     {
+        var late = new List<(string Id, int Waited, SkippedJob Skip)>();
         foreach (var (id, since) in _newSince)
         {
-            if (now - since < _cfg.Dispatch.AdmissionWaitLimitTicks || !_lastSkip.TryGetValue(id, out var sk)) continue;
+            if (now - since < _cfg.Dispatch.AdmissionWaitLimitTicks || !_lastSkip.TryGetValue(id, out var sk) || sk.Reason is SkipReason.NotSelected or SkipReason.NoCandidateVehicle or SkipReason.LayerFull) continue;
             var cur = _store.Get(id);
             if (cur is null || cur.Status != JobStatus.New) continue;
-            if (_admissionAlarmed.Add(id))
-                AddAlarm($"[{now}] AdmissionWaitExceeded {id} 已等待 {now - since} 拍（{sk.Reason}{(sk.Detail is null ? "" : " " + sk.Detail)}），优先级不变");
+            if (_admissionAlarmed.Add(id)) late.Add((id, now - since, sk));
+        }
+        // 任务多时一台车被挡住就会让几百单同时派不出：同一原因只报一条
+        foreach (var g in late.GroupBy(x => x.Skip.Reason))
+        {
+            var x = g.First();
+            AddAlarm($"[{now}] AdmissionWaitExceeded {x.Id}{(g.Count() > 1 ? $" 等 {g.Count()} 单" : "")} 已等待 {x.Waited} 拍（{g.Key}{(x.Skip.Detail is null ? "" : " " + x.Skip.Detail)}），优先级不变");
         }
     }
 
@@ -1308,9 +1327,9 @@ public sealed class DispatchCoordinator
     private static bool IsLayerJob(JobRecord j) => j.Kind == IntentKind.Relocation && j.JobId.StartsWith(LayerJobPrefix, StringComparison.Ordinal);
 
     /// <summary>
-    /// shk：【TCP车辆链路补齐方案 L6】每拍调用（派车轮之后；到位收尾见 FinishIdleMovesAsync）：每 EvalPeriodSeconds 评估一次，策略给出至多 1 台车就按充电同样的"建意图作业 → 认领 → 经 KernelMoveGateway 提交"发出。
+    /// shk：【TCP车辆链路补齐方案 L6】每拍调用（派车轮之后；到位收尾见 FinishIdleMovesAsync）：每 EvalPeriodSeconds 评估一次，策略给出的每台车都按充电同样的"建意图作业 → 认领 → 经 KernelMoveGateway 提交"发出。
     /// shk：【TCP车辆链路补齐方案 L6】与真实作业不冲突：认领后该车 ActiveClaimJobId 非空，派车策略不再选它；意图来源 LayerRebalance 优先级最低，由 IntentArbiter 在"仍然空闲的车"里裁决；
-    /// shk：【TCP车辆链路补齐方案 L6】一次只换一台：已有层均衡作业在途（活动认领未结束）时策略整轮跳过。dirty 且本拍没跑派车轮时让位（避免抢在待派作业之前挑走空闲车）。
+    /// 途中的自动调车数到 MaxConcurrentMoves 时不再发新的。dirty 且本拍没跑派车轮时让位（避免抢在待派作业之前挑走空闲车）。
     /// </summary>
     private async Task RebalanceLayersAsync(int nowTick, bool roundRan)
     {
@@ -1323,15 +1342,15 @@ public sealed class DispatchCoordinator
         var snap = await BuildAsync().ConfigureAwait(false);
         if (snap.RunState != SiteRunState.Running) return;
         snap = WithInterruptibleCharging(snap);   // 闲充可让出的车也能被调去缺车的层
-        bool inFlight = _store.All().Any(j => IsLayerJob(j) && JobRules.IsActive(j.Status));
+        int inFlight = _store.All().Count(j => IsLayerJob(j) && JobRules.IsActive(j.Status));
         var res = _layer.Advise(snap, _layerMemory, inFlight);
         foreach (var w in res.Warnings) AddAlarm($"[{snap.NowTick}] 层均衡：{w}");
-        if (res.Advice is not { } a) return;
+        if (res.Advices.Count == 0) return;
         var locked = snap.Vehicles.Where(v => v.ActiveClaimJobId is not null || v.RouteId is not null || v.Blocks != VehicleBlock.None)
             .Select(v => v.RmsId).ToHashSet();
-        var win = IntentArbiter.Arbitrate(new[] { new IntentCandidate(a.RmsId, IntentSource.LayerRebalance, $"{a.FromLayer}>{a.ToLayer}", $"LYR@{snap.NowTick}") }, locked);
-        if (win.Count == 0) return;
-        await StartLayerRebalanceAsync(snap, a).ConfigureAwait(false);
+        var byVehicle = res.Advices.ToDictionary(a => a.RmsId);
+        foreach (var w in IntentArbiter.Arbitrate(res.Advices.Select(a => new IntentCandidate(a.RmsId, IntentSource.LayerRebalance, $"{a.FromLayer}>{a.ToLayer}", $"LYR@{snap.NowTick}")), locked))
+            await StartLayerRebalanceAsync(snap, byVehicle[w.RmsId]).ConfigureAwait(false);
     }
 
     /// <summary>shk：【TCP车辆链路补齐方案 L6】发出层均衡移动：建意图作业 → 条件认领 → 经 KernelMoveGateway 提交（Purpose = LayerRebalance，跨层路线由内核运行时规划经提升机完成）；被拒则关闭认领作废</summary>

@@ -1,0 +1,197 @@
+// dotnet run --project tests/LayerStrategy.Tests
+// 每层车数上限、派车时本层任务优先、自动调车。不连设备、不写数据库。加参数 sim 打印仿真对比。
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Strategies;
+using Kean.Domain.Kernel.Strategies.Dispatch;
+
+static void Check(bool ok, string what)
+{
+    if (!ok) throw new InvalidOperationException("未通过 " + what);
+    Console.WriteLine("通过 " + what);
+}
+
+var t0 = new DateTime(2026, 12, 18, 0, 0, 0, DateTimeKind.Utc);
+
+// ---------- 每层车数口径 ----------
+{
+    var snap = World.Snap(t0, [World.Car(1, 1), World.Car(2, 1) with { HeadingLayers = [2] }, World.Car(3, 2) with { State = VehicleState.Offline },
+        World.Car(4, 3) with { State = VehicleState.Unregistered }], []);
+    var cap = new LayerCapacity(snap, new LayerConfig(MaxVehicles: new Dictionary<int, int> { [1] = 2, [2] = 3, [3] = 1 }));
+    Check(cap.Count(1) == 2 && cap.Count(2) == 2, "正在换层过来的车算进目标层，离开前仍算在原层，离线车也算");
+    Check(cap.Count(3) == 0 && cap.Room(3) == 1, "没登记的车不算");
+    Check(cap.FullLayer(9, 1) == 1 && cap.FullLayer(9, 2) is null && cap.FullLayer(9, 4) is null, "到上限的层不能进；没写上限的层不限");
+    Check(cap.FullLayer(1, 1) is null && cap.FullLayer(2, 2) is null, "已经算在该层里的车不重复要名额");
+    cap.Enter(9, 2);
+    Check(cap.FullLayer(8, 2) == 2, "同一轮里先进的车占掉名额");
+}
+
+// ---------- 迁入、迁出同时进行 ----------
+{
+    // 第 2 层上限 2：2 号车正从第 2 层去第 3 层，1 号车正从第 1 层来第 2 层
+    var caps = new Dictionary<int, int> { [1] = 1, [2] = 2, [3] = 1 };
+    StrategyVehicle leaving = World.Car(2, 2) with { HeadingLayers = [3] }, coming = World.Car(1, 1) with { HeadingLayers = [2] };
+    var both = new LayerCapacity(World.Snap(t0, [leaving, coming], []), new LayerConfig(MaxVehicles: caps));
+    Check(both.Count(1) == 1 && both.Count(2) == 2 && both.Count(3) == 1, "同时有进有出：起始层离开前、目标层出发起，两头都算");
+    Check(both.FullLayer(9, 2) == 2 && both.FullLayer(9, 1) == 1 && both.FullLayer(9, 3) == 3, "要走的车还没离开，起始层不提前放别的车进来");
+    var left = new LayerCapacity(World.Snap(t0, [World.Car(2, 3), coming], []), new LayerConfig(MaxVehicles: caps));
+    Check(left.FullLayer(9, 2) is null && left.Count(2) == 1 && left.FullLayer(9, 3) == 3, "车真正离开后起始层立刻空出名额，目标层不重复算");
+}
+
+// ---------- 派车 ----------
+LayerConfig Layers(Dictionary<int, int>? caps = null, int delay = 0) => new(AllowChangeLayer: true, MaxVehicles: caps, CrossLayerOrderDelaySec: delay);
+AssignmentResult Assign(LayerConfig lc, IReadOnlyList<StrategyVehicle> cars, IReadOnlyList<StrategyJob> jobs)
+{
+    var cfg = StrategyConfig.Default() with { Layer = lc };
+    var snap = World.Snap(t0, cars, jobs);
+    return new StrictOrderDispatchPolicy(cfg).Assign(snap, new FakePlanner(), snap.Budget);
+}
+string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => a.JobId, StringComparer.Ordinal).Select(a => $"{a.JobId}:{a.RmsId}"));
+{
+    StrategyJob[] jobs = [World.Job("A", 2, t0), World.Job("B", 2, t0.AddSeconds(1)), World.Job("C", 2, t0.AddSeconds(2))];
+    StrategyVehicle[] cars = [World.Car(1, 1), World.Car(2, 1), World.Car(3, 3)];
+    Check(Assign(Layers(), cars, jobs).Assignments.Count == 3, "没设上限：三台车都去第 2 层");
+    var r = Assign(Layers(new() { [2] = 2 }), cars, jobs);
+    Check(r.Assignments.Count == 2 && r.Assignments.All(a => a.JobId is "A" or "B"), "上限 2：同一轮只放 2 台进去，先下单的先派");
+    Check(r.Skipped.Single() is { JobId: "C", Reason: SkipReason.LayerFull, Detail: { } d } && d.Contains("上限 2"), "没派的单写明该层已满");
+
+    var busy = World.Car(4, 2) with { State = VehicleState.Working, RouteId = "r", ActiveClaimJobId = "X" };
+    r = Assign(Layers(new() { [2] = 1 }), [.. cars, busy], jobs);
+    Check(r.Assignments.Count == 0 && r.Skipped.All(s => s.Reason == SkipReason.LayerFull), "该层已有车在干活且到上限：别层的车不进");
+    r = Assign(Layers(new() { [2] = 1 }), [.. cars, World.Car(5, 1) with { State = VehicleState.Working, RouteId = "r", ActiveClaimJobId = "X", HeadingLayers = [2] }], jobs);
+    Check(r.Assignments.Count == 0, "正在过来的车也占名额");
+    StrategyVehicle goingOut = World.Car(5, 2) with { State = VehicleState.Working, RouteId = "r", ActiveClaimJobId = "X", HeadingLayers = [3] };
+    Check(Assign(Layers(new() { [2] = 1 }), [.. cars, goingOut], jobs).Assignments.Count == 0, "派车：第 2 层的车正要走但还没离开，别层的车先不进");
+    Check(Assign(Layers(new() { [2] = 1 }), [.. cars, goingOut with { Pose = World.Car(5, 3).Pose, HeadingLayers = null }], jobs).Assignments.Count == 1, "派车：它离开后就派一台进去");
+    r = Assign(Layers(new() { [2] = 1 }), [.. cars, World.Car(6, 2)], jobs);
+    Check(Pairs(r) == "A:6", "到上限的层里，本层的空闲车照常接单");
+    r = Assign(Layers(new() { [2] = 1 }), [World.Car(6, 2), World.Car(7, 2), World.Car(8, 2), World.Car(1, 1)], jobs);
+    Check(r.Assignments.Count == 3 && r.Assignments.All(a => a.RmsId >= 6), "已超过上限的层：本层的车照常干活，只是不再进车");
+
+    // 名额只剩 1 个时，被挤下来的车应在同一轮改去别的层，不白等
+    StrategyJob[] mixed = [World.Job("A", 2, t0), World.Job("B", 2, t0.AddSeconds(1)), World.Job("C", 4, t0.AddSeconds(2))];
+    r = Assign(Layers(new() { [2] = 1 }), [World.Car(1, 1), World.Car(2, 1)], mixed);
+    Check(r.Assignments.Select(a => a.JobId).Order().SequenceEqual(["A", "C"]), "被名额挤下来的车同一轮改派别层的单");
+}
+{
+    // 车在第 3 层；最早的单在第 8 层，第 3 层还有晚 1 分钟的单
+    StrategyJob[] jobs = [World.Job("far", 8, t0), World.Job("near1", 3, t0.AddSeconds(60)), World.Job("near2", 3, t0.AddSeconds(70))];
+    Check(Pairs(Assign(Layers(), [World.Car(1, 3)], jobs)) == "far:1", "延后 0：严格按下单时间，车跑去第 8 层");
+    Check(Pairs(Assign(Layers(delay: 300), [World.Car(1, 3)], jobs)) == "near1:1", "延后 300 秒：先做完本层的单");
+    Check(Pairs(Assign(Layers(delay: 30), [World.Car(1, 3)], jobs)) == "far:1", "别层的单早出延后时间以上：照样先做，不会一直等");
+    Check(Pairs(Assign(Layers(delay: 300), [World.Car(1, 3), World.Car(2, 5)], jobs)) == "far:2 near1:1",
+        "两台车：本层的车做本层，别层的车去最早的那单，不会都挤在第 3 层");
+    StrategyJob[] urgent = [World.Job("near", 3, t0), World.Job("urgent", 8, t0.AddSeconds(60)) with { Priority = 5 }];
+    Check(Pairs(Assign(Layers(delay: 300), [World.Car(1, 3)], urgent)) == "urgent:1", "高优先级的单不受本层优先影响");
+}
+
+// ---------- 跨层充电 ----------
+{
+    var charging = new ChargingConfig(Enabled: true);
+    StrategyVehicle low = World.Car(1, 1) with { Energy = new EnergySample(25, t0, 1) };
+    ChargerView[] chargers = [new("C2", 2, 0, TravelAxis.Cross, true, null, 0)];
+    IReadOnlyList<ChargingAdvice> Charge(Dictionary<int, int>? caps, params StrategyVehicle[] cars)
+    {
+        var cfg = StrategyConfig.Default() with { Layer = Layers(caps), Charging = charging };
+        return new DefaultChargingPolicy(cfg).Advise(World.Snap(t0, cars, []) with { Chargers = chargers }, new FakePlanner(), ChargingMemory.Empty);
+    }
+    var other = World.Car(2, 2) with { State = VehicleState.Offline };
+    Check(Charge(null, low, other).Any(a => a is { RmsId: 1, ChargerCode: "C2", Level: ChargingLevel.MustCharge }), "没设上限：低电量车可跨层充电");
+    Check(Charge(new() { [2] = 1 }, low, other).Single(a => a.RmsId == 1).Level == ChargingLevel.Unreachable, "目标层已满：不跨层充电，告警");
+}
+
+// ---------- 自动调车 ----------
+{
+    // 6 层，每层 3 个避让点
+    var map = World.Map(6);
+    var parking = Enumerable.Range(1, 6).ToDictionary(l => l, l => (IReadOnlyList<int>)Enumerable.Range(5, 3).Select(i => World.Cell(l, i)).ToList());
+    LayerConfig Auto(Dictionary<int, int>? caps = null) => new(AllowChangeLayer: true, LayerRebalanceEnabled: true, AllowChangeLayerSoc: 45,
+        MaxVehiclesPerLayer: 7, ReservedLayers: [1], MaxVehicles: caps, FreeParkingCells: parking);
+    (DefaultLayerRebalancePolicy Policy, LayerRebalanceMemory Memory) New(LayerConfig lc) =>
+        (new DefaultLayerRebalancePolicy(StrategyConfig.Default() with { Layer = lc }, map), new LayerRebalanceMemory());
+    StrategyVehicle C(int id, int layer, DateTime at) => World.Car(id, layer) with { Energy = new EnergySample(80, at, 1) };
+    StrategyJob Blocked(string id, int layer) => World.Job(id, layer, t0) with { PreconditionsMet = false };
+
+    var (p, m) = New(Auto());
+    LayerRebalanceResult At(int sec, StrategyVehicle[] cars, StrategyJob[] jobs, int inFlight = 0) =>
+        p.Advise(World.Snap(t0.AddSeconds(sec), cars.Select(c => c with { Energy = new EnergySample(80, t0.AddSeconds(sec), 1) }).ToList(), jobs), m, inFlight);
+    string Moves(LayerRebalanceResult r) => string.Join(" ", r.Advices.OrderBy(a => a.ToLayer).Select(a => $"{a.RmsId}:{a.FromLayer}>{a.ToLayer}"));
+
+    StrategyVehicle[] four = [C(1, 1, t0), C(2, 1, t0), C(3, 1, t0), C(4, 1, t0)];
+    StrategyJob[] three = [Blocked("a", 3), Blocked("b", 4), Blocked("c", 4), Blocked("d", 6)];
+    Check(At(0, four, three).Advices.Count == 0 && At(40, four, three).Advices.Count == 0, "刚缺车不调，要连续满 60 秒");
+    Check(At(50, four, []).Advices.Count == 0 && At(60, four, three).Advices.Count == 0, "中途不缺了就重新计时");
+    var got = At(120, four, three);
+    Check(got.Advices.Count == 2 && got.Advices.Select(a => a.ToLayer).Distinct().Count() == 2 && got.Advices.Any(a => a.ToLayer == 4),
+        "多层同时缺车：一次调两台去不同的层，任务多的层先调");
+    Check(got.Advices.Select(a => a.RmsId).Distinct().Count() == 2 && got.Advices.All(a => a.Goal.Layer == a.ToLayer), "每台车只去一层，停在目标层的避让点");
+
+    (p, m) = New(Auto());
+    At(0, four, three);
+    Check(At(100, four, three, 2).Advices.Count == 0, "途中已有 2 台时不再发");
+    Check(At(120, four, three, 1).Advices.Count == 1, "途中 1 台时只再发 1 台");
+
+    (p, m) = New(Auto(new() { [3] = 0, [4] = 1 }));
+    At(0, [.. four, C(9, 4, t0) with { State = VehicleState.Offline }], three);
+    Check(Moves(At(100, [.. four, C(9, 4, t0) with { State = VehicleState.Offline }], three)).EndsWith(">6"), "到上限的层不调车，只去还有名额的层");
+
+    (p, m) = New(Auto());
+    StrategyVehicle[] one = [C(1, 1, t0)];
+    At(0, one, three);
+    Check(At(100, one, three).Advices.Count == 0, "保留车层只剩 1 台车时不调走");
+
+    // 车少层多、两层任务数来回变化：已经到位的车不应跟着来回跑
+    (p, m) = New(Auto());
+    int swings = 0; int at2 = 3;
+    for (int s = 0; s < 7200; s += 20)
+    {
+        bool flip = s / 400 % 2 == 0;
+        StrategyJob[] jobs = [.. Enumerable.Range(0, flip ? 3 : 2).Select(i => Blocked($"x{i}", 3)), .. Enumerable.Range(0, flip ? 2 : 3).Select(i => Blocked($"y{i}", 5))];
+        foreach (var a in At(s, [C(1, 1, t0), C(2, at2, t0)], jobs).Advices.Where(a => a.RmsId == 2)) { swings++; at2 = a.ToLayer; }
+    }
+    Check(swings == 0, "两层任务量差不多、来回变化时车不来回跑");
+
+    // 途中的车：目标层算已有，起始层算已少
+    StrategyVehicle Moving(int id, int from, int to) => C(id, from, t0) with { State = VehicleState.Working, RouteId = "r", ActiveClaimJobId = "X", HeadingLayers = [to] };
+    (p, m) = New(Auto());
+    StrategyVehicle[] toSix = [C(1, 1, t0), C(2, 1, t0), Moving(3, 1, 6)];
+    At(0, toSix, [Blocked("a", 6)]);
+    Check(At(100, toSix, [Blocked("a", 6)]).Advices.Count == 0, "目标层已有车在路上：不重复调车");
+    (p, m) = New(Auto());
+    StrategyVehicle[] drain = [C(1, 1, t0), Moving(2, 1, 6)];
+    At(0, drain, [Blocked("a", 3)]);
+    Check(At(100, drain, [Blocked("a", 3)]).Advices.Count == 0, "起始层已有车要走：剩下的保留车不再调走");
+    foreach (bool capped in new[] { false, true })
+    {
+        (p, m) = New(Auto(capped ? new() { [1] = 1 } : null));
+        StrategyVehicle[] refill = [Moving(1, 1, 6), C(2, 4, t0)];
+        At(0, refill, []);
+        Check(Moves(At(100, refill, [])) == (capped ? "" : "2:4>1"), capped ? "保留车层上限 1、原来的车还没离开：先不补车" : "保留车层唯一的车要走：补一台");
+        if (!capped) continue;
+        StrategyVehicle[] gone = [C(1, 6, t0), C(2, 4, t0)];
+        At(120, gone, []);
+        Check(Moves(At(200, gone, [])) == "2:4>1", "原来的车离开后再补车");
+    }
+
+    // 没有任务时只补保留车层，不乱调
+    (p, m) = New(Auto());
+    StrategyVehicle[] away = [C(1, 4, t0), C(2, 5, t0)];
+    At(0, away, []);
+    Check(Moves(At(100, away, [])) == "1:4>1", "保留车层没车：补 1 台，挑最近的");
+    (p, m) = New(Auto());
+    At(0, four, []);
+    Check(At(100, four, []).Advices.Count == 0, "没有任务、保留车层有车：不调车");
+
+    // 刚到一层的车要停够 5 分钟
+    (p, m) = New(Auto());
+    At(0, [C(1, 1, t0), C(2, 2, t0)], []);
+    At(20, [C(1, 1, t0), C(2, 3, t0)], []);
+    At(40, [C(1, 1, t0), C(2, 3, t0)], [Blocked("a", 6)]);
+    Check(At(200, [C(1, 1, t0), C(2, 3, t0)], [Blocked("a", 6)]).Advices.Count == 0, "车刚到一层，没停够 5 分钟不调走");
+    Check(Moves(At(340, [C(1, 1, t0), C(2, 3, t0)], [Blocked("a", 6)])) == "2:3>6", "停够后可以调走");
+}
+
+await ConfigTests.RunAsync(Check);
+await KernelTests.RunAsync(Check);
+Simulation.Run(Check, args.Contains("sim"));
+Console.WriteLine("换层策略检查通过。");
