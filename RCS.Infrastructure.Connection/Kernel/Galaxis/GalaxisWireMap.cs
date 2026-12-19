@@ -31,7 +31,7 @@ public sealed class GalaxisOptions {
     public byte CrossingNodeType { get; set; } = GalaxisCodec.NodeTypes.Turning;
     /// <summary>shk：终点是充电位时的站点类型（默认 5）</summary>
     public byte ChargerNodeType { get; set; } = GalaxisCodec.NodeTypes.Charger;
-    /// <summary>shk：心跳 hasRack 取这个值表示"有货"（协议表：0 = 有货）</summary>
+    /// <summary>shk：心跳 hasRack 取这个值表示车"上方有货"（协议表：0 = 有货）；是否载货还要看托板在不在上位</summary>
     public int HasRackLoadedValue { get; set; } = 0;
     /// <summary>shk：没有 seer 数据（整层整轴都没有）时的格间距兜底（毫米）；0 = 不兜底，直接拒绝下发【迁移方案§2.3.11 D-6】</summary>
     public int DefaultSpacingMm { get; set; }

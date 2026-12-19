@@ -122,7 +122,8 @@ public record KernelConfig(
     // yzc: 【章节13-编排层】§13 防抖③"同一车两次重规划间隔不小于固定超时（附录 A #30）"：默认与 HoldFixedTimeoutTicks 同为 30 拍（原 2 拍）
     int MinReplanIntervalTicks = 30,
     // yzc: 避让规格 §16.2：无进展时限——请求进入自动恢复（绕行 / 退让 / 晚点重排）后，原目标静态距离超过此拍数没有创新低 → 停止新的自动恢复并告警一次
-    int NoProgressTimeoutTicks = 30,
+    // 要大于 ReplanBudget × MinReplanIntervalTicks，否则第一次没成功就没有第二次机会
+    int NoProgressTimeoutTicks = 120,
     // yzc: 避让规格 §16.3：排队 / 续程的定时重试节拍（场地没变化时也按此节拍重试）；MaxRetryAttempts 只限"场地没变化的定时重试"次数，
     // yzc: 场地有变化的事件重试不计数（§18.2 #11：不能用 次数×节拍 误杀慢排队），最终出口是各自的期限
     int RetryEveryTicks = 2,
@@ -374,7 +375,7 @@ public record Lease(
 /// 找不到键时降级显示 Message）；Args = 结构化参数；Layer / CellIdx / RouteId = 位置上下文（车辆告警由 KernelJournal 按车补齐）
 /// </summary>
 public record Alarm(DateTime UtcAt, AlarmLevel Level, AlarmKind Kind, int? RmsId, string Message,
-    string? Code = null, IReadOnlyDictionary<string, object?>? Args = null, int? Layer = null, int? CellIdx = null, string? RouteId = null);
+    string? Code = null, IReadOnlyDictionary<string, object?>? Args = null, int? Layer = null, int? CellIdx = null, string? RouteId = null, TravelAxis? Axis = null);
 
 /// <summary>稳定告警标识：内核告警 kernel.alarm.{kind 蛇形}；车辆设备故障 vehicle.fault.{故障码}（前端多语言键，改名即破坏兼容）</summary>
 public static class KernelAlarmCodes

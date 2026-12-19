@@ -112,6 +112,7 @@ internal sealed class VehicleExecutor {
     private DateTime _progressAt;             // shk：T6：最近一次有进展的时刻（回执、车在动 / 任务中、换格），无进展超时从这里起算
     private DateTime _waitUntil;              // shk：Wait 任务本地计时到点时刻
     private bool _liftRiding;                 // shk：换层：车在轿厢里乘梯（写 5 送车到出车门控满足），停不下来
+    private bool _carFaulted;                 // 这条路线上车自己报过故障（不含提升机故障）：内核已冻结本车，要等空闲证据才恢复
     private LiftRun? _lift;                   // shk：当前这次换层（同车最多一次，2026-12-18 换层重构）：取车 → 进车 → 送车 → 出车，见 docs/提升机换层重构设计.md 第四节
     // shk：可能还占着、但没有换层记录的提升机（压过梯格、有乘梯路线但没开始换层、服务刚启动时全部提升机）：车停稳在梯格外且没有换层要做时报换层结束（内核只对真持有的生效）
     private readonly HashSet<int> _liftHint = new();
@@ -170,6 +171,7 @@ internal sealed class VehicleExecutor {
         if (Opt.Shadow) { _h.Log(RmsId, $"Shadow：收到路线 {route.RouteId}，不下发"); return; }
         if (_route?.RouteId == route.RouteId && !_done || _pending?.RouteId == route.RouteId) return;
         _pending = route;
+        _carFaulted = false;
         await AdvanceAsync().ConfigureAwait(false);
     }
 
@@ -246,6 +248,8 @@ internal sealed class VehicleExecutor {
             : !Settled ? "车未停稳"
             : null;
         if (why != null) { tcs.TrySetResult(new VehicleServiceResult(false, why)); return; }
+        // 托板已经在上位（如顶升做完、结果还没处理服务就重启）：再发顶升车会报异常，直接按现状回结果
+        if (kind == MoveKind.PickUp && _last?.PalletRaised == true) { tcs.TrySetResult(new VehicleServiceResult(true, "托板已在上位", _load != LoadState.Loaded)); return; }
         int cell = _cell!.Value;
         long id = _h.NextTaskId();
         var task = new DeviceTask(id, RmsId, $"SVC-{RmsId}-{id}", 1, DeviceTaskKind.InPlace, 0, 0, cell, cell, _axis, DeviceTaskStatus.Sent, Now);
@@ -272,7 +276,7 @@ internal sealed class VehicleExecutor {
     private void EndService(long taskId, bool ok, string reason) {
         if (_service is not { } sv || sv.Task.TaskId != taskId) return;
         _service = null;
-        sv.Tcs.TrySetResult(new VehicleServiceResult(ok, reason));
+        sv.Tcs.TrySetResult(new VehicleServiceResult(ok, reason, ok && sv.Kind == MoveKind.PickUp && _load != LoadState.Loaded));
     }
 
     /// <summary>shk：重启对账：从库里取回的活动任务，等该车第一帧再判定（§2.3.11 第五节）</summary>
@@ -377,8 +381,9 @@ internal sealed class VehicleExecutor {
 
     private void ReportIdle(VehicleStatus s) {
         // 换层没结束（等提升机、乘梯、正在写 6）或重启前的换层还没接上：不报空闲——
-        // 内核收到空闲会登记位置、取消任务并放掉提升机租约，而车只是在等提升机，PLC 还锁着给本车
-        if (_liftResume != null || _lift != null || !IdleEvidence(s)) { _idleReportAt = DateTime.MinValue; return; }
+        // 内核收到空闲会登记位置、取消任务并放掉提升机租约，而车只是在等提升机，PLC 还锁着给本车。
+        // 例外：等提升机时车自己故障过，内核已冻结它、这次换层接不下去，好了就照常报空闲，按"没进轿厢"收尾后重派
+        if (_liftResume != null || (_lift != null && !_carFaulted) || !IdleEvidence(s)) { _idleReportAt = DateTime.MinValue; return; }
         var now = Now;
         if (now - _idleReportAt < TimeSpan.FromSeconds(1)) return;
         _idleReportAt = now;
@@ -1498,6 +1503,7 @@ internal sealed class VehicleExecutor {
 
     // 每条设备故障先写 Warning 日志再上报内核：内核侧未登记该车、或车已在故障态时也有迹可查
     private void Fault(string code, string message) {
+        if (!code.StartsWith("Lift")) _carFaulted = true;
         _h.Warn(RmsId, $"设备故障 {code}：{message}");
         _h.RaiseFaulted(new VehicleFaulted(RmsId, code, message));
     }

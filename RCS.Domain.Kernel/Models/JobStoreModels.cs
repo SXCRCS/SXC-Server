@@ -11,7 +11,7 @@ public sealed class JobRecord
     public required IntentKind Kind { get; init; }
     public required PoseGoal Pickup { get; init; }
     public required PoseGoal Dropoff { get; init; }
-    public int Priority { get; init; }
+    public int Priority { get; set; }   // 未认领时业务可以改
     public DateTime OrderTimeUtc { get; init; }
     public int? DeadlineTick { get; init; }
     public JobRequirement Requirement { get; init; } = new();

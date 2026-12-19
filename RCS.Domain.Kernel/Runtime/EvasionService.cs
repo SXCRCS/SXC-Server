@@ -67,7 +67,7 @@ internal sealed class EvasionService
         var cfg = _evasionCfg;
         var weights = cfg.Weights ?? new EvasionScoringWeights();
         // yzc: 原终点：已经在临时退让中（续程未完成）就沿用最初的原终点，避免"退让的终点"被当成原终点
-        int origGoal = v.Continuation?.GoalCell ?? v.ReqProgress?.GoalCell ?? v.Route!.Poses[v.Route.LastStep].CellIdx;
+        int origGoal = v.Route == null ? RequestTracker.WaitingGoal(v)!.Value : v.Continuation?.GoalCell ?? v.ReqProgress?.GoalCell ?? v.Route.Poses[v.Route.LastStep].CellIdx;
         var obstacleSet = obstacles.ToHashSet();
         var basis = _dispatch.MakePlanBasis(v, obstacleSet, excludeSoft, goalCell: null);   // yzc: 编排层 #25：临时退让不豁免原业务终点组，只豁免起点所在组，确保与执行期 LoadBlocksCell 一致
         var ctx = BuildEvasionContext(v, basis.Start, trig.ConflictCell, origGoal);
@@ -149,14 +149,15 @@ internal sealed class EvasionService
                 }
                 if (await _dispatch.NewRouteIdAsync(v).ConfigureAwait(false) is not string newId) return false;   // yzc: 编排层 #17：路线号取自持久序列，取号失败本次不避让
                 var route = r with { RouteId = newId };
-                if (v.ActiveJob is not { } job) return false;   // yzc: 编排层 #8：缺作业键不提交（不退化为车号序）
+                if ((v.ActiveJob ?? v.Pending?.Job ?? v.Continuation?.Job) is not { } job) return false;   // yzc: 编排层 #8：缺作业键不提交（不退化为车号序）
                 // yzc: 避让规格 §15.4：临时退让全程期限 = max(预计时长 × 系数, 最小拍数)，接受时固定；嵌套退让是新的临时路线，期限重新固定
                 double tripTicks = Math.Max(route.TotalDuration * 1000.0 / _map.TickMs * _cfg.EvasionTripFactor, _cfg.EvasionTripMinTicks);
                 var cont = (v.Continuation ?? new ContinuationRecord(origGoal, job, route.RouteId))
                            // yzc: 嵌套退让保留续程上已有的待人工标记（只有人工 ResumeRequest 才能清），不在这里静默清掉
                            with { TripDeadlineUtc = _clock.UtcNow + _requests.TicksToSpan(tripTicks), ManualRequired = v.Continuation?.ManualRequired ?? false };
                 // yzc: 编排层 #8/#12：临时路线沿用原作业的上下文（同一个定序键、同一个请求号），续程请求也带它；提交复查用同一份规划依据（#4）
-                var intent = new CommitIntent(RoutePurpose.TemporaryEvasion, cont, v.Pending, "临时退让",
+                // 没有路线的车：排队请求转成续程，退让结束后接着去原目标
+                var intent = new CommitIntent(RoutePurpose.TemporaryEvasion, cont, v.Route == null ? null : v.Pending, "临时退让",
                                               FinalStop: rt => FinalStopReject(v, rt, req, startEntry));
                 var res = await _dispatch.CommitAndDispatchAsync(v, route with { Job = job }, basis, intent).ConfigureAwait(false);
                 switch (res.Outcome) {
@@ -250,11 +251,25 @@ internal sealed class EvasionService
             heat, occ, moves, locked, _evasionCfg);
     }
 
-    /// <summary>yzc: 一台车还会经过的格：当前路线已确认步 ~ 终点 ∪ 残余段未走完部分 ∪ 执行期占用（避让候选不能停在这些格上）</summary>
-    public static HashSet<int> RemainingCells(VehicleRuntime u) {
+    /// <summary>
+    /// yzc: 一台车还会经过的格：当前路线已确认步 ~ 终点 ∪ 残余段未走完部分 ∪ 执行期占用（避让候选不能停在这些格上）。
+    /// 没有路线、但有排队 / 续程目标的车（路被挡住还没规划出来，如在层间线上取完货等着出来）按绕开货物、不看别的车的最短路算
+    /// </summary>
+    public HashSet<int> RemainingCells(VehicleRuntime u) {
         var set = u.OccupiedCells();
         if (u.Route is { } r)
             for (int s = Math.Max(0, u.ConfirmedStep); s <= r.LastStep; s++) set.Add(r.Poses[s].CellIdx);
+        else if (RequestTracker.WaitingGoal(u) is int goal) {
+            int start = u.LastConfirmed.CellIdx, goalLayer = _map.LayerOf(goal);
+            var closed = _dispatch.MakePlanBasis(u, null, goalCell: goal).GoodsBlocked;   // 载货车穿不过有货的格
+            var prev = new Dictionary<int, int> { [start] = start };
+            var queue = new Queue<int>([start]);
+            while (!prev.ContainsKey(goal) && queue.TryDequeue(out int cell))
+                foreach (var axis in Enum.GetValues<TravelAxis>())
+                    foreach (var o in u.Model.Expand(_map, new Pose(_map.LayerOf(cell), cell, axis), new MotionContext(axis, u.Height, u.Load, true, u.TimingMultiplier)))
+                        if ((o.Next.Layer == _map.LayerOf(cell) || o.Next.Layer == goalLayer) && closed?.Contains(o.Next.CellIdx) != true && prev.TryAdd(o.Next.CellIdx, cell)) queue.Enqueue(o.Next.CellIdx);
+            for (int c = goal; prev.TryGetValue(c, out int p) && c != start; c = p) set.Add(c);
+        }
         if (u.Residual is { } res)
             for (int s = res.Confirmed; s <= res.Route.LastStep && s <= res.Granted; s++) set.Add(res.Route.Poses[s].CellIdx);
         return set;
@@ -284,6 +299,8 @@ internal sealed class EvasionService
                 if (await _requests.ClearContinuationAsync(v, null).ConfigureAwait(false) && c.Job.RequestId is string rid) await _requests.FinishRequestAsync(v, rid).ConfigureAwait(false);
                 continue;
             }
+            // 原终点上还停着别的车就先不回去：它可能在等提升机，按它的计划提前开回去只会又把出口堵上，来回几次就把恢复次数用完
+            if (_vehicles.Values.Any(u => u != v && u.OccupiedCells().Contains(c.GoalCell))) continue;
             if (!changed && now < v.NextRetryTick) continue;
             if (v.LastTrialTick == now) continue;
             if (v.ReqProgress is { Exhausted: true }) continue;   // yzc: §16.2：自动恢复已停止（预算 / 时限），续程也是自动恢复，等人工

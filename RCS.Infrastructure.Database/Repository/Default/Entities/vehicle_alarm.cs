@@ -60,6 +60,26 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         public int? cell_idx { get; set; }
 
         /// <summary>
+        /// 报警时所在格码
+        /// </summary>
+        public string cell_code { get; set; }
+
+        /// <summary>
+        /// 报警时车体朝向所在轴（Main / Cross）
+        /// </summary>
+        public string axis { get; set; }
+
+        /// <summary>
+        /// 报警时正在执行的车任务号（rms_tasks.Task_no）
+        /// </summary>
+        public long? task_no { get; set; }
+
+        /// <summary>
+        /// 该任务的托盘条码
+        /// </summary>
+        public string barcode { get; set; }
+
+        /// <summary>
         /// 路线号
         /// </summary>
         public string route_id { get; set; }

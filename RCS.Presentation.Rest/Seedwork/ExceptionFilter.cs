@@ -18,11 +18,13 @@ namespace Kean.Presentation.Rest
         {
             logger.LogError(context.Exception, "{Method} '{Path}' Exception:", context.HttpContext.Request.Method, context.HttpContext.Request.Path);
             context.ExceptionHandled = true;
+            var deadlock = Infrastructure.Database.Deadlock.Assert(context.Exception);
             context.Result = (context.ActionDescriptor.EndpointMetadata.FirstOrDefault(a => a is ServerErrorFallbackAttribute) as ServerErrorFallbackAttribute)?.Result(context.Exception) ??
                 new ContentResult
                 {
-                    StatusCode = Infrastructure.Database.Deadlock.Assert(context.Exception) ? 555 : 500,
-                    Content = context.Exception.Message
+                    // 异常原文只写日志，不返回给调用方
+                    StatusCode = deadlock ? 555 : 500,
+                    Content = deadlock ? "数据库繁忙，请重试" : "服务器内部错误"
                 };
         }
     }

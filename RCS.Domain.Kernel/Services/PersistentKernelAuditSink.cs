@@ -32,6 +32,12 @@ namespace Kean.Domain.Kernel.Services
         /// <summary>告警是否同时写 T_SYS_LOG（默认写，全部级别）</summary>
         public bool WriteSysLog { get; set; } = true;
 
+        /// <summary>全局格 → 格码（会话组装时给）</summary>
+        public Func<int, string?>? CodeOf { get; set; }
+
+        public Task ClearAlarmsAsync(int? rmsId, AlarmKind? kind, DateTime utc) =>
+            uow.Execute(repo => repo.ClearAlarmsAsync(_site, rmsId, kind?.ToString(), utc));
+
         public Task WriteAuditAsync(KernelAuditEvent e) => uow.Execute(async repo =>
         {
             string kind = Trunc(e.GetType().Name, 32);
@@ -72,7 +78,11 @@ namespace Kean.Domain.Kernel.Services
                 layer = a.Layer,
                 cell_idx = a.CellIdx,
                 route_id = a.RouteId == null ? null : Trunc(a.RouteId, 64),
+                cell_code = a.CellIdx is int cell ? CodeOf?.Invoke(cell) : null,
+                axis = a.Axis?.ToString(),
                 at_utc = a.UtcAt,
+                // 提示类（Info / Debug）是一次性事件，没有“未复位”的说法
+                cleared_at_utc = a.Level is AlarmLevel.Warning or AlarmLevel.Critical ? null : a.UtcAt,
                 version = 1,
                 updated_at_utc = a.UtcAt,
             }).ConfigureAwait(false);

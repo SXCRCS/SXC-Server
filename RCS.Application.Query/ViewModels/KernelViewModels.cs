@@ -151,6 +151,12 @@ namespace Kean.Application.Query.ViewModels
         public string FromCell { get; set; }
         public string ToCell { get; set; }
         public string WireCommandId { get; set; }
+        public string TaskNo { get; set; }
+        public string Barcode { get; set; }
+        /// <summary>车确认接收、开始执行的时刻</summary>
+        public DateTime? StartedAtUtc { get; set; }
+        /// <summary>本段用时（秒）：开始执行 → 结束；没有开始时刻的按下发时刻算</summary>
+        public int? Seconds { get; set; }
         public DateTime CreatedAtUtc { get; set; }
         public DateTime? FinishedAtUtc { get; set; }
     }

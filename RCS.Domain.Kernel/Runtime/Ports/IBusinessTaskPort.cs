@@ -28,6 +28,8 @@ public interface IBusinessTaskPort
     Task StartedAsync(BusinessTask task);
     Task PickedUpAsync(BusinessTask task);
     Task DroppedAsync(BusinessTask task);
+    /// <summary>把任务做不下去的原因写给 WMS（IO_CONTROL.ERROR_TEXT），不改任务状态；空串 = 清掉</summary>
+    Task FailedAsync(BusinessTask task, string reason);
     /// <summary>人工取 / 放货后回写货位有货状态并推前端（不关联业务任务，不回告 WMS，不改条码与占用标记）</summary>
     Task SetCellLoadedAsync(string cellCode, bool loaded);
     Task FinishAsync(BusinessTask task, int rmsId);

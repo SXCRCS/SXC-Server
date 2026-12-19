@@ -71,11 +71,11 @@ namespace Kean.Domain.Device.CommandHandlers
                         foreach ( var item in group.Where(a => a.Type == InstructionType.LanewayVirtual))
                         {
                             var task = await rMSTaskRepository.GetRmsTaskByTaskNo(item.Number);
-                            if (task != null && task.Rms_Id != 0)
+                            if (task != null)
                             {
-                                //修改更新900  删除  在清除锁
+                                //修改更新900  删除  在清除锁（还没派车的也要标，否则指令删了车还会去做）
                                 var re = await rMSTaskRepository.updateRmsStatusBayHand(item.Number, 900);
-                                if (re)
+                                if (re && task.Rms_Id != 0)
                                 {
                                     await cellCommonRepository.UpdateRunStatusRms(task.Rms_Id);
                                     logger.LogInformation(1, "报删除时候手动清除车锁定***" + task.Rms_Id.ToString() + "完成任务***" + task.Task_no);
@@ -127,11 +127,11 @@ namespace Kean.Domain.Device.CommandHandlers
 
 
                         var task = await rMSTaskRepository.GetRmsTaskByTaskNo(instruction.Number);
-                        if (task != null && task.Rms_Id != 0)
+                        if (task != null)
                         {
-                            //修改更新900  删除  在清除锁
+                            //修改更新900  删除  在清除锁（还没派车的也要标，否则指令删了车还会去做）
                             var re = await rMSTaskRepository.updateRmsStatusBayHand(instruction.Number, 900);
-                            if (re)
+                            if (re && task.Rms_Id != 0)
                             {
                                 await cellCommonRepository.UpdateRunStatusRms(task.Rms_Id);
                                 logger.LogInformation(1, "报删除时候手动清除车锁定***" + task.Rms_Id.ToString() + "删除任务***" + task.Task_no);

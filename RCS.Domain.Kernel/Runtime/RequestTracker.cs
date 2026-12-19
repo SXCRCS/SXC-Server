@@ -150,6 +150,9 @@ internal sealed class RequestTracker
         if (upd != p) await SetReqProgressAsync(v, upd).ConfigureAwait(false);
     }
 
+    /// <summary>没有路线的车在等着去哪：排队目标，其次续程原终点；没有返回 null</summary>
+    public static int? WaitingGoal(VehicleRuntime v) => v.Pending?.GoalCell ?? v.Continuation?.GoalCell;
+
     /// <summary>yzc: 请求是否处于"待人工"：排队 / 续程期限到，或无进展预算 / 时限耗尽</summary>
     public static bool IsManualRequired(VehicleRuntime v) =>
         v.Pending?.ManualRequired == true || v.Continuation?.ManualRequired == true || v.ReqProgress?.Exhausted == true;

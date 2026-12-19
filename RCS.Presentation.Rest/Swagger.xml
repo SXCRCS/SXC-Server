@@ -415,6 +415,22 @@
             <param name="json"></param>
             <returns></returns>
         </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.Public.CreateTaskController.FindWaiting(System.String)">
+            <summary>
+            取还没开始执行的任务：0 = 未拆指令，7 = 已拆指令、设备还没动
+            </summary>
+            <returns>任务号；不能操作时附原因</returns>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.Public.CreateTaskController.TryRead``1(Newtonsoft.Json.Linq.JToken,``0@)">
+            <summary>
+            请求体转模型：不是 JSON 对象、字段类型不对都返回 false
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.Public.CreateTaskController.TryCell(System.String@)">
+            <summary>
+            WMS 货位编码（6 位数字：排列层）转「层-列-排」
+            </summary>
+        </member>
         <member name="M:Kean.Presentation.Rest.Controllers.Public.CreateTaskController.GetStationStatus(Newtonsoft.Json.Linq.JToken)">
             <summary>
             AGV 可取可放 3.11
@@ -900,6 +916,9 @@
             获取车表
             </summary>
             <response code="200">成功</response>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.WebReadController.Range(System.String,System.String)">
+            <summary>导出的起止日期（含首尾，最多 366 天）</summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Hubs.IdentityHub">
             <summary>

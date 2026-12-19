@@ -82,6 +82,8 @@ public sealed class DispatchCoordinator
     private DateTime _layerNextEvalUtc = DateTime.MinValue;
 
     public List<string> Alarms { get; } = new();
+    /// <summary>每条告警同时交给宿主写日志（原来只留在内存里，日志里看不到任务为什么没派）</summary>
+    public Action<string>? OnAlarm { get; init; }
     /// <summary>yzc: 【章节9.2】死锁监督器（诊断 / 验收用：环阶段、内核已升级指纹、级4 告警）</summary>
     public DeadlockSupervisor Deadlock => _deadlock;
     // yzc: 【章节12-Shk-策略模块】孤儿车 / 重启对账状态（ST-23）
@@ -165,7 +167,7 @@ public sealed class DispatchCoordinator
     /// <summary>shk：派车轮报告的线程安全副本【迁移方案§5-C-3】</summary>
     public IReadOnlyList<RoundReport> ReportsSnapshot() { lock (_diagLock) return Reports.ToList(); }
 
-    private void AddAlarm(string msg) { lock (_diagLock) Alarms.Add(msg); }
+    private void AddAlarm(string msg) { lock (_diagLock) Alarms.Add(msg); OnAlarm?.Invoke(msg); }
 
     private void AddReport(RoundReport report) { lock (_diagLock) Reports.Add(report); }
 
@@ -816,6 +818,25 @@ public sealed class DispatchCoordinator
         finally { TrimDiagnostics(); _sync.Release(); }
     }
 
+    /// <summary>
+    /// 取货时起点没有货（空顶，托板已放下）：车解绑去接别的单，作业转待人工，货在哪要人核对。之后业务取消即作废，改车则回池重取。
+    /// 返回是否已处理（认领还没关掉时返回 false，下一拍再来）
+    /// </summary>
+    public async Task<bool> PickupEmptyAsync(string jobId, int now)
+    {
+        await _sync.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_stop.IsCancellationRequested || _store.Get(jobId) is not { Status: JobStatus.Dispatched, Segment: 1, ClaimedBy: int rms } j) return false;
+            if (await _gateway.CloseClaimAsync(_siteId, jobId, j.ClaimVersion).ConfigureAwait(false) != ClaimCloseState.Closed) return false;
+            if (!await _store.TransitionAsync(jobId, j.ClaimVersion, JobStatus.Dispatched, JobStatus.ManualRequired, now, x => { x.ClaimedBy = null; x.RequestId = null; x.UnknownSinceTick = null; x.LostSinceTick = null; }).ConfigureAwait(false)) return false;
+            IsDirty = true;
+            AddAlarm($"[{now}] {jobId} 待人工：车{rms} 在起点没有取到货，已解绑（车可接新任务）；请核对货位库存后取消该作业");
+            return true;
+        }
+        finally { TrimDiagnostics(); _sync.Release(); }
+    }
+
     private readonly HashSet<int> _strayGoods = new();   // 车上有货却没有作业、已告警的车
 
     // 自动续送过的作业：再次转人工后隔几拍才重试，避免每拍提交
@@ -1003,10 +1024,18 @@ public sealed class DispatchCoordinator
     }
 
     /// <summary>yzc: 车到达充电位（业务/适配层确认 ChargingStart）。</summary>
-    private Task ConfirmChargingStartedCoreAsync(string jobId, int now)
+    private async Task ConfirmChargingStartedCoreAsync(string jobId, int now)
     {
-        var j = _store.Get(jobId);
-        return j is not null ? _store.TransitionAsync(jobId, j.ClaimVersion, JobStatus.Dispatched, JobStatus.InService, now) : Task.CompletedTask;
+        if (_store.Get(jobId) is { ClaimedBy: int rms } j
+            && await _store.TransitionAsync(jobId, j.ClaimVersion, JobStatus.Dispatched, JobStatus.InService, now).ConfigureAwait(false))
+            await RecordChargeAsync(_store.ChargeStartedAsync(j, _builder.SocOf(rms)), jobId, now).ConfigureAwait(false);
+    }
+
+    /// <summary>充电记录只供统计：写失败只告警，不影响充电与调度</summary>
+    private async Task RecordChargeAsync(Task write, string jobId, int now)
+    {
+        try { await write.ConfigureAwait(false); }
+        catch (Exception ex) { AddAlarm($"[{now}] 充电记录没写上（{jobId}）：{ex.GetBaseException().Message}"); }
     }
 
     /// <summary>记录每辆车从何时起空闲：内核侧空闲可派且无活动认领；一旦有认领 / 路线就清掉重新计时</summary>
@@ -1155,8 +1184,8 @@ public sealed class DispatchCoordinator
                     want.TryAdd(v.RmsId, $"停在 {job.JobId} 的巷道里");
             }
 
-        // 已有任务、在原地排队等目标腾空的车（如载货后重新提交送货段）：空闲车占着它的目标就让开
-        var pendingGoals = ks.Vehicles.Where(v => v.PendingGoal is not null && v.RouteId is null).Select(v => (v.RmsId, Goal: v.PendingGoal!.Value)).ToList();
+        // 已有任务、在原地等目标腾空的车（排队，或临时退让后等着续程）：空闲车占着它的目标就让开
+        var pendingGoals = ks.Vehicles.Where(v => v.RouteId is null && (v.PendingGoal ?? v.ContinuationGoal) is not null).Select(v => (v.RmsId, Goal: (v.PendingGoal ?? v.ContinuationGoal)!.Value)).ToList();
         foreach (var (rms, goal) in pendingGoals)
             foreach (int r in StrategySnapshotBuilder.HoldersOf(ks, goal).Where(r => r != rms && idle.Contains(r)))
                 want.TryAdd(r, $"占住车{rms} 等待的目标");
@@ -1307,6 +1336,7 @@ public sealed class DispatchCoordinator
             await _gateway.CloseClaimAsync(_siteId, j.JobId, j.ClaimVersion).ConfigureAwait(false);
             // 充电次数：正常充完 +1；充到 100% 清零（重启后由作业表按同一口径重新统计，见 LoadChargeCountsAsync）
             _chargeCounts[rms] = JobRules.IsFullChargeJob(j.JobId) ? 0 : _chargeCounts.GetValueOrDefault(rms) + 1;
+            await RecordChargeAsync(_store.ChargeEndedAsync(j.JobId, _builder.SocOf(rms)), j.JobId, now).ConfigureAwait(false);
         }
         notes.Add($"车{rms} 充电结束（{j.JobId}，上次充满后已充 {_chargeCounts.GetValueOrDefault(rms)} 次）");
         IsDirty = true;

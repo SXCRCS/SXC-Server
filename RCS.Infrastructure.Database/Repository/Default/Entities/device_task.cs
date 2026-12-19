@@ -110,6 +110,16 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         public DateTime created_at_utc { get; set; }
 
         /// <summary>
+        /// 所属作业（下发时车认领的作业；人工移车等没有作业的为空）
+        /// </summary>
+        public string job_id { get; set; }
+
+        /// <summary>
+        /// 车确认接收、开始执行的时间（UTC）
+        /// </summary>
+        public DateTime? started_at_utc { get; set; }
+
+        /// <summary>
         /// 结束时间（UTC）
         /// </summary>
         public DateTime? finished_at_utc { get; set; }

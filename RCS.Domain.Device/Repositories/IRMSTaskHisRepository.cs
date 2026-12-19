@@ -15,11 +15,11 @@ namespace Kean.Domain.Device.Repositories
     {
 
         /// <summary>
-        /// 历史表中添加记录
+        /// 车任务完成时把 rms_tasks 当前行记到 rms_tasks_his（删行之前调用）
         /// </summary>
-        /// <param name="bean"></param>
-        /// <returns></returns>
-        Task<bool> InsertRmsTask(RMSTasks bean);
+        /// <param name="taskNo">任务号</param>
+        /// <param name="endTime">完成时间</param>
+        Task ArchiveRmsTask(long taskNo, DateTime endTime);
 
 
 

@@ -31,6 +31,45 @@ static class RestartTests
             check(w.Plc.Text == "取车1,写5,送车2,写6", $"重启对照：PLC 命令顺序正确（{w.Plc.Text}）");
         }
 
+        // 等提升机很久：不算停滞、不报空闲（报了空闲内核会取消任务并放掉提升机），到位后接着做完
+        await using (var w = await World.NewAsync())
+        {
+            w.Plc.HoldPickup = true;
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Car.Cell == World.G(1, 1) && w.Plc.Text == "取车1"), "久等提升机：车停在层间线" + w.Why());
+            await w.Steps(600);   // 5 分钟
+            check(w.LiftHeld && w.Rows.Count == 4 && !(await w.AlarmsAsync()).Any(a => a.Kind == AlarmKind.VehicleStalled), "久等提升机：等 5 分钟不判停滞，任务和提升机都还在" + w.Why());
+            w.Plc.ReleasePickup();
+            check(await w.Until(() => w.Arrived) && w.Plc.Text == "取车1,写5,送车2,写6", "久等提升机：到位后换层做完，没有重来" + w.Why());
+        }
+
+        // 等提升机时车自己故障了一会又好了：不能一直卡在故障，写 6 放开提升机、车恢复可用，重新下单能做完
+        await using (var w = await World.NewAsync())
+        {
+            w.Plc.HoldPickup = true;
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Car.Cell == World.G(1, 1) && w.Plc.Text == "取车1"), "等提升机时车故障：准备" + w.Why());
+            w.Car.Faulty = true;
+            await w.Steps(20);
+            check(await w.StateAsync() == VehicleState.Fault && w.LiftHeld, "等提升机时车故障：内核冻结这台车，提升机还占着" + w.Why());
+            w.Car.Faulty = false;
+            bool freed = await w.Until(() => w.Rows.Count == 0 && !w.LiftHeld);
+            await w.Steps(20);
+            check(freed && w.Plc.Text == "取车1,写6" && await w.StateAsync() == VehicleState.Idle, "等提升机时车故障：好了以后写 6 放开提升机，车恢复空闲" + w.Why());
+            w.Plc.HoldPickup = false;
+            await w.SubmitAsync(requestId: "REQ-2");
+            check(await w.Until(() => w.Arrived), "等提升机时车故障：重新下单能换层做完" + w.Why());
+        }
+
+        // 不是换层的路线要开进提升机格（轿厢不在这一层，是空井道）：执行器拦下
+        await using (var w = await World.NewAsync())
+        {
+            await w.SubmitAsync(World.G(1, 0));
+            check(await w.Until(() => w.Logs.ToArray().Any(l => l.Contains("LiftCellBlocked"))), "开进提升机格：不是换层就拦下" + w.Why());
+            await w.Steps(60);
+            check(w.Car.Cell != World.G(1, 0) && w.Plc.Text == "", "开进提升机格：车没进去，也没叫提升机" + w.Why());
+        }
+
         // 1 车在层间线等提升机时重启
         await using (var w = await World.NewAsync())
         {
@@ -229,9 +268,12 @@ static class RestartTests
         /// <summary>内核库清空（车重新登记在当前格，没有路线、没有请求）</summary>
         public void ForgetKernel() { _store = new(); _registered = false; }
 
-        public async Task SubmitAsync()
+        public async Task<VehicleState> StateAsync() => (await _runtime!.QueryAsync()).Vehicles.Single().State;
+        public async Task<IReadOnlyList<Alarm>> AlarmsAsync() => (await _runtime!.QueryAsync()).Alarms;
+
+        public async Task SubmitAsync(int? goal = null, string requestId = "REQ-1")
         {
-            var r = await _runtime!.SubmitMoveAsync(MoveAdmission.Manual, 1, Goal, requestId: "REQ-1");
+            var r = await _runtime!.SubmitMoveAsync(MoveAdmission.Manual, 1, goal ?? Goal, requestId: requestId);
             if (!r.Accepted && !r.Queued) throw new InvalidOperationException("移车没受理：" + r.Message);
         }
 
@@ -304,7 +346,7 @@ static class RestartTests
         private VehicleTaskResult _result = VehicleTaskResult.Success;
         public PlcSim Plc = null!;
         public volatile int Cell;
-        public volatile bool Hold, Drop;
+        public volatile bool Hold, Drop, Faulty;
         public int Dropped;
         public string? Violation;
         public VehicleCommand? Pending { get; private set; }
@@ -340,8 +382,8 @@ static class RestartTests
         public VehicleStatus Status()
         {
             lock (_lock)
-                return new(++_seq, _taskNo, _result, Cell, Cell, Pending == null ? VehicleRunState.Ready : VehicleRunState.Busy, Pending != null,
-                    LoadState.Empty, false, false, 80, [], 0, 1);
+                return new(++_seq, _taskNo, _result, Cell, Cell, Faulty ? VehicleRunState.Fault : Pending == null ? VehicleRunState.Ready : VehicleRunState.Busy, Pending != null,
+                    LoadState.Empty, false, false, 80, Faulty ? [7] : [], 0, 1);
         }
     }
 

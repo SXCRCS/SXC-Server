@@ -208,6 +208,14 @@ namespace Kean.Domain.Kernel.Services
             }
         }
 
+        public Task ChargeStartedAsync(JobRecord job, double? soc) =>
+            uow.Execute(repo => repo.InsertChargeAsync(_site, job.JobId, job.ClaimedBy ?? 0, job.ChargerCode, DateTime.UtcNow, Percent(soc)));
+
+        public Task ChargeEndedAsync(string jobId, double? soc) =>
+            uow.Execute(repo => repo.EndChargeAsync(_site, jobId, DateTime.UtcNow, Percent(soc)));
+
+        private static int? Percent(double? soc) => soc is double s ? (int)Math.Round(Math.Clamp(s, 0, 100)) : null;
+
         public async Task AppendOutboxAsync(OutboxEvent e)
         {
             await _tx.WaitAsync().ConfigureAwait(false);

@@ -4,6 +4,11 @@ using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Strategies;
 using Kean.Domain.Kernel.Strategies.Dispatch;
+using Kean.Domain.Kernel.Adapters;
+using Kean.Domain.Kernel.Connections;
+using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Strategies.Trial;
+using Kean.Infrastructure.Connection.Kernel.FourWay;
 
 static void Check(bool ok, string what)
 {
@@ -83,6 +88,24 @@ string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => 
         "两台车：本层的车做本层，别层的车去最早的那单，不会都挤在第 3 层");
     StrategyJob[] urgent = [World.Job("near", 3, t0), World.Job("urgent", 8, t0.AddSeconds(60)) with { Priority = 5 }];
     Check(Pairs(Assign(Layers(delay: 300), [World.Car(1, 3)], urgent)) == "urgent:1", "高优先级的单不受本层优先影响");
+}
+
+{
+    // 排在最前面的 300 单都在满了的第 2 层，后面一单在第 1 层：照样派得出去
+    var full = World.Car(9, 2) with { State = VehicleState.Offline };
+    StrategyJob[] jobs = [.. Enumerable.Range(0, 300).Select(i => World.Job($"A{i:D3}", 2, t0.AddSeconds(i))), World.Job("Z", 1, t0.AddSeconds(600))];
+    Check(Pairs(Assign(Layers(new() { [2] = 1 }), [World.Car(1, 1), full], jobs)) == "Z:1", "前面 300 单都派不了时，排在后面的单仍能派出");
+}
+{
+    // 一条单行通道中间停着一台不动的车：试算马上判不可行，不把整段时域搜完
+    int C(int x) => x;
+    var map = new SiteMap(30, 1, Enumerable.Range(0, 30).Select(i => new CellMeta(i, i, 0, CellType.Road)).ToArray());
+    var car = World.Car(1, map.Layers?[0] ?? map.Layer) with { Pose = new Pose(map.Layer, C(0), TravelAxis.Main) };
+    StrategySnapshot Snap(bool blocked) => World.Snap(t0, [car], []) with { BuildId = map.BuildId, Occupancy = blocked ? [new OccupancyWindow(2, map.Layer, C(15), 0, Tick.Forever)] : [] };
+    TrialResult Try(bool blocked) => new SnapshotTrialPlanner(map, new Dictionary<string, IVehicleAdapter> { ["m"] = new FourWayModelAdapter("m") }, Snap(blocked))
+        .Plan(1, car.Pose, new PoseGoal(map.Layer, C(29)), car.Context, 100, new SearchLimit(50000));
+    Check(Try(false).Status == TrialStatus.Ok, "试算：通道没堵时走得通");
+    Check(Try(true) is { Status: TrialStatus.Infeasible, NodesUsed: 0 }, "试算：通道被停着的车堵死时马上判不可行");
 }
 
 // ---------- 跨层充电 ----------
@@ -193,5 +216,6 @@ string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => 
 
 await ConfigTests.RunAsync(Check);
 await KernelTests.RunAsync(Check);
+await StandoffTests.RunAsync(Check);
 Simulation.Run(Check, args.Contains("sim"));
 Console.WriteLine("换层策略检查通过。");

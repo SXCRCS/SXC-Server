@@ -97,6 +97,7 @@ Check((await View(6)) is { PendingRegisterCell: null } v6 && v6.State != Vehicle
     Check(LayerParking.Pick(Snap([new OccupancyWindow(7, 2, G(2, 3, 1), 90, 110), new OccupancyWindow(8, 2, G(2, 9, 3), 0, Tick.Forever)], [G(2, 5, 0)]), pmap, lc, 2) is null,
         "全部不可用时不选格（人工按层移车拒绝：暂无可用停车格）");
 }
+await PickupTests.RunAsync(Check);
 Console.WriteLine("人工命令检查通过。");
 
 sealed class FakeVehicles : IVehicleCommandPort, IVehicleEventPort

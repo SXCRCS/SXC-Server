@@ -21,6 +21,8 @@ namespace Kean.Domain.Kernel.Repositories
         Task<List<KernelJobModel>> GetActiveJobsAsync(string siteId);
         /// <summary>sinceUtc 之后正常完成的充电作业（充电次数统计用）</summary>
         Task<List<KernelJobModel>> GetCompletedChargingJobsAsync(string siteId, DateTime sinceUtc);
+        Task InsertChargeAsync(string siteId, string jobId, int rmsId, string? chargerCode, DateTime startUtc, int? soc);
+        Task EndChargeAsync(string siteId, string jobId, DateTime endUtc, int? soc);
         Task<List<OutboxMsgModel>> GetPendingOutboxAsync(string siteId);
         Task<long> GetMaxOutboxSeqAsync(string siteId);
         Task<KernelJobModel?> GetJobForUpdateAsync(string siteId, string jobId);

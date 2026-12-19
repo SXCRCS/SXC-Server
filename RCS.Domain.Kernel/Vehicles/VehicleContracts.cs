@@ -48,8 +48,9 @@ public sealed record VehicleCommand(VehicleCommandKind Kind, int TaskNo, int Fro
 
 /// <summary>
 /// shk：原地取 / 放货（顶升 / 放下）的结果：Ok = 车报完成且停稳、顶升到位（取）/ 落下（放）；否则 Reason 说明（车忙 / 离线 / 车报异常 / 回执不明等）【迁移方案§2.3.12 E-3】
+/// Empty = 顶升做完了但没有顶到货（空顶，车照样报成功）
 /// </summary>
-public sealed record VehicleServiceResult(bool Ok, string Reason);
+public sealed record VehicleServiceResult(bool Ok, string Reason, bool Empty = false);
 
 /// <summary>shk：编码结果：整帧 + 告警（如 seer 不一致按插值兜底）</summary>
 public sealed record EncodedCommand(byte[] Frame, IReadOnlyList<string> Warnings);

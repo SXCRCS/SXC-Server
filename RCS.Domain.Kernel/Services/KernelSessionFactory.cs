@@ -121,6 +121,7 @@ public sealed class KernelSessionFactory(
         cleanup.Push(async () => await gateway.DisposeAsync().ConfigureAwait(false));
         foreach (var rms in link.DeviceNos.Keys) gateway.AddVehicle(rms);
 
+        audit.CodeOf = pub.Codes.CodeOf;
         var runtime = new SiteRuntime(map, new IVehicleAdapter[] { model }, gateway, gateway, clock, stores.Store, auditSink: audit);
         cleanup.Push(() => runtime.DisposeAsync());
         gateway.AttachPermitPort(runtime.PermitPort);
@@ -183,7 +184,10 @@ public sealed class KernelSessionFactory(
         var models = new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model };
         var coordinator = new DispatchCoordinator(options.SiteId, cfg, map, models, sessionJobs, moves, builder,
             policies.CreateDispatchPolicy(cfg), policies.CreateChargingPolicy(cfg), () => clock.UtcNow,
-            chargeCounts: await sessionJobs.LoadChargeCountsAsync().ConfigureAwait(false));
+            chargeCounts: await sessionJobs.LoadChargeCountsAsync().ConfigureAwait(false))
+        {
+            OnAlarm = s => logger.LogWarning(DomainParameter.LogEventId, "派车执行器：{Message}", s),
+        };
 
         var bridge = new BusinessBridge(map, session.Publication.Codes, business, sessionJobs, coordinator, moves,
             (rms, kind) => gateway.ServiceAsync(rms, kind), async () => (await runtime.QueryAsync().ConfigureAwait(false)).Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,

@@ -414,6 +414,7 @@ namespace Kean.Infrastructure.Interface.Wms
                 .Single();
             return entity == null ? null : new JObject
             {
+                ["Error"] = entity.ERROR_TEXT,
                 ["Id"] = entity.CONTROL_ID,
                 ["RelId"] = entity.RELATIVE_CONTROL_ID,
                 ["WmsId"] = entity.MANAGE_ID,
@@ -532,7 +533,7 @@ namespace Kean.Infrastructure.Interface.Wms
         {
             await database.From<IO_CONTROL>()
                 .Where(c => c.CONTROL_ID == id)
-                .Update(new { CONTROL_STATUS = 7 });
+                .Update(new { CONTROL_STATUS = 7, ERROR_TEXT = "" });
         }
 
         /*
@@ -606,6 +607,11 @@ namespace Kean.Infrastructure.Interface.Wms
 
         public async Task<int> DeleteIO(int id)
         {
+            // 还没拆分指令就取消的任务直接走这里删行：先按取消（900）归档，历史里不缺单
+            if (await database.From<IO_CONTROL>().Where(c => c.CONTROL_ID == id).Single() is { } row && !(row.CONTROL_STATUS >= 900))
+            {
+                await CancelTask(id);
+            }
             var res = await database.From<IO_CONTROL>()
                           .Where(c => c.CONTROL_ID == id)
                           .Delete();
@@ -636,8 +642,18 @@ namespace Kean.Infrastructure.Interface.Wms
 
             await database.From<IO_CONTROL>()
                        .Where(c => c.CONTROL_ID == id)
-                       .Update(new { CONTROL_STATUS =12 });
+                       .Update(new { CONTROL_STATUS = 12, ERROR_TEXT = "" });
 
+        }
+
+        /*
+         * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.FailTask 方法
+         */
+        public async Task FailTask(int id, string reason)
+        {
+            await database.From<IO_CONTROL>()
+                .Where(c => c.CONTROL_ID == id)
+                .Update(new { ERROR_TEXT = reason });
         }
 
         /*
@@ -652,6 +668,7 @@ namespace Kean.Infrastructure.Interface.Wms
                     CONTROL_STATUS = 900,
                     CONTROL_END_TIME = DateTime.Now
                 });
+            await ArchiveTask(id);
         }
 
         /*
@@ -666,6 +683,7 @@ namespace Kean.Infrastructure.Interface.Wms
                     CONTROL_STATUS = 999,
                     CONTROL_END_TIME = DateTime.Now
                 });
+            await ArchiveTask(id);
         }
 
         /*
@@ -770,27 +788,6 @@ namespace Kean.Infrastructure.Interface.Wms
         public async Task<int>  InsertAMTask(int type, int warehouse, string device, JObject parameter, DateTime timestamp)
         {
 
-            //var STOCK_BARCODE = parameter.Value<string>("containerCode");
-            //var MANAGE_TASK_TYPE = "1";
-            //var CONTROL_TASK_LEVEL = parameter.Value<string>("priority");
-            //var START_WAREHOUSE_CODE = warehouse.ToString();
-            //var START_DEVICE_CODE = parameter.Value<string>("startNode");
-            //var END_WAREHOUSE_CODE = warehouse.ToString();
-            //var END_DEVICE_CODE = parameter.Value<string>("endNode");
-            //var PRE_CONTROL_STATUS = 0;
-            //var CONTROL_STATUS = 0;
-            //var CONTROL_BEGIN_TIME = timestamp.ToString("yyyy-MM-dd HH:mm:ss");
-            //var CONTROL_REMARK = "-";
-            //var CONTROL_BATCH = parameter.Value<string>("batchNo");
-            //var GOODS_BARCODE = parameter.Value<string>("materialCode");
-            //var MATERIALNAME = parameter.Value<string>("materialName");
-
-
-
-
-            //MANAGE_ID 对应 taskId
-            //var manageID = parameter.Value<int>("taskId");
-
             var MANAGE_ID = parameter.Value<string>("taskId");
             var a = await database.From<IO_CONTROL>()
                         .Where(c=>c.MANAGE_ID != MANAGE_ID || c.MANAGE_ID =="0")
@@ -815,31 +812,6 @@ namespace Kean.Infrastructure.Interface.Wms
                            MATERIALNAME = parameter.Value<string>("materialName"),
                            INTERFACE1 = "0"
                        });
-            //var a = await database.From<IO_CONTROL>()
-            //           .Add(new()
-            //           {
-            //               RELATIVE_CONTROL_ID = -1,
-            //               MANAGE_ID = MANAGE_ID,
-            //               STOCK_BARCODE = STOCK_BARCODE,
-            //               MANAGE_TASK_TYPE= MANAGE_TASK_TYPE, 
-            //               CONTROL_TASK_TYPE = type,
-            //               CONTROL_TASK_LEVEL = CONTROL_TASK_LEVEL,
-            //               START_WAREHOUSE_CODE = START_WAREHOUSE_CODE,
-            //               START_DEVICE_CODE = START_DEVICE_CODE,
-            //               END_WAREHOUSE_CODE = END_WAREHOUSE_CODE,
-            //               END_DEVICE_CODE = END_DEVICE_CODE,
-            //               PRE_CONTROL_STATUS = PRE_CONTROL_STATUS,
-            //               CONTROL_STATUS = CONTROL_STATUS,
-            //               CONTROL_BEGIN_TIME = CONTROL_BEGIN_TIME,
-            //               CONTROL_REMARK = CONTROL_REMARK,
-            //               CONTROL_BATCH = CONTROL_BATCH,
-            //               GOODS_BARCODE = GOODS_BARCODE,
-            //               MATERIALNAME = MATERIALNAME
-            //           });
-
-
-
-
             int controlId = a != null ? Convert.ToInt32(a) : 0;
             int intbb = 0;
             if (controlId != 0)
@@ -906,49 +878,30 @@ namespace Kean.Infrastructure.Interface.Wms
 
 
 
-        /// <summary>
-        /// 插入IO_CONTROL_HIS
-        /// Update KUn 3.0 
-        /// </summary>
-        /// <param name="parameter"></param>
-        /// <returns></returns>
-        public async Task<int> InsertIO_CONTROL_HIS(JObject parameter)
-        {
-                var a = await database.From<IO_CONTROL_HIS>()
-                        .Add(new()
-                        {
-                            CONTROL_ID = parameter.Value<int>("CONTROL_ID"),
-                            RELATIVE_CONTROL_ID = parameter.Value<int>("RELATIVE_CONTROL_ID"),
-                            MANAGE_ID = parameter.Value<string>("MANAGE_ID"),
-                            STOCK_BARCODE = parameter.Value<string>("STOCK_BARCODE"),
-                            MANAGE_TASK_TYPE = parameter.Value<string>("MANAGE_TASK_TYPE"),
-                            CONTROL_TASK_TYPE = parameter.Value<int>("CONTROL_TASK_TYPE"),
-                            CONTROL_TASK_LEVEL = parameter.Value<string>("CONTROL_TASK_LEVEL"),
-                            START_WAREHOUSE_CODE = parameter.Value<string>("START_WAREHOUSE_CODE"),
-                            START_DEVICE_CODE = parameter.Value<string>("START_DEVICE_CODE"),
-                            END_WAREHOUSE_CODE = parameter.Value<string>("END_WAREHOUSE_CODE"),
-                            END_DEVICE_CODE = parameter.Value<string>("END_DEVICE_CODE"),
-                            PRE_CONTROL_STATUS = parameter.Value<int>("PRE_CONTROL_STATUS"),
-                            CONTROL_STATUS = parameter.Value<int>("CONTROL_STATUS"),
-                            ERROR_TEXT = parameter.Value<string>("ERROR_TEXT"),
-                            CONTROL_BEGIN_TIME = parameter.Value<string>("CONTROL_BEGIN_TIME"),
-                            CONTROL_END_TIME = parameter.Value<string>("CONTROL_END_TIME"),
-                            CONTROL_REMARK = parameter.Value<string>("CONTROL_REMARK"),
-                            CONTROL_BATCH = parameter.Value<string>("CONTROL_BATCH"),
-                            GOODS_BARCODE = parameter.Value<string>("GOODS_BARCODE"),
-                            DEVICE_CODE = parameter.Value<string>("DEVICE_CODE"),
-                            MATERIALNAME = parameter.Value<string>("MATERIALNAME"),
-                            INTERFACE1 = parameter.Value<string>("INTERFACE1"),
-                            INTERFACE2 = "-"
+        /*
+         * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.InsertIO_CONTROL_HIS 方法
+         */
+        public Task<int> InsertIO_CONTROL_HIS(JObject parameter) => ArchiveTask(parameter.Value<int>("CONTROL_ID"));
 
-                        });
-           
-            int intbb = 0;
-            if (a is not { })
-            {
-                intbb = 1;
-            }
-            return intbb;
+        /// <summary>
+        /// 把 IO_CONTROL 当前行记到 IO_CONTROL_HIS。历史表以 CONTROL_ID 为主键：已有就覆盖，所以完成、异常完成先后各归档一次也只留一行。
+        /// 开始时间 = 接单时间，结束时间 = 写 900 / 999 的时刻；历史表的时间列是文本，固定写 yyyy-MM-dd HH:mm:ss，日报和业务留痕按它解析
+        /// </summary>
+        private async Task<int> ArchiveTask(int id)
+        {
+            const string sql = """
+                DELETE FROM dbo.IO_CONTROL_HIS WHERE CONTROL_ID = @Id AND EXISTS (SELECT 1 FROM dbo.IO_CONTROL WHERE CONTROL_ID = @Id);
+                INSERT INTO dbo.IO_CONTROL_HIS
+                    (CONTROL_ID, RELATIVE_CONTROL_ID, MANAGE_ID, STOCK_BARCODE, MANAGE_TASK_TYPE, CONTROL_TASK_TYPE, CONTROL_TASK_LEVEL,
+                     START_WAREHOUSE_CODE, START_DEVICE_CODE, END_WAREHOUSE_CODE, END_DEVICE_CODE, PRE_CONTROL_STATUS, CONTROL_STATUS, ERROR_TEXT,
+                     CONTROL_BEGIN_TIME, CONTROL_END_TIME, CONTROL_REMARK, CONTROL_BATCH, GOODS_BARCODE, DEVICE_CODE, MATERIALNAME, INTERFACE1, INTERFACE2)
+                SELECT CONTROL_ID, RELATIVE_CONTROL_ID, MANAGE_ID, STOCK_BARCODE, MANAGE_TASK_TYPE, CONTROL_TASK_TYPE, CONTROL_TASK_LEVEL,
+                       START_WAREHOUSE_CODE, START_DEVICE_CODE, END_WAREHOUSE_CODE, END_DEVICE_CODE, PRE_CONTROL_STATUS, CONTROL_STATUS, ERROR_TEXT,
+                       CONVERT(varchar(19), CONTROL_BEGIN_TIME, 120), CONVERT(varchar(19), CONTROL_END_TIME, 120),
+                       CONTROL_REMARK, CONTROL_BATCH, GOODS_BARCODE, DEVICE_CODE, MATERIALNAME, INTERFACE1, '-'
+                FROM dbo.IO_CONTROL WHERE CONTROL_ID = @Id;
+                """;
+            return await database.ExecuteAsync(sql, new { Id = id });
         }
     }
 }

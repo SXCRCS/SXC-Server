@@ -39,15 +39,42 @@ public sealed class WebReadController(IWebReadSite scope, KernelOptions options,
 
     [HttpGet("kernel/alarm-analysis"), Menu(Menus.Alarms)]
     public Task<IActionResult> Analysis([FromServices] IAlarmAnalysisQuery query, [FromQuery] string source,
-        [FromQuery] string period, [FromQuery] string? date = null) =>
-        Read(source == "history", async (site, stop) =>
+        [FromQuery] string period, [FromQuery] string? date = null, [FromQuery] string? device = null) =>
+        Alarms(source, device, async (clock, stop) =>
+            Ok(await query.GetAsync(clock, source, period, Day(date), device, DateTimeOffset.UtcNow, stop)));
+
+    [HttpGet("kernel/alarm-export"), Menu(Menus.Alarms)]
+    public Task<IActionResult> AlarmExport([FromServices] IAlarmAnalysisQuery query, [FromQuery] string source,
+        [FromQuery] string period, [FromQuery] string? date = null, [FromQuery] string? device = null) =>
+        Alarms(source, device, async (clock, stop) =>
+            Ok(await query.ExportAsync(clock, source, period, Day(date), device, DateTimeOffset.UtcNow, stop)));
+
+    private Task<IActionResult> Alarms(string source, string? device, Func<AlarmSiteClock, CancellationToken, Task<IActionResult>> load) =>
+        Read(source == "history", (site, stop) => source is not ("kernel" or "history") || device?.Length > 32
+            ? Task.FromResult<IActionResult>(InvalidParameters())
+            : load(new AlarmSiteClock(site, Zone().Id, settings["AlarmAnalysis:HistorySiteId"],
+                settings["AlarmAnalysis:HistoryDatabase"]), stop), "source", "period", "date", "device");
+
+    [HttpGet("kernel/charge-stats"), Menu(Menus.Alarms)]
+    public Task<IActionResult> Charges([FromServices] IHistoryQuery query, [FromQuery] string period, [FromQuery] string? date = null) =>
+        Read(false, async (site, stop) =>
+            Ok(await query.GetChargesAsync(site, Zone(), period, Day(date), DateTimeOffset.UtcNow, stop)), "period", "date");
+
+    [HttpGet("kernel/task-history"), Menu(Menus.Dispatch)]
+    public Task<IActionResult> TaskHistory([FromServices] IHistoryQuery query, [FromQuery] string detail,
+        [FromQuery] string from, [FromQuery] string to) =>
+        Read(false, async (site, stop) => Range(from, to) is not { } r ? InvalidParameters() : detail switch
         {
-            if (source is not ("kernel" or "history") || period is not ("day" or "week" or "month" or "year"))
-                return InvalidParameters();
-            var clock = new AlarmSiteClock(site, Zone().Id, settings["AlarmAnalysis:HistorySiteId"],
-                settings["AlarmAnalysis:HistoryDatabase"]);
-            return Ok(await query.GetAsync(clock, source, period, Day(date), DateTimeOffset.UtcNow, stop));
-        }, "source", "period", "date");
+            "task" => Ok(await query.GetTasksAsync(r.From, r.To, stop)),
+            "segment" => Ok(await query.GetSegmentsAsync(site, Zone(), r.From, r.To, stop)),
+            _ => InvalidParameters()
+        }, "detail", "from", "to");
+
+    [HttpGet("control/history"), Menu(Menus.Orders)]
+    public Task<IActionResult> OrderHistory([FromServices] IHistoryQuery query, [FromQuery] string from, [FromQuery] string to) =>
+        Read(false, async (site, stop) => Range(from, to) is { } r
+            ? Ok(await query.GetOrdersAsync(r.From, r.To, stop))
+            : InvalidParameters(), "from", "to");
 
     [HttpGet("kernel/flows"), Menu(Menus.Dispatch)]
     public Task<IActionResult> KernelFlows([FromServices] IKernelFlowQuery query, [FromQuery] int limit = 50) =>
@@ -127,6 +154,10 @@ public sealed class WebReadController(IWebReadSite scope, KernelOptions options,
         ids = ids.Distinct().ToArray();
         return ids.Length is > 0 and <= MaxControls ? ids : null;
     }
+
+    /// <summary>导出的起止日期（含首尾，最多 366 天）</summary>
+    private static (DateOnly From, DateOnly To)? Range(string from, string to) =>
+        Day(from) is { Year: > 1753 } a && Day(to) is { Year: < 9999 } b && a <= b && b.DayNumber - a.DayNumber < 366 ? (a, b) : null;
 
     private static DateOnly? Day(string? value)
     {

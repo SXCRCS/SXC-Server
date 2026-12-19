@@ -22,7 +22,7 @@ namespace Kean.Infrastructure.Repository
             if (new Regex("^\\d{2}-\\d{2}-\\d{2}$").IsMatch(id))
             {
                 // 如果id是货位坐标，则返回：
-                var laneway = $"180{id[1]}";//从数据库查巷道
+                var laneway = $"18{id[..2]}";//巷道设备号 = 18 + 两位层号（1 层 1801、11 层 1811）
                 return new(id, laneway);
             }
             else

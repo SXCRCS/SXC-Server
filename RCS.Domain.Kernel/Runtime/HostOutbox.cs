@@ -14,8 +14,9 @@ using System.Threading.Channels;
 /// </summary>
 internal sealed class HostOutbox
 {
-    /// <summary>有序外发通道里的一项：许可推送 / 审计事件 / 告警三选一</summary>
-    private sealed record HostItem(PermitPush? Push, KernelAuditEvent? AuditEvent, Alarm? AlarmItem);
+    /// <summary>有序外发通道里的一项：许可推送 / 审计事件 / 告警 / 告警复位四选一</summary>
+    private sealed record HostItem(PermitPush? Push, KernelAuditEvent? AuditEvent, Alarm? AlarmItem, AlarmClear? Clear = null);
+    private sealed record AlarmClear(int? RmsId, AlarmKind? Kind, DateTime Utc);
 
     // 只有循环线程写（单写者），发布任务单读，所以顺序 = 内核产生顺序
     private readonly Channel<HostItem> _out =
@@ -53,6 +54,12 @@ internal sealed class HostOutbox
         if (_sink != null) _out.Writer.TryWrite(new HostItem(null, null, a));
     }
 
+    /// <summary>告警复位进外发通道（与告警同一条通道，复位不会跑到告警前面）</summary>
+    public void EmitAlarmClear(int? rmsId, AlarmKind? kind, DateTime utc)
+    {
+        if (_sink != null) _out.Writer.TryWrite(new HostItem(null, null, null, new AlarmClear(rmsId, kind, utc)));
+    }
+
     /// <summary>许可推送按循环处理顺序写进外发通道（宿主异步模式）</summary>
     public void EnqueuePushes(List<PermitPush>? pushes)
     {
@@ -78,6 +85,7 @@ internal sealed class HostOutbox
             {
                 if (item.AuditEvent is { } e) await _sink.WriteAuditAsync(e).ConfigureAwait(false);
                 else if (item.AlarmItem is { } a) await _sink.WriteAlarmAsync(a).ConfigureAwait(false);
+                else if (item.Clear is { } c) await _sink.ClearAlarmsAsync(c.RmsId, c.Kind, c.Utc).ConfigureAwait(false);
                 _sinkFailStreak = 0;
             }
             catch (Exception ex)

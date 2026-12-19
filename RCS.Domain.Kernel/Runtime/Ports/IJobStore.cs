@@ -21,6 +21,10 @@ public interface IJobStore
     IReadOnlyDictionary<string, int> PortRemaining();
     Task<IReadOnlyList<OutboxEvent>> DrainOutboxAsync();
     Task AppendOutboxAsync(OutboxEvent e);
+    /// <summary>记一次充电的开始（到桩）：起始时间与电量，供充电统计；不落库的实现不记</summary>
+    Task ChargeStartedAsync(JobRecord job, double? soc) => Task.CompletedTask;
+    /// <summary>记一次充电的正常结束：结束时间与电量</summary>
+    Task ChargeEndedAsync(string jobId, double? soc) => Task.CompletedTask;
 }
 
 /// <summary>持久化写穿作业存储端口</summary>

@@ -354,7 +354,7 @@ namespace Kean.Application.Query.Implements
        int? status, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo,
         string remark)
         {
-            var schema = wmsDb.From<V_IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock).Where(p => p.INTERFACE2 !="2");
+            var schema = wmsDb.From<V_IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock).Where(p => p.INTERFACE2 !="2" && p.INTERFACE1 == "2"); // 异常完成清单；历史表里还有全部正常完成 / 取消的任务
             if (id.HasValue)
             {
                 schema = schema.Where(g => g.CONTROL_ID == id.Value);

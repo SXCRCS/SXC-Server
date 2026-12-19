@@ -21,6 +21,8 @@ namespace Kean.Domain.Kernel.Repositories
         Task<int?> GetRouteStepLayerAsync(string siteId, string routeId, int step);
         Task<DeviceTaskModel?> GetForUpdateAsync(long taskId);
         Task<long> NextWireCommandSeqAsync();
+        /// <summary>车当前认领的作业号（没有为空）</summary>
+        Task<string?> GetActiveJobIdAsync(string siteId, int rmsId);
         Task InsertAsync(DeviceTaskModel model);
         Task UpdateAsync(DeviceTaskModel model);
         Task<List<DeviceTaskModel>> GetByVehicleAsync(string siteId, int rmsId);

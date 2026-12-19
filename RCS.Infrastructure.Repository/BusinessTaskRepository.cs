@@ -26,6 +26,7 @@ namespace Kean.Infrastructure.Repository
         ICellCommonRepository cells,              // 货位公共仓库
         IRmsInstructionsRepository rmsInstructions, // RMS 指令仓库
         IRMSTaskRepository rmsTasks,              // RMS 任务仓库
+        IRMSTaskHisRepository rmsTasksHis,        // RMS 任务历史仓库
         IInstructionRepository instructions,      // 指令仓库
         IDeviceRepository devices                 // 设备仓库
     ) : Domain.Kernel.Repositories.IBusinessTaskRepository
@@ -193,10 +194,11 @@ namespace Kean.Infrastructure.Repository
             return new CellBroadcastHint(true, cell.cell_code, loaded ? 1 : 0);
         }
 
-        /// <summary>完成任务：删除小任务与 rms_tasks 行，并推进关联设备指令状态与路径负载</summary>
+        /// <summary>完成任务：归档到 rms_tasks_his，删除小任务与 rms_tasks 行，并推进关联设备指令状态与路径负载</summary>
         public async Task CompleteTaskAndAdvanceInstructionsAsync(BusinessTask task)
         {
             var model = Model(task);
+            await rmsTasksHis.ArchiveRmsTask(task.TaskNo, DateTime.Now).ConfigureAwait(false);
             await rmsInstructions.CompleteInstructionsTask(model).ConfigureAwait(false);
             await rmsTasks.DeleteRmsTask(model).ConfigureAwait(false);
             if (task.RelativeTaskNo == -1) return;

@@ -83,6 +83,22 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         }
     }
 
+    /// <summary>打印同一层所有车的状态和最近几分钟的经过；最多打印 6 次</summary>
+    private int _layerDumps;
+    private async Task DumpLayer(SiteRuntime rt, int rms, InMemoryJobStore store, string why)
+    {
+        if (++_layerDumps > 6) return;
+        int layer = _map.LayerOf(_fleet.Cars[rms].Cell);
+        Console.WriteLine($"==== 车{rms} {why}（{_clock.UtcNow:HH:mm:ss}），第 {layer} 层的车：");
+        var ids = _fleet.Cars.Values.Where(c => _map.LayerOf(c.Cell) == layer).Select(c => c.Id).ToList();
+        foreach (int id in ids)
+            Console.WriteLine($"  车{id} {_codes.CodeOf(_fleet.Cars[id].Cell)} 载货{_fleet.Cars[id].Loaded}：{await Why(rt, id)}；作业 "
+                + string.Join(",", store.All().Where(j => j.ClaimedBy == id && JobRules.IsActive(j.Status)).Select(j => $"{j.JobId} {j.Status} 段{j.Segment} {_codes.CodeOf(j.Pickup.CellIdx)}→{_codes.CodeOf(j.Dropoff.CellIdx)}")));
+        string Cells(string t) => Regex.Replace(t, @"Cell(\d+)", m => _codes.CodeOf(int.Parse(m.Groups[1].Value)) ?? m.Value);
+        lock (_trace)
+            foreach (var x in _trace.Where(x => ids.Contains(x.Rms) && x.At >= _clock.UtcNow.AddMinutes(-5)).DistinctBy(x => (x.Rms, x.Text)).TakeLast(70)) Console.WriteLine($"  {x.At:HH:mm:ss} 车{x.Rms} {Cells(x.Text.Length > 300 ? x.Text[..300] : x.Text)}");
+    }
+
     private void Log(string s)
     {
         string key = Regex.Replace(s, @"\d+(\.\d+)?", "#");
@@ -198,6 +214,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         var slow = new List<(double Ms, string Text)>();
         var blocked = new HashSet<string>();
         bool stalled = false;
+        Alarm? lastAlarm = null;
         var start = _clock.UtcNow;
         var wall = Stopwatch.StartNew();
         var still = _fleet.Cars.Keys.ToDictionary(k => k, _ => (Cell: -1, Step: 0));
@@ -211,7 +228,16 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             foreach (var p in _plcs) p.Step();
             foreach (var (id, st) in _fleet.Statuses()) gateway.PostStatus(id, st);
             if (s % 2 == 0) await rt.PumpAsync();
-            now = (await rt.QueryAsync()).NowTick;
+            var ks = await rt.QueryAsync();
+            now = ks.NowTick;
+            int fresh = ks.Alarms.Count;
+            while (fresh > 0 && !ReferenceEquals(ks.Alarms[fresh - 1], lastAlarm)) fresh--;
+            foreach (var a in ks.Alarms.Skip(fresh))
+            {
+                if (a.RmsId is int ar) Trace(ar, -1, "内核 " + a.Message); else foreach (Match m in Regex.Matches(a.Message, @"\b10\d\d\b")) Trace(int.Parse(m.Value), -1, "内核 " + a.Message);
+                if (a.Level >= AlarmLevel.Warning) Log($"内核 {a.Kind} {a.Message}");
+            }
+            if (ks.Alarms.Count > 0) lastAlarm = ks.Alarms[^1];
 
             long t = Stopwatch.GetTimestamp();
             await co.TickAsync(now);
@@ -250,6 +276,8 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                 foreach (var c in _fleet.Cars.Values)
                 {
                     if (still[c.Id].Cell != c.Cell) { still[c.Id] = (c.Cell, s); continue; }
+                    if (s - still[c.Id].Step == 360 && active.TryGetValue(c.Id, out var js) && js.Kind != IntentKind.Charging && !liftOf.ContainsKey(c.Cell))
+                        await DumpLayer(rt, c.Id, store, "停了 3 分钟");
                     if (s - still[c.Id].Step == 1200 && active.TryGetValue(c.Id, out var j) && j.Kind != IntentKind.Charging)
                         Console.WriteLine($"[{s / 120} 分] 车{c.Id} 带着 {j.JobId}（{j.Status} 段{j.Segment} {_codes.CodeOf(j.Pickup.CellIdx)}→{_codes.CodeOf(j.Dropoff.CellIdx)}）在 {_codes.CodeOf(c.Cell)} 停了 10 分钟：{await Why(rt, c.Id)}");
                     if (s - still[c.Id].Step == 600 && liftOf.ContainsKey(c.Cell)) Dump(c.Id, LiftNo(c.Cell), $"车{c.Id} 在轿厢里停了 5 分钟", 8);

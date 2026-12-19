@@ -5,6 +5,7 @@ using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Microsoft.Extensions.Logging;
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Repository
@@ -51,10 +52,26 @@ namespace Kean.Infrastructure.Repository
         /// <summary>插入一条车辆告警记录</summary>
         public async Task InsertAlarmAsync(VehicleAlarmModel model)
         {
+            // 一台车同时只执行一个业务任务：状态 1~4 = 已派给它还没完成
+            if (model.rms_id is int rms && (await database.From<rms_tasks>()
+                    .Where(t => t.Rms_Id == rms && t.status > 0 && t.status < 600)
+                    .Select().ConfigureAwait(false)).FirstOrDefault() is { } task)
+            {
+                model.task_no = task.Task_no;
+                model.barcode = task.pallet_barcode;
+            }
             await database.From<vehicle_alarm>()
                 .Add(mapper.Map<vehicle_alarm>(model))
                 .ConfigureAwait(false);
         }
+
+        /// <summary>给还没复位的告警写复位时间（升级前的告警已批量确认，不补时间）</summary>
+        public Task ClearAlarmsAsync(string siteId, int? rmsId, string kind, DateTime utc) =>
+            database.ExecuteAsync("""
+                UPDATE dbo.vehicle_alarm SET cleared_at_utc = @Utc, updated_at_utc = @Utc, version = version + 1
+                WHERE site_id = @Site AND cleared_at_utc IS NULL AND at_utc <= @Utc AND ISNULL(ack_by, '') <> 'Version_011'
+                  AND (rms_id = @Rms OR (@Rms IS NULL AND rms_id IS NULL)) AND (@Kind IS NULL OR kind = @Kind);
+                """, new { Site = siteId, Rms = rmsId, Kind = kind, Utc = utc });
 
         /// <summary>插入一条旧系统日志记录</summary>
         public async Task InsertSysLogAsync(SysLogModel model)

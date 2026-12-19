@@ -58,7 +58,8 @@ public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions opti
         var bits = GalaxisCodec.FaultBits(s.Warnings, options.FaultMasks);
         return new VehicleStatus(
             s.SeqNo, s.TaskNo, result, cell, logical, run, s.DriveDirection != 0,
-            s.HasRack == options.HasRackLoadedValue ? LoadState.Loaded : LoadState.Empty,
+            // hasRack 是"车上方有没有货"，不是车上载货：空车停在货位下方也报有货。托板在上位才算载货，在下位一定是空车，托板异常时说不清（沿用上一次）
+            s.PalletStatus switch { 0 => LoadState.Empty, 1 => s.HasRack == options.HasRackLoadedValue ? LoadState.Loaded : LoadState.Empty, _ => null },
             s.PalletStatus switch { 0 => false, 1 => true, _ => null }, s.PalletStatus == 2,
             s.Electric == 0 ? null : s.Electric,   // shk：电量 0 = 读取失败，不更新（§2.3.11 第三节）
             bits.Where(b => !options.IsWarningOnly(b)).ToList(), s.TaskResult, s.CarStatus,

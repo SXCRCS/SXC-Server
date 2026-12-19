@@ -193,6 +193,13 @@ namespace Kean.Domain.Interface.RemoteClients
         Task VehicleCompleteTask(int id);
 
         /// <summary>
+        /// 写任务做不下去的原因（不改状态；空串 = 清掉）
+        /// </summary>
+        /// <param name="id">任务号</param>
+        /// <param name="reason">原因</param>
+        Task FailTask(int id, string reason);
+
+        /// <summary>
         /// 取消任务
         /// </summary>
         /// <param name="id">任务号</param>

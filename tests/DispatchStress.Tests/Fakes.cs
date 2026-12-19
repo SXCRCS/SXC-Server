@@ -240,6 +240,7 @@ sealed class TaskTable : IBusinessTaskPort
     public Task StartedAsync(BusinessTask t) => Task.CompletedTask;
     public Task PickedUpAsync(BusinessTask t) => Task.CompletedTask;
     public Task DroppedAsync(BusinessTask t) => Task.CompletedTask;
+    public Task FailedAsync(BusinessTask t, string reason) => Task.CompletedTask;
     public Task SetCellLoadedAsync(string code, bool loaded) => Task.CompletedTask;
     public Task FinishAsync(BusinessTask t, int rms) => Do(() => { if (_rows.Remove(t.TaskNo)) Done.Add((t, rms)); });
     public Task CancelledAsync(BusinessTask t) => Do(() => _rows.Remove(t.TaskNo));

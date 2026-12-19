@@ -180,6 +180,7 @@ internal sealed class VehicleLifecycle
         _state.ChangeVersion++;   // yzc: 状态变了，排队的请求可能可以重试了
         var toState = v.State;
         _journal.Audit((seq, tick, utc) => new VehicleStateChanged(seq, tick, utc, v.RmsId, fromState, toState, fromLife, toLife, toOnline, cause, detail, op));
+        if (!wasLive && isLive) _journal.ClearVehicle(v);
         // yzc: ⑤ 解冻
         if (!wasLive && isLive && !init) {
             // yzc: 【章节8.4-Shk-执行期占用】S7：解冻重置收尾计时（收尾滞留只计可调度且在线的时间，冻结期间不计，避免解冻同拍就超时转故障）

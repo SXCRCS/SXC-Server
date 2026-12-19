@@ -27,8 +27,10 @@ namespace Kean.Application.Query.Implements
             if (!string.IsNullOrWhiteSpace(jobId))
             {
                 var routesOfJob = await RoutesOf(jobId);
-                if (routesOfJob.Count == 0) return [];
-                schema = schema.Where(x => routesOfJob.Contains(x.route_id));
+                // 新数据每一段都记了作业号；升级前的只能经路线找
+                schema = routesOfJob.Count == 0
+                    ? schema.Where(x => x.job_id == jobId)
+                    : schema.Where(x => x.job_id == jobId || routesOfJob.Contains(x.route_id));
             }
             if (!string.IsNullOrWhiteSpace(routeId)) schema = schema.Where(x => x.route_id == routeId);
             if (rmsId.HasValue) schema = schema.Where(x => x.rms_id == rmsId.Value);
@@ -54,15 +56,22 @@ namespace Kean.Application.Query.Implements
                     group.SelectMany(f => new[] { (f.from_layer, f.from_cell_idx), (f.to_layer, f.to_cell_idx) }));
             }
 
+            string JobOf(device_task f) => f.job_id ?? OwnerOf(f)?.JobId;
+            var tasks = await TasksOf(frames.Select(JobOf).Where(x => x != null).Distinct().ToList());
+
             return frames.Select(f =>
             {
                 var owner = OwnerOf(f);
+                var job = JobOf(f);
+                var task = job != null && tasks.TryGetValue(job, out var found) ? found : default;
                 var map = owner == null ? null : maps[(f.site_id, owner.Build)];
                 return new KernelDeviceTaskView
                 {
                     TaskId = f.task_id.ToString(CultureInfo.InvariantCulture),
                     RmsId = f.rms_id,
-                    JobId = owner?.JobId,
+                    JobId = job,
+                    TaskNo = task.TaskNo,
+                    Barcode = task.Barcode,
                     RouteId = f.route_id,
                     Seq = f.seq,
                     Kind = f.kind,
@@ -74,9 +83,23 @@ namespace Kean.Application.Query.Implements
                     ToCell = map?.Code(f.to_layer, f.to_cell_idx),
                     WireCommandId = f.wire_command_id,
                     CreatedAtUtc = DateTime.SpecifyKind(f.created_at_utc, DateTimeKind.Utc),
+                    StartedAtUtc = f.started_at_utc.HasValue ? DateTime.SpecifyKind(f.started_at_utc.Value, DateTimeKind.Utc) : null,
+                    Seconds = f.finished_at_utc.HasValue ? (int)(f.finished_at_utc.Value - (f.started_at_utc ?? f.created_at_utc)).TotalSeconds : null,
                     FinishedAtUtc = f.finished_at_utc.HasValue ? DateTime.SpecifyKind(f.finished_at_utc.Value, DateTimeKind.Utc) : null,
                 };
             }).ToList();
+        }
+
+        /// <summary>作业对应的车任务号与条码：执行中的在 rms_tasks，完成的在 rms_tasks_his</summary>
+        private async Task<Dictionary<string, (string TaskNo, string Barcode)>> TasksOf(List<string> jobs)
+        {
+            var tasks = new Dictionary<string, (string, string)>();
+            if (jobs.Count == 0) return tasks;
+            foreach (var t in await database.From<rms_tasks_his>().Where(x => jobs.Contains(x.job_id)).Select())
+                tasks[t.job_id] = (t.Task_no.ToString(CultureInfo.InvariantCulture), t.pallet_barcode);
+            foreach (var t in await database.From<rms_tasks>().Where(x => jobs.Contains(x.job_id)).Select())
+                tasks[t.job_id] = (t.Task_no.ToString(CultureInfo.InvariantCulture), t.pallet_barcode);
+            return tasks;
         }
 
         private async Task<List<string>> RoutesOf(string jobId)

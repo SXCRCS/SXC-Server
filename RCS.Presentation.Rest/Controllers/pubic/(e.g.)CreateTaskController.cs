@@ -16,10 +16,8 @@ using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Net.NetworkInformation;
+using System.Linq;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.RateLimiting;
 using System.Threading.Tasks;
 
 namespace Kean.Presentation.Rest.Controllers.Public
@@ -80,199 +78,95 @@ namespace Kean.Presentation.Rest.Controllers.Public
         [HttpPost("thirdParty/receiveWmsTask"), Anonymous]
         public async Task<string> CreateTask([FromBody] JToken body)
         {
-            string json = body.ToString(Formatting.None);
+            if (!TryRead(body, out ReceiveModel rm)) return Reply(1, BadBody);
             string whArea = _configuration["whArea"];
-            var msg = string.Empty;
             if (!_rateLimiter.TryAcquire())
             {
-                _logger.LogInformation(2, "CreateTask累了别叫了"); ;
-                return JsonConvert.SerializeObject(new ReceiveModelReturn
-                {
-                    code = 1,
-                    msg = "活满了，请稍后重试"
-                });
+                _logger.LogInformation(2, "CreateTask累了别叫了");
+                return Reply(1, Busy);
             }
-
 
             _logger.LogInformation(2,$"anmai 调用除了下发任务接口(出库入库),对应内容:{body.ToString(Formatting.Indented)}");
             //查询下当前任务列表总数量   除去入库任务的其他任务的总数量  如果 是没执行的 限制个数量
            //  实现效果 15个任务 15个任务插入
             var selectTask = (await _interfaceService.Output("WCS", "GetTasksWhichWaiting", null, null, null, false)).Response as JArray;
-            if (selectTask is  { }&& selectTask?.Count > 15)
+            if (selectTask?.Count > 15)
             {
-                return JsonConvert.SerializeObject(new ReceiveModelReturn
-                {
-                    code = 1,
-                    msg = "流程控制部分任务数获取"
-                });
+                return Reply(1, "流程控制部分任务数获取");
             }
 
-            // 配置：支持小驼峰
-            var options = new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true, // 忽略大小写匹配
-                AllowTrailingCommas = true        // 允许末尾逗号 写多了
-            };
-            ReceiveModel rm = System.Text.Json.JsonSerializer.Deserialize<ReceiveModel>(json, options);
-            var priority = rm.priority;
             foreach (Tasks task in rm.tasks ?? Array.Empty<Tasks>())
             {
-               var fieldsToValidate = new (string FieldName, object Value)[]
-               {
-                   (nameof(task.taskType), task.taskType),
-                   (nameof(task.taskId), task.taskId),
-                   (nameof(task.containerCode), task.containerCode),
-                   (nameof(task.startNode), task.startNode),
-                   (nameof(task.endNode), task.endNode),
-                   (nameof(task.batchNo), task.batchNo),
-                   (nameof(task.materialCode), task.materialCode),
-                   (nameof(task.materialName), task.materialName),
-               };
-
-                bool isValid = true;
-             
-                foreach (var field in fieldsToValidate)
+                foreach (var (name, value) in new (string, string)[]
                 {
-                    if (field.Value == null
-                        || (field.Value is string str && string.IsNullOrEmpty(str)))
+                    (nameof(task.taskId), task.taskId),
+                    (nameof(task.containerCode), task.containerCode),
+                    (nameof(task.startNode), task.startNode),
+                    (nameof(task.endNode), task.endNode),
+                    (nameof(task.batchNo), task.batchNo),
+                    (nameof(task.materialCode), task.materialCode),
+                    (nameof(task.materialName), task.materialName),
+                })
+                {
+                    if (string.IsNullOrEmpty(value)) return Reply(1, $"字段 {name} 不能为空");
+                }
+                if (!string.Equals(task.whArea, whArea)) return Reply(1, $"库区 {task.whArea}匹配异常");
+
+                // 起终点：1 入库 = 站台 → 货位，2 出库 = 货位 → 站台，3 移库 = 货位 → 货位
+                if (task.taskType is not (1 or 2 or 3)) return Reply(1, $"任务类型 {task.taskType} 不支持");
+                string start = task.startNode.Trim(), end = task.endNode.Trim();
+                if (task.taskType != 1 && !TryCell(ref start)) return Reply(1, $"起点 {task.startNode} 不是 6 位货位编码");
+                if (task.taskType != 2 && !TryCell(ref end)) return Reply(1, $"终点 {task.endNode} 不是 6 位货位编码");
+                if (task.taskType == 3)
+                {
+                    int startRow = int.Parse(start[6..]), endRow = int.Parse(end[6..]);
+                    if ((startRow > 19 && endRow < 19) || (startRow < 19 && endRow > 19))
                     {
-                        //await _commandBus.Notify(field.FieldName, $"字段 {field.FieldName} 不能为空");
-                        msg = $"字段 {field.FieldName} 不能为空";
-                        isValid = false;
+                        return Reply(1, $"移库任务终点 {task.endNode}不能跨区移库");
                     }
                 }
-
-                if (!isValid)
-                {
-                    return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 1, msg = msg });
-                }
-
-                if (!string.Equals(task.whArea, whArea))
-                {
-                    msg = $"库区 {task.whArea}匹配异常";
-                    return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 1, msg = msg });
-                }
-
-
-                if (task.taskType == 2 && !"12101,12106,12201,12206".Contains(task.endNode))
-                {
-                    msg = $"终点站台 {task.endNode}不存在";
-                    return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 1, msg = msg });
-                }       
+                if (await _sdeviceCommandService.CheckTransport(start, end) is { } reason) return Reply(1, reason);
 
                 //判断下当前任务在当前任务列表中有么有  有就不在插入了
-                var selectTask1 =  (await _interfaceService.Output("WCS", "GetByManageId", null, null, task.taskId, false)).Response as JObject;
-                if (selectTask1 is { })
+                if ((await _interfaceService.Output("WCS", "GetByManageId", null, null, task.taskId, false)).Response is JObject) continue;
+                if (!_processing.TryAdd(task.taskId, true)) continue;
+                try
                 {
-                    continue;
-                }
-                if (_processing.ContainsKey(task.taskId))
-                {
-                    continue;
-                }
-
-
-                int type = Convert.ToInt32(task.taskType);
-                int warehouse = 1;
-                DateTime timestamp = DateTime.Now;
-
-
-                //string taskId = task.taskId;
-                //string containerCode = task.containerCode;
-                //int priority1 = priority;
-                //string startNode = task.startNode;
-                //string endNode = task.endNode;
-                //string batchNo = task.batchNo;
-                //string materialCode = task.materialCode;
-                //string materialName = task.materialName;
-
-                var startNodeTT = task.startNode.ToString().Trim();
-                startNodeTT = startNodeTT is not null && startNodeTT.Length >= 6
-                    ? $"{startNodeTT[^2..]:D2}-{startNodeTT[^4..^2]:D2}-{startNodeTT[^6..^4]:D2}"
-                    : "";
-
-                var endNodeT = task.endNode.ToString().Trim();
-                if (task.taskType == 3)
-                {
-                    endNodeT = endNodeT is not null && endNodeT.Length >= 6
-                   ? $"{endNodeT[^2..]:D2}-{endNodeT[^4..^2]:D2}-{endNodeT[^6..^4]:D2}"
-                   : "";
-                }
-
-                var YYCheack = startNodeTT.Substring(6).ToString();
-                int yyint = Convert.ToInt32(YYCheack);
-                if (task.taskType == 2 && "12101,12106".Contains(task.endNode) && yyint > 19)
-                {
-                    msg = $"出库任务终点 {task.endNode}不能跨区出库";
-                    return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 1, msg = msg });
-                }
-                if (task.taskType == 2 && "12201,12206".Contains(task.endNode) && yyint < 19)
-                {
-                    msg = $"出库任务终点 {task.endNode}不能跨区出库";
-                    return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 1, msg = msg });
-                }
-              
-                if (task.taskType == 3)
-                {
-                    var endYYCheack = endNodeT.Substring(6).ToString();
-                    int endYint = Convert.ToInt32(endYYCheack);
-                    if (yyint > 19 && endYint < 19)
+                    object obj = new
                     {
-                        msg = $"移库任务终点 {task.endNode}不能跨区移库";
-                        return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 1, msg = msg });
-                    }
-                    else if (yyint < 19 && endYint > 19)
+                        taskId = task.taskId,
+                        containerCode = task.containerCode,
+                        priority = rm.priority,
+                        startNode = start,
+                        endNode = end,
+                        batchNo = task.batchNo,
+                        materialCode = task.materialCode,
+                        materialName = task.materialName,
+                    };
+                    // 统一使用 IInterfaceService.Input 方法，重点构造 data 参数
+                    // 具体业务在 Domain.Interface 中，根据这里传入的 "ERP"、"CreateTask" 等参数集中处理
+                    // 这个方法会返回一个 Failure，可以按照协议的应答格式反馈给调用者（例如 ERP）
+                    var (_, failure) = await _interfaceService.Input(
+                        scope: "anmai",                                                               // 与谁的接口
+                        function: "CreateTask",                                                     // 接口的功能标识
+                        unique: Guid.NewGuid().ToString(),                                          // 关键字，便于关联后续接口，可能由调用者传来，也可能是自己生成，也可以为空
+                        message: JsonHelper.Serialize(obj),                                        // 原始报文，可记可不记
+                        data: new Dictionary<string, Object>() { ["priority"] = rm.priority, ["type"] = task.taskType, ["warehouse"] = 1, ["timestamp"] = DateTime.Now },     // 接口数据，这个很重要
+                        async: false                                                                 // 同步还是异步（同步就是直接处理业务，并反馈结果；异步就是先缓存到数据库里，另外线程处理，无法立即反馈结果）
+                    );
+                    if (failure is { })
                     {
-                        msg = $"移库任务终点 {task.endNode}不能跨区移库";
-                        return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 1, msg = msg });
+                        _logger.LogInformation(2, $"插入任务号{task.taskId}任务失败，原因 {failure.ErrorMessage} ");
+                        return Reply(1, $"任务 {task.taskId} 保存失败，请重发");
                     }
-
-                }
-
-
-
-                _processing.TryAdd(task.taskId, true);
-
-                object obj = new
-                {
-                    taskId = task.taskId,
-                    containerCode = task.containerCode,
-                    priority = priority,
-                    startNode = startNodeTT,
-                    endNode = endNodeT,
-                    batchNo = task.batchNo,
-                    materialCode = task.materialCode,
-                    materialName = task.materialName,
-                };
-                _logger.LogInformation(2, $"插入任务号{task.taskId}任务，内容信息{obj.ToString()}");
-                // 统一使用 IInterfaceService.Input 方法，重点构造 data 参数
-                // 具体业务在 Domain.Interface 中，根据这里传入的 "ERP"、"CreateTask" 等参数集中处理
-                // 这个方法会返回一个 Failure，可以按照协议的应答格式反馈给调用者（例如 ERP）
-                var (response,failure)=  await _interfaceService.Input(
-                    scope: "anmai",                                                               // 与谁的接口
-                    function: "CreateTask",                                                     // 接口的功能标识
-                    unique: Guid.NewGuid().ToString(),                                          // 关键字，便于关联后续接口，可能由调用者传来，也可能是自己生成，也可以为空
-                    message: JsonHelper.Serialize(obj),                                        // 原始报文，可记可不记
-                    data: new Dictionary<string, Object>() { ["priority"] = priority, ["type"] = type, ["warehouse"] = warehouse, ["timestamp"] = timestamp },     // 接口数据，这个很重要
-                    async: false                                                                 // 同步还是异步（同步就是直接处理业务，并反馈结果；异步就是先缓存到数据库里，另外线程处理，无法立即反馈结果）
-                );
-              _processing.TryRemove(task.taskId,out _);
-
-                if (failure is { })
-                {
-                    _logger.LogInformation(2, $"插入任务号{task.taskId}任务失败，原因 {failure} ");
-                }
-                else
-                {
                     _logger.LogInformation(2, $"插入任务号{task.taskId}任务成功，内容信息{obj}");
                 }
+                finally
+                {
+                    _processing.TryRemove(task.taskId, out _);
+                }
             }
-            //插入数据成功返回成功值 返回结构
-            return JsonConvert.SerializeObject(new ReceiveModelReturn
-            {
-                code = 0,
-                msg = msg
-            });
+            return Reply(0, "");
         }
 
         /// <summary>
@@ -283,51 +177,20 @@ namespace Kean.Presentation.Rest.Controllers.Public
         [HttpPost("thirdParty/cancelWmsTask"), Anonymous]
         public async Task<string> CancelWmsTask([FromBody] JToken body)
         {
-            string json = body.ToString(Formatting.None);
-            var msg = string.Empty;
+            if (!TryRead(body, out CancelTask rm)) return Reply(1, BadBody);
             if (!_rateLimiter.TryAcquire())
             {
-                _logger.LogInformation(1, "CancelTask累了别叫了"); ;
-                return JsonConvert.SerializeObject(new ReceiveModelReturn
-                {
-                    code = 1,
-                    msg = "活满了，请稍后重试"
-                });
+                _logger.LogInformation(1, "CancelTask累了别叫了");
+                return Reply(1, Busy);
             }
 
             _logger.LogInformation(2,$"anmai 调用取消任务接口啦！{body.ToString(Formatting.Indented)}");
-
-
-            // 配置：支持小驼峰
-            var options = new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true, // 忽略大小写匹配
-                AllowTrailingCommas = true        // 允许末尾逗号 写多了
-            };
-            CancelTask rm = System.Text.Json.JsonSerializer.Deserialize<CancelTask>(json, options);
-
-            var selectTask1 = (await _interfaceService.Output("WCS", "GetByManageId", null, null, rm.taskId, false)).Response as JObject;
-
-            if (selectTask1 is not { })
-            {
-                return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 0, msg = "" });
-            }
-            var intStatus = selectTask1.Value<int>("Status");
-            var intId = selectTask1.Value<int>("Id");
-
-            if (intStatus <7)
-            {
-                await _deviceCommandService.DeleteInstruction(-intId);
-                _logger.LogInformation(2,$"安迈调用取消任务成功:{body.ToString(Formatting.Indented)}");
-                return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 0, msg = "" });
-            }
-
-            return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 1, msg = "当前任务已经执行了" });
-
+            var (id, reason) = await FindWaiting(rm.taskId);
+            if (reason != null) return Reply(1, reason);
+            if (!await _sdeviceCommandService.CancelTask(id)) return Reply(1, "取消失败，请重试");
+            _logger.LogInformation(2,$"安迈调用取消任务成功:{body.ToString(Formatting.Indented)}");
+            return Reply(0, "");
         }
-
-
-
 
         /// <summary>
         /// 修改优先级3.5
@@ -337,104 +200,77 @@ namespace Kean.Presentation.Rest.Controllers.Public
         [HttpPost("thirdParty/changePriorityWmsTask"), Anonymous]
         public async Task<string> ChangePriority([FromBody] JToken body)
         {
-            string json = body.ToString(Formatting.None);
-            var msg = string.Empty;
+            if (!TryRead(body, out ChangePriority rm)) return Reply(1, BadBody);
             if (!_rateLimiter.TryAcquire())
             {
-                _logger.LogInformation(1, "CancelTask累了别叫了"); ;
-                return JsonConvert.SerializeObject(new ReceiveModelReturn
-                {
-                    code = 1,
-                    msg = "活满了，请稍后重试"
-                });
+                _logger.LogInformation(1, "ChangePriority累了别叫了");
+                return Reply(1, Busy);
             }
 
-            _logger.LogInformation($"anmai 调用提升优先级接口啦！{json}");
-
-
-            // 配置：支持小驼峰
-            var options = new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true, // 忽略大小写匹配
-                AllowTrailingCommas = true        // 允许末尾逗号 写多了
-            };
-            ChangePriority rm = System.Text.Json.JsonSerializer.Deserialize<ChangePriority>(json, options);
-
-            var selectTask1 = (await _interfaceService.Output("WCS", "GetByManageId", null, null, rm.taskId, false)).Response as JObject;
-
-            #region 注释
-            //if (selectTask1 is { })
-            //{
-            //    var intStatus = selectTask1.Value<int>("Status");
-            //    if (intStatus <= 0)
-            //    {
-            //        //更新IO_CONTROL 的优先级
-            //        var resCP = (await _interfaceService.Output("WCS", "changePriorityWmsTask", rm.taskId, null, rm.priority.ToString(), false)).Response;
-            //        if (resCP is not { } || Convert.ToInt32(resCP)==0)
-            //        {
-            //            return JsonConvert.SerializeObject(new ReceiveModelReturn
-            //            {
-            //                code = 1,
-            //                msg = ""
-            //            });
-
-            //        }
-            //        return JsonConvert.SerializeObject(new ReceiveModelReturn
-            //        {
-            //            code = 0,
-            //            msg = "当前任务不能修改优先级"
-            //        });
-            //    }
-            //    else
-            //    {
-            //        return JsonConvert.SerializeObject(new ReceiveModelReturn
-            //        {
-            //            code = 1,
-            //            msg = "当前任务已经执行了"
-            //        });
-            //    }
-            //}
-            //else
-            //{
-            //    return JsonConvert.SerializeObject(new ReceiveModelReturn
-            //    {
-            //        code = 0,
-            //        msg = ""
-            //    });
-            //}
-
-            //if (selectTask1 is not { })
-            //{
-            //    return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 0, msg = "" });
-            //}
-
-
-
-            #endregion
-            // 先取值
-
-            var intStatus = selectTask1.Value<int>("Status");
-            if (intStatus > 0)
-            {
-                return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 1, msg = "当前任务已经执行了" });
-            }
-                
+            _logger.LogInformation($"anmai 调用提升优先级接口啦！{body.ToString(Formatting.None)}");
+            var (id, reason) = await FindWaiting(rm.taskId);
+            if (reason != null) return Reply(1, reason);
             var resCP = (await _interfaceService.Output("WCS", "changePriorityWmsTask", rm.taskId, null, rm.priority.ToString(), false)).Response;
             if (resCP is null || Convert.ToInt32(resCP) == 0)
             {
-                return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 1, msg = "当前任务不能修改优先级" });
+                return Reply(1, "当前任务不能修改优先级");
             }
-               
-
-            return JsonConvert.SerializeObject(new ReceiveModelReturn { code = 0, msg = "" });
+            // 已拆成指令、还没派车的，指令和四向车任务一起改
+            await _sdeviceCommandService.ChangePriority(id, rm.priority);
+            return Reply(0, "");
         }
 
+        /// <summary>
+        /// 取还没开始执行的任务：0 = 未拆指令，7 = 已拆指令、设备还没动
+        /// </summary>
+        /// <returns>任务号；不能操作时附原因</returns>
+        private async Task<(int Id, string Reason)> FindWaiting(string taskId)
+        {
+            if (string.IsNullOrEmpty(taskId)) return (0, "字段 taskId 不能为空");
+            if ((await _interfaceService.Output("WCS", "GetByManageId", null, null, taskId, false)).Response is not JObject task)
+            {
+                return (0, "任务不存在或已结束");
+            }
+            return task.Value<int>("Status") <= 7 ? (task.Value<int>("Id"), null) : (0, "当前任务已经执行了");
+        }
 
+        private const string Busy = "活满了，请稍后重试";
+        private const string BadBody = "请求内容格式不对";
 
+        private static readonly JsonSerializerOptions _jsonOptions = new()
+        {
+            PropertyNameCaseInsensitive = true, // 忽略大小写匹配
+            AllowTrailingCommas = true        // 允许末尾逗号 写多了
+        };
 
+        private static string Reply(int code, string msg) => JsonConvert.SerializeObject(new ReceiveModelReturn { code = code, msg = msg });
 
+        /// <summary>
+        /// 请求体转模型：不是 JSON 对象、字段类型不对都返回 false
+        /// </summary>
+        private static bool TryRead<T>(JToken body, out T model) where T : class
+        {
+            model = null;
+            if (body is not JObject) return false;
+            try
+            {
+                model = System.Text.Json.JsonSerializer.Deserialize<T>(body.ToString(Formatting.None), _jsonOptions);
+            }
+            catch (System.Text.Json.JsonException)
+            {
+            }
+            return model != null;
+        }
 
-
+        /// <summary>
+        /// WMS 货位编码（6 位数字：排列层）转「层-列-排」
+        /// </summary>
+        private static bool TryCell(ref string node)
+        {
+            if (node.Length != 6 || !node.All(char.IsAsciiDigit)) return false;
+            node = $"{node[4..]}-{node[2..4]}-{node[..2]}";
+            return true;
+        }
 
         /// <summary>
         /// AGV 可取可放 3.11
@@ -444,28 +280,12 @@ namespace Kean.Presentation.Rest.Controllers.Public
         [HttpPost("thirdParty/getStationStatus"), Anonymous]
         public async Task<string> GetStationStatus([FromBody] JToken body)
         {
+            if (!TryRead(body, out GetStationStatusM rm)) return Reply(1, BadBody);
             string json = body.ToString(Formatting.None);
             var msg = string.Empty;
 
             string whArea = _configuration["whArea"];
             _logger.LogInformation(2,$"anmai 调用AGV允许取放接口！{body.ToString(Formatting.Indented)}");
-            if (string.IsNullOrWhiteSpace(json))
-            {
-                return JsonConvert.SerializeObject(new ReturnAGV
-                {
-                    code = 1,
-                    msg = "",
-                    data = null
-                });
-            }
-
-            // 配置：支持小驼峰
-            var options = new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true, // 忽略大小写匹配
-                AllowTrailingCommas = true        // 允许末尾逗号 写多了
-            };
-            GetStationStatusM rm = System.Text.Json.JsonSerializer.Deserialize<GetStationStatusM>(json, options);
             _logger.LogInformation(2, $"anmai 调用AGV允许取放接口返回！{json}");
             if (!_rateLimiter.TryAcquire())
             {
@@ -488,9 +308,9 @@ namespace Kean.Presentation.Rest.Controllers.Public
                 return JsonConvert.SerializeObject(new ReturnAGV { code = 1, msg = msg });
             }
 
-            if (!string.IsNullOrWhiteSpace(rm.toStation))
+            if (int.TryParse(rm.toStation, out int station))
             {
-                res =await _sdeviceCommandService.GetSplitBit(Convert.ToInt32(rm.toStation), rm.pickPut);
+                res =await _sdeviceCommandService.GetSplitBit(station, rm.pickPut);
                 int value = 0;
                 if (res)
                 {
@@ -499,7 +319,7 @@ namespace Kean.Presentation.Rest.Controllers.Public
                 int resCode =0;
                 if (value ==1 && rm.pickPut ==2)
                 {
-                    var res1 = await _sdeviceCommandService.writeValue(Convert.ToInt32(rm.toStation), 10);
+                    var res1 = await _sdeviceCommandService.writeValue(station, 10);
                     
                     if (!res1)
                     {
@@ -537,7 +357,7 @@ namespace Kean.Presentation.Rest.Controllers.Public
             return JsonConvert.SerializeObject(new ReturnAGV
             {
                 code = 1,
-                msg = "toStation 入参为null",
+                msg = "toStation 没传或者不是站台号",
                 data = new
                 {
                     taskId = rm.taskId,
@@ -557,6 +377,7 @@ namespace Kean.Presentation.Rest.Controllers.Public
         [HttpPost("thirdParty/submitAgvStatus"), Anonymous]
         public async Task<string> SubmitAgvStatus([FromBody] JToken body)
         {
+            if (!TryRead(body, out SubmitAgvStatus rm)) return Reply(1, BadBody);
             string json = body.ToString(Formatting.None);
             string whArea = _configuration["whArea"];
             var msg = string.Empty;
@@ -574,24 +395,15 @@ namespace Kean.Presentation.Rest.Controllers.Public
             _logger.LogInformation(2,$"anmai调用3.12.LCS返回AGV取放货状态给WCS接口啦！{json}");
 
 
-            // 配置：支持小驼峰
-            var options = new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true, // 忽略大小写匹配
-                AllowTrailingCommas = true        // 允许末尾逗号 写多了
-            };
-            SubmitAgvStatus rm = System.Text.Json.JsonSerializer.Deserialize<SubmitAgvStatus>(json, options);
-
-
-            if (rm == null || rm.whArea ==null||rm.whArea != whArea)
+            if (rm.whArea != whArea)
             {
                 return JsonConvert.SerializeObject(new AGVStatus
                 {
                     code = 1,
-                    msg = "库区不匹配或者出入值存在null",
+                    msg = $"库区 {rm.whArea}匹配异常",
                     data = new DataSB
                     {
-                        taskId ="This word is null"
+                        taskId = rm.taskId
                     }
                 });
 
@@ -600,7 +412,7 @@ namespace Kean.Presentation.Rest.Controllers.Public
             int intStatus = rm.agvTaskStatus;
 
             _logger.LogInformation(2, $"anmai调用3.12.LCS返回AGV取放货状态！{json}");
-            if (string.IsNullOrEmpty(device) || device.ToString().Length >5 || !"12101,12106,12111,12201,12206".Contains(device))//|| !.Contains()
+            if (!"12101,12106,12111,12201,12206".Split(',').Contains(device))
             {
                 return JsonConvert.SerializeObject(new AGVStatus
                 {
@@ -627,7 +439,7 @@ namespace Kean.Presentation.Rest.Controllers.Public
             return JsonConvert.SerializeObject(new AGVStatus
             {
                 code = resCode,
-                msg = "!!",
+                msg = res ? "" : "写入输送线失败",
                 data = new DataSB
                 {
                     taskId = rm.taskId
@@ -645,6 +457,7 @@ namespace Kean.Presentation.Rest.Controllers.Public
         [HttpPost("thirdParty/updateStationModel"), Anonymous]
         public async Task<string> updateStationMode([FromBody] JToken body)
         {
+            if (!TryRead(body, out UpdateStationMode rm)) return Reply(1, BadBody);
             string json = body.ToString(Formatting.None);
             var msg = string.Empty;
             if (!_rateLimiter.TryAcquire())
@@ -658,18 +471,6 @@ namespace Kean.Presentation.Rest.Controllers.Public
             }
 
             _logger.LogInformation($"anmai 调用提升优先级接口啦！{json}");
-
-
-            // 配置：支持小驼峰
-            var options = new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true, // 忽略大小写匹配
-                AllowTrailingCommas = true        // 允许末尾逗号 写多了
-            };
-
-
-
-            UpdateStationMode rm = System.Text.Json.JsonSerializer.Deserialize<UpdateStationMode>(json, options);
 
 
             if (rm !=null)
@@ -694,6 +495,7 @@ namespace Kean.Presentation.Rest.Controllers.Public
         [HttpPost("thirdParty/updateTaskPointBack"), Anonymous]
         public async Task<string> updateTaskPointBack([FromBody] JToken body)
         {
+            if (!TryRead(body, out UpdateTaskPointBack rm)) return Reply(1, BadBody);
             string json = body.ToString(Formatting.None);
             var msg = string.Empty;
             if (!_rateLimiter.TryAcquire())
@@ -707,18 +509,6 @@ namespace Kean.Presentation.Rest.Controllers.Public
             }
 
             _logger.LogInformation(2,$"anmai 调用申请选点反馈{body.ToString(Formatting.Indented)}");
-
-
-            // 配置：支持小驼峰
-            var options = new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true, // 忽略大小写匹配
-                AllowTrailingCommas = true        // 允许末尾逗号 写多了
-            };
-
-
-
-            UpdateTaskPointBack rm = System.Text.Json.JsonSerializer.Deserialize<UpdateTaskPointBack>(json, options);
 
 
             if (rm != null)

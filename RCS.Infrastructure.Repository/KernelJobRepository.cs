@@ -39,6 +39,18 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<List<KernelJobModel>>(rows.AsUtc());
         }
 
+        public Task InsertChargeAsync(string siteId, string jobId, int rmsId, string chargerCode, DateTime startUtc, int? soc) =>
+            database.ExecuteAsync("""
+                INSERT INTO dbo.vehicle_charge (site_id, job_id, rms_id, charger_code, start_utc, start_soc)
+                VALUES (@Site, @Job, @Rms, @Charger, @Utc, @Soc);
+                """, new { Site = siteId, Job = jobId, Rms = rmsId, Charger = chargerCode, Utc = startUtc, Soc = soc });
+
+        public Task EndChargeAsync(string siteId, string jobId, DateTime endUtc, int? soc) =>
+            database.ExecuteAsync("""
+                UPDATE dbo.vehicle_charge SET end_utc = @Utc, end_soc = @Soc
+                WHERE site_id = @Site AND job_id = @Job AND end_utc IS NULL;
+                """, new { Site = siteId, Job = jobId, Utc = endUtc, Soc = soc });
+
         public async Task<List<OutboxMsgModel>> GetPendingOutboxAsync(string siteId)
         {
             var rows = await database.From<outbox_msg>()

@@ -136,6 +136,22 @@ namespace Kean.Domain.Device.CommandHandlers
 
 
 
+                // 已占用负载的路由边（生成失败时退回）
+                var loadedRoutes = new List<int>();
+
+                // 生成不了：原因写进 IO_CONTROL.ERROR_TEXT，任务留在 0，条件补齐后自动再生成。
+                // 这里不能发总线通知：有通知整个命令会回滚，原因也就写不进去
+                async Task FailAsync(string reason)
+                {
+                    foreach (var loaded in loadedRoutes)
+                    {
+                        await deviceRepository.LoadRoute(loaded, -1);
+                    }
+                    if (IOControlMessage?.Value<string>("Error") == reason) return;   // 每几秒重试一次，原因没变就不重复写
+                    await interfaceService.SyncOutput("WMS", "Fail", id.ToString(), null, reason);
+                    logger.LogWarning(DomainParameter.LogEventId, "WMS 任务 {Id} 没有生成指令：{Reason}", id, reason);
+                }
+
                 #region   生成路径
 
                 // 生成路径
@@ -145,8 +161,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
                 if (!routes.Any())
                 {
-                    await commandBus.Notify("Task", ErrorEnum.没有可用路径, id,
-                        cancellationToken: cancellationToken);
+                    await FailAsync($"{original.Key} 到 {destination.Key} 没有可用路径");
                     return;
                 }
 
@@ -160,8 +175,6 @@ namespace Kean.Domain.Device.CommandHandlers
                 Route backwardRoute = null;
                 // shk：按动作配方（ROUTE_ACTION）生成了取货、还没生成送货的穿梭车（下一条边从它出发且没配方时自动补 S3）
                 string pickupWithoutSend = null;
-                // shk：本次已占用负载的路由边（配方出错提前返回时退回）
-                var loadedRoutes = new List<int>();
 
                 foreach (var item in routes)
                 {
@@ -186,12 +199,7 @@ namespace Kean.Domain.Device.CommandHandlers
                             var reason = end == null
                                 ? $"路由边 {item.Start}→{item.End} 的终点设备 {item.End} 不存在"
                                 : $"路由边 {item.Start}→{item.End} 的动作配方 {action} 有误：{actionError}";
-                            // 前面已经占用的路由负载退回去，否则任务没生成、负载却一直挂着
-                            foreach (var loaded in loadedRoutes)
-                            {
-                                await deviceRepository.LoadRoute(loaded, -1);
-                            }
-                            await commandBus.Notify("Task", reason, id, cancellationToken: cancellationToken);
+                            await FailAsync(reason);
                             return;
                         }
                         instructions.AddRange(built);
@@ -264,8 +272,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
                 if (instructions.Count == 0)
                 {
-                    await commandBus.Notify("Task", ErrorEnum.未生成任何指令, id,
-                        cancellationToken: cancellationToken);
+                    await FailAsync($"{original.Key} 到 {destination.Key} 未生成任何指令");
                     return;
                 }
 

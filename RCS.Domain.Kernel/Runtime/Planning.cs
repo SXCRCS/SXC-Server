@@ -222,6 +222,7 @@ internal sealed class PathPlanner {
                       int goalCell, PlanningView view, KernelConfig cfg, DistanceCache distCache, string routeId,
                       TravelAxis? goalAxis = null) {   // yzc: 避让规格 §16.1：可选终点姿态（轴）；null = 任意轴（业务移动），临时退让传候选位姿的轴
         double tickMs = map.TickMs, tickSec = tickMs / 1000.0;
+        int goalLayer = map.LayerOf(goalCell);
         int layer = map.Layer;   // shk：多层：距离缓存按整张图（全部层）建，键里的层号固定取地图主层，不再随起点层变【迁移方案§2.3.10】
         int Ticks(TimeSpan ts) => Quantize(ts, tickMs);
 
@@ -274,8 +275,12 @@ internal sealed class PathPlanner {
 
             var pose = new Pose(map.LayerOf(cur.Cell), cur.Cell, cur.Axis);   // shk：多层：位姿层按全局格号求【迁移方案§2.3.10】
             var ctx = new MotionContext(cur.Axis, height, load, cur.Stopped, multiplier);   // yzc: #28 固定使用本次输入的 Height/Load
-            foreach (var opt in model.Expand(map, pose, ctx)) {
+            var options = model.Expand(map, pose, ctx);
+            // 换层只为去目标层：已在目标层，或这台提升机能直达目标层时，不去别的层（否则本层的路被挡住时会乘梯绕到别的层再回来，占住别层的格和车数名额）
+            bool noDetour = pose.Layer == goalLayer || options.Any(o => o.Action.Kind == MoveKind.ChangeLayer && o.Next.Layer == goalLayer);
+            foreach (var opt in options) {
                 if (opt.Action.Kind == MoveKind.Wait) continue;       // yzc: 等待由本规划器统一处理（递延等待段）
+                if (noDetour && opt.Action.Kind == MoveKind.ChangeLayer && opt.Next.Layer != goalLayer) { blocked = true; continue; }
                 int next = opt.Next.CellIdx;
                 bool inPlace = next == cur.Cell;
                 // yzc: #27 Rolling 只能立即同向直行：不换向、不折返、不做原地动作

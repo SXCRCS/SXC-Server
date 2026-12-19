@@ -31,6 +31,7 @@ namespace Kean.Application.Query
             services.AddScoped<IAlarmRecordsQuery, AlarmRecordsQuery>();
             services.AddScoped<IAlarmAnalysisReadModel, AlarmAnalysisReadModel>();
             services.AddScoped<IAlarmAnalysisQuery, AlarmAnalysisQuery>();
+            services.AddScoped<IHistoryQuery, HistoryQuery>();
             services.AddScoped<IBusinessFlowQuery, BusinessFlowQuery>();
             services.AddScoped<IKernelFlowQuery, KernelFlowQuery>();
             services.AddScoped<IDailyTaskReadModel, DailyTaskReadModel>();

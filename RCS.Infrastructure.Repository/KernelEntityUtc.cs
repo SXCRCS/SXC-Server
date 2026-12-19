@@ -28,6 +28,7 @@ namespace Kean.Infrastructure.Repository
         {
             if (e == null) return null;
             e.created_at_utc = Utc(e.created_at_utc);
+            e.started_at_utc = Utc(e.started_at_utc);
             e.finished_at_utc = Utc(e.finished_at_utc);
             e.updated_at_utc = Utc(e.updated_at_utc);
             return e;

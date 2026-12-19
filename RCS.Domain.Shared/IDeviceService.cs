@@ -18,6 +18,21 @@ namespace Kean.Domain.Shared
         Task<int?> RouteWeight(string original, string destination);
 
         /// <summary>
+        /// 校验搬运任务的起终点：货位要是 WCS_CELL 里的普通货位，两端设备之间要有可用路径
+        /// </summary>
+        /// <param name="original">起点（货位「层-列-排」或站台设备号）</param>
+        /// <param name="destination">终点（同上）</param>
+        /// <returns>不能搬运的原因；可以搬运返回 Null</returns>
+        Task<string> CheckTransport(string original, string destination);
+
+        /// <summary>
+        /// 取消 WMS 任务：已拆成指令的删指令组（四向车任务一起撤销，任务转 900），还没拆的直接删任务
+        /// </summary>
+        /// <param name="task">任务号（IO_CONTROL.CONTROL_ID）</param>
+        /// <returns>是否成功</returns>
+        Task<bool> CancelTask(int task);
+
+        /// <summary>
         /// 是否允许删除任务
         /// </summary>
         /// <param name="task">任务号</param>

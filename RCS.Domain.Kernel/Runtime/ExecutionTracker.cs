@@ -83,16 +83,18 @@ internal sealed class ExecutionTracker
     /// yzc: Completed 先到时只记"待终点确认"（CompletedReported），之后每次位置确认 / 残余走完都重查；有附加冻结格时不采信，只认人工登记。
     /// yzc: 成立即以末步位姿结束路线（Completed 本身就是停稳证据，可清车尾）。返回是否结束
     /// </summary>
-    public Task<bool> TryFinishCompletedAsync(VehicleRuntime v) {
-        if (!v.CompletedReported || v.Route is not { } r) return Task.FromResult(false);
+    public async Task<bool> TryFinishCompletedAsync(VehicleRuntime v) {
+        if (!v.CompletedReported || v.Route is not { } r) return false;
         // yzc: 【章节8.4-Shk-执行期占用】S1：完成判据的"走到末步"改用有效确认步 c*（路线以原地步收尾时 c 永远到不了末步，Completed 永远不被采信）
         // yzc: 【章节6.3-Shk-位置事件】E-9 §6.3.5：完成进度视同"已完成步 = 末步"——c* = 末步，或末步通过已完成步校验（第 c 步到末步全部同格，占格可含别的格）都算走到
-        if (!v.ReachedStep(r.LastStep) || v.GrantedStep != r.LastStep || v.Residual != null || v.ExtraCells.Count > 0) return Task.FromResult(false);
+        if (!v.ReachedStep(r.LastStep) || v.GrantedStep != r.LastStep || v.Residual != null || v.ExtraCells.Count > 0) return false;
         // yzc: 【章节8.3-Shk-车辆状态机】E-10 R4：不再按车辆状态排除——§8.4 收回规则③：冻结车（故障 / 维护 / 定位中 / 离线）照常按证据结束路线、车辆状态不变
         // yzc: （故障仍是故障，等人工）。冻结车的位置事件不推进水位，只有冻结前已走到末步的车会命中——正是"完成滞留超时转故障后才补到 Completed"那一类
         // yzc: 【章节10-Shk-指令与任务状态机】E-11：经进终态的唯一入口（收尾中 / 取消中的路线设备报完成同样按完成收口：设备事实优先，审计标"取消未生效"）
-        return _routes.FinishRouteAsync(v, r.Poses[r.LastStep], RouteStatus.Completed, RouteStateCause.DeviceCompleted,
-                           "完成判据成立（c* = G = 末步、无残余、无附加冻结格）", stopStep: r.LastStep);
+        bool done = await _routes.FinishRouteAsync(v, r.Poses[r.LastStep], RouteStatus.Completed, RouteStateCause.DeviceCompleted,
+                           "完成判据成立（c* = G = 末步、无残余、无附加冻结格）", stopStep: r.LastStep).ConfigureAwait(false);
+        if (done) _journal.ClearVehicle(v);   // 正常走完一条路线：途中的重规划、等待类告警到此复位
+        return done;
     }
 
     /// <summary>yzc: 推进旧 Route 的残余占用；走到旧许可末端（= 新 Route 第 0 步）时残余清除</summary>

@@ -28,25 +28,28 @@ internal sealed class AlarmAnalysisReadModel(IDefaultDb database) : IAlarmAnalys
             THROW 51000, 'Single-site archive required.', 1;
         """;
 
-    // 两源分别按主键唯一行计数。没有维表 JOIN，不按当前设备、路线或设备号补历史点位。
+    // 两源分别按主键唯一行计数。设备主表只用来取类型（故障码的含义随类型不同），按主键关联不会放大行数；点位只用发生时留存的。
     private const string Kernel = """
         SELECT v.at_utc AS Stamp,
                CASE WHEN v.rms_id > 0 THEN CONVERT(varchar(12),v.rms_id) END AS Device,
-               CASE WHEN v.layer IS NOT NULL AND v.cell_idx >= 0 THEN v.layer END AS FloorId,
-               CASE WHEN v.layer IS NOT NULL AND v.cell_idx >= 0 THEN v.cell_idx END AS Cell
+               CONVERT(nvarchar(100), COALESCE(v.cell_code, CASE WHEN v.layer IS NOT NULL AND v.cell_idx >= 0
+                   THEN CONCAT(N'层 ', v.layer, N' · 格索引 ', v.cell_idx) END)) COLLATE Latin1_General_100_BIN2 AS Point,
+               CONVERT(varchar(100), v.code) COLLATE Latin1_General_100_BIN2 AS Code
         FROM dbo.vehicle_alarm v
         WHERE v.site_id = @Site AND v.site_id COLLATE Latin1_General_100_BIN2 = @Site
           AND DATALENGTH(v.site_id) = DATALENGTH(@Site)
           AND v.[level] COLLATE Latin1_General_100_BIN2 IN ('Warning','Critical')
-          AND v.at_utc >= @Begin AND v.at_utc < @End
+          AND v.at_utc >= @Begin AND v.at_utc < @End AND (@Device IS NULL OR v.rms_id = TRY_CONVERT(int, @Device))
         """;
 
     private const string History = """
         SELECT h.ERROR_START AS Stamp,
                NULLIF(LTRIM(RTRIM(h.ERROR_DEVICE)), '') COLLATE Latin1_General_100_BIN2 AS Device,
-               CONVERT(int,NULL) AS FloorId, CONVERT(int,NULL) AS Cell
+               NULLIF(LTRIM(RTRIM(h.ERROR_LOCATION)), N'') COLLATE Latin1_General_100_BIN2 AS Point,
+               CONVERT(varchar(100), CONCAT(m.DEVICE_TYPE, ':', h.ERROR_CODE)) COLLATE Latin1_General_100_BIN2 AS Code
         FROM dbo.T_DEVICE_ERROR h
-        WHERE h.ERROR_START >= @Begin AND h.ERROR_START < @End
+        LEFT JOIN dbo.T_DEVICE_MAIN m ON m.DEVICE_ID = h.ERROR_DEVICE
+        WHERE h.ERROR_START >= @Begin AND h.ERROR_START < @End AND (@Device IS NULL OR h.ERROR_DEVICE = @Device)
         """;
 
     // 仅服务器生成的整数序号进入 SQL；日期、站点、库名全参数化。< 分界点保证每条记录只落入一桶。
@@ -64,6 +67,8 @@ internal sealed class AlarmAnalysisReadModel(IDefaultDb database) : IAlarmAnalys
         parameters.Add("Site", window.SiteId, DbType.AnsiString, size: 32);
         if (archive) parameters.Add("ArchiveDb", window.HistoryDatabase, DbType.String, size: 128);
         parameters.Add("GroupLimit", MaxGroups + 1, DbType.Int32);
+        parameters.Add("Device", window.Device, DbType.AnsiString, size: 32);
+        parameters.Add("LocalOffset", window.LocalOffset, DbType.Int32);
         var cases = new List<string>();
         for (int i = 0; i <= count; i++)
         {
@@ -80,12 +85,13 @@ internal sealed class AlarmAnalysisReadModel(IDefaultDb database) : IAlarmAnalys
             ;WITH Events AS (
                 {(archive ? History : Kernel)}
             ), Classified AS (
-                SELECT CASE {string.Join(" ", cases)} END AS Slot, Device, FloorId, Cell FROM Events
+                SELECT CASE {string.Join(" ", cases)} END AS Slot, Device, Point, Code,
+                       DATEPART(HOUR, DATEADD(MINUTE, @LocalOffset, Stamp)) AS [Hour] FROM Events
             )
-            SELECT TOP (@GroupLimit) GROUPING_ID(Slot,Device,FloorId,Cell) AS Mask,
-                   Slot,Device,FloorId,Cell,COUNT_BIG(*) AS Quantity
+            SELECT TOP (@GroupLimit) GROUPING_ID(Slot,Device,Point,Code,[Hour]) AS Mask,
+                   Slot,Device,Point,Code,[Hour],COUNT_BIG(*) AS Quantity
             FROM Classified
-            GROUP BY GROUPING SETS ((Slot),(Device),(FloorId,Cell),());
+            GROUP BY GROUPING SETS ((Slot),(Device),(Point),(Code),([Hour]),());
             """;
         return new CommandDefinition(sql, parameters, transaction, commandTimeout: 6,
             commandType: CommandType.Text, cancellationToken: stop);

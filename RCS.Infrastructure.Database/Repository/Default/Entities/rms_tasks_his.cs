@@ -8,7 +8,7 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// <summary>
         /// 主键ID
         /// </summary>
-        [Identifier(true)]
+        [Identifier]
         public long Task_id { get; set; }
 
         /// <summary>
@@ -101,7 +101,7 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// <summary>
         ///避让任务是否返回原点
         /// </summary>
-        public int br_back { get; set; }
+        public int? br_back { get; set; }
         /// <summary>
         /// 开始时间
         /// </summary>
@@ -109,7 +109,7 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// <summary>
         ///结束时间    
         /// </summary>
-        public string end_time { get; set; }
+        public DateTime? end_time { get; set; }
 
         /// <summary>
         /// 创建时间
@@ -141,6 +141,11 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// 终点层
         /// </summary>
         public int End_Z { get; set; }
+
+        /// <summary>
+        /// 内核作业号，对应 device_task.job_id
+        /// </summary>
+        public string job_id { get; set; }
 
 
 

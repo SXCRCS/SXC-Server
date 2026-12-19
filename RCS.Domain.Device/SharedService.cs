@@ -25,6 +25,9 @@ namespace Kean.Domain.Device
         ICommandBus commandBus,                         // 命令总线
         IServiceProvider serviceProvider,               // 服务供应商
         IInstructionRepository instructionRepository,    // 指令仓库
+        IWarehouseRepository warehouseRepository,       // 库房仓库
+        ICellCommonRepository cellRepository,           // 货位仓库
+        IInterfaceService interfaceService,             // 接口域共享服务
         INotification notification
     ) : IDeviceService
     {
@@ -37,6 +40,44 @@ namespace Kean.Domain.Device
         {
             var routes = await _routeContext.FindRoutes(original, destination);
             return routes.Any() ? routes.Sum(r => r.Weight) : null;
+        }
+
+        /*
+         * 实现 Kean.Domain.Shared.IDeviceService.CheckTransport 方法
+         */
+        public async Task<string> CheckTransport(string original, string destination)
+        {
+            var devices = new List<string>();
+            foreach (var node in new[] { original, destination })
+            {
+                var device = await warehouseRepository.GetDeviceCode(node);
+                // 编码和设备号不同的是货位（货位对应巷道），相同的是站台
+                if (device.Key != device.Value && await cellRepository.GetCellFromZXY(node) is not { cell_type: 1 })
+                {
+                    return $"货位 {node} 不存在";
+                }
+                devices.Add(device.Value);
+            }
+            return devices[0] == devices[1] || (await _routeContext.FindRoutes(devices[0], devices[1])).Any()
+                ? null
+                : $"{original} 到 {destination} 没有可用路径";
+        }
+
+        /*
+         * 实现 Kean.Domain.Shared.IDeviceService.CancelTask 方法
+         */
+        public async Task<bool> CancelTask(int task)
+        {
+            var instruction = (await instructionRepository.GetInstructions(("Task", task))).FirstOrDefault();
+            if (instruction != null)
+            {
+                await commandBus.Execute(new ManualDeleteCommand { Id = -instruction.Id });
+            }
+            else
+            {
+                await interfaceService.SyncOutput("WMS", "DeleteIO", null, null, task);
+            }
+            return notification.FirstOrDefault() == null;
         }
 
         /*

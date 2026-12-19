@@ -43,6 +43,15 @@ namespace Kean.Infrastructure.Repository
             return database.NextSequenceAsync("device_task_seq");
         }
 
+        public async Task<string> GetActiveJobIdAsync(string siteId, int rmsId)
+        {
+            var row = await database.From<kernel_job>()
+                .Where(j => j.site_id == siteId && j.claimed_by == rmsId && j.active == true)
+                .Single()
+                .ConfigureAwait(false);
+            return row?.job_id;
+        }
+
         public async Task InsertAsync(DeviceTaskModel model)
         {
             logger.LogDebug("插入设备任务 {TaskId}", model.task_id);
