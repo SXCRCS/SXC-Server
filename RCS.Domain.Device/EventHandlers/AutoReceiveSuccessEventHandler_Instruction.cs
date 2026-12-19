@@ -1,4 +1,4 @@
-﻿using Kean.Domain.Device.CommandHandlers;
+using Kean.Domain.Device.CommandHandlers;
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Events;
 using Kean.Domain.Device.Models;
@@ -87,51 +87,8 @@ namespace Kean.Domain.Device.EventHandlers
                                     }
                                     
                                     await instructionRepository.UpdateState(next.Id, InstructionState.Ready);
-                                    //Update KUn 3.0  判断下一个任务起点是不是层间线
-                                    if ( Regex.IsMatch(next.Original, @"^\d+$") && next.Type == InstructionType.LanewayVirtual)
-                                    {
-                                        var currentCell = com.GetCellFromZXY(next.OriginalCoordinate);
-                                        //var currentCell = com.GetCellFromCellWms(next.OriginalCoordinate);
-                                        if (currentCell is { })
-                                        {
-                                            //对应type =5 看下协议要哪些数据 写个插入IO_ControlApply
-                                            //调用接口插入申请
-                                            //安迈需要的信息WMS下发的任务号 taskId msgTime
-                                            //取出管理任务的manageID  接口查 用TASK_GROUP
-                                            var IOControlMessage = await interfaceService.SyncOutput("WMS", "Get", null, null, next.Task) as JObject;
-                                            //var IOControlMessage = await interfaceService.SyncOutput("WMS", "Get", null, null, instruction.Task) as JObject;
-                                            //取值为空 设置为3  管理把这任务删了这种
-                                            var amMaiID = IOControlMessage?.Value<string>("WmsId");
-                                            JObject jObj = new JObject
-                                            {
-                                                ["Type"] = 5,
-                                                ["Warehouse"] = 1,
-                                                ["Device"] = currentCell.cell_code_wms,
-                                                ["barcode"] = next.Barcode,
-                                                ["weight"] = amMaiID,
-                                                ["size"] = next.Destination
-                                            };
-                                            logger.LogInformation(2,$"申请选点申请插入申请内容****{jObj.ToString()}****大任务号Task****{instruction.Task}****条码****{instruction.Barcode}");
-                                            //string json = $"{{\"Type\":{5},\"Warehouse\":\"{1}\",\"Device\":\"{next.Original}\",\"Barcode\":\"{next.Barcode}\",\"Parameter\":\"{amMaiID}\",\"size\":\"{currentCell.cell_code}\"}}";
-                                            var trigger =  new Trigger
-                                            {
-                                                Id = 5,
-                                                Warehouse = 1,
-                                                Device = currentCell.cell_code_wms,
-                                                Parameter = jObj,
-                                                Timestamp = DateTime.Now
-                                            };
-                                            await interfaceService.SyncOutput(
-                                                scope: "WMS",
-                                                function: "Apply",
-                                                unique: null,
-                                                message: JsonHelper.Serialize(trigger),
-                                                data: trigger);
-
-
-
-                                        }
-                                    }
+                                    // SHK-Auto-G 2026-12-19: 去掉第三方 WMS/安迈「申请选点」插入 IO_CONTROL_APPLY。
+                                    // 下一节 LanewayVirtual 保持 Ready，由 AutoSend → Sent → AutoGetManageTask 发车等车来接。
                                 }
                             }
                             // 无任务

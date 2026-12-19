@@ -1,4 +1,4 @@
-﻿using AutoMapper;
+using AutoMapper;
 using Kean.Domain.Device.Commands;
 using Kean.Domain.Device.Connections;
 using Kean.Domain.Device.Drivers;
@@ -322,9 +322,11 @@ namespace Kean.Domain.Device.CommandHandlers
                         //await instructionRepository.SendInstructionAM(instruction.Id, instruction.Number);
                     }
 
+                    // SHK-Auto-G 2026-12-19: 纯数字起点的层间线/巷道虚拟任务不再走 ReadyAm+第三方 WMS 申请选点；
+                    // 输送完成后直接 Sent，由 AutoGetManageTask 写入 rms_tasks 等车来接。
                     if (connection == null && Regex.IsMatch(instruction.Original, @"^\d+$") && instruction.Type == InstructionType.LanewayVirtual)
                     {
-                        await instructionRepository.SendInstructionAM(instruction.Id, instruction.Number);
+                        await instructionRepository.SendInstruction(instruction.Id, instruction.Number);
                     }
                     //if (connection != null)
                     //{
