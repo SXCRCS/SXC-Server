@@ -24,7 +24,7 @@ namespace Kean.Domain.Interface.EventHandlers
             {
                 try
                 {
-                    @event.Respond(await wmsClient.DeleteIO(Convert.ToInt32(@event.Data)));
+                    @event.Respond(await wmsClient.DeleteIO(Convert.ToInt32(@event.Data), @event.Message));
                 }
                 catch (Exception ex)
                 {

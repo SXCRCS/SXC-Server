@@ -126,7 +126,8 @@ namespace Kean.Application.Query.Implements
         {
             var schema = database.From<kernel_job>().Lock(Infrastructure.Database.Lock.NoLock);
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
-            if (activeOnly) schema = schema.Where(x => x.active == true);
+            // 按状态判断未结束，与内核加载作业的口径一致；不能用 active，待派车（New）的 active 是 false
+            if (activeOnly) schema = schema.Where(x => x.status != "Completed" && x.status != "Cancelled");
             var rows = (await schema.OrderBy(x => x.updated_at_utc, Order.Descending).Take(Window(limit, 200)).Select()).ToList();
             var codes = await CellCodesBySite(rows.SelectMany(r => new[]
             {
@@ -158,6 +159,8 @@ namespace Kean.Application.Query.Implements
                     PalletBarcode = ticket?.PalletBarcode,
                     TaskLevel = ticket?.TaskLevel,
                     TaskKind = ticket?.TaskKind,
+                    TaskStatus = ticket?.Status,
+                    Remark = ticket?.Remark,
                     Segment = r.segment,
                     ClaimedBy = r.claimed_by,
                     RequestId = r.request_id,

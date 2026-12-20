@@ -10,7 +10,7 @@ public sealed class JobRecord
     public required string JobId { get; init; }
     public required IntentKind Kind { get; init; }
     public required PoseGoal Pickup { get; init; }
-    public required PoseGoal Dropoff { get; init; }
+    public required PoseGoal Dropoff { get; set; }   // 人工可以改终点
     public int Priority { get; set; }   // 未认领时业务可以改
     public DateTime OrderTimeUtc { get; init; }
     public int? DeadlineTick { get; init; }

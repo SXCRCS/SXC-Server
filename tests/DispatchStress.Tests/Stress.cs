@@ -85,6 +85,16 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
 
     /// <summary>打印同一层所有车的状态和最近几分钟的经过；最多打印 6 次</summary>
     private int _layerDumps;
+    /// <summary>谁占着这一格：车、位置、手上的作业，以及格上的租约</summary>
+    private async Task<string> Holders(SiteRuntime rt, InMemoryJobStore store, int cell)
+    {
+        var ks = await rt.QueryAsync();
+        var cars = StrategySnapshotBuilder.HoldersOf(ks, cell).Select(id => $"车{id} 在 {_codes.CodeOf(_fleet.Cars[id].Cell)}，"
+            + string.Join(",", store.All().Where(j => j.ClaimedBy == id && JobRules.IsActive(j.Status)).Select(j => $"{j.JobId} {j.Status} 段{j.Segment}")));
+        var leases = ks.Leases.Where(l => l.Resource.Kind == ResourceKind.Cell && l.Resource.CellIdx == cell).Select(l => l.ToString());
+        return $"{_codes.CodeOf(cell)}：{string.Join("；", cars)}；租约 {string.Join("；", leases)}";
+    }
+
     private async Task DumpLayer(SiteRuntime rt, int rms, InMemoryJobStore store, string why)
     {
         if (++_layerDumps > 6) return;
@@ -161,7 +171,9 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         var binding = await new LiftServiceProvider(lifts, repo, NullLoggerFactory.Instance).CreateAsync(mapOptions.Lifts);
 
         // ---------- 网关、内核 ----------
-        var gateway = new TcpVehicleGateway(_map, model, new Codec(), _fleet, new TaskStore(), _clock,
+        var store = new InMemoryJobStore("S");
+        var tasks = new TaskStore(rms => store.All().FirstOrDefault(j => j.ClaimedBy == rms && JobRules.IsActive(j.Status))?.JobId);
+        var gateway = new TcpVehicleGateway(_map, model, new Codec(), _fleet, tasks, _clock,
             new VehicleGatewayOptions { TimerMs = 3, MailboxWarnDepth = 0, AckTimeoutMs = 10000, OfflineMs = 10000 }, lift: binding, log: GatewayLog, warn: s => { GatewayLog("!" + s); Log("网关 " + s); });
         var rt = new SiteRuntime(_map, [model], gateway, gateway, _clock, new InMemoryKernelStore());
         gateway.AttachPermitPort(rt.PermitPort);
@@ -180,7 +192,6 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         foreach (var c in _fleet.Cars.Values) await rt.RegisterVehicleAsync(c.Id, model.ModelId, new Pose(_map.LayerOf(c.Cell), c.Cell, c.Axis));
 
         // ---------- 派车执行器、业务桥接 ----------
-        var store = new InMemoryJobStore("S");
         var telemetry = new TelemetryStore();
         long seq = 0;
         gateway.Telemetry += e => telemetry.Report(e.RmsId, e.BatteryPercent, _clock.UtcNow, Interlocked.Increment(ref seq));
@@ -200,9 +211,9 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             KernelSessionFactory.ChargersOf(_map, _codes), () => _clock.UtcNow, rt.UtcOfTick(0));
         var moves = new KernelMoveGateway(rt);
         var co = new DispatchCoordinator("S", cfg, _map, new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model }, store, moves, builder,
-            new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow);
+            new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = tasks.LoadByJobAsync };
         int now = 0;
-        var bridge = new BusinessBridge(_map, _codes, _table, store, co, moves, (r, k) => gateway.ServiceAsync(r, k), async () => (await rt.QueryAsync()).Vehicles,
+        var bridge = new BusinessBridge(_map, _codes, _table, store, co, moves, (r, k, c) => gateway.ServiceAsync(r, k, c), async () => (await rt.QueryAsync()).Vehicles,
             () => now, () => _clock.UtcNow, options.Bridge, warn: s => Log("桥接 " + s), onGoodsChanged: (c, g) => rt.SetGoodsStateAsync(c, g));
 
         // ---------- 跑 ----------
@@ -280,6 +291,8 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                         await DumpLayer(rt, c.Id, store, "停了 3 分钟");
                     if (s - still[c.Id].Step == 1200 && active.TryGetValue(c.Id, out var j) && j.Kind != IntentKind.Charging)
                         Console.WriteLine($"[{s / 120} 分] 车{c.Id} 带着 {j.JobId}（{j.Status} 段{j.Segment} {_codes.CodeOf(j.Pickup.CellIdx)}→{_codes.CodeOf(j.Dropoff.CellIdx)}）在 {_codes.CodeOf(c.Cell)} 停了 10 分钟：{await Why(rt, c.Id)}");
+                    if (s - still[c.Id].Step == 1200 && active.TryGetValue(c.Id, out var jh) && jh.Kind != IntentKind.Charging)
+                        Console.WriteLine($"    占着终点的车：{await Holders(rt, store, jh.Segment == 1 ? jh.Pickup.CellIdx : jh.Dropoff.CellIdx)}");
                     if (s - still[c.Id].Step == 600 && liftOf.ContainsKey(c.Cell)) Dump(c.Id, LiftNo(c.Cell), $"车{c.Id} 在轿厢里停了 5 分钟", 8);
                     if (s % 1200 == 0 && s - still[c.Id].Step >= 1200 && active.TryGetValue(c.Id, out var jj) && jj.Kind != IntentKind.Charging && blocked.Add($"{c.Id}{jj.JobId}"))
                         Console.WriteLine($"    {jj.JobId} 终点巷道（{_codes.CodeOf(jj.Dropoff.CellIdx)}）：" + string.Join(" ", Enumerable.Range(0, _map.Height).Select(y => _map.GlobalOf(_map.LayerOf(jj.Dropoff.CellIdx), y * _map.Width + _map.Cells[jj.Dropoff.CellIdx].X)).Select(x => _map.Cells[x].Type != CellType.Cell ? "|" : _fleet.Goods.Contains(x) ? "货" : x == jj.Dropoff.CellIdx ? "★" : "空")));

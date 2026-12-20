@@ -27,6 +27,8 @@ namespace Kean.Domain.Kernel.Repositories
         Task UpdateAsync(DeviceTaskModel model);
         Task<List<DeviceTaskModel>> GetByVehicleAsync(string siteId, int rmsId);
         Task<List<DeviceTaskModel>> GetActiveAsync(string siteId);
+        /// <summary>作业最近的设备任务，实时表和历史表都查，按 task_id 从新到旧，最多 limit 条</summary>
+        Task<List<DeviceTaskModel>> GetByJobAsync(string siteId, string jobId, int limit);
         Task ClearBySiteAsync(string siteId);
         /// <summary>把已结束且最后更新早于 updatedBeforeUtc 的设备任务迁入 device_task_his（按 task_id 升序，一次至多 batch 条），返回迁移条数</summary>
         Task<int> ArchiveFinishedAsync(DateTime updatedBeforeUtc, int batch);

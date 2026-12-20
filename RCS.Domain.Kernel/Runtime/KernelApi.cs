@@ -111,7 +111,9 @@ public record VehicleView(
     RequestOutcome? LastEndedOutcome = null,
     // 近几拍内有空闲证据且内核侧已无路线；Carrying = 当时车上是否带货（null = 说不清）
     bool IdleConfirmed = false,
-    bool? Carrying = null);
+    bool? Carrying = null,
+    // 空闲、托板在低位、上方有货，但所在货位账上没货：货来历不明，等人核对前不派新任务
+    bool UnknownGoods = false);
 
 /// <summary>yzc: 【章节8.3-Shk-车辆状态机】E-10：人工处置指令的结果（§8.13 处置界面据此提示操作员）</summary>
 public enum ManualOutcome {
@@ -153,7 +155,9 @@ public record SiteSnapshot(
     IReadOnlyList<KernelAuditEvent>? Audit = null,
     // shk：快照版本号——循环线程每构造一次快照加一，严格单调，反映内核状态的先后；策略层据此识别"拿着旧快照晚到"的组合，
     // shk：避免两个线程用新旧快照交替刷新车辆代次（代次抖动导致网关误判依据过期）。0 = 来源不提供版本（测试替身）【迁移方案§5-C-8】
-    long Version = 0) {
+    long Version = 0,
+    // 有货的货位（全局格号）；没变化时一直是同一个对象
+    IReadOnlySet<int>? LoadedCells = null) {
     /// <summary>该格的充电位是否已人工停用（充电位设施按格号编码，停用状态在资源账本里，随租约落库、重启保留）</summary>
     public bool IsChargerDisabled(int cellIdx) =>
         Leases.Any(l => l.Status == LeaseStatus.Quarantined && l.Resource.Kind == ResourceKind.ChargingPoint && l.Resource.Id == cellIdx);

@@ -24,7 +24,7 @@ namespace Kean.Domain.Interface.EventHandlers
             {
                 try
                 {
-                    await wmsClient.CancelTask(int.Parse(@event.Unique));
+                    await wmsClient.CancelTask(int.Parse(@event.Unique), @event.Message);
                 }
                 catch (Exception ex)
                 {

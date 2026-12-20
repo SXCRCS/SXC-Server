@@ -18,10 +18,22 @@ sealed class FakeClock : IClock
     public void Advance(int ms) => Interlocked.Add(ref _ticks, ms * TimeSpan.TicksPerMillisecond);
 }
 
-sealed class TaskStore : IDeviceTaskStore
+/// <summary>jobOf：车当前认领的作业；同正式台账，建行时记下作业号</summary>
+sealed class TaskStore(Func<int, string?> jobOf) : IDeviceTaskStore
 {
     private readonly Dictionary<long, DeviceTask> _rows = [];
-    public Task SaveAsync(DeviceTask t) { lock (_rows) _rows[t.TaskId] = t; return Task.CompletedTask; }
+    private readonly Dictionary<string, List<long>> _byJob = [];
+    public Task SaveAsync(DeviceTask t)
+    {
+        var job = jobOf(t.RmsId);
+        lock (_rows)
+        {
+            if (!_rows.ContainsKey(t.TaskId) && job != null) { if (!_byJob.TryGetValue(job, out var ids)) _byJob[job] = ids = []; ids.Add(t.TaskId); }
+            _rows[t.TaskId] = t;
+        }
+        return Task.CompletedTask;
+    }
+    public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_byJob.TryGetValue(jobId, out var ids) ? ids.Select(i => _rows[i]).OrderByDescending(t => t.TaskId).Take(20).ToList() : []); }
     public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.RmsId == rmsId).ToList()); }
     public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.IsActive).ToList()); }
     public Task ClearAsync() { lock (_rows) _rows.Clear(); return Task.CompletedTask; }
@@ -243,7 +255,7 @@ sealed class TaskTable : IBusinessTaskPort
     public Task FailedAsync(BusinessTask t, string reason) => Task.CompletedTask;
     public Task SetCellLoadedAsync(string code, bool loaded) => Task.CompletedTask;
     public Task FinishAsync(BusinessTask t, int rms) => Do(() => { if (_rows.Remove(t.TaskNo)) Done.Add((t, rms)); });
-    public Task CancelledAsync(BusinessTask t) => Do(() => _rows.Remove(t.TaskNo));
+    public Task CancelledAsync(BusinessTask t, string? by = null) => Do(() => _rows.Remove(t.TaskNo));
 }
 
 /// <summary>内存里的 T_DEVICE_TASK，只实现换层台账用到的方法</summary>

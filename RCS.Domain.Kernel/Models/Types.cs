@@ -453,9 +453,10 @@ public record VehicleTaskProgress(int RmsId, string RouteId, KernelTaskStatus St
 public record VehicleFaulted(int RmsId, string Code, string Message);
 /// <summary>
 /// 空闲证据：车报就绪 / 充电中、停稳在 Cell（连续多帧同一条码）、无故障、车上没有未结束的任务、近期没给它发过指令。
-/// Clean = 执行器侧也没有路线 / 任务 / 待对账项；Carrying = 车上是否带货（顶升在上位且有货 = true，顶升在下位 = false，说不清 = null）
+/// Clean = 执行器侧也没有路线 / 任务 / 待对账项；Carrying = 车上是否带货（顶升在上位且有货 = true，顶升在下位 = false，说不清 = null）；
+/// GoodsAbove = 车上方有没有货（不管托板高低）
 /// </summary>
-public record VehicleIdleConfirmed(int RmsId, int Cell, bool Clean, bool? Carrying);
+public record VehicleIdleConfirmed(int RmsId, int Cell, bool Clean, bool? Carrying, bool GoodsAbove = false);
 // shk：换层结束：车已离开提升机格和层间线格并停稳（或路线终点就在层间线格），执行器已写出车完成 6 → 内核可释放该提升机租约（2026-12-18 换层重构）
 public record VehicleLiftReleased(int RmsId, int LiftId);
 // shk：重启后接着换层：执行器认领了重启前没做完的换层组，车停稳在 Cell（轿厢里或梯外），请内核从这一格重新算路到原目标；没有路线前约每秒报一次（2026-12-18）

@@ -32,6 +32,12 @@ namespace Kean.Domain.Kernel.Repositories
         /// <summary>只改普通货位的有货状态（人工取 / 放货）；货位不存在时抛异常</summary>
         Task<CellBroadcastHint> SetCellLoadedAsync(string cellCode, bool loaded);
         Task CompleteTaskAndAdvanceInstructionsAsync(BusinessTask task);
-        Task CancelTaskRecordsAsync(BusinessTask task);
+        /// <summary>取消任务：归档后删行，并删除还没结束的指令组；返回是否删了指令组（删了才要通知 WMS 取消）</summary>
+        Task<bool> CancelTaskRecordsAsync(BusinessTask task);
+        /// <summary>IO_CONTROL 里四向车还没做完的单（状态小于 12）</summary>
+        Task<List<OpenControl>> GetOpenControlsAsync();
+        Task UpdateRemarksAsync(IReadOnlyList<(long TaskNo, string Remark)> items);
+        /// <summary>改终点：rms_tasks 的终点格、巷道、层和 IO_CONTROL 的终点一起改</summary>
+        Task ChangeEndAsync(BusinessTask task, string endCell);
     }
 }

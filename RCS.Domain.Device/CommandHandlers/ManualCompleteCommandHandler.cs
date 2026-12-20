@@ -42,6 +42,9 @@ namespace Kean.Domain.Device.CommandHandlers
                     return;
                 }
 
+                Output(nameof(command.Control), instruction.Task);
+                Output(nameof(command.Barcode), instruction.Barcode);
+
                 // shk：换层指令组（2026-12-18 换层重构）：完成指令组 / 对"车出提升机"完成 = 结束换层（转内核，写 6），其余单条拒绝
                 if (Lifts.LiftChangeRows.Is(instruction))
                 {
@@ -146,8 +149,8 @@ namespace Kean.Domain.Device.CommandHandlers
                         {
                             // 标记当前指令并激活后续指令
                             await instructionRepository.UpdateState(instruction.Id, InstructionState.Completed);
-                            var next = group.FirstOrDefault(i => i.Index == instruction.Index + 1 && i.State == InstructionState.Created);
-                            if (next != null)
+                            var next = group.Where(i => i.Index > instruction.Index).MinBy(i => i.Index);   // 中间的段可能已取消，序号不一定连续
+                            if (next is { State: InstructionState.Created })
                             {
                                 await instructionRepository.UpdateState(next.Id, InstructionState.Ready);
                             }

@@ -38,5 +38,6 @@
         public const string 提升机未上报入车完成 = "09032";
         public const string 内核管理车辆不支持该人工操作 = "09034";
         public const string 内核人工命令未执行 = "09035";
+        public const string 指令取消被拒 = "09036";
     }
 }

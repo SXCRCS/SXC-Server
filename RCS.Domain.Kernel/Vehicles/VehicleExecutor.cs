@@ -235,7 +235,7 @@ internal sealed class VehicleExecutor {
     /// shk：完成要停稳 + 顶升到位 / 落下），不向内核报路线进度（它不属于任何内核路线）；执行期间内核若下发新路线，排在它完成之后。
     /// shk：载货状态随车的状态帧经遥测进内核。结果经 tcs 交回调用方，不满足条件立即返回原因（调用方稍后重试）【迁移方案§2.3.12 E-3】
     /// </summary>
-    public async Task StartServiceAsync(MoveKind kind, TaskCompletionSource<VehicleServiceResult> tcs) {
+    public async Task StartServiceAsync(MoveKind kind, long? claim, TaskCompletionSource<VehicleServiceResult> tcs) {
         string? why = kind is not (MoveKind.PickUp or MoveKind.DropOff) ? $"不支持的原地动作 {kind}"
             : Opt.Shadow ? "Shadow 模式不下发"
             : _fenced ? "写权已被新实例接管"
@@ -248,11 +248,11 @@ internal sealed class VehicleExecutor {
             : !Settled ? "车未停稳"
             : null;
         if (why != null) { tcs.TrySetResult(new VehicleServiceResult(false, why)); return; }
-        // 托板已经在上位（如顶升做完、结果还没处理服务就重启）：再发顶升车会报异常，直接按现状回结果
-        if (kind == MoveKind.PickUp && _last?.PalletRaised == true) { tcs.TrySetResult(new VehicleServiceResult(true, "托板已在上位", _load != LoadState.Loaded)); return; }
+        // 托板已经在上位：再发顶升车会报异常；也不能据此当作取货完成（完成只认指令结果），交人处理
+        if (kind == MoveKind.PickUp && _last?.PalletRaised == true) { tcs.TrySetResult(new VehicleServiceResult(false, "托板已在上位，不能再顶升", NeedManual: true)); return; }
         int cell = _cell!.Value;
         long id = _h.NextTaskId();
-        var task = new DeviceTask(id, RmsId, $"SVC-{RmsId}-{id}", 1, DeviceTaskKind.InPlace, 0, 0, cell, cell, _axis, DeviceTaskStatus.Sent, Now);
+        var task = new DeviceTask(id, RmsId, DeviceTask.ServiceRouteId(RmsId, id, claim), 1, kind == MoveKind.PickUp ? DeviceTaskKind.PickUp : DeviceTaskKind.DropOff, 0, 0, cell, cell, _axis, DeviceTaskStatus.Sent, Now);
         int no = AllocateNextWireTaskNo();
         EncodedCommand enc;
         try {
@@ -276,7 +276,7 @@ internal sealed class VehicleExecutor {
     private void EndService(long taskId, bool ok, string reason) {
         if (_service is not { } sv || sv.Task.TaskId != taskId) return;
         _service = null;
-        sv.Tcs.TrySetResult(new VehicleServiceResult(ok, reason, ok && sv.Kind == MoveKind.PickUp && _load != LoadState.Loaded));
+        sv.Tcs.TrySetResult(new VehicleServiceResult(ok, reason, ok && sv.Kind == MoveKind.PickUp && _load != LoadState.Loaded, NeedManual: !ok));
     }
 
     /// <summary>shk：重启对账：从库里取回的活动任务，等该车第一帧再判定（§2.3.11 第五节）</summary>
@@ -389,7 +389,7 @@ internal sealed class VehicleExecutor {
         _idleReportAt = now;
         bool clean = _task == null && !RouteActive && _pending == null && _stopping == null && _recovered == null && _service == null && _invalidateRequestId == null;
         bool? carrying = s.PalletRaised == false ? false : s.PalletRaised == true && s.Load == LoadState.Loaded ? true : null;
-        _h.RaiseIdleConfirmed(new VehicleIdleConfirmed(RmsId, s.Cell!.Value, clean, carrying));
+        _h.RaiseIdleConfirmed(new VehicleIdleConfirmed(RmsId, s.Cell!.Value, clean, carrying, s.GoodsAbove == true));
     }
 
     private bool Settled => _settleCell != null && _settleCount >= Math.Max(1, Opt.SettleFrames);
@@ -438,13 +438,10 @@ internal sealed class VehicleExecutor {
     // shk：完成证据：行驶 / 设置坐标 = 停稳在终点格；顶升 = 停稳且顶升在上位；放下 = 停稳且顶升在下位
     private bool IsTaskDone(DeviceTask t, VehicleStatus s) {
         if (!Settled) return false;
-        // shk：原地服务任务不属于路线，动作种类取自服务本身【迁移方案§2.3.12 E-3】
-        var kind = _service is { } sv && sv.Task.TaskId == t.TaskId ? sv.Kind : _route?.Actions[t.ToStep]?.Kind;
         return t.Kind switch {
-            DeviceTaskKind.Straight => _settleCell == t.ToCell,
-            DeviceTaskKind.InPlace when kind == MoveKind.PickUp => s.PalletRaised == true,
-            DeviceTaskKind.InPlace when kind == MoveKind.DropOff => s.PalletRaised == false,
-            DeviceTaskKind.InPlace => _settleCell == t.ToCell,
+            DeviceTaskKind.Straight or DeviceTaskKind.InPlace => _settleCell == t.ToCell,
+            DeviceTaskKind.PickUp => s.PalletRaised == true,
+            DeviceTaskKind.DropOff => s.PalletRaised == false,
             _ => false,
         };
     }
@@ -1330,7 +1327,7 @@ internal sealed class VehicleExecutor {
         if (t.Kind == DeviceTaskKind.Straight) ReportAlong(t.ToStep);   // shk：段内还没确认到的格逐格补报（已确认的步已推进，不重复）
         _exec = Math.Max(_exec, t.ToStep);
         _axis = route.Poses[_exec].Axis;
-        if (t.Kind == DeviceTaskKind.InPlace) {
+        if (t.IsInPlace) {
             Position(route.Poses[t.ToStep], route.RouteId);
             Progress(new VehicleTaskProgress(RmsId, route.RouteId, KernelTaskStatus.Executing, CompletedStep: t.ToStep));
         }
@@ -1381,7 +1378,7 @@ internal sealed class VehicleExecutor {
                 EndService(t.TaskId, doneOnCar, doneOnCar ? "完成" : reason ?? "停车");   // shk：原地服务被停车流程终止（车报异常等）→ 失败交回【迁移方案§2.3.12 E-3】
                 if (doneOnCar && _route is { } r && r.RouteId == t.RouteId && !_done) {
                     stopStep = t.ToStep;
-                    if (t.Kind == DeviceTaskKind.InPlace) {   // shk：原地动作（取 / 放 / 换层）同格步只能靠完成步推进（§6.3.5，同 CompleteTaskAsync）
+                    if (t.IsInPlace) {   // shk：原地动作（取 / 放 / 换层）同格步只能靠完成步推进（§6.3.5，同 CompleteTaskAsync）
                         Position(r.Poses[t.ToStep], r.RouteId);
                         Progress(new VehicleTaskProgress(RmsId, r.RouteId, KernelTaskStatus.Executing, CompletedStep: t.ToStep));
                     }
@@ -1421,7 +1418,7 @@ internal sealed class VehicleExecutor {
     private async Task ReconcileRecoveredAsync(VehicleStatus s) {
         var t = _recovered!;
         if (t.Kind == DeviceTaskKind.Wait) { _recovered = null; await SaveTaskAsync(t with { Status = DeviceTaskStatus.Cancelled, FinishedUtc = Now }).ConfigureAwait(false); return; }
-        if (s.TaskNo == t.WireTaskNo && s.TaskResult == VehicleTaskResult.Success && Settled && (t.Kind != DeviceTaskKind.Straight || _settleCell == t.ToCell)) {
+        if (s.TaskNo == t.WireTaskNo && s.TaskResult == VehicleTaskResult.Success && Settled && (t.Kind == DeviceTaskKind.InPlace || IsTaskDone(t, s))) {
             _recovered = null;
             await SaveTaskAsync(t with { Status = DeviceTaskStatus.Completed, FinishedUtc = Now }).ConfigureAwait(false);
             _h.Log(RmsId, $"重启对账：任务 {t.WireTaskNo} 车上已完成，补记完成");

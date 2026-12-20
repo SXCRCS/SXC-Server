@@ -164,8 +164,9 @@ namespace Kean.Application.Command.Interfaces
         /// 删除指令
         /// </summary>
         /// <param name="id">指令标识</param>
-        /// <returns>失败信息</returns>
-        Task<Failure> DeleteInstruction(int id);
+        /// <param name="operator">取消人</param>
+        /// <returns>失败信息；控制单号、条码、是否按整单取消（写操作日志用）</returns>
+        Task<(Failure Failure, int Control, string Barcode, bool Whole)> DeleteInstruction(int id, string @operator);
 
 
         /// <summary>
@@ -183,7 +184,7 @@ namespace Kean.Application.Command.Interfaces
         /// </summary>
         /// <param name="id">指令标识</param>
         /// <returns>失败信息</returns>
-        Task<Failure> CompleteInstruction(int id);
+        Task<(Failure Failure, int Control, string Barcode, bool Whole)> CompleteInstruction(int id);
 
         /// <summary>
         /// 启停设备

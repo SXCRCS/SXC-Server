@@ -58,7 +58,7 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IKernelService.Manual 方法
          */
-        public async Task<(bool Done, string Message, Guid OperationId, Failure Failure)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId)
+        public async Task<(bool Done, string Message, Guid OperationId, Failure Failure)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId, bool? loaded = null)
         {
             if (!Enum.TryParse<KernelManualAction>(action, true, out var a))
             {
@@ -72,7 +72,7 @@ namespace Kean.Application.Command.Implements
             }
             var command = new KernelManualCommand
             {
-                Action = a, Vehicle = vehicle, Cell = cell, JobId = jobId, BackMm = backMm, Immediate = immediate, Reason = reason, Operator = operatorId ?? "",
+                Action = a, Vehicle = vehicle, Cell = cell, JobId = jobId, BackMm = backMm, Immediate = immediate, Reason = reason, Operator = operatorId ?? "", Loaded = loaded,
             };
             await commandBus.Execute(command);
             return (command.Done, command.Message ?? "", command.OperationId, notification.FirstOrDefault());

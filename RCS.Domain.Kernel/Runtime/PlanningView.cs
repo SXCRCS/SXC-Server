@@ -38,6 +38,7 @@ internal sealed class PlanningView {
                         KernelConfig cfg, int layer, int now, int selfRmsId, IEnumerable<int>? extraBlocked,
                         IReadOnlySet<int>? excludeSoftOf = null, int? footCell = null) {
         _now = now; _footCell = footCell;
+        AddGuards(vehicles, table, ledger.Lanes, selfRmsId);
         _startExempt = excludeSoftOf is { Count: > 0 } && footCell != null;   // yzc: 【章节9.2】牺牲车（环内其他车被排除）才启用起点豁免
         foreach (var c in ledger.QuarantinedCells()) _forever.Add(c);
         // yzc: 【章节8.1-Shk-资源类型】已停用设施的成员格当永久障碍；本车已压着的格除外（停用只禁止新进入，里面的车要能出来）
@@ -82,6 +83,14 @@ internal sealed class PlanningView {
             if (!_soft.TryGetValue(r.CellIdx, out var list)) _soft[r.CellIdx] = list = new List<(int, int)>();
             list.Add((f, e));
         }
+    }
+
+    /// <summary>停着不走的车，它在子通道 / 子轨道里的保护格也当永久障碍；本车脚下格除外（已经挨着时要能开走）</summary>
+    private void AddGuards(IReadOnlyDictionary<int, VehicleRuntime> vehicles, ReservationTable table, LaneIndex lanes, int selfRmsId) {
+        foreach (var v in vehicles.Values)
+            if (v.RmsId != selfRmsId && (v.HoldsIndefinitely || v.Route == null || !table.HasRoute(v.Route.RouteId)))
+                foreach (int c in v.OccupiedCells().SelectMany(lanes.GuardOf))
+                    if (c != _footCell) _forever.Add(c);
     }
 
     private void AddExec(int cell, int end) {

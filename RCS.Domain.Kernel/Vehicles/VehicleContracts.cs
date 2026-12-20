@@ -36,7 +36,9 @@ public sealed record VehicleStatus(
     VehicleRunState Run, bool Moving, LoadState? Load, bool? PalletRaised, bool PalletFault, double? Battery,
     IReadOnlyList<int> Faults, int RawTaskResult, int RawCarStatus,
     // shk：只提示的告警码（如电量低、需保养），不当停车故障、只记日志（D-10）
-    IReadOnlyList<int>? Notices = null);
+    IReadOnlyList<int>? Notices = null,
+    // 车上方有没有货（不管托板高低；空车停在货位下方也报有货）；null = 车型不报
+    bool? GoodsAbove = null);
 
 /// <summary>shk：下发命令种类：行驶一条直线、顶升（取）、放下（放）、设置坐标（换层到位）、急停、自恢复</summary>
 public enum VehicleCommandKind { Move, PickUp, DropOff, SetPosition, EmergencyStop, SelfRecover }
@@ -48,9 +50,10 @@ public sealed record VehicleCommand(VehicleCommandKind Kind, int TaskNo, int Fro
 
 /// <summary>
 /// shk：原地取 / 放货（顶升 / 放下）的结果：Ok = 车报完成且停稳、顶升到位（取）/ 落下（放）；否则 Reason 说明（车忙 / 离线 / 车报异常 / 回执不明等）【迁移方案§2.3.12 E-3】
-/// Empty = 顶升做完了但没有顶到货（空顶，车照样报成功）
+/// Empty = 顶升做完了但没有顶到货（空顶，车照样报成功）；
+/// NeedManual = 指令发出后没有做完、结果不明，或车况不对，不能自动重试，要人到现场处理（false 的失败是没发出去，稍后可重试）
 /// </summary>
-public sealed record VehicleServiceResult(bool Ok, string Reason, bool Empty = false);
+public sealed record VehicleServiceResult(bool Ok, string Reason, bool Empty = false, bool NeedManual = false);
 
 /// <summary>shk：编码结果：整帧 + 告警（如 seer 不一致按插值兜底）</summary>
 public sealed record EncodedCommand(byte[] Frame, IReadOnlyList<string> Warnings);

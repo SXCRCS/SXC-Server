@@ -219,6 +219,7 @@ public enum AlarmKind {
     EvasionContinuation,    // yzc: 临时退让结束后续程到原终点（成功 / 撤销）
     // yzc: 避让规格批次 A
     RequestDeadlineExceeded, // yzc: §15.4 / §16.3：排队 / 续程 / 临时退让全程期限到，请求置待人工（保留请求与占用）
+    ManualCheckRequired,     // 任务停在某一步、或车上方的货来历不明，等人到现场核对
     RecoveryInconsistent,    // yzc: §16.4：重启时路线用途 / 续程 / 待发命令关联对不上，保守保持占用，待人工
     AdapterContractViolation, // yzc: 【章节6.3-Shk-位置事件】E-9：适配层违约（缺声明的排序字段、序号与设备时间矛盾、排序键持续回退、已完成步校验不过）
 }

@@ -37,6 +37,14 @@ namespace Kean.Domain.Kernel.Commands
         DisableCharger,
         /// <summary>启用充电位（格码）</summary>
         EnableCharger,
+        /// <summary>待人工的搬运作业（作业号 + 货在不在车上 Loaded）：重发，系统按停住的步骤接着做下一步或重做这一步</summary>
+        ResendJob,
+        /// <summary>待人工的搬运作业（作业号）：确认与车解绑</summary>
+        UnbindJob,
+        /// <summary>已解绑的待人工搬运作业（作业号）：重新绑定原来的车</summary>
+        RebindJob,
+        /// <summary>还没开始送的搬运作业（作业号 + 格码）：改终点</summary>
+        ChangeEnd,
     }
 
     /// <summary>
@@ -58,6 +66,9 @@ namespace Kean.Domain.Kernel.Commands
 
         /// <summary>shk：作业号（CancelJob）</summary>
         public string? JobId { get; set; }
+
+        /// <summary>人工到现场确认的货物位置（ResendJob 必填）：true = 货在车上，false = 货不在车上</summary>
+        public bool? Loaded { get; set; }
 
         /// <summary>shk：自恢复回退距离（毫米，SelfRecover 必填且 &gt; 0）</summary>
         public int? BackMm { get; set; }

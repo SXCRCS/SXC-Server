@@ -250,6 +250,8 @@ internal sealed class VehicleRuntime {
     /// <summary>车最近一次上报的格（全局格号，迟到的旧事件不算）；-1 = 本次运行还没收到。只在内存，一键登记按它登记</summary>
     public int LastReportedCell = -1;
     public bool? IdleCarrying;
+    /// <summary>最近一次空闲证据里车上方有没有货（不管托板高低）</summary>
+    public bool IdleGoodsAbove;
     /// <summary>做作业时出问题、靠自动恢复解开的连续次数：到上限转人工；走完一段路线或人工处置后清零</summary>
     public int IdleRecoverCount;
     /// <summary>刚失败的路线所属作业（作业可能已先回池，车上看不到了）；自动恢复或走完一段后清掉</summary>

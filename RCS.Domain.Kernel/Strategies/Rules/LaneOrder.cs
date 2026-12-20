@@ -1,0 +1,119 @@
+using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Models;
+
+namespace Kean.Domain.Kernel.Strategies.Rules;
+
+/// <summary>任务现在不能执行的原因：Code + 参数，文字由前端按语言翻译（写进 rms_tasks.remark）。Cell = 要等的货位（全局格号）</summary>
+public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = null, int? RmsId = null)
+{
+    public const string
+        Inner = "lane.wait_inner",           // 等里侧货位先入库
+        Hole = "lane.inner_empty",           // 里侧货位空着、没有入库任务
+        Blocked = "lane.blocked",            // 被货位上的货挡住，那托货没有出库任务
+        Outbound = "lane.wait_outbound",     // 等货位先出库
+        Inbound = "lane.wait_inbound",       // 起点的货还没入库
+        Endpoint = "endpoint.occupied";      // 起点或终点停着别的车
+
+    /// <summary>不会自己解除、要人处理的原因</summary>
+    public bool NeedsHuman => Code is Hole or Blocked;
+}
+
+/// <summary>还没做完的货：入库 = 正要放到这一格，出库 = 正要从这一格取走。Order = 下单先后</summary>
+public sealed record PlannedCargo(string? Barcode, DateTime Order);
+
+/// <summary>
+/// 同一通道（巷道）的出入库先后，适配任何深度：单通道（一头进）从最里侧放起、从最外侧取起；双通道（两头进）从中间放起，有一头通就能取放。
+/// 判据是"挡不挡路"：载货车穿不过有货的格，所以从哪一头都到不了就不能执行；放下这托会把还空着的货位堵死，也不能放。
+/// 纯函数，只看货位有没有货和还没做完的单，不看车。
+/// </summary>
+public sealed class LaneOrder
+{
+    private readonly SiteMap _map;
+    private readonly IReadOnlySet<int> _notStorage;
+    private readonly Dictionary<int, (IReadOnlyList<int> Cells, int Index, bool Low, bool High)> _at = new();
+
+    /// <param name="notStorage">通道里不放货的格（自由避让点）</param>
+    public LaneOrder(SiteMap map, IEnumerable<int>? notStorage = null)
+    {
+        _map = map;
+        _notStorage = notStorage?.ToHashSet() ?? new HashSet<int>();
+        foreach (var lane in map.Lanes ?? Array.Empty<Lane>())
+        {
+            bool low = OpenEnd(lane.Cells[0], -1), high = OpenEnd(lane.Cells[^1], 1);
+            for (int i = 0; i < lane.Cells.Count; i++) _at[lane.Cells[i]] = (lane.Cells, i, low, high);
+        }
+    }
+
+    // 通道这一头外面是不是能横着走的主轨道（与 SiteMapBuilder 建巷道同一口径）
+    private bool OpenEnd(int cell, int dir)
+    {
+        var c = _map.Cells[cell];
+        int y = c.Y + dir;
+        if (y < 0 || y >= _map.Height) return false;
+        var m = _map.Cells[cell + dir * _map.Width];
+        return m.Type == CellType.Road && (m.AllowedOut & EdgeMask.Horizontal) != 0;
+    }
+
+    /// <summary>送到 to 现在能不能放；null = 能放。to 不是通道里的货位（站台、主轨道）不管先后</summary>
+    public TaskWait? Dropoff(int to, DateTime order, IReadOnlySet<int> goods, IReadOnlyDictionary<int, PlannedCargo> incoming, IReadOnlyDictionary<int, PlannedCargo> outgoing)
+    {
+        if (_map.Cells[to].Type != CellType.Cell || !_at.TryGetValue(to, out var l)) return null;
+        if (goods.Contains(to)) return Obstacle(to, outgoing);
+        if (Blocker(l, to, goods) is int b) return Obstacle(b, outgoing);
+
+        // 放下之后会被堵死的格：里面的货要先出来；空着的要先放
+        var after = new HashSet<int>(goods) { to };
+        var sealedCells = l.Cells.Where(c => c != to && _map.Cells[c].Type == CellType.Cell && !_notStorage.Contains(c)
+            && Blocker(l, c, goods) is null && Blocker(l, c, after) is not null)
+            .OrderBy(c => Math.Abs(_at[c].Index - l.Index)).ToList();
+        foreach (int c in sealedCells)
+            if (goods.Contains(c) && outgoing.TryGetValue(c, out var o) && o.Order <= order) return new TaskWait(TaskWait.Outbound, c, o.Barcode);
+        var empty = sealedCells.Where(c => !goods.Contains(c)).ToList();
+        foreach (int c in empty)
+            if (incoming.TryGetValue(c, out var i)) return new TaskWait(TaskWait.Inner, c, i.Barcode);
+        if (empty.Count > 0) return new TaskWait(TaskWait.Hole, empty[0]);
+
+        // 通道全空、两头都通：已有的单里最靠中间的先放
+        if (l is { Low: true, High: true } && !l.Cells.Any(goods.Contains))
+        {
+            int Depth(int c) => Math.Min(_at[c].Index, l.Cells.Count - 1 - _at[c].Index);
+            var first = l.Cells.Where(c => c != to && incoming.ContainsKey(c) && Depth(c) > Depth(to)).OrderByDescending(Depth).Cast<int?>().FirstOrDefault();
+            if (first is int f) return new TaskWait(TaskWait.Inner, f, incoming[f].Barcode);
+        }
+        return null;
+    }
+
+    /// <summary>从 from 取货现在能不能取出来；null = 能取</summary>
+    public TaskWait? Pickup(int from, DateTime order, IReadOnlySet<int> goods, IReadOnlyDictionary<int, PlannedCargo> incoming, IReadOnlyDictionary<int, PlannedCargo> outgoing)
+    {
+        if (_map.Cells[from].Type != CellType.Cell || !_at.TryGetValue(from, out var l)) return null;
+        if (!goods.Contains(from) && incoming.TryGetValue(from, out var self)) return new TaskWait(TaskWait.Inbound, from, self.Barcode);
+        if (Blocker(l, from, goods) is int b) return Obstacle(b, outgoing);
+        // 先下单的一托要放到外侧、之后也要出库：让它先进先出，不然这里取空了它就放不下去
+        foreach (int c in l.Cells)
+            if (c != from && incoming.TryGetValue(c, out var i) && i.Order <= order && outgoing.ContainsKey(c)
+                && Blocker(l, from, new HashSet<int>(goods) { c }) is not null) return new TaskWait(TaskWait.Inbound, c, i.Barcode);
+        return null;
+    }
+
+    private static TaskWait Obstacle(int cell, IReadOnlyDictionary<int, PlannedCargo> outgoing) =>
+        outgoing.TryGetValue(cell, out var o) ? new TaskWait(TaskWait.Outbound, cell, o.Barcode) : new TaskWait(TaskWait.Blocked, cell);
+
+    /// <summary>载货车从通道两头都到不了这一格时，返回离它最近的挡路货；到得了为 null</summary>
+    private static int? Blocker((IReadOnlyList<int> Cells, int Index, bool Low, bool High) l, int cell, IReadOnlySet<int> goods)
+    {
+        int at = -1;
+        for (int i = 0; i < l.Cells.Count; i++) if (l.Cells[i] == cell) { at = i; break; }
+        int? near = null;
+        int dist = int.MaxValue;
+        foreach (var (open, dir) in new[] { (l.Low, -1), (l.High, 1) })
+        {
+            if (!open) continue;
+            int? hit = null;
+            for (int i = at + dir; i >= 0 && i < l.Cells.Count; i += dir) if (goods.Contains(l.Cells[i])) { hit = i; break; }
+            if (hit is not int h) return null;
+            if (Math.Abs(h - at) < dist) { dist = Math.Abs(h - at); near = l.Cells[h]; }
+        }
+        return near;
+    }
+}

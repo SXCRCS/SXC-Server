@@ -758,6 +758,7 @@ internal sealed class ExecutionTracker
         if (!_vehicles.TryGetValue(e.RmsId, out var v)) return;
         v.IdleAtTick = _ticks.Now;
         v.IdleCarrying = e.Carrying;
+        v.IdleGoodsAbove = e.GoodsAbove;
         v.LastReportedCell = e.Cell;
         if (!_cfg.AutoRecoverOnReconnect || v.PendingRegistration != null || v.PersistFaulted || !NeedsIdleRecovery(v, e)) return;
         string state = v.Life is VehicleLife.Fault or VehicleLife.Maintenance ? $"{v.State}（{v.StateDetail}）"

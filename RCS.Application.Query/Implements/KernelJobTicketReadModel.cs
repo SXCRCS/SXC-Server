@@ -12,7 +12,7 @@ namespace Kean.Application.Query.Implements
     /// </summary>
     internal sealed class KernelJobTicketReadModel(IDefaultDb database)
     {
-        internal sealed record Ticket(long TaskNo, long RelativeTaskNo, string PalletBarcode, int TaskLevel, int TaskKind);
+        internal sealed record Ticket(long TaskNo, long RelativeTaskNo, string PalletBarcode, int TaskLevel, int TaskKind, int Status, string Remark);
 
         internal async Task<IReadOnlyDictionary<string, Ticket>> ReadAsync(IEnumerable<string> jobIds)
         {
@@ -21,10 +21,10 @@ namespace Kean.Application.Query.Implements
             if (ids.Count == 0) return tickets;
             foreach (var t in await QueryHelper.SelectIn(ids, part => database.From<rms_tasks_his>().Lock(Infrastructure.Database.Lock.NoLock)
                 .Where(x => part.Contains(x.job_id)).Select()))
-                tickets[t.job_id] = new Ticket(t.Task_no, t.Relative_task_no, t.pallet_barcode, t.task_level, t.task_kind);
+                tickets[t.job_id] = new Ticket(t.Task_no, t.Relative_task_no, t.pallet_barcode, t.task_level, t.task_kind, t.status, t.remark);
             foreach (var t in await QueryHelper.SelectIn(ids, part => database.From<rms_tasks>().Lock(Infrastructure.Database.Lock.NoLock)
                 .Where(x => part.Contains(x.job_id)).Select()))
-                tickets[t.job_id] = new Ticket(t.Task_no, t.Relative_task_no, t.pallet_barcode, t.task_level, t.task_kind);
+                tickets[t.job_id] = new Ticket(t.Task_no, t.Relative_task_no, t.pallet_barcode, t.task_level, t.task_kind, t.status, t.remark);
             return tickets;
         }
     }

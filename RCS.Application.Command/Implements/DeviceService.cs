@@ -329,10 +329,11 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.DeleteInstruction 方法
          */
-        public async Task<Failure> DeleteInstruction(int id)
+        public async Task<(Failure Failure, int Control, string Barcode, bool Whole)> DeleteInstruction(int id, string @operator)
         {
-            await commandBus.Execute(new ManualDeleteCommand { Id = id });
-            return notification.FirstOrDefault();
+            var command = new ManualDeleteCommand { Id = id, Operator = @operator };
+            await commandBus.Execute(command);
+            return (notification.FirstOrDefault(), command.Control, command.Barcode, command.Whole);
         }
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.UpdateRouteStatus 方法
@@ -350,10 +351,11 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.DeleteInstruction 方法
          */
-        public async Task<Failure> CompleteInstruction(int id)
+        public async Task<(Failure Failure, int Control, string Barcode, bool Whole)> CompleteInstruction(int id)
         {
-            await commandBus.Execute(new ManualCompleteCommand { Id = id });
-            return notification.FirstOrDefault();
+            var command = new ManualCompleteCommand { Id = id };
+            await commandBus.Execute(command);
+            return (notification.FirstOrDefault(), command.Control, command.Barcode, id < 0);
         }
 
         /*

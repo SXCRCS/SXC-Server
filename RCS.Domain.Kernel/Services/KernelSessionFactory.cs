@@ -187,10 +187,13 @@ public sealed class KernelSessionFactory(
             chargeCounts: await sessionJobs.LoadChargeCountsAsync().ConfigureAwait(false))
         {
             OnAlarm = s => logger.LogWarning(DomainParameter.LogEventId, "派车执行器：{Message}", s),
+            TasksOfJob = gateway.Store.LoadByJobAsync,
+            OnManualCheck = runtime.RaiseManualCheckAsync,
+            CodeOf = session.Publication.Codes.CodeOf,
         };
 
         var bridge = new BusinessBridge(map, session.Publication.Codes, business, sessionJobs, coordinator, moves,
-            (rms, kind) => gateway.ServiceAsync(rms, kind), async () => (await runtime.QueryAsync().ConfigureAwait(false)).Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,
+            (rms, kind, claim) => gateway.ServiceAsync(rms, kind, claim), async () => (await runtime.QueryAsync().ConfigureAwait(false)).Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,
             info: s => logger.LogInformation(DomainParameter.LogEventId, "业务桥接：{Message}", s),
             warn: s => logger.LogWarning(DomainParameter.LogEventId, "业务桥接：{Message}", s),
             onGoodsChanged: (cell, hasGoods) => runtime.SetGoodsStateAsync(cell, hasGoods));

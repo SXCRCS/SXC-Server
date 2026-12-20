@@ -181,6 +181,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         try { await _io.WaitStoreAsync(_io.SaveVehicleTask(v, VehicleWriteKind.LoadState, s => s with { Height = height, Load = load }), "SaveLoadStateAsync").ConfigureAwait(false); }   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】   // shk：线 B 整行快照写【迁移方案§2.3.8】
         catch (Exception ex) { saveError = ex; }
         v.Load = load; v.Height = height;
+        if (loadChanged) v.IdleAtTick = int.MinValue / 2;   // 之前的空闲证据里的带货情况已经不对，等车重新报空闲
         v.Generation++;
         _state.ChangeVersion++;   // yzc: 变化后场地版本加一，排队 / 续程请求按新载货重试
         if (saveError != null) {
@@ -217,6 +218,10 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
     /// <summary>实时更新单个货位有货状态（异步入口，供桥接与人工命令等异步上下文 await）</summary>
     public Task SetGoodsStateAsync(int cellIdx, bool hasGoods) =>
         RunAsync<object?>(async () => { await SetGoodsStateCoreAsync(cellIdx, hasGoods).ConfigureAwait(false); return null; }, (cellIdx, hasGoods), "SetGoodsState");
+
+    /// <summary>记一条"需人工核对"报警（派车执行器用：任务停在某一步、车上方的货来历不明）</summary>
+    public Task RaiseManualCheckAsync(int? rmsId, string message) =>
+        RunAsync<object?>(() => { Raise(AlarmLevel.Warning, AlarmKind.ManualCheckRequired, rmsId, message); return Task.FromResult<object?>(null); }, message, "RaiseManualCheck");
 
     /// <summary>查询单个货位当前内核内存有货状态</summary>
     public async Task<bool> GetGoodsStateAsync(int cellIdx) {
@@ -655,9 +660,11 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
                 .Select(v => new RouteView(v.RmsId, v.Route!, v.RouteStatus, v.RouteState?.Cause, v.RouteState?.Intent, v.CancelPending)).ToList();
             return new SiteSnapshot(Now, _state.RunState, vehicles, routes, _ledger.All.ToList(), _liveness.LastEdges.ToList(), _journal.Alarms.ToList(),
                                     _journal.AuditEvents.ToList(),   // yzc: 【章节8.4-Shk-执行期占用】结构化审计事件
-                                    Interlocked.Increment(ref _snapshotVersion));   // shk：快照版本号单调加一；关闭后多个线程可能同时直接构造，用原子加保证不重号【迁移方案§5-C-8】
+                                    Interlocked.Increment(ref _snapshotVersion), _goods.Loaded());   // shk：快照版本号单调加一；关闭后多个线程可能同时直接构造，用原子加保证不重号【迁移方案§5-C-8】
         }
     }
+
+    private bool IdleConfirmed(VehicleRuntime v) => v.State == VehicleState.Idle && Now - v.IdleAtTick <= 3;
 
     /// <summary>shk：【P0-A】单车只读视图（快照与准入的车辆依据共用同一构造，保证策略侧与内核侧算出的依据指纹一致）</summary>
     private VehicleView ViewOf(VehicleRuntime v) => new VehicleView(
@@ -674,5 +681,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
                 // yzc: 【章节10-Shk-指令与任务状态机】E-11：取消中、最近一条已结束路线的结果、两种冻结独立可查
                 v.CancelPending, v.Route == null ? v.RouteState?.RouteId : null, v.Route == null ? v.RouteState?.Status : null, v.DispatchUnknown,
                 v.LastEndedRequestId, v.LastEndedOutcome,
-                v.State == VehicleState.Idle && Now - v.IdleAtTick <= 3, v.IdleCarrying);   // yzc: 【章节12-Shk-策略模块】E-13：最近一个已结束请求的号与结局（墓碑）
+                IdleConfirmed(v), v.IdleCarrying,
+                // 只看货位：通道、站台口不记有货状态，货放在那里等车是正常的
+                IdleConfirmed(v) && v.IdleCarrying == false && v.IdleGoodsAbove && _map.Cells[v.LastConfirmed.CellIdx].Type == CellType.Cell && !_goods.GetCell(v.LastConfirmed.CellIdx));   // yzc: 【章节12-Shk-策略模块】E-13：最近一个已结束请求的号与结局（墓碑）
 }

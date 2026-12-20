@@ -156,7 +156,7 @@ namespace Kean.Domain.Interface.RemoteClients
 
 
 
-        Task<int> DeleteIO(int id);
+        Task<int> DeleteIO(int id, string cancelledBy);
 
         /// <summary>
         /// 四向车执行
@@ -188,7 +188,8 @@ namespace Kean.Domain.Interface.RemoteClients
         /// 取消任务
         /// </summary>
         /// <param name="id">任务号</param>
-        Task CancelTask(int id);
+        /// <param name="cancelledBy">取消人，记入历史表备注；空 = 不记</param>
+        Task CancelTask(int id, string cancelledBy);
 
         /// <summary>
         /// 完成任务

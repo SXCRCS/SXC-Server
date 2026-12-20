@@ -63,7 +63,7 @@ public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions opti
             s.PalletStatus switch { 0 => false, 1 => true, _ => null }, s.PalletStatus == 2,
             s.Electric == 0 ? null : s.Electric,   // shk：电量 0 = 读取失败，不更新（§2.3.11 第三节）
             bits.Where(b => !options.IsWarningOnly(b)).ToList(), s.TaskResult, s.CarStatus,
-            bits.Where(options.IsWarningOnly).ToList());
+            bits.Where(options.IsWarningOnly).ToList(), s.HasRack == options.HasRackLoadedValue);
     }
 
     public string Describe(int code) => $"{code}:{options.FaultText(code)}";

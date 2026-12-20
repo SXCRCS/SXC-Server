@@ -79,12 +79,7 @@ namespace Kean.Domain.Device.EventHandlers
                                 if (group.Any(i => i.Index > instruction.Index))
                                 {
                                     // 后续指令就绪
-                                    var next = group.First(i => i.Index == instruction.Index + 1);
-                                    if (next is not { })
-                                    {
-                                        break;
-                                    }
-                                    
+                                    var next = group.Where(i => i.Index > instruction.Index).MinBy(i => i.Index);   // 中间的段可能已取消，序号不一定连续
                                     await instructionRepository.UpdateState(next.Id, InstructionState.Ready);
                                 }
                             }

@@ -110,6 +110,8 @@ internal sealed class ResourceLedger {
 
     public ResourceLedger(ResourceCatalog catalog) { _catalog = catalog; }
 
+    public LaneIndex Lanes => _catalog.Lanes;
+
     public IReadOnlyCollection<Lease> All => _byId.Values;
 
     // ==================== 查询 ====================
@@ -177,10 +179,9 @@ internal sealed class ResourceLedger {
                 return null;
             }
             case ResourceKind.Lane: {
-                bool deadEnd = _catalog.Lanes.TryGetLane(res.Id, out var lane) && lane.DeadEnd;
-                // yzc: 【章节9.1-Shk-死锁与活性】L1：巷道要等全部冲突持有者（尽头巷道 / 方向相反）离开，收集全部，去重保序（原来只取第一个，环经第二个持有者时漏判）
-                var conflict = HoldersOf(res).Where(h => h.OwnerRmsId != ownerRmsId && (deadEnd || (h.Direction & claim.Direction) == 0))
-                                             .Select(h => h.OwnerRmsId).Distinct().ToList();
+                // 同一通道一次只进一台车（用户 2026-12-20 确认；原来两头通的巷道同向可以多台）
+                // yzc: 【章节9.1-Shk-死锁与活性】L1：要等全部持有者离开，收集全部，去重保序（原来只取第一个，环经第二个持有者时漏判）
+                var conflict = HoldersOf(res).Where(h => h.OwnerRmsId != ownerRmsId).Select(h => h.OwnerRmsId).Distinct().ToList();
                 if (conflict.Count > 0) return new ResourceBlock(conflict[0], WaitReason.LaneDirection, conflict);
                 return null;
             }
@@ -316,6 +317,12 @@ internal sealed class LaneIndex {
     public bool TryGetLane(int laneId, out Lane lane) {
         if (_byId.TryGetValue(laneId, out var v)) { lane = v.Lane; return true; }
         lane = null!; return false;
+    }
+    /// <summary>保护格：同一子通道 / 子轨道里前后相邻的格。车比货位大，两台车在里面不能挨着；主轨道不算</summary>
+    public IEnumerable<int> GuardOf(int cellIdx) {
+        if (!_cellToLane.TryGetValue(cellIdx, out var v)) yield break;
+        if (v.Index > 0) yield return v.Lane.Cells[v.Index - 1];
+        if (v.Index + 1 < v.Lane.Cells.Count) yield return v.Lane.Cells[v.Index + 1];
     }
     public IReadOnlySet<int> CellsOf(int laneId) => _byId.TryGetValue(laneId, out var v) ? v.Cells : new HashSet<int>();
 }

@@ -14,7 +14,7 @@ namespace Kean.Application.Query.Implements
 {
     /// <summary>
     /// 四向车设备指令只读查询。device_task 只留执行中的，已结束的定时迁入 device_task_his：
-    /// 按作业 / 路线查两张表都读；不带作业和路线时 history 决定读实时表还是历史表。
+    /// 按作业 / 路线查两张表都读；不带作业和路线时 history 为 false 只读实时表、为 true 只读历史表、不传则两张表都读。
     /// device_task 只记 route_id：
     /// 进行中的路线在 route 表里（带 job_id、build_id）；路线结束后 route 会被清掉，
     /// 此时由 move_request.current_route_id 找回作业和下发时的地图版本。都找不到的（如充电、自恢复等服务路线）按站点当前地图翻译格码。
@@ -23,15 +23,17 @@ namespace Kean.Application.Query.Implements
     {
         private sealed record Owner(string JobId, long Build);
 
-        public async Task<IEnumerable<KernelDeviceTaskView>> GetAsync(string siteId, string jobId, string routeId, int? rmsId, bool history, int limit)
+        public async Task<IEnumerable<KernelDeviceTaskView>> GetAsync(string siteId, string jobId, string routeId, int? rmsId, bool? history, int limit)
         {
             // 新数据每一段都记了作业号；升级前的只能经路线找
             var routesOfJob = string.IsNullOrWhiteSpace(jobId) ? new List<string>() : await RoutesOf(jobId);
-            bool both = !string.IsNullOrWhiteSpace(jobId) || !string.IsNullOrWhiteSpace(routeId);
+            bool both = history == null || !string.IsNullOrWhiteSpace(jobId) || !string.IsNullOrWhiteSpace(routeId);
             var frames = new List<device_task>();
-            if (both || !history) frames.AddRange(await LiveOf(siteId, jobId, routesOfJob, routeId, rmsId, limit));
-            if (both || history) frames.AddRange(mapper.Map<List<device_task>>(await ArchivedOf(siteId, jobId, routesOfJob, routeId, rmsId, limit)));
+            if (both || history == false) frames.AddRange(await LiveOf(siteId, jobId, routesOfJob, routeId, rmsId, limit));
+            if (both || history == true) frames.AddRange(mapper.Map<List<device_task>>(await ArchivedOf(siteId, jobId, routesOfJob, routeId, rmsId, limit)));
+            // 先读实时表再读历史表，两次读之间刚好被归档的行会读到两次，按 task_id 去重
             frames = frames
+                .DistinctBy(x => x.task_id)
                 .OrderByDescending(x => x.created_at_utc)
                 .ThenByDescending(x => x.task_id)
                 .Take(limit)

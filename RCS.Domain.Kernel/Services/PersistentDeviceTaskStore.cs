@@ -163,6 +163,13 @@ namespace Kean.Domain.Kernel.Services
                 return rows.Select(FromRow).ToList();
             });
 
+        public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) =>
+            uow.Execute<IReadOnlyList<DeviceTask>>(async (_, repo) =>
+            {
+                var rows = await repo.GetByJobAsync(_site, jobId, 20).ConfigureAwait(false);
+                return rows.Select(FromRow).ToList();
+            });
+
         public Task ClearAsync() =>
             uow.Execute(async (runtime, repo) =>
             {

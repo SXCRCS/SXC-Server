@@ -17,5 +17,9 @@ public sealed record BusinessTask(
     int Level,
     DateTime? CreateTime,
     int RmsId,
-    string? JobId);
+    string? JobId,
+    string? Remark = null);
+
+/// <summary>WMS 已下发、四向车还没做完的控制单（含货还在输送线上、没变成四向车任务的）。格码不在库区的（站台）照样返回，由调用方按地图过滤</summary>
+public sealed record OpenControl(long ControlId, string? Barcode, string? StartCell, string? EndCell, DateTime Order);
 

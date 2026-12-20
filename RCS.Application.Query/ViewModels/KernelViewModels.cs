@@ -102,6 +102,10 @@ namespace Kean.Application.Query.ViewModels
         public int? TaskLevel { get; set; }
         /// <summary>工单类型 task_kind：0 倒库 1 入库 2 出库 3 移库 4 站台移库 5 换层 97 开始充电 98 结束充电 99 前往充电 100 手工避让</summary>
         public int? TaskKind { get; set; }
+        /// <summary>工单状态 rms_tasks.status：0 待派车 1 空车去起点 2 取货 3 载货去终点 4 放货；600 改车 900 取消</summary>
+        public int? TaskStatus { get; set; }
+        /// <summary>现在不能执行的原因 rms_tasks.remark：JSON { code, cell, barcode, rmsId }，由前端按语言翻译；"-" = 没有</summary>
+        public string Remark { get; set; }
         public int Segment { get; set; }
         public int? ClaimedBy { get; set; }
         public string RequestId { get; set; }

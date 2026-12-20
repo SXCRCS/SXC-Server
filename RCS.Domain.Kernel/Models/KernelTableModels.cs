@@ -42,7 +42,7 @@ namespace Kean.Domain.Kernel.Models
         public int seq { get; set; }
 
         /// <summary>
-        /// Straight/Wait/InPlace
+        /// Straight/Wait/InPlace/PickUp/DropOff
         /// </summary>
         public string kind { get; set; }
 

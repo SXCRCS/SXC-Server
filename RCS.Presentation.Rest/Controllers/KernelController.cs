@@ -27,6 +27,8 @@ namespace Kean.Presentation.Rest.Controllers
             public string JobId { get; set; }
             public int? BackMm { get; set; }
             public bool Immediate { get; set; }
+            /// <summary>人工确认货在不在车上（ResendJob 必填）</summary>
+            public bool? Loaded { get; set; }
             public string Reason { get; set; }
         }
 
@@ -63,7 +65,7 @@ namespace Kean.Presentation.Rest.Controllers
             // 操作人取当前登录账号，不采信客户端自报，保证人工操作留痕可追溯到人
             var user = await identityQueryService.GetUser(session);
             var (done, message, operationId, failure) = await kernelCommandService.Manual(
-                req.Action, req.Vehicle, req.Cell, req.JobId, req.BackMm, req.Immediate, req.Reason, user.Account);
+                req.Action, req.Vehicle, req.Cell, req.JobId, req.BackMm, req.Immediate, req.Reason, user.Account, req.Loaded);
             return failure == null ? StatusCode(200, new { done, message, operationId }) : FailureResult(failure);
         }
 
@@ -106,7 +108,7 @@ namespace Kean.Presentation.Rest.Controllers
 
         [HttpGet("device-tasks")]
         public async Task<IActionResult> GetDeviceTasks([FromQuery] string siteId = null, [FromQuery] string jobId = null, [FromQuery] string routeId = null,
-            [FromQuery] int? rmsId = null, [FromQuery] bool history = false, [FromQuery] int limit = 50) =>
+            [FromQuery] int? rmsId = null, [FromQuery] bool? history = null, [FromQuery] int limit = 50) =>
             limit is < 1 or > 200
                 ? BadRequest(new { message = "limit 须在 1~200 之间" })
                 : Ok(await deviceTaskQuery.GetAsync(siteId, jobId, routeId, rmsId, history, limit));

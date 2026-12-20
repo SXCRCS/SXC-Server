@@ -13,6 +13,29 @@ namespace Kean.Domain.Device.Commands
         public int Id { get; set; }
 
         /// <summary>
+        /// 取消人（记入控制单历史）
+        /// </summary>
+        public string Operator { get; set; }
+
+        /// <summary>
+        /// 控制单号（写操作日志用，0 = 没有关联控制单）
+        /// </summary>
+        [Output]
+        public int Control { get; private set; }
+
+        /// <summary>
+        /// 托盘条码
+        /// </summary>
+        [Output]
+        public string Barcode { get; private set; }
+
+        /// <summary>
+        /// 是否按整单取消
+        /// </summary>
+        [Output]
+        public bool Whole { get; private set; }
+
+        /// <summary>
         /// 验证项
         /// </summary>
         protected override void Validation()

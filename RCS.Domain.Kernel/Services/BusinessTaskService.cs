@@ -104,8 +104,23 @@ namespace Kean.Domain.Kernel.Services
                     .ConfigureAwait(false);
             });
 
-        public Task CancelledAsync(BusinessTask task) =>
-            uow.Execute((repo, _) => repo.CancelTaskRecordsAsync(task));
+        public Task CancelledAsync(BusinessTask task, string? cancelledBy = null) =>
+            uow.Execute(async (repo, interfaces) =>
+            {
+                if (!await repo.CancelTaskRecordsAsync(task).ConfigureAwait(false)) return;
+                await interfaces
+                    .SyncOutput("WMS", "Cancel", task.RelativeTaskNo.ToString(), cancelledBy!, null!)
+                    .ConfigureAwait(false);
+            });
+
+        public async Task<IReadOnlyList<OpenControl>> OpenControlsAsync() =>
+            await uow.Execute((repo, _) => repo.GetOpenControlsAsync()).ConfigureAwait(false);
+
+        public Task UpdateRemarksAsync(IReadOnlyList<(long TaskNo, string Remark)> items) =>
+            items.Count == 0 ? Task.CompletedTask : uow.Execute((repo, _) => repo.UpdateRemarksAsync(items));
+
+        public Task ChangeEndAsync(BusinessTask task, string endCell) =>
+            uow.Execute((repo, _) => repo.ChangeEndAsync(task, endCell));
 
         private Task BroadcastCellAsync(CellBroadcastHint hint)
         {

@@ -60,6 +60,7 @@ var instructionRepo = Fake<IInstructionRepository>((m, a) =>
         case "GetInstructions": return Task.FromResult(Hit());
         case "GetInstruction": return Task.FromResult(Hit().FirstOrDefault());
         case "DeleteInstruction": instructions.RemoveAll(i => ((int[])a[0]).Contains(i.Id)); return Task.CompletedTask;
+        case "UpdateState": instructions.First(i => i.Id == (int)a[0]).State = (InstructionState)a[1]; return Task.CompletedTask;
         case "PrioritizeInstructions": foreach (var i in instructions.Where(i => i.Task == (int)a[0])) i.Priority = (int)a[1]; return Task.CompletedTask;
         default: throw new NotSupportedException(m);
     }
@@ -174,6 +175,115 @@ rms[2001].status = 2;
 await Complete(-2001);
 Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 900 && log.Last() == $"WMS.Complete {io["OUT11"]["Id"]}", "取货空已解绑：完成指令组，作业作废，WMS 收到完成");
 
+// ---------- 固定设备任务页：取消本段 / 取消整单 ----------
+{
+    const int Order = 7000;
+    var cancelBus = Fake<ICommandBus>((m, a) => { rejected.Add($"{a[1]} {a[2]}"); return Task.CompletedTask; });
+    string operatorName = null;
+    var cancelWms = Fake<Kean.Domain.Shared.IInterfaceService>((m, a) => { log.Add($"{a[0]}.{a[1]} {a[2]}"); operatorName = (string)a[3]; return Task.FromResult<object>(null); });
+    async Task<ManualDeleteCommand> Cancel(int id)
+    {
+        rejected.Clear(); log.Clear(); operatorName = null;
+        var c = new ManualDeleteCommand { Id = id, Operator = "admin" };
+        await ((IRequestHandler<ManualDeleteCommand>)new ManualDeleteCommandHandler(NullLogger<ManualDeleteCommandHandler>.Instance, cancelBus, devices, instructionRepo, cancelWms, rmsRepo, cellRepo, kernel)).Handle(c, default);
+        return c;
+    }
+    void Group(int vehicle, params (bool Car, InstructionState State)[] legs)
+    {
+        instructions.Clear(); rms.Clear();
+        for (int i = 0; i < legs.Length; i++)
+        {
+            bool sent = legs[i].State is not (InstructionState.Created or InstructionState.Ready);
+            instructions.Add(new Instruction { Id = 51 + i, Index = i, Task = Order, Number = sent ? 5001 + i : 0, Barcode = "TP7", OriginalDevice = "D" + i, State = legs[i].State,
+                Type = legs[i].Car ? InstructionType.LanewayVirtual : InstructionType.ConveyorSend });
+            if (legs[i].Car && sent && legs[i].State != InstructionState.Completed) rms[5001 + i] = new RMSTasks { Task_no = 5001 + i, Rms_Id = vehicle };
+        }
+    }
+    bool Ended() => instructions.Count == 0 && rejected.Count == 0 && log.SequenceEqual([$"WMS.Cancel {Order}"]) && operatorName == "admin";
+    const InstructionState Created = InstructionState.Created, Ready = InstructionState.Ready, Sent = InstructionState.Sent, Finished = InstructionState.Completed;
+
+    Group(0, (false, Ready), (true, Created));
+    var done = await Cancel(51);
+    Check(Ended() && done is { Whole: true, Control: Order, Barcode: "TP7" }, "入库取消输送段：整单取消，不激活四向车，WMS 收到 900 和取消人");
+    Group(0, (false, Finished), (true, Sent));
+    await Cancel(-52);
+    Check(Ended() && rms[5002].status == 900, "四向车段取消整单：还没派车的工单一起作废");
+    Group(0, (true, Sent));
+    await Cancel(-51);
+    Check(Ended() && rms[5001].status == 900, "移库任务取消整单");
+    Group(1001, (true, Sent), (false, Created));
+    await Cancel(-52);
+    Check(instructions.Count == 2 && rms[5001].status == 0 && log.Count == 0 && rejected.Single().Contains("1001"), "已派车：拒绝取消整单，什么都不改");
+    await Cancel(52);
+    Check(instructions.Count == 2 && log.Count == 0 && rejected.Count == 1, "出库最后一段，四向车还没做完：拒绝取消本段");
+    Group(0, (true, Finished), (false, Ready));
+    await Cancel(52);
+    Check(Ended(), "出库最后一段，前面都做完：整单取消");
+    Group(0, (true, Finished), (false, Ready), (false, Created));
+    done = await Cancel(52);
+    Check(!done.Whole && log.Count == 0 && instructions.Select(i => (i.Id, i.State)).SequenceEqual([(51, Finished), (53, Ready)]), "出库中间段：只取消本段，激活下一段，不通知 WMS");
+    Group(1001, (true, Sent), (false, Created), (false, Created));
+    await Cancel(52);
+    Check(instructions.Select(i => (i.Id, i.State)).SequenceEqual([(51, Sent), (53, Created)]), "前面没做完：取消中间段不提前激活后面的段");
+    await Complete(51);
+    Check(instructions[1].State == Created, "车还在做：不能人工完成");
+    rms.Clear();
+    await Complete(51);
+    Check(instructions.Select(i => (i.Id, i.State)).SequenceEqual([(51, Finished), (53, Ready)]), "中间段取消后，前一段完成时跳过空号激活后面的段");
+    await Cancel(-999);
+    Check(rejected.Count == 1 && log.Count == 0, "指令已不存在：提示不存在，不拿指令号去删控制单");
+    instructions.Clear(); rms.Clear();
+}
+
+// ---------- 四向车工单结束：取消和完成都先归档再删行 ----------
+{
+    var steps = new List<string>();
+    var his = Fake<IRMSTaskHisRepository>((m, a) => { steps.Add($"{m} {a[0]} {a[2]}"); return Task.CompletedTask; });
+    var legs = Fake<IRmsInstructionsRepository>((m, a) => { steps.Add(m); return m == "DeleteInstructionsFinshTask" || m == "CompleteInstructionsTask" ? Task.FromResult(1) : throw new NotSupportedException(m); });
+    var rows = Fake<IRMSTaskRepository>((m, a) => { steps.Add(m); return m == "DeleteRmsTask" ? Task.FromResult(1) : throw new NotSupportedException(m); });
+    var repo = new BusinessTaskRepository(null, null, null!, NullLogger<BusinessTaskRepository>.Instance, null, legs, rows, his, null, null);
+    var ended = new Kean.Domain.Kernel.Models.BusinessTask(3001, -1, 1, 900, "01-08-03", "01-08-05", "TP1", 0, null, 0, "RMS-3001");
+    await repo.CancelTaskRecordsAsync(ended);
+    Check(steps.SequenceEqual(["ArchiveRmsTask 3001 900", "DeleteInstructionsFinshTask", "DeleteRmsTask"]), "取消工单：先按已取消（900）归档，再删行");
+    steps.Clear();
+    await repo.CompleteTaskAndAdvanceInstructionsAsync(ended);
+    Check(steps.SequenceEqual(["ArchiveRmsTask 3001 999", "CompleteInstructionsTask", "DeleteRmsTask"]), "完成工单：按已完成（999）归档，再删行");
+
+    // 内核取消：指令组和业务单一起结束；人工删除 / 完成指令引起的取消不再动指令组
+    var freed = new List<string>();
+    var lockDevices = Fake<IDeviceRepository>((m, a) =>
+    {
+        freed.Add(m == "UnlockDevice" ? $"解锁 {a[0]}:{string.Join(',', (int[])a[1])}" : $"{m} {a[0]} {a[1]}");
+        return Task.CompletedTask;
+    });
+    var groupRepo = new BusinessTaskRepository(null, null, null!, NullLogger<BusinessTaskRepository>.Instance, null, legs, rows, his, instructionRepo, lockDevices);
+    var uow = Fake<Kean.Domain.IBackgroundWorkUnit<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService>>((m, a) =>
+        ((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0])(groupRepo, wms));
+    var service = new Kean.Domain.Kernel.Services.BusinessTaskService(uow, null!);
+    int control = (int)io["OUT11"]["Id"];
+    var cancelled = ended with { TaskNo = 4002, RelativeTaskNo = control, JobId = "RMS-4002" };
+    async Task Cancel(params Instruction[] group)
+    {
+        instructions.Clear(); freed.Clear(); steps.Clear(); log.Clear();
+        instructions.Add(new Instruction { Id = 9, Number = 4002, Task = control + 1000, Type = InstructionType.LanewayVirtual, State = InstructionState.Running });   // 别的单，指令号相同
+        foreach (var i in group) { i.Task = control; instructions.Add(i); }
+        await service.CancelledAsync(cancelled);
+        Check(steps.SequenceEqual(["ArchiveRmsTask 4002 900", "DeleteInstructionsFinshTask", "DeleteRmsTask"]) && instructions.Any(i => i.Id == 9), "内核取消：工单归档删行，不动别的业务单");
+    }
+    Instruction Belt(int id, int number, int route, InstructionState state) => new() { Id = id, Number = number, Type = InstructionType.ConveyorSend, OriginalDevice = "12004", Route = route, State = state };
+    Instruction Car(InstructionState state) => new() { Id = 2, Number = 4002, Index = 1, Type = InstructionType.LanewayVirtual, OriginalDevice = "1801", Route = 6, State = state };
+
+    await Cancel(Belt(1, 4001, 5, InstructionState.Completed), Car(InstructionState.Running), Belt(3, 4003, 6, InstructionState.Created));
+    Check(instructions.Count == 1 && log.SequenceEqual([$"WMS.Cancel {control}"]), "内核取消：整组指令删除，WMS 收到一次取消");
+    Check(freed.SequenceEqual(["解锁 12004:1,3", "解锁 1801:2", "LoadRoute 6 -1"]), "内核取消：设备解锁，路径负载只减没完成的、每条一次");
+    await Cancel(Belt(3, 4003, 6, InstructionState.Ready));
+    Check(instructions.Count == 2 && freed.Count == 0 && log.Count == 0, "虚拟段已被单条删除：后续指令保留，不通知 WMS");
+    await Cancel(Car(InstructionState.Completed), Belt(3, 4003, 6, InstructionState.Ready));
+    Check(instructions.Count == 3 && freed.Count == 0 && log.Count == 0, "虚拟段已单条完成：后续指令保留，不通知 WMS");
+    await Cancel();
+    Check(freed.Count == 0 && log.Count == 0, "指令组已被整组删除：不重复通知 WMS");
+}
+
 // ---------- 扫码申请：PLC 报条码 → 写申请表，应答 DB2 第 0 字节 = 2 ----------
 {
     var applies = new List<object[]>();
@@ -230,8 +340,33 @@ Check(ctx.Result is ContentResult { StatusCode: 500 } r500 && !r500.Content.Cont
     await ((IRequestHandler<ManualSendCommand>)new ManualSendCommandHandler(NullLogger<ManualSendCommandHandler>.Instance, null, completeBus, devices, instructionRepo, null, port, null)).Handle(send, default);
     Check(send.Message == queued, "手动换层排队：处理器带出内核的说明");
     var service = Fake<Kean.Application.Command.Interfaces.IDeviceService>((m, a) => m == "ManualInstruction" ? Task.FromResult(((Failure)null, queued)) : throw new NotSupportedException(m));
-    var created = (ObjectResult)await new Kean.Presentation.Rest.Controllers.InstructionsController(service, null).ManualCreate("1012", "ElevatorChangeLayer", 0, "", "", "4", null, "");
+    var created = (ObjectResult)await new Kean.Presentation.Rest.Controllers.InstructionsController(service, null, null, null, null).ManualCreate("1012", "ElevatorChangeLayer", 0, "", "", "4", null, "");
     Check(created.StatusCode == 201 && JObject.FromObject(created.Value).Value<string>("message") == queued, "手动换层排队：接口 201 返回说明");
+}
+
+// ---------- 取消的操作日志：执行完才写，带控制单号、条码、结果；被拒也要记 ----------
+{
+    Failure refused = null;
+    string cancelledBy = null;
+    object[] written = null;
+    var service = Fake<Kean.Application.Command.Interfaces.IDeviceService>((m, a) =>
+    {
+        if (m != "DeleteInstruction") throw new NotSupportedException(m);
+        cancelledBy = (string)a[1];
+        return Task.FromResult((refused, 1855, "TP7", true));
+    });
+    var users = Fake<Kean.Application.Query.Interfaces.IIdentityService>((m, a) => Task.FromResult(new Kean.Application.Query.ViewModels.User { Id = (int)a[0], Account = "admin" }));
+    var app = Fake<Kean.Application.Command.Interfaces.IAppService>((m, a) => { written = a; return Task.CompletedTask; });
+    var scopes = new ServiceCollection().AddScoped(_ => app).BuildServiceProvider().GetRequiredService<IServiceScopeFactory>();
+    var controller = new Kean.Presentation.Rest.Controllers.InstructionsController(service, null, users, scopes, NullLogger<Kean.Presentation.Rest.Controllers.InstructionsController>.Instance)
+    { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
+    var ok = (StatusCodeResult)await controller.ManualDelete(51, false, 8, "10.0.0.1");
+    var data = JObject.Parse((string)written[5]);
+    Check(ok.StatusCode == 204 && cancelledBy == "admin" && (string)written[1] == "人工取消整单" && (int?)written[2] == 8
+        && (int)data["control"] == 1855 && (string)data["barcode"] == "TP7" && (string)data["result"] == "成功", "取消成功：日志带操作人、控制单号、条码、结果");
+    refused = new NotificationEvent(null, "09036", "Id", "已派给四向车 1001");
+    var no = (ObjectResult)await controller.ManualDelete(-51, false, 8, "10.0.0.1");
+    Check(no.StatusCode == 422 && ((string)JObject.Parse((string)written[5])["result"]).Contains("已派给四向车 1001"), "取消被拒：日志记下拒绝原因");
 }
 
 // ---------- 调度台顶栏：库里的 run_state / paused 是启动时的旧值，接口要给内核实时状态 ----------

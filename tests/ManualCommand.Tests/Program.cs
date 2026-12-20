@@ -104,6 +104,8 @@ Check((await View(6)) is { PendingRegisterCell: null } v6 && v6.State != Vehicle
     Check(Text(RouteFailReason.GoalOccupied).Contains("目标格被占用") && Text(RouteFailReason.None, "场地恢复中").Contains("场地恢复中"), "排队说明：目标被占用、其他原因照实写");
 }
 await PickupTests.RunAsync(Check);
+await PickupTests.LaneAsync(Check);
+await LaneTests.RunAsync(Check);
 Console.WriteLine("人工命令检查通过。");
 
 sealed class FakeVehicles : IVehicleCommandPort, IVehicleEventPort

@@ -309,7 +309,7 @@
             指令服务
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.InstructionsController.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Controllers.InstructionsController.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IIdentityService,Microsoft.Extensions.DependencyInjection.IServiceScopeFactory,Microsoft.Extensions.Logging.ILogger{Kean.Presentation.Rest.Controllers.InstructionsController})">
             <summary>
             指令服务
             </summary>
@@ -327,12 +327,18 @@
             <response code="201">成功</response>
             <response code="422">请求内容错误</response>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.InstructionsController.ManualDelete(System.Int32,System.Boolean)">
+        <member name="M:Kean.Presentation.Rest.Controllers.InstructionsController.ManualDelete(System.Int32,System.Boolean,System.Int32,System.String)">
             <summary>
-            手动删除
+            人工完成 / 取消：id 大于 0 = 本段，小于 0 = 整单
             </summary>
             <response code="204">成功</response>
             <response code="422">请求内容错误</response>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.InstructionsController.WriteLog(System.DateTime,System.Int32,System.Boolean,System.Int32,System.String,System.ValueTuple{Kean.Application.Command.ViewModels.Failure,System.Int32,System.String,System.Boolean},System.String)">
+            <summary>
+            写操作日志：执行完才写，带控制单号、条码和结果。
+            用独立作用域：被拒时本次请求的通知还在，同一作用域里写库会被回滚。写日志失败不影响操作结果
+            </summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Controllers.InterfacesController">
             <summary>
@@ -365,6 +371,9 @@
             <summary>
             调度内核运维与查询接口（严格经应用层命令服务 / 查询服务调用，不直接依赖 Domain.Kernel 内部对象）
             </summary>
+        </member>
+        <member name="P:Kean.Presentation.Rest.Controllers.KernelController.ManualRequest.Loaded">
+            <summary>人工确认货在不在车上（ResendJob 必填）</summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Controllers.LogsController">
             <summary>

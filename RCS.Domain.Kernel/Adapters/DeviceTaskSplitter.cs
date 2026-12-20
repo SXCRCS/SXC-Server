@@ -8,7 +8,7 @@ namespace Kean.Domain.Kernel.Adapters;
 public static class DeviceTaskSplitter {
     /// <summary>
     /// yzc: 段许可更新：车停在第 start 步，在已许可范围 (start, limit] 内切出下一条任务，返回种类与终点步（含）。
-    /// yzc: 规则：第一个动作是 Wait → 连续 Wait 合成一条 Wait 任务；取放 / 换层 → 单步 InPlace；
+    /// yzc: 规则：第一个动作是 Wait → 连续 Wait 合成一条 Wait 任务；取 / 放 / 换层 → 单步 PickUp / DropOff / InPlace；
     /// yzc: 否则是一条直线：从 start+1 起一直延伸，遇到下一个 Turn90 / Turn180（拐点，车必须在此停稳）、Wait、原地动作、
     /// yzc: 折返（同轴反向）或许可末端就截止。例：A→B 直行、B 处 Turn90 到 C → 切成 [A..B]、[B..C..] 两条。
     /// </summary>
@@ -21,7 +21,9 @@ public static class DeviceTaskSplitter {
             while (e + 1 <= limit && r.Actions[e + 1]?.Kind == MoveKind.Wait) e++;
             return (DeviceTaskKind.Wait, e);
         }
-        if (first.Kind is MoveKind.PickUp or MoveKind.DropOff or MoveKind.ChangeLayer) return (DeviceTaskKind.InPlace, s);
+        if (first.Kind == MoveKind.PickUp) return (DeviceTaskKind.PickUp, s);
+        if (first.Kind == MoveKind.DropOff) return (DeviceTaskKind.DropOff, s);
+        if (first.Kind == MoveKind.ChangeLayer) return (DeviceTaskKind.InPlace, s);
 
         int end = s;
         while (end + 1 <= limit) {

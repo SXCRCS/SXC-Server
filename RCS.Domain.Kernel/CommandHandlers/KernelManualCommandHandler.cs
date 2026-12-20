@@ -68,13 +68,13 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 {
                     KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.SetCellGoods
                         or KernelManualAction.DisableCharger or KernelManualAction.EnableCharger => ("cell", command.Cell ?? ""),
-                    KernelManualAction.CancelJob => ("job", command.JobId ?? ""),
+                    KernelManualAction.CancelJob or KernelManualAction.ResendJob or KernelManualAction.UnbindJob or KernelManualAction.RebindJob or KernelManualAction.ChangeEnd => ("job", command.JobId ?? ""),
                     KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch => ("site", options.SiteId),
                     _ => ("vehicle", command.Vehicle?.ToString() ?? ""),
                 };
                 string evidence = JsonSerializer.Serialize(new
                 {
-                    action = command.Action.ToString(), vehicle = command.Vehicle, cell = command.Cell, layer = command.Layer, jobId = command.JobId, backMm = command.BackMm,
+                    action = command.Action.ToString(), vehicle = command.Vehicle, cell = command.Cell, layer = command.Layer, jobId = command.JobId, loaded = command.Loaded, backMm = command.BackMm,
                     immediate = command.Immediate, done = r.Done, message = r.Message,
                 });
                 await userOps.AppendAsync(new KernelUserOp(opId, options.SiteId, command.Action.ToString(), targetType, targetId,
@@ -107,7 +107,8 @@ namespace Kean.Domain.Kernel.CommandHandlers
 
             bool needVehicle = c.Action is not (KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.SetCellGoods
                 or KernelManualAction.CancelJob or KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch
-                or KernelManualAction.RegisterAllPositions or KernelManualAction.DisableCharger or KernelManualAction.EnableCharger);
+                or KernelManualAction.ResendJob or KernelManualAction.UnbindJob or KernelManualAction.RebindJob
+                or KernelManualAction.ChangeEnd or KernelManualAction.RegisterAllPositions or KernelManualAction.DisableCharger or KernelManualAction.EnableCharger);
             VehicleView? v = null;
             if (needVehicle)
             {
@@ -284,10 +285,21 @@ namespace Kean.Domain.Kernel.CommandHandlers
                         return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, "派车执行器未运行", nameof(ErrorCode.Precondition));
                     if (string.IsNullOrWhiteSpace(c.JobId))
                         return ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.请求号不允许空, c.JobId, "作业号不允许空");
+                    s.Bridge?.NoteCancelledBy(c.JobId!, op);   // 先记：作业一作废，桥接随时会结束业务单
                     var res = await s.Coordinator.CancelJobAsync(c.JobId!, s.NowTick, false, reason).ConfigureAwait(false);
+                    if (res.State == CancelJobState.Rejected) s.Bridge?.NoteCancelledBy(c.JobId!, null);
                     return res.State != CancelJobState.Rejected
                         ? ManualOutcome.Ok($"{res.State}：{res.Reason}")
                         : ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.内核拒绝, $"{c.JobId}：{res.Reason}", $"{res.State}：{res.Reason}");
+                }
+                case KernelManualAction.ResendJob or KernelManualAction.UnbindJob or KernelManualAction.RebindJob or KernelManualAction.ChangeEnd:
+                {
+                    if (s.Bridge == null)
+                        return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, "派车执行器未运行", nameof(ErrorCode.Precondition));
+                    if (string.IsNullOrWhiteSpace(c.JobId))
+                        return ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.请求号不允许空, c.JobId, "作业号不允许空");
+                    var (done, message) = c.Action == KernelManualAction.ChangeEnd ? await s.Bridge.ChangeEndAsync(c.JobId!, c.Cell).ConfigureAwait(false) : await s.Bridge.ManualStepAsync(c.Action, c.JobId!, c.Loaded).ConfigureAwait(false);
+                    return done ? ManualOutcome.Ok(message) : ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.内核拒绝, $"{c.JobId}：{message}", message, nameof(ErrorCode.Conflict));
                 }
                 case KernelManualAction.ClearOrphan:
                     if (s.Coordinator == null)

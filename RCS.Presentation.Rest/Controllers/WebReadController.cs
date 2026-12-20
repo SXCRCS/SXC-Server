@@ -84,8 +84,8 @@ public sealed class WebReadController(IWebReadSite scope, KernelOptions options,
             return Ok(await query.GetAsync(site, limit, stop));
         }, "limit");
 
-    [HttpGet("kernel/flows/business"), Menu(Menus.Orders)]
-    // limit：最近窗口（监控页需关注面板）；controlIds：业务单据页当前页的单号，翻到任意历史页都能对上。二者只能传一个。
+    [HttpGet("kernel/flows/business"), Menu(Menus.Orders, Menus.ControlHis)]
+    // limit：最近窗口（监控页需关注面板）；controlIds：业务单据页 / 历史任务记录页当前页的单号，翻到任意历史页都能对上。二者只能传一个。
     public Task<IActionResult> Business([FromServices] IBusinessFlowQuery query, [FromQuery] int? limit = null,
         [FromQuery] string? controlIds = null) =>
         Read(false, async (site, stop) =>

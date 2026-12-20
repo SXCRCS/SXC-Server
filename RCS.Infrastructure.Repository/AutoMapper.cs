@@ -474,6 +474,7 @@ namespace Kean.Infrastructure.Repository
             CreateMap<DeviceTaskModel, device_task>().ReverseMap();
             // 设备任务归档：device_task → device_task_his（列同名，按名映射）
             CreateMap<device_task, device_task_his>();
+            CreateMap<device_task_his, DeviceTaskModel>();
             CreateMap<KernelJobModel, kernel_job>().ReverseMap();
             CreateMap<OutboxMsgModel, outbox_msg>().ReverseMap();
             CreateMap<KernelAuditModel, kernel_audit>().ReverseMap();
@@ -506,7 +507,8 @@ namespace Kean.Infrastructure.Repository
                     entity.task_level,
                     entity.create_time,
                     entity.Rms_Id,
-                    string.IsNullOrWhiteSpace(entity.job_id) ? null : entity.job_id.Trim()))
+                    string.IsNullOrWhiteSpace(entity.job_id) ? null : entity.job_id.Trim(),
+                    entity.remark))
                 .ForAllMembers(options => options.Ignore());
         }
 

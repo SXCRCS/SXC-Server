@@ -2,6 +2,7 @@ using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Kean.Domain.Kernel.Runtime;
 
@@ -43,6 +44,16 @@ internal sealed class GoodsState
     public static bool IsSameGroup(string? a, string? b) =>
         a != null && b != null && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>有货的格（不可变副本，有货态没变就一直是同一个对象）</summary>
+    public IReadOnlySet<int> Loaded()
+    {
+        if (_loaded is null || _loadedVersion != Version)
+            (_loaded, _loadedVersion) = (Enumerable.Range(0, Cells.Length).Where(i => Cells[i]).ToHashSet(), Version);
+        return _loaded;
+    }
+    private HashSet<int>? _loaded;
+    private long _loadedVersion = -1;
+
     public bool GetCell(int cellIdx) => cellIdx >= 0 && cellIdx < Cells.Length && Cells[cellIdx];
 
     public void Reset()
@@ -51,6 +62,7 @@ internal sealed class GoodsState
         _groupLoadedCount.Clear();
         _blockedCache.Clear();
         _loadedCount = 0;
+        _loaded = null;
         Version = 0;
     }
 

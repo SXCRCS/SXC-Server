@@ -178,9 +178,9 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     }
 
     /// <summary>
-    /// shk：原地取 / 放货（顶升 / 放下），业务桥接在段完成后调用；投进该车邮箱执行，返回车的完成结果（条件不满足立即返回原因）【迁移方案§2.3.12 E-3】
+    /// shk：原地取 / 放货（顶升 / 放下），业务桥接在段完成后调用；claim = 作业认领版本，记进指令台账供重启后核对，人工单步取放不传；投进该车邮箱执行，返回车的完成结果（条件不满足立即返回原因）【迁移方案§2.3.12 E-3】
     /// </summary>
-    public Task<VehicleServiceResult> ServiceAsync(int rmsId, MoveKind kind) {
+    public Task<VehicleServiceResult> ServiceAsync(int rmsId, MoveKind kind, long? claim = null) {
         if (_disposed) return Task.FromResult(new VehicleServiceResult(false, "网关已关闭"));
         if (!_exec.TryGetValue(rmsId, out var e)) return Task.FromResult(new VehicleServiceResult(false, $"车 {rmsId} 未登记到网关"));
         var tcs = new TaskCompletionSource<VehicleServiceResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -188,7 +188,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
         _services[tcs] = 0;
         _ = tcs.Task.ContinueWith(done => _services.TryRemove(tcs, out _), TaskScheduler.Default);
         if (_disposed) { tcs.TrySetResult(new VehicleServiceResult(false, "网关已关闭")); return tcs.Task; }
-        if (!TryPost(rmsId, () => e.StartServiceAsync(kind, tcs), out var reason)) tcs.TrySetResult(new VehicleServiceResult(false, $"车 {rmsId} 服务被拒：{reason}"));
+        if (!TryPost(rmsId, () => e.StartServiceAsync(kind, claim, tcs), out var reason)) tcs.TrySetResult(new VehicleServiceResult(false, $"车 {rmsId} 服务被拒：{reason}"));
         return tcs.Task;
     }
 

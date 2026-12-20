@@ -71,11 +71,11 @@ namespace Kean.Domain.Device
             var instruction = (await instructionRepository.GetInstructions(("Task", task))).FirstOrDefault();
             if (instruction != null)
             {
-                await commandBus.Execute(new ManualDeleteCommand { Id = -instruction.Id });
+                await commandBus.Execute(new ManualDeleteCommand { Id = -instruction.Id, Operator = "WMS" });
             }
             else
             {
-                await interfaceService.SyncOutput("WMS", "DeleteIO", null, null, task);
+                await interfaceService.SyncOutput("WMS", "DeleteIO", null, "WMS", task);
             }
             return notification.FirstOrDefault() == null;
         }

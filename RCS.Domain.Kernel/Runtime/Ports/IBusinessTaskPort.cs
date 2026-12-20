@@ -33,5 +33,12 @@ public interface IBusinessTaskPort
     /// <summary>人工取 / 放货后回写货位有货状态并推前端（不关联业务任务，不回告 WMS，不改条码与占用标记）</summary>
     Task SetCellLoadedAsync(string cellCode, bool loaded);
     Task FinishAsync(BusinessTask task, int rmsId);
-    Task CancelledAsync(BusinessTask task);
+    /// <summary>取消任务：归档删行，结束指令组并通知 WMS 取消；cancelledBy = 取消人，空 = 不是人工在内核取消的</summary>
+    Task CancelledAsync(BusinessTask task, string? cancelledBy = null);
+    /// <summary>WMS 已下发、四向车还没做完的控制单</summary>
+    Task<IReadOnlyList<OpenControl>> OpenControlsAsync() => Task.FromResult<IReadOnlyList<OpenControl>>([]);
+    /// <summary>批量写任务备注（等待原因的代码和参数；"-" = 没有）</summary>
+    Task UpdateRemarksAsync(IReadOnlyList<(long TaskNo, string Remark)> items) => Task.CompletedTask;
+    /// <summary>改终点：rms_tasks 和 WMS 控制单一起改</summary>
+    Task ChangeEndAsync(BusinessTask task, string endCell) => Task.CompletedTask;
 }

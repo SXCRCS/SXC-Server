@@ -18,9 +18,10 @@ namespace Kean.Infrastructure.Repository
          * 实现 Kean.Domain.Device.Repositories.IRMSTaskHisRepository.ArchiveRmsTask 方法
          * 开始时间 = 完成任务的这台车收到第一段命令的时刻（换过车的不算前一台车）；没有分段记录时用 rms_tasks.start_time（作业派给车的时刻）
          * 已结束的分段会定时迁入 device_task_his，第一段多半已在历史表，两张表取较早的
+         * 完成的当前货位记终点；取消的货不一定到了终点，保留原值
          * 历史表主键沿用 rms_tasks.Task_id，重复归档覆盖
          */
-        public async Task ArchiveRmsTask(long taskNo, DateTime endTime)
+        public async Task ArchiveRmsTask(long taskNo, DateTime endTime, int status)
         {
             foreach (var task in (await database.From<rms_tasks>().Where(t => t.Task_no == taskNo).Select()).ToList())
             {
@@ -54,11 +55,11 @@ namespace Kean.Infrastructure.Repository
                         Start_cell = task.Start_cell,
                         End_Device = task.End_Device,
                         End_Cell = task.End_Cell,
-                        Current_Cell = task.End_Cell,
+                        Current_Cell = status == 999 ? task.End_Cell : task.Current_Cell,
                         Rms_Id = task.Rms_Id,
                         Rms_no = task.Rms_no,
                         pallet_barcode = task.pallet_barcode,
-                        status = 999,
+                        status = status,
                         origin_pallet_barcode = task.origin_pallet_barcode,
                         deal_flag = task.deal_flag,
                         task_level = task.task_level,

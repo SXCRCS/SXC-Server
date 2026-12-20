@@ -542,12 +542,12 @@ namespace Kean.Infrastructure.Interface.Wms
 
 
 
-        public async Task<int> DeleteIO(int id)
+        public async Task<int> DeleteIO(int id, string cancelledBy)
         {
             // 还没拆分指令就取消的任务直接走这里删行：先按取消（900）归档，历史里不缺单
             if (await database.From<IO_CONTROL>().Where(c => c.CONTROL_ID == id).Single() is { } row && !(row.CONTROL_STATUS >= 900))
             {
-                await CancelTask(id);
+                await CancelTask(id, cancelledBy);
             }
             var res = await database.From<IO_CONTROL>()
                           .Where(c => c.CONTROL_ID == id)
@@ -596,7 +596,7 @@ namespace Kean.Infrastructure.Interface.Wms
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.CancelTask 方法
          */
-        public async Task CancelTask(int id)
+        public async Task CancelTask(int id, string cancelledBy)
         {
             await database.From<IO_CONTROL>()
                 .Where(c => c.CONTROL_ID == id)
@@ -605,7 +605,7 @@ namespace Kean.Infrastructure.Interface.Wms
                     CONTROL_STATUS = 900,
                     CONTROL_END_TIME = DateTime.Now
                 });
-            await ArchiveTask(id);
+            await ArchiveTask(id, cancelledBy);
         }
 
         /*
@@ -818,12 +818,17 @@ namespace Kean.Infrastructure.Interface.Wms
         /// 把 IO_CONTROL 当前行记到 IO_CONTROL_HIS。历史表以 CONTROL_ID 为主键：已有就覆盖，所以完成、异常完成先后各归档一次也只留一行。
         /// 开始时间 = 接单时间，结束时间 = 写 900 / 999 的时刻；历史表的时间列是文本，固定写 yyyy-MM-dd HH:mm:ss，日报和业务留痕按它解析
         /// </summary>
-        private async Task<int> ArchiveTask(int id)
+        private async Task<int> ArchiveTask(int id, string cancelledBy = null)
         {
             var task = await database.From<IO_CONTROL>().Where(c => c.CONTROL_ID == id).Single();
             if (task == null)
             {
                 return 0;
+            }
+            var remark = task.CONTROL_REMARK;
+            if (!string.IsNullOrEmpty(cancelledBy))
+            {
+                remark = (string.IsNullOrWhiteSpace(remark) || remark == "-" ? "" : remark + "；") + "取消人：" + cancelledBy;
             }
             await database.From<IO_CONTROL_HIS>().Where(c => c.CONTROL_ID == id).Delete();
             await database.From<IO_CONTROL_HIS>()
@@ -845,7 +850,7 @@ namespace Kean.Infrastructure.Interface.Wms
                     ERROR_TEXT = task.ERROR_TEXT,
                     CONTROL_BEGIN_TIME = task.CONTROL_BEGIN_TIME?.ToString("yyyy-MM-dd HH:mm:ss"),
                     CONTROL_END_TIME = task.CONTROL_END_TIME?.ToString("yyyy-MM-dd HH:mm:ss"),
-                    CONTROL_REMARK = task.CONTROL_REMARK,
+                    CONTROL_REMARK = remark,
                     CONTROL_BATCH = task.CONTROL_BATCH,
                     GOODS_BARCODE = task.GOODS_BARCODE,
                     DEVICE_CODE = task.DEVICE_CODE,

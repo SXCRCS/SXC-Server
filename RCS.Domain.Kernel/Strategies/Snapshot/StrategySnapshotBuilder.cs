@@ -124,7 +124,7 @@ public sealed class StrategySnapshotBuilder
 
             // yzc: 【章节12-Shk-策略模块】E-12：不可派标记唯一映射（DispatchUnknown 取独立标志、CancelPending 置取消位、待终点确认单独成位）
             var blocks = DispatchEligibility.Blocks(v, ks.RunState);
-            if (v is { IdleConfirmed: true, Carrying: true }) blocks |= VehicleBlock.ManualRequired;   // 车上有货：只能由送货段接着用，不派新任务
+            if (v is { IdleConfirmed: true, Carrying: true } or { UnknownGoods: true }) blocks |= VehicleBlock.ManualRequired;   // 车上有货：只能由送货段接着用，不派新任务
 
             activeByVehicle.TryGetValue(v.RmsId, out var claim);
             DispatchPurpose? purpose = claim is null ? null : claim.Kind switch

@@ -8,7 +8,9 @@ public static class HistoryProjection
         var facts = j.Events.Where(f => f.Claim == j.Claim).OrderBy(f => f.Seq).ToArray();
         var claimants = facts.Where(e => e.Vehicle != null).Select(e => e.Vehicle)
             .Concat(j.Moves.Select(m => (int?)m.Vehicle)).Append(j.Vehicle).Where(i => i != null).Distinct().ToArray();
-        int? vehicle = claimants.Length == 1 ? claimants[0] : null;
+        var terminal = j.Status is "Completed" or "Cancelled";
+        // 未结束的作业只认当前认领的车：已与车解绑的（待人工）不能再从移动记录推回原来的车；已结束的才按留痕推断
+        int? vehicle = !terminal ? j.Vehicle : claimants.Length == 1 ? claimants[0] : null;
         var timeline = new List<FlowEvent>{ new(j.CreatedUtc, "Created", "作业已登记") };
         foreach (var e in j.Events.OrderBy(e => e.Seq))
         {
@@ -20,7 +22,6 @@ public static class HistoryProjection
             timeline.Add(new(e.Utc, e.Type, $"认领 v{e.Claim} · {text}" + (e.Vehicle is int car ? $" · 车 {car}" : "")));
         }
         var steps = new List<FlowStep> { new("created","作业登记","Done",j.CreatedUtc,j.CreatedUtc,null,"kernel_job.created_at_utc") };
-        var terminal = j.Status is "Completed" or "Cancelled";
         var exception = j.Status is "ManualRequired" or "Closing" or "Cancelled";
         bool waiting = j.Status == "New";
         FlowStep Node(string id, string label, string kind, bool current = false)

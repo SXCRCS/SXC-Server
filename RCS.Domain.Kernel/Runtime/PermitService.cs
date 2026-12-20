@@ -27,6 +27,7 @@ internal sealed class PermitService
     private readonly KernelJournal _journal;
     private readonly VehicleFlags _flags;
     private readonly LeaseService _leases;
+    private readonly LaneIndex _lanes;
     private readonly GoodsState _goods;
     private readonly List<PermitPush> _pushes;
     // 单写者线程复用缓冲，减少 EvaluatePermit 高频调用时的临时集合分配
@@ -48,6 +49,7 @@ internal sealed class PermitService
         _journal = ctx.Journal;
         _flags = flags;
         _leases = leases;
+        _lanes = ctx.Lanes;
         _goods = goods;
         _pushes = ctx.Pushes;
     }
@@ -187,6 +189,12 @@ internal sealed class PermitService
         if (_goods.LoadBlocksCell(v, cell)) return new PermitBlocker(null, s, WaitReason.Quarantined);
         foreach (var o in others)
             if (o.Occ.Contains(cell)) return new PermitBlocker(o.U.RmsId, s, WaitReason.Occupied);
+        // 子通道 / 子轨道里两台车不能挨着：要新进的格，前后相邻格（保护格）上有别的车身就等。两台车的保护格可以重叠，所以中间空一格就放行；
+        // 已经占着的格不查：已经挨着的车（升级前停下的、人工登记的）能转向、能开走
+        if (!myOcc.Contains(cell))
+            foreach (int c in _lanes.GuardOf(cell))
+                foreach (var o in others)
+                    if (o.Occ.Contains(c)) return new PermitBlocker(o.U.RmsId, s, WaitReason.Occupied);
 
         // yzc: ② 顺序让行：他车在该格的原计划窗口更早、还没走到该格 → 让行（数据源 = 预约表原窗口）。
         // yzc:    20261202 严格顺序：原窗口过期也照样让行。所有等待边都从计划时间晚的指向计划时间早的，等待图无环，晚点只造成等待；
