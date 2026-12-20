@@ -45,10 +45,10 @@ namespace Kean.Domain.Kernel
         /// <summary>满电电量：LeaveWhenFull = true 时充到它就结束并离桩；须大于触发线</summary>
         public double ResumeThreshold { get; set; } = 90;
 
-        /// <summary>关机保护线（%）：低于它告警（车辆自己关机）</summary>
+        /// <summary>关机保护线（%）：低于它不再自动派去充电，告警等人工（车辆自己关机）</summary>
         public double ShutdownSoc { get; set; } = 5;
 
-        /// <summary>低电量保护线（%）：低于它不派车、不自动充电，告警等人工切手动遥控到充电位</summary>
+        /// <summary>低电量保护线（%）：低于它不派搬运、不让位移车，只派去充电</summary>
         public double ProtectSoc { get; set; } = 20;
 
         /// <summary>工作电量（%）：低于它空闲 IdleWaitLowSec 秒去充，达到它空闲 IdleWaitHighSec 秒去充；充电中的车达到它可被新任务叫走</summary>

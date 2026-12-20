@@ -33,6 +33,10 @@ namespace Kean.Domain.Kernel.Commands
         SetCellGoods,
         /// <summary>shk 2026-12-18：人工按层移车（手动换层开关关）：车号 + 目标层（Layer），系统按层均衡的选点规则（LayerParking）在目标层选停车格后同 Move 提交。放末尾，不改已有动作的数值</summary>
         MoveToLayer,
+        /// <summary>停用充电位（格码）：不再派车去该桩；正在去的车取消充电作业、由下一次充电评估重新选桩，已在桩上的车不受影响</summary>
+        DisableCharger,
+        /// <summary>启用充电位（格码）</summary>
+        EnableCharger,
     }
 
     /// <summary>

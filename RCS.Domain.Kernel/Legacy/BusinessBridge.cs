@@ -303,6 +303,7 @@ public sealed class BusinessBridge
                 JobStatus.Claimed or JobStatus.Queued => 1,
                 JobStatus.Dispatched => arrived ? 2 : 1,
                 JobStatus.PickedUp => arrived ? 4 : 3,
+                JobStatus.ManualRequired when j.ClaimedBy is null => r.Status,   // 已与车解绑：只清车号，人工才能完成指令组
                 _ => null,
             };
             if (want is int w)
@@ -383,8 +384,8 @@ public sealed class BusinessBridge
     private static string ManualText(JobRecord j, BusinessTask r) => j switch
     {
         { ClaimedBy: int rms } => $"车 {rms} 执行异常，待人工处理",
-        { Segment: 1 } => $"起点 {r.StartCell} 没有取到货，请核对货位库存后取消任务",
-        _ => "已与车解绑、货不在车上，请核对货物位置后取消任务",
+        { Segment: 1 } => $"起点 {r.StartCell} 没有取到货（取货空），请核对后完成指令组",
+        _ => "已与车解绑、货不在车上，请核对货物位置后完成或删除指令组",
     };
 
     /// <summary>shk：段 1 到起点：顶升（车已载货则跳过）→ 起点货位回写 → status 3 → ConfirmPickup 提交段 2【迁移方案§2.3.12 E-3】。空顶不算取货</summary>

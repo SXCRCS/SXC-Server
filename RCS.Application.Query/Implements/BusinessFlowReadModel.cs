@@ -1,152 +1,178 @@
 #nullable enable
-using Dapper;
 using Kean.Infrastructure.Database.Repository.Default;
+using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Kean.Infrastructure.Database.Repository.Wms;
+using Kean.Infrastructure.Database.Repository.Wms.Entities;
 using System;
 using System.Collections.Generic;
-using System.Data;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Kean.Application.Query.Implements;
 
-// 旧控制单、设备段没有 site_id。只支持 WMS 与 Default 共用的单站 SQL Server。
-// 在现有事务上走参数化、可取消的 Dapper 只读查询；实时优先读 T_DEVICE_TASK，
-// 完成后自动回退读 business_flow_segment，并关联 business_flow_trace 补齐入库 PLC 扫码时间。
+// 控制单 → 设备段 → 作业 → 移动请求 → 路线，逐层查出来在内存里拼成行。
+// 实时优先读 T_DEVICE_TASK，完成后回退读 business_flow_segment，并关联 business_flow_trace 补齐入库 PLC 扫码时间。
 internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
 {
     internal const int DeviceLimit = 12;
     internal const int MoveLimit = 4;
 
-    // 两种范围共用一份 SQL：最近窗口（监控页需关注面板）或指定控制单号（业务单据页当前页）。
-    private static readonly string Recent = Sql.Replace("/*SCOPE*/", "IS NOT NULL");
-    private static readonly string Selected = Sql.Replace("/*SCOPE*/", "IN @Ids");
+    private sealed record Order(int Id, int? Kind, int? State, string? Wh1, string? Point1, string? Wh2, string? Point2, string? Barcode,
+        string? ManageId, string? MaterialName, string? ErrorText, DateTime? Began, DateTime? Ended, int Archive)
+    {
+        internal bool Done => State == 900 || (State == 999 && Ended != null);
+    }
 
-    private const string Sql = """
-        ;WITH controls AS (
-          SELECT CONTROL_ID AS Id, CONTROL_TASK_TYPE AS Kind, CONTROL_STATUS AS State,
-                 START_WAREHOUSE_CODE AS Wh1, START_DEVICE_CODE AS Point1,
-                 END_WAREHOUSE_CODE AS Wh2, END_DEVICE_CODE AS Point2,
-                 STOCK_BARCODE AS Barcode, MANAGE_ID AS ManageId,
-                 MATERIALNAME AS MaterialName, ERROR_TEXT AS ErrorText,
-                 CONTROL_BEGIN_TIME AS Began, CONTROL_END_TIME AS Ended, 0 AS Archive
-          FROM dbo.IO_CONTROL WHERE CONTROL_ID /*SCOPE*/
-          UNION ALL
-          SELECT h.CONTROL_ID, h.CONTROL_TASK_TYPE, h.CONTROL_STATUS,
-                 h.START_WAREHOUSE_CODE,h.START_DEVICE_CODE,h.END_WAREHOUSE_CODE,h.END_DEVICE_CODE,
-                 h.STOCK_BARCODE, h.MANAGE_ID, h.MATERIALNAME, h.ERROR_TEXT,
-                 COALESCE(TRY_CONVERT(datetime2(7), t.B, 126), TRY_CONVERT(datetime2(7), t.B, 121), TRY_CONVERT(datetime2(7), t.B, 111)),
-                 COALESCE(TRY_CONVERT(datetime2(7), t.E, 126), TRY_CONVERT(datetime2(7), t.E, 121), TRY_CONVERT(datetime2(7), t.E, 111)), 1
-          FROM dbo.IO_CONTROL_HIS h
-          CROSS APPLY (SELECT NULLIF(LTRIM(RTRIM(h.CONTROL_BEGIN_TIME)), N'') AS B,
-                              NULLIF(LTRIM(RTRIM(h.CONTROL_END_TIME)), N'') AS E) t
-          WHERE h.CONTROL_ID /*SCOPE*/ AND (h.INTERFACE2 IS NULL OR h.INTERFACE2 <> '2')
-            AND NOT EXISTS (SELECT 1 FROM dbo.IO_CONTROL a WHERE a.CONTROL_ID=h.CONTROL_ID)
-        ), ranked AS (
-          SELECT c.*, COUNT_BIG(*) OVER (PARTITION BY Id) AS Copies,
-                 ROW_NUMBER() OVER (PARTITION BY Id ORDER BY
-                    CASE WHEN State=999 AND Ended IS NOT NULL THEN 0 ELSE 1 END,
-                    Ended DESC, Kind, Began DESC, State, Wh1, Point1, Wh2, Point2) AS rn
-          FROM controls c
-        ), page AS (
-          SELECT TOP (@Limit) *, ROW_NUMBER() OVER (ORDER BY Archive,
-            CASE WHEN State=900 OR (State=999 AND Ended IS NOT NULL) THEN 1 ELSE 0 END,
-            COALESCE(Ended,Began) DESC, Id DESC) AS SortKey
-          FROM ranked WHERE rn=1 ORDER BY SortKey
-        )
-        SELECT p.Id,p.Kind,p.State,p.Wh1,p.Point1,p.Wh2,p.Point2,p.Barcode,p.ManageId,p.MaterialName,p.ErrorText,p.Began,p.Ended,p.Archive,p.Copies,
-               ft.plc_scan_at_local AS PlcScanAt, ft.plc_scan_device AS PlcScanDevice, ft.wms_received_at_local AS WmsReceivedAt,
-               d.DeviceId,d.Ord,d.TaskType,d.Number,d.DeviceState,
-               d.StartDevice,d.EndDevice,d.TaskTime,d.StartTime,d.EndTime,d.SavedJobId,d.FromSnapshot,
-               d.SameNumber,t.Bindings,CASE WHEN t.BoundGroup=p.Id THEN t.BoundId END AS BoundId,t.Created,
-               j.job_id AS JobId,j.kind AS JobKind,j.status AS JobState,j.claim_version AS Claim,
-               j.claimed_by AS ClaimedBy,j.request_id AS CurrentRequest,j.order_time_utc AS OrderUtc,
-               j.updated_at_utc AS UpdatedUtc,j.created_at_utc AS CreatedUtc,
-               m.request_id AS RequestId,m.rms_id AS Vehicle,m.segment AS Segment,m.state AS MoveState,
-               m.outcome AS Outcome,m.submitted_at_utc AS SubmittedUtc,m.updated_at_utc AS MoveUtc,
-               r.route_id AS RouteId,r.last_step AS LastStep,
-               CASE WHEN v.confirmed_route_id=r.route_id THEN v.confirmed_step END AS Confirmed,
-               CASE WHEN v.granted_route_id=r.route_id THEN v.granted_step END AS Granted
-        FROM page p
-        LEFT JOIN dbo.business_flow_trace ft ON ft.control_id = p.Id
-        OUTER APPLY (
-          SELECT TOP (@DeviceRows)
-                 x.DeviceId, x.Ord, x.TaskType, x.Number, x.DeviceState,
-                 x.StartDevice, x.EndDevice, x.TaskTime, x.StartTime, x.EndTime,
-                 x.SavedJobId, x.FromSnapshot,
-                 COUNT_BIG(*) OVER (PARTITION BY x.Number) AS SameNumber
-          FROM (
-            SELECT a.TASK_ID AS DeviceId, a.TASK_ORDER AS Ord, a.TASK_TYPE AS TaskType,
-                   a.TASK_NUMBER AS Number, a.TASK_STATUS AS DeviceState,
-                   a.TASK_START_DEVICE AS StartDevice, a.TASK_END_DEVICE AS EndDevice,
-                   a.TASK_TIME AS TaskTime, a.START_TIME AS StartTime, a.END_TIME AS EndTime,
-                   CAST(NULL AS NVARCHAR(64)) AS SavedJobId, 0 AS FromSnapshot
-            FROM dbo.T_DEVICE_TASK a
-            WHERE p.Archive = 0 AND p.Copies = 1 AND a.TASK_GROUP = p.Id
-            UNION ALL
-            SELECT s.task_id AS DeviceId, s.task_order AS Ord, s.task_type AS TaskType,
-                   s.task_number AS Number, s.status AS DeviceState,
-                   s.start_device AS StartDevice, s.end_device AS EndDevice,
-                   s.created_at_local AS TaskTime, s.started_at_local AS StartTime, s.ended_at_local AS EndTime,
-                   s.job_id AS SavedJobId, 1 AS FromSnapshot
-            FROM dbo.business_flow_segment s
-            WHERE p.Copies = 1 AND s.control_id = p.Id
-              AND NOT EXISTS (
-                SELECT 1 FROM dbo.T_DEVICE_TASK live
-                WHERE p.Archive = 0 AND live.TASK_GROUP = p.Id
-              )
-          ) x
-          ORDER BY x.Ord, x.DeviceId
-        ) d
-        OUTER APPLY (
-          SELECT COUNT_BIG(*) AS Bindings, MAX(b.Relative_task_no) AS BoundGroup,
-                 MAX(b.job_id) AS BoundId, MAX(b.create_time) AS Created
-          FROM dbo.rms_tasks b
-          WHERE d.FromSnapshot = 0 AND d.Number > 0 AND b.Task_no = d.Number
-        ) t
-        LEFT JOIN dbo.kernel_job j ON j.site_id=@Site AND j.site_id COLLATE Latin1_General_100_BIN2 = @Site
-          AND DATALENGTH(j.site_id) = DATALENGTH(@Site) AND d.SameNumber = 1
-          AND (
-            (d.FromSnapshot = 0 AND t.Bindings = 1 AND t.BoundGroup = p.Id AND j.job_id = t.BoundId)
-            OR (d.FromSnapshot = 0 AND t.Bindings = 0 AND d.DeviceState = N'Completed'
-                AND d.TaskType = N'LanewayVirtual' AND d.Number > 0
-                AND j.job_id = N'RMS-' + CAST(d.Number AS NVARCHAR(32)))
-            OR (d.FromSnapshot = 1 AND d.SavedJobId IS NOT NULL AND j.job_id = d.SavedJobId)
-          )
-        OUTER APPLY (
-          SELECT TOP (@MoveRows) a.request_id,a.rms_id,a.segment,a.state,a.outcome,a.submitted_at_utc,
-                 a.updated_at_utc,a.current_route_id,a.expected_build_id,a.expected_config_version
-          FROM dbo.move_request a WHERE a.site_id=@Site AND a.site_id COLLATE Latin1_General_100_BIN2 = @Site
-          AND DATALENGTH(a.site_id) = DATALENGTH(@Site) AND a.job_id=j.job_id
-            AND a.claim_version=j.claim_version AND j.claim_version>0
-          ORDER BY a.segment,a.submitted_at_utc,a.request_id
-        ) m
-        LEFT JOIN dbo.route r ON r.site_id=@Site AND r.site_id COLLATE Latin1_General_100_BIN2 = @Site
-          AND DATALENGTH(r.site_id) = DATALENGTH(@Site) AND r.route_id=m.current_route_id AND r.job_id=j.job_id
-          AND r.claim_version=j.claim_version AND r.request_id=m.request_id AND r.rms_id=m.rms_id
-          AND r.build_id=m.expected_build_id AND r.config_version=m.expected_config_version
-        LEFT JOIN dbo.vehicle_runtime v ON m.state='Admitted' AND v.site_id=@Site AND v.site_id COLLATE Latin1_General_100_BIN2 = @Site
-          AND DATALENGTH(v.site_id) = DATALENGTH(@Site) AND v.job_id=j.job_id
-          AND v.claim_version=j.claim_version AND v.rms_id=r.rms_id AND v.current_route_id=r.route_id
-          AND v.active_request_id=m.request_id
-        ORDER BY p.SortKey,d.Ord,d.DeviceId,m.segment,m.submitted_at_utc,m.request_id;
-        """;
+    private sealed record Segment(int OrderId, int DeviceId, int Ord, string? TaskType, int Number, string? State, string? StartDevice, string? EndDevice,
+        DateTime? TaskTime, DateTime? StartTime, DateTime? EndTime, string? SavedJobId, int FromSnapshot);
 
-    internal Task<IReadOnlyList<TraceRow>> ReadRecentAsync(string site, int limit, CancellationToken stop) =>
-        ReadAsync(Recent, new { Site = WebReadSite.SiteKey(site), Limit = limit, DeviceRows = DeviceLimit + 1, MoveRows = MoveLimit + 1 }, stop);
+    private static Order Live(IO_CONTROL c) => new(c.CONTROL_ID, c.CONTROL_TASK_TYPE, c.CONTROL_STATUS, c.START_WAREHOUSE_CODE, c.START_DEVICE_CODE,
+        c.END_WAREHOUSE_CODE, c.END_DEVICE_CODE, c.STOCK_BARCODE, c.MANAGE_ID, c.MATERIALNAME, c.ERROR_TEXT, c.CONTROL_BEGIN_TIME, c.CONTROL_END_TIME, 0);
 
-    internal Task<IReadOnlyList<TraceRow>> ReadSelectedAsync(string site, IReadOnlyCollection<int> controlIds, CancellationToken stop) =>
-        ReadAsync(Selected, new { Site = WebReadSite.SiteKey(site), Ids = controlIds, Limit = controlIds.Count,
-            DeviceRows = DeviceLimit + 1, MoveRows = MoveLimit + 1 }, stop);
+    private static Order Archived(IO_CONTROL_HIS c) => new(c.CONTROL_ID, c.CONTROL_TASK_TYPE, c.CONTROL_STATUS, c.START_WAREHOUSE_CODE, c.START_DEVICE_CODE,
+        c.END_WAREHOUSE_CODE, c.END_DEVICE_CODE, c.STOCK_BARCODE, c.MANAGE_ID, c.MATERIALNAME, c.ERROR_TEXT,
+        QueryHelper.ParseTime(c.CONTROL_BEGIN_TIME), QueryHelper.ParseTime(c.CONTROL_END_TIME), 1);
 
-    private async Task<IReadOnlyList<TraceRow>> ReadAsync(string sql, object parameters, CancellationToken stop)
+    /// <summary>最近窗口（监控页需关注面板）：先实时单，不够再补最近的历史单</summary>
+    internal async Task<IReadOnlyList<TraceRow>> ReadRecentAsync(string site, int limit, CancellationToken stop)
+    {
+        WebReadSite.RequireSharedDatabase(wms.Context, database.Context);
+        var live = (await wms.From<IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock).Select().ConfigureAwait(false)).Select(Live).ToList();
+        var history = new List<IO_CONTROL_HIS>();
+        if (live.Count < limit)
+        {
+            history.AddRange(await wms.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
+                .Where(h => h.INTERFACE2 == null || h.INTERFACE2 != "2")
+                .OrderBy(h => h.CONTROL_END_TIME, Infrastructure.Database.Order.Descending)
+                .Take(limit + live.Count)
+                .Select().ConfigureAwait(false));
+        }
+        return await ReadAsync(site, Page(live, history, limit), stop).ConfigureAwait(false);
+    }
+
+    /// <summary>指定控制单号（业务单据页当前页）</summary>
+    internal async Task<IReadOnlyList<TraceRow>> ReadSelectedAsync(string site, IReadOnlyCollection<int> controlIds, CancellationToken stop)
+    {
+        WebReadSite.RequireSharedDatabase(wms.Context, database.Context);
+        var ids = controlIds.ToArray();
+        var live = (await wms.From<IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock).Where(c => ids.Contains(c.CONTROL_ID)).Select().ConfigureAwait(false)).Select(Live).ToList();
+        var history = await wms.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(h => ids.Contains(h.CONTROL_ID) && (h.INTERFACE2 == null || h.INTERFACE2 != "2"))
+            .Select().ConfigureAwait(false);
+        return await ReadAsync(site, Page(live, history, ids.Length), stop).ConfigureAwait(false);
+    }
+
+    // 单子还在实时表里的以实时表为准；顺序：实时在前、没做完的在前、时间近的在前
+    private static List<Order> Page(List<Order> live, IEnumerable<IO_CONTROL_HIS> history, int limit)
+    {
+        var ids = live.Select(c => c.Id).ToHashSet();
+        return live.Concat(history.Where(h => !ids.Contains(h.CONTROL_ID)).Select(Archived))
+            .OrderBy(c => c.Archive).ThenBy(c => c.Done).ThenByDescending(c => c.Ended ?? c.Began).ThenByDescending(c => c.Id)
+            .Take(limit).ToList();
+    }
+
+    private async Task<List<Segment>> SegmentsAsync(List<Order> page)
+    {
+        var liveIds = page.Where(p => p.Archive == 0).Select(p => p.Id).ToArray();
+        var rows = (await QueryHelper.SelectIn(liveIds, part => database.From<T_DEVICE_TASK>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(t => part.Contains(t.TASK_GROUP)).Select()).ConfigureAwait(false))
+            .Select(a => new Segment(a.TASK_GROUP, a.TASK_ID, a.TASK_ORDER, a.TASK_TYPE, a.TASK_NUMBER, a.TASK_STATUS, a.TASK_START_DEVICE, a.TASK_END_DEVICE,
+                a.TASK_TIME, a.START_TIME, a.END_TIME, null, 0)).ToList();
+        var split = rows.Select(r => r.OrderId).ToHashSet();
+        rows.AddRange((await QueryHelper.SelectIn(page.Select(p => p.Id).Where(id => !split.Contains(id)), part => database.From<business_flow_segment>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(s => part.Contains(s.control_id)).Select()).ConfigureAwait(false))
+            .Select(s => new Segment(s.control_id, s.task_id, s.task_order, s.task_type, s.task_number, s.status, s.start_device, s.end_device,
+                s.created_at_local, s.started_at_local, s.ended_at_local, s.job_id, 1)));
+        return rows;
+    }
+
+    private async Task<IReadOnlyList<TraceRow>> ReadAsync(string site, List<Order> page, CancellationToken stop)
     {
         stop.ThrowIfCancellationRequested();
-        var local = database.Context;
-        await WebReadSite.RequireSharedDatabaseAsync(wms.Context, local, stop).ConfigureAwait(false);
-        var command = new CommandDefinition(WebReadSite.SiteGuard + sql, parameters, local.Transaction,
-            commandTimeout: 5, commandType: CommandType.Text, cancellationToken: stop);
-        return (await local.Connection.QueryAsync<TraceRow>(command).ConfigureAwait(false)).AsList();
+        var traces = (await QueryHelper.SelectIn(page.Select(p => p.Id), part => database.From<business_flow_trace>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(t => part.Contains(t.control_id)).Select()).ConfigureAwait(false)).ToDictionary(t => t.control_id);
+        var segments = await SegmentsAsync(page).ConfigureAwait(false);
+        var bindings = (await QueryHelper.SelectIn(segments.Where(s => s.FromSnapshot == 0 && s.Number > 0).Select(s => (long)s.Number),
+            part => database.From<rms_tasks>().Lock(Infrastructure.Database.Lock.NoLock).Where(t => part.Contains(t.Task_no)).Select()).ConfigureAwait(false)).ToLookup(t => t.Task_no);
+        stop.ThrowIfCancellationRequested();
+
+        // 设备段对应哪个作业：实时段看 rms_tasks 的绑定，任务行已清理的按任务号推，快照段用存下来的作业号
+        string? JobId(Segment s, bool unique)
+        {
+            if (!unique) return null;
+            if (s.FromSnapshot == 1) return s.SavedJobId;
+            var bound = s.Number > 0 ? bindings[s.Number].ToList() : [];
+            return bound.Count switch
+            {
+                1 when bound[0].Relative_task_no == s.OrderId => bound[0].job_id,
+                0 when s is { State: "Completed", TaskType: "LanewayVirtual", Number: > 0 } => "RMS-" + s.Number,
+                _ => null
+            };
+        }
+        var byOrder = segments.GroupBy(s => s.OrderId).ToDictionary(g => g.Key, g =>
+        {
+            var same = g.GroupBy(s => s.Number).ToDictionary(n => n.Key, n => n.Count());
+            return g.OrderBy(s => s.Ord).ThenBy(s => s.DeviceId).Take(DeviceLimit + 1)
+                .Select(s => (Row: s, Same: same[s.Number], JobId: JobId(s, same[s.Number] == 1))).ToList();
+        });
+
+        var jobs = (await QueryHelper.SelectIn(byOrder.Values.SelectMany(g => g).Select(s => s.JobId), part => database.From<kernel_job>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(j => j.site_id == site && part.Contains(j.job_id)).Select()).ConfigureAwait(false)).ToDictionary(j => j.job_id);
+        var moves = (await QueryHelper.SelectIn(jobs.Keys, part => database.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(m => m.site_id == site && part.Contains(m.job_id)).Select()).ConfigureAwait(false))
+            .Where(m => jobs[m.job_id].claim_version is > 0 and var claim && m.claim_version == claim)
+            .GroupBy(m => m.job_id)
+            .ToDictionary(g => g.Key, g => g.OrderBy(m => m.segment).ThenBy(m => m.submitted_at_utc).ThenBy(m => m.request_id, StringComparer.Ordinal).Take(MoveLimit + 1).ToList());
+        var routes = (await QueryHelper.SelectIn(moves.Values.SelectMany(g => g).Select(m => m.current_route_id), part => database.From<route>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(r => r.site_id == site && part.Contains(r.route_id)).Select()).ConfigureAwait(false)).ToDictionary(r => r.route_id);
+        var cars = (await QueryHelper.SelectIn(routes.Values.Select(r => r.rms_id), part => database.From<vehicle_runtime>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(v => v.site_id == site && part.Contains(v.rms_id)).Select()).ConfigureAwait(false)).ToDictionary(v => v.rms_id);
+        stop.ThrowIfCancellationRequested();
+
+        var result = new List<TraceRow>();
+        foreach (var p in page)
+        {
+            foreach (var d in byOrder.GetValueOrDefault(p.Id) is { Count: > 0 } list ? list.Select(x => ((Segment Row, int Same, string? JobId)?)x) : [null])
+            {
+                var s = d?.Row;
+                var bound = s is { FromSnapshot: 0, Number: > 0 } ? bindings[s.Number].ToList() : [];
+                var job = d?.JobId == null ? null : jobs.GetValueOrDefault(d.Value.JobId);
+                foreach (var m in job != null && moves.TryGetValue(job.job_id, out var legs) ? legs.Cast<move_request?>() : [null])
+                {
+                    result.Add(Row(p, traces.GetValueOrDefault(p.Id), s, d?.Same, bound, job, m));
+                }
+            }
+        }
+        return result;
+
+        TraceRow Row(Order p, business_flow_trace? ft, Segment? d, int? same, List<rms_tasks> bound, kernel_job? j, move_request? m)
+        {
+            var r = m?.current_route_id == null ? null : routes.GetValueOrDefault(m.current_route_id);
+            if (r != null && (r.job_id != j!.job_id || r.claim_version != j.claim_version || r.request_id != m!.request_id || r.rms_id != m.rms_id ||
+                r.build_id != m.expected_build_id || r.config_version != m.expected_config_version)) r = null;
+            var v = r != null && m!.state == "Admitted" ? cars.GetValueOrDefault(r.rms_id) : null;
+            if (v != null && (v.job_id != j!.job_id || v.claim_version != j.claim_version || v.current_route_id != r!.route_id || v.active_request_id != m!.request_id)) v = null;
+            return new TraceRow
+            {
+                Id = p.Id, Kind = p.Kind, State = p.State, Wh1 = p.Wh1, Point1 = p.Point1, Wh2 = p.Wh2, Point2 = p.Point2,
+                Barcode = p.Barcode, ManageId = p.ManageId, MaterialName = p.MaterialName, ErrorText = p.ErrorText,
+                Began = p.Began, Ended = p.Ended, Archive = p.Archive, Copies = 1,
+                PlcScanAt = ft?.plc_scan_at_local, PlcScanDevice = ft?.plc_scan_device, WmsReceivedAt = ft?.wms_received_at_local,
+                DeviceId = d?.DeviceId, Ord = d?.Ord, TaskType = d?.TaskType, Number = d?.Number, DeviceState = d?.State,
+                StartDevice = d?.StartDevice, EndDevice = d?.EndDevice, TaskTime = d?.TaskTime, StartTime = d?.StartTime, EndTime = d?.EndTime,
+                SavedJobId = d?.SavedJobId, FromSnapshot = d?.FromSnapshot ?? 0, SameNumber = same,
+                Bindings = bound.Count, BoundId = bound.Count > 0 && bound.Max(b => b.Relative_task_no) == p.Id ? bound.Max(b => b.job_id) : null,
+                Created = bound.Max(b => b.create_time),
+                JobId = j?.job_id, JobKind = j?.kind, JobState = j?.status, Claim = j?.claim_version, ClaimedBy = j?.claimed_by, CurrentRequest = j?.request_id,
+                OrderUtc = j?.order_time_utc, UpdatedUtc = j?.updated_at_utc, CreatedUtc = j?.created_at_utc,
+                RequestId = m?.request_id, Vehicle = m?.rms_id, Segment = m?.segment, MoveState = m?.state, Outcome = m?.outcome,
+                SubmittedUtc = m?.submitted_at_utc, MoveUtc = m?.updated_at_utc,
+                RouteId = r?.route_id, LastStep = r?.last_step,
+                Confirmed = v != null && v.confirmed_route_id == r!.route_id ? v.confirmed_step : null,
+                Granted = v != null && v.granted_route_id == r!.route_id ? v.granted_step : null
+            };
+        }
     }
 }
 

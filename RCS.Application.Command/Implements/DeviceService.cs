@@ -110,13 +110,11 @@ namespace Kean.Application.Command.Implements
 
         }
 
-        public async System.Threading.Tasks.Task<bool> stationModeUpdate(string device, int mode,int number,string pointCode)
+        public async System.Threading.Tasks.Task<bool> stationModeUpdate(string device, int mode)
         {
             var command = new StationModeCommand();
             command.Device = device;
             command.Mode = mode;
-            command.Number = number;
-            command.pointCode = pointCode;
             await commandBus.Execute(command);
             return command.res;
         }
@@ -275,9 +273,9 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.ManualInstruction 方法
          */
-        public async Task<Failure> ManualInstruction(string device, string type, int? id, string forward, string original, string destination, string parameters, string barcode)
+        public async Task<(Failure Failure, string Message)> ManualInstruction(string device, string type, int? id, string forward, string original, string destination, string parameters, string barcode)
         {
-            await commandBus.Execute(new ManualSendCommand
+            var command = new ManualSendCommand
             {
                 Id = id,
                 Device = device,
@@ -287,8 +285,9 @@ namespace Kean.Application.Command.Implements
                 DestinationCoordinate = destination,
                 Parameters = parameters,
                 Barcode = barcode
-            });
-            return notification.FirstOrDefault();
+            };
+            await commandBus.Execute(command);
+            return (notification.FirstOrDefault(), command.Message);
         }
 
         /// <summary>

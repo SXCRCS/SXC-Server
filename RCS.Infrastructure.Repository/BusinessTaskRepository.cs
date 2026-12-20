@@ -1,5 +1,4 @@
 ﻿using AutoMapper;
-using Dapper;
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
@@ -9,9 +8,7 @@ using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
-using System.Data;
 using System.Linq;
-using System.Text;
 using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Repository
@@ -58,31 +55,13 @@ namespace Kean.Infrastructure.Repository
             return n > 0;
         }
 
-        /// <summary>单事务批量条件绑定作业号（每片 200 行参数化 VALUES + OUTPUT inserted.Task_no）</summary>
+        /// <summary>单事务批量条件绑定作业号，返回真正绑定上的任务号</summary>
         public async Task<HashSet<long>> BindJobsBatchAsync(IReadOnlyList<(long TaskNo, string JobId)> items, DateTime updateTime)
         {
             var bound = new HashSet<long>();
-            if (items == null || items.Count == 0) return bound;
-
-            const int chunkSize = 200;
-            for (int offset = 0; offset < items.Count; offset += chunkSize)
+            foreach (var (taskNo, jobId) in items ?? [])
             {
-                int count = Math.Min(chunkSize, items.Count - offset);
-                var sb = new StringBuilder(256 + count * 20);
-                var dp = new DynamicParameters();
-                dp.Add("@updateTime", updateTime, DbType.DateTime2);
-                sb.Append("UPDATE t SET t.job_id = v.job_id, t.update_time = @updateTime OUTPUT inserted.Task_no FROM rms_tasks t INNER JOIN (VALUES ");
-                for (int i = 0; i < count; i++)
-                {
-                    if (i > 0) sb.Append(',');
-                    sb.Append("(@t").Append(i).Append(",@j").Append(i).Append(')');
-                    var item = items[offset + i];
-                    dp.Add($"@t{i}", item.TaskNo, DbType.Int64);
-                    dp.Add($"@j{i}", item.JobId, DbType.String);
-                }
-                sb.Append(") AS v(task_no, job_id) ON t.Task_no = v.task_no WHERE t.job_id IS NULL");
-                var rows = await database.QueryAsync<long>(sb.ToString(), dp).ConfigureAwait(false);
-                foreach (var taskNo in rows) bound.Add(taskNo);
+                if (await TryBindJobAsync(taskNo, jobId, updateTime).ConfigureAwait(false)) bound.Add(taskNo);
             }
             return bound;
         }
@@ -107,30 +86,15 @@ namespace Kean.Infrastructure.Repository
                 .ConfigureAwait(false);
         }
 
-        /// <summary>单事务批量更新进度（每片 200 行参数化 VALUES，仅变更行实际写入）；业务已写入取消（900）/ 改车（600）的行不动，留给下一轮扫描处理</summary>
+        /// <summary>单事务批量更新进度（仅变更行实际写入）；业务已写入取消（900）/ 改车（600）的行不动，留给下一轮扫描处理</summary>
         public async Task UpdateProgressBatchAsync(IReadOnlyList<(long TaskNo, int Status, int RmsId)> items, DateTime updateTime)
         {
-            if (items == null || items.Count == 0) return;
-
-            const int chunkSize = 200;
-            for (int offset = 0; offset < items.Count; offset += chunkSize)
+            foreach (var (taskNo, status, rmsId) in items ?? [])
             {
-                int count = Math.Min(chunkSize, items.Count - offset);
-                var sb = new StringBuilder(256 + count * 28);
-                var dp = new DynamicParameters();
-                dp.Add("@updateTime", updateTime, DbType.DateTime2);
-                sb.Append("UPDATE t SET t.status = v.status, t.Rms_Id = v.rms_id, t.Rms_no = v.rms_id, t.update_time = @updateTime FROM rms_tasks t INNER JOIN (VALUES ");
-                for (int i = 0; i < count; i++)
-                {
-                    if (i > 0) sb.Append(',');
-                    sb.Append("(@t").Append(i).Append(",@s").Append(i).Append(",@r").Append(i).Append(')');
-                    var item = items[offset + i];
-                    dp.Add($"@t{i}", item.TaskNo, DbType.Int64);
-                    dp.Add($"@s{i}", item.Status, DbType.Int32);
-                    dp.Add($"@r{i}", item.RmsId, DbType.Int32);
-                }
-                sb.Append(") AS v(task_no, status, rms_id) ON t.Task_no = v.task_no WHERE ISNULL(t.status, -1) < 600 AND (ISNULL(t.status, -1) <> v.status OR ISNULL(t.Rms_Id, -1) <> v.rms_id OR ISNULL(t.Rms_no, -1) <> v.rms_id)");
-                await database.ExecuteAsync(sb.ToString(), dp).ConfigureAwait(false);
+                await database.From<rms_tasks>()
+                    .Where(t => t.Task_no == taskNo && t.status < 600 && (t.status != status || t.Rms_Id != rmsId || t.Rms_no != rmsId))
+                    .Update(new { status, Rms_Id = rmsId, Rms_no = rmsId, update_time = updateTime })
+                    .ConfigureAwait(false);
             }
         }
 

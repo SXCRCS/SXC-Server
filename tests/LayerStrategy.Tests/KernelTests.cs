@@ -52,17 +52,65 @@ static class KernelTests
             check(Moves().Select(j => j.ClaimedBy!.Value).Order().SequenceEqual([1, 2]) && Moves().Select(j => j.Pickup.Layer).Order().SequenceEqual([2, 3]),
                 "真实内核：两层同时缺车，自动调车同时发出两台、各去一层");
         }
+        // 车本来就停在桩上：不用移动，直接充电，开始和结束都要记
+        await using (var s = await Site.CreateAsync(cap: null, charger: new ChargerConfig("C1", 1, World.Cell(1, 100))))
+        {
+            await s.TickAsync(() => s.Store.All().Any(j => j.Kind == IntentKind.Charging && j.Status == JobStatus.InService));
+            string job = s.Store.All().Single(j => j.Kind == IntentKind.Charging && j.ClaimedBy == 1).JobId;
+            check(s.Charges.SequenceEqual([$"开始 {job} 车1 C1 25"]), "真实内核：停在桩上原地充电，记下开始时的车、桩和电量");
+            s.Telemetry.Report(1, 95, DateTime.UtcNow, 2);
+            await s.TickAsync(() => s.Store.Get(job)!.Status == JobStatus.Completed);
+            check(s.Charges.Last() == $"结束 {job} 95" && s.Charges.Count == 2, "真实内核：原地充电正常结束，记下结束电量");
+        }
+        // 停用充电位：1 号车电量 25 去充电，途中停用它要去的桩
+        ChargerConfig[] two = [new("C1", 1, World.Cell(1, 110)), new("C2", 1, World.Cell(1, 60))];
+        await using (var s = await Site.CreateAsync(cap: null, chargers: two))
+        {
+            JobRecord Charging() => s.Store.All().Single(j => j.Kind == IntentKind.Charging && JobRules.IsActive(j.Status));
+            await s.TickAsync(() => s.Store.All().Any(j => j.Kind == IntentKind.Charging && j.Status == JobStatus.Dispatched));
+            var old = Charging(); var target = two.Single(c => c.Code == old.ChargerCode); var other = two.Single(c => c.Code != old.ChargerCode);
+            s.Telemetry.Report(1, 4, DateTime.UtcNow, 2);
+            var refused = await s.DisableAsync(target);
+            check(refused.Result is null && refused.LowSoc is [1] && !(await s.Runtime.QueryAsync()).IsChargerDisabled(target.CellIdx) && Charging().JobId == old.JobId,
+                "真实内核：途中的车电量低于关机保护线，不停用，车继续去该桩");
+
+            s.Telemetry.Report(1, 15, DateTime.UtcNow, 3);
+            var done = await s.DisableAsync(target);
+            check(done.Result is { Accepted: true } && done.Redirected is [1] && (await s.Builder.BuildAsync()).Chargers.Single(c => !c.Healthy).Code == target.Code,
+                "真实内核：停用充电位，途中的车取消去该桩，选桩把该桩当不可用");
+            await s.TickAsync(() => s.Store.Get(old.JobId)!.Status == JobStatus.Cancelled && s.Store.All().Any(j => j.JobId != old.JobId && j.Kind == IntentKind.Charging && j.Status == JobStatus.Dispatched));
+            check(Charging() is { ClaimedBy: 1 } again && again.ChargerCode == other.Code, "真实内核：停稳后重新选桩，电量 15% 也照样派去另一个充电位");
+
+            await s.Runtime.ManualAsync(new ManualCommand.ReleaseResourceQuarantine(Resource.ChargingPoint(target.CellIdx)));
+            check((await s.Builder.BuildAsync()).Chargers.All(c => c.Healthy), "真实内核：启用后该充电位重新参与选桩");
+        }
+        // 车已经在桩上充电：停用不打断
+        await using (var s = await Site.CreateAsync(cap: null, charger: new ChargerConfig("C1", 1, World.Cell(1, 100))))
+        {
+            await s.TickAsync(() => s.Store.All().Any(j => j.Kind == IntentKind.Charging && j.Status == JobStatus.InService));
+            var at = new ChargerConfig("C1", 1, World.Cell(1, 100));
+            var r = await s.DisableAsync(at);
+            string job = s.Store.All().Single(j => j.Kind == IntentKind.Charging).JobId;
+            for (int i = 0; i < 10; i++) { await s.Coordinator.TickAsync((await s.Runtime.QueryAsync()).NowTick); await Task.Delay(20); }
+            check(r.Result is { Accepted: true } && r.Redirected.Count == 0 && s.Store.Get(job)!.Status == JobStatus.InService, "真实内核：停用时已在桩上的车继续充电");
+            s.Telemetry.Report(1, 95, DateTime.UtcNow, 2);
+            await s.TickAsync(() => s.Store.Get(job)!.Status == JobStatus.Completed);
+            check(true, "真实内核：桩已停用，桩上的车照常充完结束");
+        }
     }
 
     private sealed class Site : IAsyncDisposable
     {
         public required SiteRuntime Runtime; public required DispatchCoordinator Coordinator; public required StrategySnapshotBuilder Builder;
         public required InMemoryJobStore Store; public required StrategyConfig Config;
+        public required TelemetryStore Telemetry; public required List<string> Charges;
         private int _n;
 
-        public static async Task<Site> CreateAsync(int? cap, bool auto = false)
+        public static async Task<Site> CreateAsync(int? cap, bool auto = false, ChargerConfig? charger = null, ChargerConfig[]? chargers = null)
         {
+            chargers ??= charger == null ? [] : [charger];
             var map = World.Map(3) with { TickMs = 100, Config = new KernelConfig(AutoRecoverOnReconnect: false) };
+            map = map with { Cells = map.Cells.Select(c => chargers.Any(x => x.CellIdx == c.CellIdx) ? c with { Type = CellType.Charger } : c).ToArray() };
             var io = new FakeVehicles();
             var model = new FourWayModelAdapter("m");
             var rt = new SiteRuntime(map, [model], io, io, new SystemClock());
@@ -80,13 +128,20 @@ static class KernelTests
                 cfg = cfg with { Layer = cfg.Layer with { LayerRebalanceEnabled = true, AllowChangeLayerSoc = 45, ReservedLayers = [2], EvalPeriodSeconds = 1, DebounceSeconds = 0, MinStaySeconds = 0,
                     FreeParkingCells = new Dictionary<int, IReadOnlyList<int>> { [2] = [World.Cell(2, 45)], [3] = [World.Cell(3, 45)] } } };
             var telemetry = new TelemetryStore();
-            foreach (int id in new[] { 1, 2, 3 }) telemetry.Report(id, 80, DateTime.UtcNow, 1);
-            var store = new InMemoryJobStore("s");
-            var builder = new StrategySnapshotBuilder("s", rt, map, () => cfg, store, telemetry, [], [], () => DateTime.UtcNow, DateTime.UtcNow);
+            foreach (int id in new[] { 1, 2, 3 }) telemetry.Report(id, chargers.Length > 0 && id == 1 ? 25 : 80, DateTime.UtcNow, 1);
+            if (chargers.Length > 0) cfg = cfg with { Charging = new ChargingConfig(Enabled: true) };
+            var memory = new InMemoryJobStore("s");
+            var charges = new List<string>();
+            var store = new ChargeLog(memory, charges);
+            var builder = new StrategySnapshotBuilder("s", rt, map, () => cfg, store, telemetry, [], chargers, () => DateTime.UtcNow, DateTime.UtcNow);
             var co = new DispatchCoordinator("s", cfg, map, new Dictionary<string, IVehicleAdapter> { ["m"] = model }, store, new KernelMoveGateway(rt), builder,
                 new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => DateTime.UtcNow);
-            return new Site { Runtime = rt, Coordinator = co, Builder = builder, Store = store, Config = cfg };
+            return new Site { Runtime = rt, Coordinator = co, Builder = builder, Store = memory, Config = cfg, Telemetry = telemetry, Charges = charges };
         }
+
+        public async Task<(ManualResult? Result, IReadOnlyList<int> LowSoc, IReadOnlyList<int> Redirected)> DisableAsync(ChargerConfig c) =>
+            await Coordinator.DisableChargerAsync(c, () => Runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.ChargingPoint(c.CellIdx), "坏桩")),
+                (await Runtime.QueryAsync()).NowTick, "坏桩");
 
         public Task AddJobAsync(string id) => Store.AddAsync(new JobRecord
         {
@@ -110,11 +165,35 @@ static class KernelTests
         public async ValueTask DisposeAsync() => await Runtime.DisposeAsync();
     }
 
+    /// <summary>内存作业库，另外记下充电的开始和结束</summary>
+    private sealed class ChargeLog(InMemoryJobStore inner, List<string> log) : IJobStore
+    {
+        public Task AddAsync(JobRecord job) => inner.AddAsync(job);
+        public IReadOnlyList<JobRecord> All() => inner.All();
+        public JobRecord? Get(string jobId) => inner.Get(jobId);
+        public Task<ClaimResult> TryClaimAsync(string jobId, long expectedVersion, int rmsId, int nowTick) => inner.TryClaimAsync(jobId, expectedVersion, rmsId, nowTick);
+        public Task<bool> TransitionAsync(string jobId, long claimVersion, JobStatus from, JobStatus to, int nowTick, Action<JobRecord>? mutate = null) =>
+            inner.TransitionAsync(jobId, claimVersion, from, to, nowTick, mutate);
+        public Task<bool> ReleaseToPoolAsync(string jobId, long claimVersion, int nowTick, string reason) => inner.ReleaseToPoolAsync(jobId, claimVersion, nowTick, reason);
+        public Task<bool> CompleteAsync(string jobId, long claimVersion, int nowTick) => inner.CompleteAsync(jobId, claimVersion, nowTick);
+        public IReadOnlyDictionary<string, int> PortRemaining() => inner.PortRemaining();
+        public Task<IReadOnlyList<OutboxEvent>> DrainOutboxAsync() => inner.DrainOutboxAsync();
+        public Task AppendOutboxAsync(OutboxEvent e) => inner.AppendOutboxAsync(e);
+        public Task ChargeStartedAsync(JobRecord job, double? soc) { log.Add($"开始 {job.JobId} 车{job.ClaimedBy} {job.ChargerCode} {soc}"); return Task.CompletedTask; }
+        public Task ChargeEndedAsync(string jobId, double? soc) { log.Add($"结束 {jobId} {soc}"); return Task.CompletedTask; }
+    }
+
     private sealed class FakeVehicles : IVehicleCommandPort, IVehicleEventPort
     {
         private long _seq;
-        public Task DispatchRouteAsync(int rmsId, Route route, CancellationToken ct = default) => Task.CompletedTask;
-        public Task CancelRouteAsync(int rmsId, CancelMode mode, CancellationToken ct = default) => Task.CompletedTask;
+        private readonly Dictionary<int, string> _route = [];
+        public Task DispatchRouteAsync(int rmsId, Route route, CancellationToken ct = default) { _route[rmsId] = route.RouteId; return Task.CompletedTask; }
+        /// <summary>车还在起点：取消后回报停在第 0 步</summary>
+        public Task CancelRouteAsync(int rmsId, CancelMode mode, CancellationToken ct = default)
+        {
+            TaskProgress?.Invoke(new(rmsId, _route[rmsId], KernelTaskStatus.Cancelled, StopStep: 0));
+            return Task.CompletedTask;
+        }
         public Task InvalidateCommandsAsync(int rmsId, string requestId, CancellationToken ct = default) => Task.CompletedTask;
         public void Report(int id, int layer, int cell) => PositionChanged?.Invoke(new(id, null, ++_seq, null, PositionSource.CellArrival, new Pose(layer, cell, TravelAxis.Main)));
         public event Action<VehiclePositionEvent>? PositionChanged;

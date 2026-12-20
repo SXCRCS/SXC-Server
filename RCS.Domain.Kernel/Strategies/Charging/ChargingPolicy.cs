@@ -97,11 +97,9 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
                 advices.Add(new ChargingAdvice(v.RmsId, ChargingLevel.LeaveCharger, null, avail, null, $"SoC {soc:F1} 已满电，离桩让位"));
                 continue;
             }
-            if (soc < c.ProtectSoc && !atCharger)
+            if (soc < c.ShutdownSoc && !atCharger)
             {
-                Warn(ChargingLevel.EnergyRisk, null, null, soc < c.ShutdownSoc
-                    ? $"SoC {soc:F1} 低于关机保护线 {c.ShutdownSoc}：车辆将关机，需人工处理"
-                    : $"SoC {soc:F1} 低于低电量保护线 {c.ProtectSoc}：停止派车，需人工切手动遥控到充电位");
+                Warn(ChargingLevel.EnergyRisk, null, null, $"SoC {soc:F1} 低于关机保护线 {c.ShutdownSoc}：车辆将关机，需人工处理");
                 continue;
             }
             double idleSec = memory.IdleSinceUtc is null ? double.PositiveInfinity

@@ -6,7 +6,7 @@ namespace Kean.Infrastructure.Database.Repository.Wms.Entities
     {
         public int CONTROL_ID { get; set; }
 
-        public int RELATIVE_CONTROL_ID { get; set; }
+        public int? RELATIVE_CONTROL_ID { get; set; }
 
         public string MANAGE_TASK_TYPE { get; set; }
 
@@ -17,7 +17,7 @@ namespace Kean.Infrastructure.Database.Repository.Wms.Entities
 
         public string STOCK_BARCODE { get; set; }
 
-        public int CONTROL_TASK_TYPE { get; set; }
+        public int? CONTROL_TASK_TYPE { get; set; }
 
         public string CONTROL_TASK_LEVEL { get; set; }
 

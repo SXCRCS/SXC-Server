@@ -47,6 +47,8 @@ static class PickupTests
             check(s.Table.Picked.Count == 0 && s.GoodsChanged.Count == 0, "起点没货：不清起点货位");
             await s.RunUntilAsync(() => s.Table.Failed.TryGetValue(2, out var why) && why.Contains("没有取到货"));
             check(true, "起点没货：原因写给 WMS");
+            await s.RunUntilAsync(() => s.Table.Rms(2) == 0);
+            check(true, "起点没货：业务行清掉车号，人工可以完成指令组");
 
             s.Car.Goods.Add(Start);
             s.Table.Add(3, Start, End);
@@ -206,6 +208,7 @@ static class PickupTests
         public void Set(long no, Func<BusinessTask, BusinessTask> change) => _rows[no] = change(_rows[no]);
         public bool Has(long no) => _rows.ContainsKey(no);
         public string? Job(long no) => _rows[no].JobId;
+        public int Rms(long no) => _rows[no].RmsId;
         public Task<IReadOnlyList<BusinessTask>> ScanAsync() => Task.FromResult<IReadOnlyList<BusinessTask>>(_rows.Values.ToList());
         public Task<bool> BindJobAsync(long no, string jobId) { Set(no, r => r with { JobId = jobId }); return Task.FromResult(true); }
         public Task UpdateProgressAsync(long no, int status, int rms) { Set(no, r => r with { Status = status, RmsId = rms }); return Task.CompletedTask; }

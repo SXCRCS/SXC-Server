@@ -9,6 +9,10 @@ namespace Kean.Presentation.Rest
         public const string Monitor = "/device/monitor";
         /// <summary>报警</summary>
         public const string Alarms = "/device/alarms";
+        /// <summary>历史申请记录</summary>
+        public const string ApplyHis = "/device/applyhis";
+        /// <summary>历史任务记录</summary>
+        public const string ControlHis = "/device/controlhis";
         /// <summary>四向车调度台</summary>
         public const string Dispatch = "/device/vtask";
         /// <summary>业务单据</summary>

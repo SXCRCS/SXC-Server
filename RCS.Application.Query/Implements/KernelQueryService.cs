@@ -17,7 +17,7 @@ namespace Kean.Application.Query.Implements
     {
         public async Task<KernelSiteRuntimeView> GetSiteRuntime(string siteId)
         {
-            var schema = database.From<site_runtime>();
+            var schema = database.From<site_runtime>().Lock(Infrastructure.Database.Lock.NoLock);
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             var row = (await schema.Select()).FirstOrDefault();
             if (row == null) return null;
@@ -39,7 +39,7 @@ namespace Kean.Application.Query.Implements
 
         public async Task<IEnumerable<KernelVehicleView>> GetVehicles(string siteId, int? rmsId = null)
         {
-            var schema = database.From<vehicle_runtime>();
+            var schema = database.From<vehicle_runtime>().Lock(Infrastructure.Database.Lock.NoLock);
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             if (rmsId.HasValue) schema = schema.Where(x => x.rms_id == rmsId.Value);
             var rows = (await schema.Select()).OrderBy(x => x.rms_id).ToList();
@@ -68,23 +68,23 @@ namespace Kean.Application.Query.Implements
 
         public async Task<KernelRouteView> GetCurrentRoute(string siteId, int rmsId)
         {
-            var vehicles = await database.From<vehicle_runtime>()
+            var vehicles = await database.From<vehicle_runtime>().Lock(Infrastructure.Database.Lock.NoLock)
                 .Where(x => x.rms_id == rmsId)
                 .Select();
             var vehicle = vehicles.FirstOrDefault(x => string.IsNullOrWhiteSpace(siteId) || x.site_id == siteId);
             if (vehicle?.current_route_id is null) return null;
 
             var actualSite = string.IsNullOrWhiteSpace(siteId) ? vehicle.site_id : siteId;
-            var routes = await database.From<route>()
+            var routes = await database.From<route>().Lock(Infrastructure.Database.Lock.NoLock)
                 .Where(x => x.site_id == actualSite && x.route_id == vehicle.current_route_id)
                 .Select();
             var current = routes.FirstOrDefault();
             if (current == null) return null;
 
-            var steps = await database.From<route_step>()
+            var steps = await database.From<route_step>().Lock(Infrastructure.Database.Lock.NoLock)
                 .Where(x => x.site_id == actualSite && x.route_id == current.route_id)
                 .Select();
-            var cells = await database.From<cell>()
+            var cells = await database.From<cell>().Lock(Infrastructure.Database.Lock.NoLock)
                 .Where(x => x.site_id == actualSite && x.build_id == current.build_id)
                 .Select();
             var byIndex = cells.ToDictionary(x => (x.layer, x.cell_idx));
@@ -124,7 +124,7 @@ namespace Kean.Application.Query.Implements
 
         public async Task<IEnumerable<KernelJobView>> GetJobs(string siteId, bool activeOnly = true, int? limit = 200)
         {
-            var schema = database.From<kernel_job>();
+            var schema = database.From<kernel_job>().Lock(Infrastructure.Database.Lock.NoLock);
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             if (activeOnly) schema = schema.Where(x => x.active == true);
             var rows = (await schema.OrderBy(x => x.updated_at_utc, Order.Descending).Take(Window(limit, 200)).Select()).ToList();
@@ -159,7 +159,7 @@ namespace Kean.Application.Query.Implements
 
         public async Task<IEnumerable<KernelAlarmView>> GetAlarms(string siteId, int? rmsId = null, int? limit = 100)
         {
-            var schema = database.From<vehicle_alarm>();
+            var schema = database.From<vehicle_alarm>().Lock(Infrastructure.Database.Lock.NoLock);
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             if (rmsId.HasValue) schema = schema.Where(x => x.rms_id == rmsId.Value);
             var rows = await schema.OrderBy(x => x.at_utc, Order.Descending).Take(Window(limit, 100)).Select();
@@ -183,7 +183,7 @@ namespace Kean.Application.Query.Implements
 
         public async Task<IEnumerable<KernelUserOpView>> GetUserOps(string siteId, int? limit = 100)
         {
-            var schema = database.From<wcs_user_op>();
+            var schema = database.From<wcs_user_op>().Lock(Infrastructure.Database.Lock.NoLock);
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             var rows = await schema.OrderBy(x => x.op_id, Order.Descending).Take(Window(limit, 100)).Select();
             return rows.Select(r => new KernelUserOpView

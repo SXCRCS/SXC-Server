@@ -75,7 +75,7 @@ namespace Kean.Presentation.Rest
                     // 调度内核后台（Mode = Off 直接返回）
                     options.Host<KernelBackground>();
                     ////输送机
-                    //options.Host<SiemensPlcBackground>();
+                    options.Host<SiemensPlcBackground>();
                     //1021 车 LJ3
                     //options.Host<SiemensPlcVehical1Background>();
                     ////22
@@ -135,7 +135,6 @@ namespace Kean.Presentation.Rest
 
 
                     //////非新松WMS 处理接口用
-                    //options.RecurringJobs.Add<Jobs.WcsApplyJob>();
                     //options.RecurringJobs.Add<Jobs.WcsReportStatus>();
                     //options.RecurringJobs.Add<Jobs.InFirstMyAmJob>();
 

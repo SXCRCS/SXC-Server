@@ -120,6 +120,9 @@ string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => 
     }
     var other = World.Car(2, 2) with { State = VehicleState.Offline };
     Check(Charge(null, low, other).Any(a => a is { RmsId: 1, ChargerCode: "C2", Level: ChargingLevel.MustCharge }), "没设上限：低电量车可跨层充电");
+    StrategyVehicle Soc(double soc) => low with { Energy = new EnergySample(soc, t0, 1) };
+    Check(Charge(null, Soc(15), other).Any(a => a is { RmsId: 1, ChargerCode: "C2", Level: ChargingLevel.MustCharge }), "电量低于 20%：照样自动派去充电");
+    Check(Charge(null, Soc(4), other).Single(a => a.RmsId == 1) is { Level: ChargingLevel.EnergyRisk, ChargerCode: null }, "电量低于关机保护线：只告警，等人工");
     Check(Charge(new() { [2] = 1 }, low, other).Single(a => a.RmsId == 1).Level == ChargingLevel.Unreachable, "目标层已满：不跨层充电，告警");
 }
 

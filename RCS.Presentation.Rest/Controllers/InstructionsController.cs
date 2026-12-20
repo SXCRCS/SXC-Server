@@ -63,10 +63,10 @@ namespace Kean.Presentation.Rest.Controllers
             [FromMember] string parameters,
             [FromMember] string barcode)
         {
-            var failure = await deviceCommandService.ManualInstruction(device, type, id, forward, original, destination, parameters, barcode);
+            var (failure, message) = await deviceCommandService.ManualInstruction(device, type, id, forward, original, destination, parameters, barcode);
             if (failure == null)
             {
-                return StatusCode(201);
+                return StatusCode(201, new { message });
             }
             else
             {

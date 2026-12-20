@@ -108,6 +108,65 @@ namespace Kean.Application.Query.Implements
         }
 
 
+        /*
+         * 实现 Kean.Application.Query.Interfaces.IDeviceService.GetApplyHisList 方法
+         */
+        public async Task<IEnumerable<VIOControlApplyHis>> GetApplyHisList(string barcode, string device, string date, string sort, int? offset, int? limit)
+        {
+            return mapper.Map<IEnumerable<VIOControlApplyHis>>(await GetApplyHisSchema(barcode, device, date)
+                .Sort<IO_CONTROL_APPLY_HIS, VIOControlApplyHis>(sort ?? "~createTime", mapper)
+                .Page(offset, limit)
+                .Select());
+        }
+
+        /*
+         * 实现 Kean.Application.Query.Interfaces.IDeviceService.GetApplyHisCount 方法
+         */
+        public async Task<int> GetApplyHisCount(string barcode, string device, string date)
+        {
+            return (int)(await GetApplyHisSchema(barcode, device, date)
+                .Single(g => new { Count = Function.Count(g.CONTROL_APPLY_ID) }))
+                .Count;
+        }
+
+        /*
+         * 实现 Kean.Application.Query.Interfaces.IDeviceService.GetScannerLastApply 方法
+         */
+        public async Task<VIOControlApplyHis> GetScannerLastApply(string id)
+        {
+            var scanner = await database.From<T_DEVICE_MAIN>().Lock(Infrastructure.Database.Lock.NoLock)
+                .Where(d => d.DEVICE_ID == id && d.DEVICE_TYPE == "Scanner")
+                .Single();
+            if (scanner == null)
+            {
+                return null;
+            }
+            // 申请里记的是扫码器对应的输送机站台
+            var conveyor = JObject.Parse(scanner.DEVICE_PARAMS).Value<string>("conveyor");
+            return (await GetApplyHisList(null, conveyor, null, null, 0, 1)).FirstOrDefault();
+        }
+
+        /*
+         * 组织 GetApplyHis 相关方法的条件
+         */
+        private ISchema<IO_CONTROL_APPLY_HIS> GetApplyHisSchema(string barcode, string device, string date)
+        {
+            var schema = wmsDb.From<IO_CONTROL_APPLY_HIS>().Lock(Infrastructure.Database.Lock.NoLock);
+            if (barcode != null)
+            {
+                schema = schema.Where(a => a.STOCK_BARCODE.Contains(barcode));
+            }
+            if (device != null)
+            {
+                schema = schema.Where(a => a.DEVICE_CODE == device);
+            }
+            if (date != null)
+            {
+                schema = schema.Where(a => a.CREATE_TIME.StartsWith(date));
+            }
+            return schema;
+        }
+
         public async Task<int> GetControlCount(int? id,  string barcode, int? type,  string startDeviceCode,  string endDeviceCode,  int? status, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo, DateTime? endTimeFrom, DateTime? endTimeTo, string remark, string sort, int? offset, int? limit)
         {
             return (int)(await GetControlSchema(id, barcode, type, startDeviceCode, endDeviceCode, status, error, beginTimeFrom, beginTimeTo, remark)

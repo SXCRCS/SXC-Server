@@ -30,16 +30,6 @@ namespace Kean.Infrastructure.Database.Repository
         Task<long> NextSequenceRangeAsync(string sequenceName, int count);
 
         /// <summary>
-        /// 执行参数化 SQL（返回受影响行数）
-        /// </summary>
-        Task<int> ExecuteAsync(string sql, object param = null);
-
-        /// <summary>
-        /// 执行参数化 SQL 查询
-        /// </summary>
-        Task<IEnumerable<TRow>> QueryAsync<TRow>(string sql, object param = null);
-
-        /// <summary>
         /// 保存数据
         /// </summary>
         void Save();

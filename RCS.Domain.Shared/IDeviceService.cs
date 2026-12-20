@@ -48,13 +48,6 @@ namespace Kean.Domain.Shared
         /// <param name="taskNumber"></param>
         /// <returns></returns>
         Task<IEnumerable<JObject>> GetInstructions(int taskNumber);
-       /// <summary>
-       /// Update Kun 3.0  安迈接口
-       /// 通过大任务号  更新当前入库任务 终点位置
-       /// </summary>
-       /// <param name="task"></param>
-       /// <returns></returns>
-       Task<bool> updateDeviceTaskDestiation(int task,string strEnd);
 
         /// <summary>
         /// 修改优先级
@@ -81,17 +74,5 @@ namespace Kean.Domain.Shared
         /// <param name="device">设备号</param>
         /// <param name="parameters">指令参数</param>
         Task CustomizeInstruction(string device, string parameters);
-
-
-        /// <summary>
-        /// 取出开关状态
-        /// Update KUn 3.0
-        /// </summary>
-        /// <param name="device"></param>
-        /// <param name="value"></param>
-        /// <returns></returns>
-       Task<bool> GetSplitBit(int device, int value);
-
-        Task<bool> writeValue(int device, int value);
     }
 }

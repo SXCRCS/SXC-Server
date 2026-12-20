@@ -58,7 +58,7 @@ var all = List(Live(1001, 2, task: 77), Live(1002, 30), Live(1021, 1));
 Kean.Application.Query.ViewModels.Device Of(string id) => all.Single(d => d.Id == id);
 Check(all.Count == 5 && all.All(d => d.Id != "1021"), "没登记的旧车不出现，登记的车都在");
 Check(Of("12001") is { Type: "Conveyor", State: "Error", Parameter: "{\"a\":1}" } && Of("11001") is { Type: "Rgv", Driver: "RgvStandardDriver" }, "输送线和轨道穿梭车原样返回");
-Check(Of("1001") is { Type: "Rgv", State: "Idle", Error: 0, Instruction: 77, Enabled: true } && Of("1001").Timestamp == new DateTime(2026, 2, 2), "四向车显示为 Rgv，状态、任务号、时间取自车表");
+Check(Of("1001") is { Type: "Rgv", State: "Running", Error: 0, Instruction: 77, Enabled: true } && Of("1001").Timestamp == new DateTime(2026, 2, 2), "四向车显示为 Rgv，状态、任务号、时间取自车表");
 Check(Of("1002") is { State: "Error", Error: 30 }, "车表状态 30 显示故障");
 Check(Of("1003") is { State: "Offline", Enabled: false }, "车表里没有的车显示离线、不可用");
 Check(DeviceListView.State(Live(1, 30, connected: 0)) == "Offline" && DeviceListView.State(Live(1, 1, charging: 1)) == "Charging"

@@ -32,24 +32,10 @@ namespace Kean.Domain.Interface.RemoteClients
         /// <returns></returns>
         //Task<IEnumerable<JObject>> GetTasksExceptZ();
         Task<JArray> GetTasksExceptZ();
-        /// <summary>
-        /// 获取申请表中的值
-        /// Update KUn 3.0
-        /// </summary>
-        /// <returns>申请数据</returns>
-        Task<JArray> GetApply();
 
         Task<IEnumerable<JObject>> GetTasksChangeLayer();
 
         Task<int> GetTasksInTask(string layer);
-
-        /// <summary>
-        /// Update KUn 3.0 
-        /// 删除IO_CONTROL_APPLY 表中当前行
-        /// </summary>
-        /// <param name="unique"></param>
-        /// <returns></returns>
-        Task<int> ApplyDelete(string unique);
 
         /// <summary>
         /// Update KUn 3.0 
@@ -141,7 +127,6 @@ namespace Kean.Domain.Interface.RemoteClients
         /// <param name="id"></param>
         /// <returns></returns>
         Task<int> IOControlUpdate(string  id ,string value);
-        Task<int> IOControlApplyStation(int  id ,string value);
 
 
 
@@ -212,7 +197,7 @@ namespace Kean.Domain.Interface.RemoteClients
         Task CompleteTask(int id);
 
         /// <summary>
-        /// 申请任务
+        /// 申请任务：写 IO_CONTROL_APPLY，同时记一条到 IO_CONTROL_APPLY_HIS
         /// </summary>
         /// <param name="type">类型</param>
         /// <param name="warehouse">库房</param>
@@ -221,19 +206,6 @@ namespace Kean.Domain.Interface.RemoteClients
         /// <param name="timestamp">时间戳</param>
         Task ApplyTask(int type, int warehouse, string device, JObject parameter, DateTime timestamp);
 
-
-
-        /// <summary>
-        /// 安迈申请任务类型
-        /// </summary>
-        /// <param name="type"></param>
-        /// <param name="requestTaskType"></param>
-        /// <param name="warehouse"></param>
-        /// <param name="device"></param>
-        /// <param name="parameter"></param>
-        /// <param name="timestamp"></param>
-        /// <returns></returns>
-        Task ApplyTask(int type, int requestTaskType, int warehouse, string device, JObject parameter, DateTime timestamp);
 
 
         /// <summary>

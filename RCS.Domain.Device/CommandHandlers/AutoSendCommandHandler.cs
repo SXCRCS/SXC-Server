@@ -313,18 +313,8 @@ namespace Kean.Domain.Device.CommandHandlers
                 //1.总线 没异常进
                 if (notification.Count == 0)
                 {
-                    //Update KUn 3.0  
-                    //四向车任务变成发送
-                    //增加逻辑入库任务  当前序号不是0的 不发送，通过接口触发 并且起点是不包括-
-                    if (connection == null &&  !Regex.IsMatch(instruction.Original, @"^\d+$")&& instruction.Type== InstructionType.LanewayVirtual)
-                    {
-                        await instructionRepository.SendInstruction(instruction.Id, instruction.Number);
-                        //await instructionRepository.SendInstructionAM(instruction.Id, instruction.Number);
-                    }
-
-                    // SHK-Auto-G 2026-12-19: 纯数字起点的层间线/巷道虚拟任务不再走 ReadyAm+第三方 WMS 申请选点；
-                    // 输送完成后直接 Sent，由 AutoGetManageTask 写入 rms_tasks 等车来接。
-                    if (connection == null && Regex.IsMatch(instruction.Original, @"^\d+$") && instruction.Type == InstructionType.LanewayVirtual)
+                    // 四向车任务没有下位机连接：直接标发送，由 AutoGetManageTask 写入 rms_tasks 等车来接
+                    if (connection == null && instruction.Type == InstructionType.LanewayVirtual)
                     {
                         await instructionRepository.SendInstruction(instruction.Id, instruction.Number);
                     }
@@ -379,15 +369,6 @@ namespace Kean.Domain.Device.CommandHandlers
                             return;
                         }
                     }
-
-
-                    //Update KUn 4.0 CTTL对接安迈  检测发送状态
-                    //if (instruction.State != InstructionState.Sent && instruction.Index !=0)
-                    //{
-                    //    await commandBus.Notify("Sensor", ErrorEnum.等待安迈分配货位中, instruction.State, cancellationToken);
-                    //    await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.等待安迈分配货位中), cancellationToken);
-                    //    return;
-                    //}
 
 
                     // 成功事件

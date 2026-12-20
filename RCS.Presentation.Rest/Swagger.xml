@@ -224,6 +224,22 @@
             西门子 PLC 通讯后台（OPC UA Client）
             </summary>
         </member>
+        <member name="T:Kean.Presentation.Rest.Controllers.ApplyHisController">
+            <summary>
+            扫码申请历史
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.ApplyHisController.#ctor(Kean.Application.Query.Interfaces.IDeviceService)">
+            <summary>
+            扫码申请历史
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.ApplyHisController.GetList(System.String,System.String,System.String,System.String,System.Nullable{System.Int32},System.Nullable{System.Int32})">
+            <summary>
+            获取申请历史列表
+            </summary>
+            <response code="200">成功</response>
+        </member>
         <member name="T:Kean.Presentation.Rest.Controllers.DevicesController">
             <summary>
             设备服务
@@ -237,6 +253,12 @@
         <member name="M:Kean.Presentation.Rest.Controllers.DevicesController.GetList(System.String,System.String,System.String,System.String,System.Nullable{System.Int32},System.Nullable{System.Int32})">
             <summary>
             获取设备列表
+            </summary>
+            <response code="200">成功</response>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.DevicesController.GetScannerBarcode(System.String)">
+            <summary>
+            扫码器最近一次申请的条码和时间（PLC 的条码应答后就清了，所以从申请历史里取）
             </summary>
             <response code="200">成功</response>
         </member>
@@ -431,30 +453,9 @@
             WMS 货位编码（6 位数字：排列层）转「层-列-排」
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.Public.CreateTaskController.GetStationStatus(Newtonsoft.Json.Linq.JToken)">
-            <summary>
-            AGV 可取可放 3.11
-            </summary>
-            <param name="json"></param>
-            <returns></returns>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.Public.CreateTaskController.SubmitAgvStatus(Newtonsoft.Json.Linq.JToken)">
-            <summary>
-            3.12.	LCS返回AGV取放货状态给WCS
-            </summary>
-            <param name="json"></param>
-            <returns></returns>
-        </member>
         <member name="M:Kean.Presentation.Rest.Controllers.Public.CreateTaskController.updateStationMode(Newtonsoft.Json.Linq.JToken)">
             <summary>
             修改优先级3.26
-            </summary>
-            <param name="json"></param>
-            <returns></returns>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.Public.CreateTaskController.updateTaskPointBack(Newtonsoft.Json.Linq.JToken)">
-            <summary>
-            3.28 申请选点反馈
             </summary>
             <param name="json"></param>
             <returns></returns>
@@ -960,26 +961,6 @@
             <summary>
             WCS getDevDetail 可用设备清单上报
             Update KUn 3.0 
-            </summary>
-        </member>
-        <member name="T:Kean.Presentation.Rest.Jobs.WcsApplyJob">
-            <summary>
-            WCS 申请处理作业
-            Update KUn 3.0 
-            要控制在一个JOB 中  
-            1.一个循环周期操作 当前行数据读取处理  和删除
-            2.同时减少申请处理两个JOB 多个时间差 程序处理慢 
-            这个Job 时间别太快
-            </summary>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Jobs.WcsApplyJob.#ctor(Kean.Application.Command.Interfaces.IInterfaceService,Kean.Domain.INotification,Kean.Domain.Device.Repositories.IInstructionRepository)">
-            <summary>
-            WCS 申请处理作业
-            Update KUn 3.0 
-            要控制在一个JOB 中  
-            1.一个循环周期操作 当前行数据读取处理  和删除
-            2.同时减少申请处理两个JOB 多个时间差 程序处理慢 
-            这个Job 时间别太快
             </summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Jobs.WcsReportStatus">
@@ -1492,6 +1473,12 @@
         </member>
         <member name="F:Kean.Presentation.Rest.Menus.Alarms">
             <summary>报警</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.ApplyHis">
+            <summary>历史申请记录</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.ControlHis">
+            <summary>历史任务记录</summary>
         </member>
         <member name="F:Kean.Presentation.Rest.Menus.Dispatch">
             <summary>四向车调度台</summary>

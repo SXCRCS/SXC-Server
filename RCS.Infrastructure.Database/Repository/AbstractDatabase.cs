@@ -34,16 +34,6 @@ namespace Kean.Infrastructure.Database.Repository
         /// </summary>
         public Task<long> NextSequenceRangeAsync(string sequenceName, int count) => Context.NextSequenceRangeAsync(sequenceName, count);
 
-        /// <summary>
-        /// 执行参数化 SQL（返回受影响行数）
-        /// </summary>
-        public Task<int> ExecuteAsync(string sql, object param = null) => Context.ExecuteAsync(sql, param);
-
-        /// <summary>
-        /// 执行参数化 SQL 查询
-        /// </summary>
-        public Task<IEnumerable<TRow>> QueryAsync<TRow>(string sql, object param = null) => Context.QueryAsync<TRow>(sql, param);
-
         /*
          * 实现 Kean.Infrastructure.Database.Repository.IDatabase.Context
          */

@@ -1,5 +1,4 @@
 ﻿using AutoMapper;
-using Dapper;
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
 using Kean.Infrastructure.Database.Repository.Default;
@@ -128,51 +127,41 @@ namespace Kean.Infrastructure.Repository
         {
             try
             {
-                const string sql = """
-                    IF OBJECT_ID(N'dbo.business_flow_segment', N'U') IS NOT NULL
-                    BEGIN
-                        MERGE dbo.business_flow_segment AS target
-                        USING (
-                            SELECT a.TASK_GROUP AS control_id,
-                                   a.TASK_ID AS task_id,
-                                   a.TASK_ORDER AS task_order,
-                                   COALESCE(a.TASK_TYPE, N'Unknown') AS task_type,
-                                   a.TASK_START_DEVICE AS start_device,
-                                   a.TASK_END_DEVICE AS end_device,
-                                   COALESCE(a.TASK_NUMBER, 0) AS task_number,
-                                   COALESCE(
-                                       (SELECT MAX(b.job_id) FROM dbo.rms_tasks b WHERE a.TASK_NUMBER > 0 AND b.Task_no = a.TASK_NUMBER AND b.Relative_task_no = a.TASK_GROUP),
-                                       CASE WHEN a.TASK_TYPE = N'LanewayVirtual' AND a.TASK_NUMBER > 0 THEN N'RMS-' + CAST(a.TASK_NUMBER AS NVARCHAR(32)) END
-                                   ) AS job_id,
-                                   COALESCE(a.TASK_STATUS, N'Unknown') AS status,
-                                   a.TASK_TIME AS created_at_local,
-                                   a.START_TIME AS started_at_local,
-                                   a.END_TIME AS ended_at_local
-                            FROM dbo.T_DEVICE_TASK a
-                            WHERE a.TASK_ID IN @Ids AND a.TASK_GROUP > 0
-                        ) AS src
-                        ON target.control_id = src.control_id AND target.task_id = src.task_id
-                        WHEN MATCHED THEN
-                            UPDATE SET task_order = src.task_order,
-                                       task_type = src.task_type,
-                                       start_device = src.start_device,
-                                       end_device = src.end_device,
-                                       task_number = src.task_number,
-                                       job_id = COALESCE(src.job_id, target.job_id),
-                                       status = src.status,
-                                       created_at_local = COALESCE(src.created_at_local, target.created_at_local),
-                                       started_at_local = COALESCE(src.started_at_local, target.started_at_local),
-                                       ended_at_local = COALESCE(src.ended_at_local, target.ended_at_local),
-                                       updated_at_utc = SYSUTCDATETIME()
-                        WHEN NOT MATCHED THEN
-                            INSERT (control_id, task_id, task_order, task_type, start_device, end_device,
-                                    task_number, job_id, status, created_at_local, started_at_local, ended_at_local)
-                            VALUES (src.control_id, src.task_id, src.task_order, src.task_type, src.start_device, src.end_device,
-                                    src.task_number, src.job_id, src.status, src.created_at_local, src.started_at_local, src.ended_at_local);
-                    END
-                    """;
-                var ctx = database.Context;
-                await ctx.Connection.ExecuteAsync(sql, new { Ids = ids }, ctx.Transaction);
+                foreach (var task in (await database.From<T_DEVICE_TASK>().Where(t => ids.Contains(t.TASK_ID) && t.TASK_GROUP > 0).Select()).ToList())
+                {
+                    string jobId = null;
+                    if (task.TASK_NUMBER > 0)
+                    {
+                        long number = task.TASK_NUMBER, group = task.TASK_GROUP;
+                        jobId = (await database.From<rms_tasks>().Where(t => t.Task_no == number && t.Relative_task_no == group).Select())
+                            .Max(t => t.job_id) ?? (task.TASK_TYPE == nameof(InstructionType.LanewayVirtual) ? $"RMS-{task.TASK_NUMBER}" : null);
+                    }
+                    var saved = await database.From<business_flow_segment>().Where(s => s.control_id == task.TASK_GROUP && s.task_id == task.TASK_ID).Single();
+                    var segment = new business_flow_segment
+                    {
+                        control_id = task.TASK_GROUP,
+                        task_id = task.TASK_ID,
+                        task_order = task.TASK_ORDER,
+                        task_type = task.TASK_TYPE ?? "Unknown",
+                        start_device = task.TASK_START_DEVICE,
+                        end_device = task.TASK_END_DEVICE,
+                        task_number = task.TASK_NUMBER,
+                        job_id = jobId ?? saved?.job_id,
+                        status = task.TASK_STATUS ?? "Unknown",
+                        created_at_local = task.TASK_TIME,
+                        started_at_local = task.START_TIME ?? saved?.started_at_local,
+                        ended_at_local = task.END_TIME ?? saved?.ended_at_local,
+                        updated_at_utc = DateTime.UtcNow
+                    };
+                    if (saved == null)
+                    {
+                        await database.From<business_flow_segment>().Add(segment);
+                    }
+                    else
+                    {
+                        await database.From<business_flow_segment>().Update(segment);
+                    }
+                }
             }
             catch
             {
@@ -195,21 +184,6 @@ namespace Kean.Infrastructure.Repository
                     UPDATE_TIME = DateTime.Now
                 });
         }
-
-
-        public async Task SendInstructionAM(int id, int number)
-        {
-            await database.From<T_DEVICE_TASK>()
-                   .Where(t => t.TASK_ID == id )
-                   .Update(new
-                   {
-                       TASK_NUMBER = number,
-                       TASK_STATUS = InstructionState.ReadyAm.ToString(),
-                       TASK_ERROR = default(string),
-                       UPDATE_TIME = DateTime.Now
-                   });
-        }
-
 
 
         /*
@@ -248,27 +222,22 @@ namespace Kean.Infrastructure.Repository
         public async Task UpdateState(int id, InstructionState state, string error = null)
         {
             var now = DateTime.Now;
-            var ctx = database.Context;
-            await ctx.Connection.ExecuteAsync(
-                """
-                UPDATE dbo.T_DEVICE_TASK
-                SET TASK_STATUS = @Status,
-                    TASK_ERROR = @Error,
-                    START_TIME = CASE WHEN @IsRunning = 1 THEN COALESCE(START_TIME, @Now) ELSE START_TIME END,
-                    END_TIME = CASE WHEN @IsCompleted = 1 THEN @Now ELSE NULL END,
-                    UPDATE_TIME = @Now
-                WHERE TASK_ID = @Id
-                """,
-                new
+            await database.From<T_DEVICE_TASK>()
+                .Where(t => t.TASK_ID == id)
+                .Update(new
                 {
-                    Id = id,
-                    Status = state.ToString(),
-                    Error = error,
-                    IsRunning = state == InstructionState.Running ? 1 : 0,
-                    IsCompleted = state == InstructionState.Completed ? 1 : 0,
-                    Now = now
-                },
-                ctx.Transaction);
+                    TASK_STATUS = state.ToString(),
+                    TASK_ERROR = error,
+                    END_TIME = state == InstructionState.Completed ? now : default(DateTime?),
+                    UPDATE_TIME = now
+                });
+            // 开始时间只记第一次
+            if (state == InstructionState.Running)
+            {
+                await database.From<T_DEVICE_TASK>()
+                    .Where(t => t.TASK_ID == id && t.START_TIME == null)
+                    .Update(new { START_TIME = now });
+            }
         }
 
 
@@ -284,40 +253,5 @@ namespace Kean.Infrastructure.Repository
 
 
         }
-
-
-
-
-
-
-
-
-
-        /*
-        * 实现 Kean.Domain.Device.Repositories.IInstructionRepository.UpdateStateAndEnd 方法
-        */
-        public async Task<bool> UpdateStateAndEnd(int id, InstructionState state, string strEnd, string error = null)
-        {
-            bool boolres = false;
-           var res =  await database.From<T_DEVICE_TASK>()
-                   .Where(t => t.TASK_ID == id)
-                   .Update(new
-                   {
-                       TASK_STATUS = state.ToString(),
-                       TASK_ERROR = error,
-                       END_TIME = state == InstructionState.Completed ? DateTime.Now : default(DateTime?),
-                       TASK_END = strEnd,
-                       TASK_END_COORD = strEnd,
-                       UPDATE_TIME = DateTime.Now
-                   });
-            if (res !=0)
-            {
-                boolres =true;
-            }
-            return boolres;
-        }
-
-
-
     }
 }

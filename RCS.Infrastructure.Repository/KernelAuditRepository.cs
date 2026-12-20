@@ -66,12 +66,23 @@ namespace Kean.Infrastructure.Repository
         }
 
         /// <summary>给还没复位的告警写复位时间（升级前的告警已批量确认，不补时间）</summary>
-        public Task ClearAlarmsAsync(string siteId, int? rmsId, string kind, DateTime utc) =>
-            database.ExecuteAsync("""
-                UPDATE dbo.vehicle_alarm SET cleared_at_utc = @Utc, updated_at_utc = @Utc, version = version + 1
-                WHERE site_id = @Site AND cleared_at_utc IS NULL AND at_utc <= @Utc AND ISNULL(ack_by, '') <> 'Version_011'
-                  AND (rms_id = @Rms OR (@Rms IS NULL AND rms_id IS NULL)) AND (@Kind IS NULL OR kind = @Kind);
-                """, new { Site = siteId, Rms = rmsId, Kind = kind, Utc = utc });
+        public async Task ClearAlarmsAsync(string siteId, int? rmsId, string kind, DateTime utc)
+        {
+            var schema = database.From<vehicle_alarm>()
+                .Where(a => a.site_id == siteId && a.cleared_at_utc == null && a.at_utc <= utc && (a.ack_by == null || a.ack_by != "Version_011"));
+            schema = rmsId.HasValue ? schema.Where(a => a.rms_id == rmsId.Value) : schema.Where(a => a.rms_id == null);
+            if (kind != null)
+            {
+                schema = schema.Where(a => a.kind == kind);
+            }
+            foreach (var alarm in (await schema.Select().ConfigureAwait(false)).ToList())
+            {
+                await database.From<vehicle_alarm>()
+                    .Where(a => a.alarm_id == alarm.alarm_id)
+                    .Update(new { cleared_at_utc = utc, updated_at_utc = utc, version = alarm.version + 1 })
+                    .ConfigureAwait(false);
+            }
+        }
 
         /// <summary>插入一条旧系统日志记录</summary>
         public async Task InsertSysLogAsync(SysLogModel model)

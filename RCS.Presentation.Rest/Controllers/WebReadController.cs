@@ -70,7 +70,7 @@ public sealed class WebReadController(IWebReadSite scope, KernelOptions options,
             _ => InvalidParameters()
         }, "detail", "from", "to");
 
-    [HttpGet("control/history"), Menu(Menus.Orders)]
+    [HttpGet("control/history"), Menu(Menus.ControlHis)]
     public Task<IActionResult> OrderHistory([FromServices] IHistoryQuery query, [FromQuery] string from, [FromQuery] string to) =>
         Read(false, async (site, stop) => Range(from, to) is { } r
             ? Ok(await query.GetOrdersAsync(r.From, r.To, stop))

@@ -247,20 +247,23 @@ sealed class TaskTable : IBusinessTaskPort
 }
 
 /// <summary>内存里的 T_DEVICE_TASK，只实现换层台账用到的方法</summary>
-sealed class RepoFake : IScopeFactory<IInstructionRepository>
+sealed class RepoFake : IBackgroundWorkUnit<IInstructionRepository>
 {
     private int _id;
     private readonly List<Instruction> _rows = [];
     public int Groups { get { lock (_rows) return _rows.Select(r => r.Task).Distinct().Count(); } }
 
-    public IScoped<IInstructionRepository> Create()
+    private IInstructionRepository Open()
     {
         var p = DispatchProxy.Create<IInstructionRepository, Proxy>();
         ((Proxy)(object)p).Owner = this;
-        return new Scoped(p);
+        return p;
     }
 
-    private sealed class Scoped(IInstructionRepository s) : IScoped<IInstructionRepository> { public IInstructionRepository Service => s; public void Dispose() { } }
+    public Task<T> Execute<T>(Func<IInstructionRepository, Task<T>> work, bool replayable = false, CancellationToken cancellationToken = default) => work(Open());
+    public Task Execute(Func<IInstructionRepository, Task> work, bool replayable = false, CancellationToken cancellationToken = default) => work(Open());
+    public T ExecuteSync<T>(Func<IInstructionRepository, Task<T>> work, bool replayable = false) => work(Open()).GetAwaiter().GetResult();
+    public void ExecuteSync(Func<IInstructionRepository, Task> work, bool replayable = false) => work(Open()).GetAwaiter().GetResult();
 
     public class Proxy : DispatchProxy
     {

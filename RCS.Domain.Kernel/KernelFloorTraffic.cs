@@ -18,13 +18,20 @@ public sealed record KernelFloorBlock(
 public sealed record KernelFloorTraffic(
     int Layer, IReadOnlyList<KernelFloorRoute> Routes, IReadOnlyList<KernelFloorBlock> Blocks)
 {
+    /// <summary>本层已停用的充电位（格码）</summary>
+    public IReadOnlyList<string> DisabledChargers { get; init; } = [];
+
     public static async Task<KernelFloorTraffic?> OfAsync(KernelHost host, int layer)
     {
         var session = host.Session;
         if (session is null) return null;
 
         var snapshot = await session.Runtime.QueryAsync().ConfigureAwait(false);
-        return ReferenceEquals(host.Session, session) ? FromSnapshot(snapshot, session.Publication.Codes, layer) : null;
+        if (!ReferenceEquals(host.Session, session)) return null;
+        return FromSnapshot(snapshot, session.Publication.Codes, layer) with
+        {
+            DisabledChargers = session.Chargers.Where(c => c.Layer == layer && snapshot.IsChargerDisabled(c.CellIdx)).Select(c => c.Code).ToList(),
+        };
     }
 
     public static KernelFloorTraffic FromSnapshot(SiteSnapshot snapshot, CellCodeIndex codes, int layer)

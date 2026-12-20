@@ -21,8 +21,6 @@ namespace Kean.Domain.Device.EventHandlers
     {
         /// <summary>
         /// 处理程序
-        /// Update KUn 3.0  增加接口逻辑   requestTaskType = @event.Device.Parameter.Value<int?>("triggerT") ?? 0, 新增
-        /// 接口测试新增 1
         /// </summary>
         public override async Task Handle(AutoReceiveSuccessEvent @event, CancellationToken cancellationToken)
         {
@@ -33,7 +31,6 @@ namespace Kean.Domain.Device.EventHandlers
                     await eventBus.Publish("Device.Trigger", new Trigger
                     {
                         Id = @event.Device.Parameter.Value<int>("trigger"),
-                        requestTaskType = @event.Device.Parameter.Value<int?>("triggerT") ?? 0,
                         Warehouse = @event.Device.Parameter.Value<int>("warehouse"),
                         Device = @event.Device.Parameter.Value<string>("conveyor"),
                         Parameter = @event.Data.DeepClone() as JObject,

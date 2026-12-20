@@ -1,6 +1,6 @@
 #nullable enable
 using Kean.Domain.Kernel.TaskFlow;
-using Dapper;
+using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using System;
@@ -36,51 +36,37 @@ public sealed class FlowHistoryRepository(IDefaultDb db) : IFlowHistory
     {
         if (string.IsNullOrWhiteSpace(site) || limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
         stop.ThrowIfCancellationRequested();
-        var context = db.Context;
-        var key = new DbString { Value = site, IsAnsi = true, Length = 32 };
-        Task<IEnumerable<T>> Rows<T>(string sql, object args) => context.Connection.QueryAsync<T>(
-            new CommandDefinition(sql, args, context.Transaction, commandTimeout: 5, cancellationToken: stop));
-        const string sameSite = """
-            site_id = @Site AND site_id COLLATE Latin1_General_100_BIN2 = @Site
-            AND DATALENGTH(site_id) = DATALENGTH(@Site)
-            """;
-        var jobs = (await Rows<kernel_job>($"""
-            SELECT TOP (@Limit) job_id,kind,status,claimed_by,claim_version,request_id,pickup_layer,
-                   pickup_cell_idx,dropoff_layer,dropoff_cell_idx,created_at_utc,updated_at_utc,status_since_utc
-            FROM dbo.kernel_job WHERE {sameSite}
-            ORDER BY updated_at_utc DESC, job_id;
-            """, new { Site = key, Limit = limit })).ToArray();
+        var jobs = (await db.From<kernel_job>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(j => j.site_id == site)
+            .OrderBy(j => j.updated_at_utc, Order.Descending)
+            .OrderBy(j => j.job_id, Order.Ascending)
+            .Take(limit)
+            .Select()).ToArray();
         if (jobs.Length == 0) return [];
+        stop.ThrowIfCancellationRequested();
         var ids = jobs.Select(j => j.job_id).ToArray();
-        var args = new { Site = key, Ids = ids };
-        var events = (await Rows<outbox_msg>($"""
-            SELECT seq,event_type,created_at_utc,aggregate_id,payload_json FROM (
-                SELECT seq,event_type,created_at_utc,aggregate_id,
-                    CASE WHEN DATALENGTH(payload_json) <= 16384 THEN payload_json END AS payload_json,
-                    ROW_NUMBER() OVER(PARTITION BY aggregate_id ORDER BY seq DESC) AS rn
-                FROM dbo.outbox_msg WHERE {sameSite} AND aggregate_type = 'Job' AND aggregate_id IN @Ids
-            ) AS recent WHERE rn <= 24;
-            """, args)).ToLookup(o => o.aggregate_id);
-        var moves = (await Rows<move_request>($"""
-            SELECT request_id,job_id,claim_version,rms_id,segment,current_route_id,state,outcome,
-                   submitted_at_utc,updated_at_utc,expected_build_id FROM (
-                SELECT request_id,job_id,claim_version,rms_id,segment,current_route_id,state,outcome,
-                       submitted_at_utc,updated_at_utc,expected_build_id,
-                       ROW_NUMBER() OVER(PARTITION BY job_id ORDER BY submitted_at_utc DESC,request_id) AS rn
-                FROM dbo.move_request WHERE {sameSite} AND job_id IN @Ids
-            ) AS recent WHERE rn <= 12;
-            """, args)).ToArray();
-        var builds = moves.Select(m => m.expected_build_id).Where(b => b > 0).Distinct().ToList();
-        var indices = jobs.SelectMany(j => new[]{j.pickup_cell_idx,j.dropoff_cell_idx}).Distinct().ToList();
+        // 每个作业只要最近 24 条事件、12 次移动
+        var events = (await db.From<outbox_msg>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(o => o.site_id == site && o.aggregate_type == "Job" && ids.Contains(o.aggregate_id))
+            .Select())
+            .GroupBy(o => o.aggregate_id)
+            .SelectMany(g => g.OrderByDescending(o => o.seq).Take(24))
+            .ToLookup(o => o.aggregate_id);
+        var moves = (await db.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(m => m.site_id == site && ids.Contains(m.job_id))
+            .Select())
+            .GroupBy(m => m.job_id)
+            .SelectMany(g => g.OrderByDescending(m => m.submitted_at_utc).ThenBy(m => m.request_id, StringComparer.Ordinal).Take(12))
+            .ToArray();
+        var builds = moves.Select(m => m.expected_build_id).Where(b => b > 0).Distinct().ToArray();
+        var indices = jobs.SelectMany(j => new[]{j.pickup_cell_idx,j.dropoff_cell_idx}).Distinct().ToArray();
         stop.ThrowIfCancellationRequested();
         var cells = new Dictionary<(long,int,int),string>();
-        if (builds.Count > 0)
+        if (builds.Length > 0)
         {
-            var codes = await Rows<cell>($"""
-                SELECT build_id,layer,cell_idx,cell_code FROM dbo.cell
-                WHERE {sameSite} AND build_id IN @Builds AND cell_idx IN @Indices;
-                """, new { Site = key, Builds = builds, Indices = indices });
-            foreach (var c in codes) cells[(c.build_id,c.layer,c.cell_idx)] = c.cell_code;
+            foreach (var c in await db.From<cell>().Lock(Infrastructure.Database.Lock.NoLock)
+                .Where(c => c.site_id == site && builds.Contains(c.build_id) && indices.Contains(c.cell_idx))
+                .Select()) cells[(c.build_id,c.layer,c.cell_idx)] = c.cell_code;
         }
         return jobs.Select(j =>
         {

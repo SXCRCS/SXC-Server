@@ -146,6 +146,11 @@ Check(!(await svc.ExitDoneAsync("15001")).Ok, "写失败返回失败（不抛）
     Check((await s7.ExitDoneAsync("15001")).Ok && unlocked, "场景 2：路线在进轿厢前取消，车停稳后写 6 解锁");
     Check(p.Flat() == "1=2|2=0|3=23|4=0|5=0|6=46|7=255|0=1|9=6" && p.Requests.All(r => r.All(t => t.Offset != 8)), "场景 2：只写取车和字节 9 = 6，不写 5");
 
+    // 场景 2 之后的下一单：提升机还停在 23 的"完成"，先应答再取车
+    p.Clear();
+    Check(p.Db2[1] == 2 && (await s7.SendPickupAsync("15001", 1, 25)).Ok && p.Flat() == "0=2|1=2|2=0|3=25|4=0|5=0|6=46|7=255|0=1", "取消后下一单：先应答残留的完成，再下发取车");
+    Check((await s7.WaitEntryReadyAsync("15001", 25)).Ok, "取消后下一单：取车完成，进车门控通过");
+
     // 场景 3：提升机故障 → 复位 → 人工重发（同一任务号）
     p.Clear();
     plcFault = true;

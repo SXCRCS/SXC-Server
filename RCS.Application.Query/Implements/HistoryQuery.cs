@@ -1,10 +1,12 @@
 #nullable enable
-using Dapper;
 using Kean.Application.Query.Interfaces;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
+using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Kean.Infrastructure.Database.Repository.Wms;
+using Kean.Infrastructure.Database.Repository.Wms.Entities;
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,65 +18,138 @@ internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms) : IHistoryQu
 {
     private const int Window = 20000;
 
-    private static async Task<HistoryBatch<T>> ReadAsync<T>(IDbContext db, string sql, object args, CancellationToken stop)
-    {
-        var rows = (await db.Connection.QueryAsync<T>(new CommandDefinition(sql, args, db.Transaction,
-            commandTimeout: 6, cancellationToken: stop)).ConfigureAwait(false)).AsList();
-        return new(rows.Count > Window, rows.Take(Window).ToArray());
-    }
+    private static HistoryBatch<T> Batch<T>(IReadOnlyList<T> rows) => new(rows.Count > Window, rows.Take(Window).ToArray());
 
     private static DateTime Midnight(DateOnly day) => day.ToDateTime(TimeOnly.MinValue);
 
-    public Task<HistoryBatch<OrderHistory>> GetOrdersAsync(DateOnly from, DateOnly to, CancellationToken stop) =>
-        ReadAsync<OrderHistory>(wms.Context, """
-            SELECT TOP (@Take) h.CONTROL_ID AS ControlId, h.MANAGE_ID AS ManageId, h.STOCK_BARCODE AS Barcode, h.CONTROL_TASK_TYPE AS Type,
-                   h.CONTROL_STATUS AS Status, h.START_DEVICE_CODE AS StartCode, h.END_DEVICE_CODE AS EndCode,
-                   CONVERT(varchar(19), t.B, 126) AS BeginAt, CONVERT(varchar(19), t.E, 126) AS EndAt, DATEDIFF(SECOND, t.B, t.E) AS Seconds,
-                   h.ERROR_TEXT AS Error, h.CONTROL_REMARK AS Remark, h.DEVICE_CODE AS Device, h.MATERIALNAME AS Material, h.CONTROL_BATCH AS Batch
-            FROM dbo.IO_CONTROL_HIS h
-            CROSS APPLY (SELECT COALESCE(TRY_CONVERT(datetime2(0), h.CONTROL_BEGIN_TIME, 126), TRY_CONVERT(datetime2(0), h.CONTROL_BEGIN_TIME, 121)) AS B,
-                                COALESCE(TRY_CONVERT(datetime2(0), h.CONTROL_END_TIME, 126), TRY_CONVERT(datetime2(0), h.CONTROL_END_TIME, 121)) AS E) t
-            WHERE t.E >= @From AND t.E < @Until
-            ORDER BY t.E DESC, h.CONTROL_ID DESC;
-            """, new { Take = Window + 1, From = Midnight(from), Until = Midnight(to.AddDays(1)) }, stop);
+    public async Task<HistoryBatch<OrderHistory>> GetOrdersAsync(DateOnly from, DateOnly to, CancellationToken stop)
+    {
+        DateTime begin = Midnight(from), until = Midnight(to.AddDays(1));
+        var rows = new List<OrderHistory>();
+        // 历史表的时间是文本 yyyy-MM-dd HH:mm:ss，按年月开头逐月查，从近到远，够了就停
+        for (var month = new DateOnly(to.Year, to.Month, 1); month.AddMonths(1) > from && rows.Count <= Window; month = month.AddMonths(-1))
+        {
+            var prefix = month.ToString("yyyy-MM");
+            rows.AddRange((await wms.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
+                .Where(h => h.CONTROL_END_TIME.StartsWith(prefix))
+                .OrderBy(h => h.CONTROL_END_TIME, Order.Descending)
+                .OrderBy(h => h.CONTROL_ID, Order.Descending)
+                .Select().ConfigureAwait(false))
+                .Select(h => (Row: h, Begin: QueryHelper.ParseTime(h.CONTROL_BEGIN_TIME), End: QueryHelper.ParseTime(h.CONTROL_END_TIME)))
+                .Where(x => x.End >= begin && x.End < until)
+                .Select(x => new OrderHistory
+                {
+                    ControlId = x.Row.CONTROL_ID,
+                    ManageId = x.Row.MANAGE_ID,
+                    Barcode = x.Row.STOCK_BARCODE,
+                    Type = x.Row.CONTROL_TASK_TYPE,
+                    Status = x.Row.CONTROL_STATUS,
+                    StartCode = x.Row.START_DEVICE_CODE,
+                    EndCode = x.Row.END_DEVICE_CODE,
+                    BeginAt = QueryHelper.TimeText(x.Begin),
+                    EndAt = QueryHelper.TimeText(x.End),
+                    Seconds = QueryHelper.Seconds(x.Begin, x.End),
+                    Error = x.Row.ERROR_TEXT,
+                    Remark = x.Row.CONTROL_REMARK,
+                    Device = x.Row.DEVICE_CODE,
+                    Material = x.Row.MATERIALNAME,
+                    Batch = x.Row.CONTROL_BATCH
+                }));
+            stop.ThrowIfCancellationRequested();
+        }
+        return Batch(rows);
+    }
 
-    public Task<HistoryBatch<VehicleTaskHistory>> GetTasksAsync(DateOnly from, DateOnly to, CancellationToken stop) =>
-        ReadAsync<VehicleTaskHistory>(database.Context, """
-            SELECT TOP (@Take) CONVERT(varchar(20), h.Task_no) AS TaskNo, CONVERT(varchar(20), NULLIF(h.Relative_task_no, -1)) AS OrderId,
-                   CONVERT(int, h.Rms_Id) AS RmsId, h.pallet_barcode AS Barcode, h.Start_cell AS StartCell, h.End_Cell AS EndCell, h.task_kind AS Kind,
-                   CONVERT(varchar(19), h.create_time, 126) AS CreatedAt, CONVERT(varchar(19), h.start_time, 126) AS StartAt,
-                   CONVERT(varchar(19), h.end_time, 126) AS EndAt, DATEDIFF(SECOND, h.start_time, h.end_time) AS Seconds, h.job_id AS JobId,
-                   s.Segments, ISNULL(s.Millis, 0) / 1000 AS MoveSeconds
-            FROM dbo.rms_tasks_his h
-            OUTER APPLY (SELECT COUNT(*) AS Segments, SUM(DATEDIFF_BIG(MILLISECOND, ISNULL(d.started_at_utc, d.created_at_utc), d.finished_at_utc)) AS Millis
-                         FROM dbo.device_task d WHERE d.job_id = h.job_id AND d.rms_id = h.Rms_Id) s
-            WHERE h.end_time >= @From AND h.end_time < @Until
-            ORDER BY h.end_time DESC, h.Task_id DESC;
-            """, new { Take = Window + 1, From = Midnight(from), Until = Midnight(to.AddDays(1)) }, stop);
+    public async Task<HistoryBatch<VehicleTaskHistory>> GetTasksAsync(DateOnly from, DateOnly to, CancellationToken stop)
+    {
+        DateTime begin = Midnight(from), until = Midnight(to.AddDays(1));
+        var tasks = (await database.From<rms_tasks_his>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(h => h.end_time >= begin && h.end_time < until)
+            .OrderBy(h => h.end_time, Order.Descending)
+            .OrderBy(h => h.Task_id, Order.Descending)
+            .Take(Window + 1)
+            .Select().ConfigureAwait(false)).ToList();
+        stop.ThrowIfCancellationRequested();
+        var segments = (await QueryHelper.SelectIn(tasks.Select(t => t.job_id), part => database.From<device_task>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(d => part.Contains(d.job_id))
+            .Select(d => new { d.job_id, d.rms_id, d.created_at_utc, d.started_at_utc, d.finished_at_utc })).ConfigureAwait(false))
+            .ToLookup(d => ((string)d.job_id, (long)(int)d.rms_id), d =>
+            {
+                DateTime? start = (DateTime?)d.started_at_utc ?? (DateTime)d.created_at_utc, end = d.finished_at_utc;
+                return end.HasValue ? (end.Value - start.Value).TotalMilliseconds : 0;
+            });
+        stop.ThrowIfCancellationRequested();
+        return Batch(tasks.Select(h =>
+        {
+            var legs = segments[(h.job_id, h.Rms_Id)].ToList();
+            return new VehicleTaskHistory
+            {
+                TaskNo = h.Task_no.ToString(),
+                OrderId = h.Relative_task_no == -1 ? null : h.Relative_task_no.ToString(),
+                RmsId = (int)h.Rms_Id,
+                Barcode = h.pallet_barcode,
+                StartCell = h.Start_cell,
+                EndCell = h.End_Cell,
+                Kind = h.task_kind,
+                CreatedAt = QueryHelper.TimeText(h.create_time),
+                StartAt = QueryHelper.TimeText(h.start_time),
+                EndAt = QueryHelper.TimeText(h.end_time),
+                Seconds = QueryHelper.Seconds(h.start_time, h.end_time),
+                JobId = h.job_id,
+                Segments = legs.Count,
+                MoveSeconds = (int)(legs.Sum() / 1000)
+            };
+        }).ToList());
+    }
 
-    public Task<HistoryBatch<TaskSegment>> GetSegmentsAsync(string site, TimeZoneInfo zone, DateOnly from, DateOnly to, CancellationToken stop)
+    public async Task<HistoryBatch<TaskSegment>> GetSegmentsAsync(string site, TimeZoneInfo zone, DateOnly from, DateOnly to, CancellationToken stop)
     {
         int offset = SitePeriod.OffsetMinutes(zone, from);
-        return ReadAsync<TaskSegment>(database.Context, """
-            SELECT TOP (@Take) CONVERT(varchar(20), d.task_id) AS TaskId, d.job_id AS JobId, CONVERT(varchar(20), t.TaskNo) AS TaskNo, t.Barcode,
-                   d.rms_id AS RmsId, d.seq AS Seq, d.kind AS Kind, d.state AS State, a.cell_code AS FromCell, b.cell_code AS ToCell,
-                   CONVERT(varchar(19), DATEADD(MINUTE, @Offset, d.created_at_utc), 126) AS SentAt,
-                   CONVERT(varchar(19), DATEADD(MINUTE, @Offset, d.started_at_utc), 126) AS StartAt,
-                   CONVERT(varchar(19), DATEADD(MINUTE, @Offset, d.finished_at_utc), 126) AS EndAt,
-                   DATEDIFF(SECOND, ISNULL(d.started_at_utc, d.created_at_utc), d.finished_at_utc) AS Seconds
-            FROM dbo.device_task d
-            JOIN dbo.site_runtime r ON r.site_id = d.site_id
-            LEFT JOIN dbo.cell a ON a.site_id = d.site_id AND a.build_id = r.build_id AND a.layer = d.from_layer AND a.cell_idx = d.from_cell_idx
-            LEFT JOIN dbo.cell b ON b.site_id = d.site_id AND b.build_id = r.build_id AND b.layer = d.to_layer AND b.cell_idx = d.to_cell_idx
-            CROSS APPLY (SELECT CASE WHEN d.job_id LIKE 'RMS-%' THEN TRY_CONVERT(bigint, SUBSTRING(d.job_id, 5, 20)) END AS No) n
-            OUTER APPLY (SELECT TOP (1) x.TaskNo, x.Barcode FROM (
-                            SELECT w.Task_no AS TaskNo, w.pallet_barcode AS Barcode FROM dbo.rms_tasks w WHERE w.Task_no = n.No
-                            UNION ALL
-                            SELECT h.Task_no, h.pallet_barcode FROM dbo.rms_tasks_his h WHERE h.job_id = d.job_id) x) t
-            WHERE d.site_id = @Site AND d.created_at_utc >= @From AND d.created_at_utc < @Until
-            ORDER BY d.created_at_utc DESC, d.task_id DESC;
-            """, new { Take = Window + 1, Site = WebReadSite.SiteKey(site), Offset = offset,
-                  From = Midnight(from).AddMinutes(-offset), Until = Midnight(to.AddDays(1)).AddMinutes(-offset) }, stop);
+        DateTime begin = Midnight(from).AddMinutes(-offset), until = Midnight(to.AddDays(1)).AddMinutes(-offset);
+        var rows = (await database.From<device_task>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(d => d.site_id == site && d.created_at_utc >= begin && d.created_at_utc < until)
+            .OrderBy(d => d.created_at_utc, Order.Descending)
+            .OrderBy(d => d.task_id, Order.Descending)
+            .Take(Window + 1)
+            .Select().ConfigureAwait(false)).ToList();
+        stop.ThrowIfCancellationRequested();
+
+        var build = (await database.From<site_runtime>().Lock(Infrastructure.Database.Lock.NoLock).Where(r => r.site_id == site).Single().ConfigureAwait(false))?.build_id ?? 0;
+        var cells = rows.Count == 0 ? [] : (await database.From<cell>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(c => c.site_id == site && c.build_id == build)
+            .Select(c => new { c.layer, c.cell_idx, c.cell_code }).ConfigureAwait(false))
+            .ToDictionary(c => ((int)c.layer, (int)c.cell_idx), c => (string?)c.cell_code);
+        // 作业号 RMS-任务号：还在做的查 rms_tasks，做完的查历史表
+        static long Number(string? job) => job?.StartsWith("RMS-") == true && long.TryParse(job.AsSpan(4), out var no) ? no : 0;
+        var live = (await QueryHelper.SelectIn(rows.Select(d => Number(d.job_id)).Where(n => n > 0), part => database.From<rms_tasks>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(t => part.Contains(t.Task_no)).Select()).ConfigureAwait(false)).GroupBy(t => t.Task_no).ToDictionary(g => g.Key, g => g.First());
+        var done = (await QueryHelper.SelectIn(rows.Select(d => d.job_id), part => database.From<rms_tasks_his>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(t => part.Contains(t.job_id)).Select()).ConfigureAwait(false)).GroupBy(t => t.job_id).ToDictionary(g => g.Key, g => g.First());
+        stop.ThrowIfCancellationRequested();
+
+        string? Local(DateTime? utc) => QueryHelper.TimeText(utc?.AddMinutes(offset));
+        return Batch(rows.Select(d =>
+        {
+            var task = live.GetValueOrDefault(Number(d.job_id));
+            var his = task == null && d.job_id != null ? done.GetValueOrDefault(d.job_id) : null;
+            return new TaskSegment
+            {
+                TaskId = d.task_id.ToString(),
+                JobId = d.job_id,
+                TaskNo = (task?.Task_no ?? his?.Task_no)?.ToString(),
+                Barcode = task?.pallet_barcode ?? his?.pallet_barcode,
+                RmsId = d.rms_id,
+                Seq = d.seq,
+                Kind = d.kind,
+                State = d.state,
+                FromCell = cells.GetValueOrDefault((d.from_layer, d.from_cell_idx)),
+                ToCell = cells.GetValueOrDefault((d.to_layer, d.to_cell_idx)),
+                SentAt = Local(d.created_at_utc),
+                StartAt = Local(d.started_at_utc),
+                EndAt = Local(d.finished_at_utc),
+                Seconds = QueryHelper.Seconds(d.started_at_utc ?? d.created_at_utc, d.finished_at_utc)
+            };
+        }).ToList());
     }
 
     public async Task<ChargeStats> GetChargesAsync(string site, TimeZoneInfo zone, string period, DateOnly? date, DateTimeOffset now, CancellationToken stop)
@@ -85,32 +160,51 @@ internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms) : IHistoryQu
         if (anchor.Year is < 1754 or > 9998 || anchor > today) throw new InvalidAlarmPeriodException();
         DateOnly from = SitePeriod.Start(period, anchor), until = SitePeriod.Until(period, anchor);
         int offset = SitePeriod.OffsetMinutes(zone, from);
-        var args = new { Take = recent + 1, Site = WebReadSite.SiteKey(site), Offset = offset,
-            From = Midnight(from).AddMinutes(-offset), Until = Midnight(until).AddMinutes(-offset) };
+        DateTime begin = Midnight(from).AddMinutes(-offset), end = Midnight(until).AddMinutes(-offset);
+        string? Local(DateTime? utc) => QueryHelper.TimeText(utc?.AddMinutes(offset));
+
+        var cars = (await database.From<rms_vehicles>().Lock(Infrastructure.Database.Lock.NoLock).OrderBy(v => v.rms_id, Order.Ascending).Select().ConfigureAwait(false)).ToList();
+        var charges = (await database.From<vehicle_charge>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(c => c.site_id == site && c.start_utc >= begin && c.start_utc < end)
+            .OrderBy(c => c.start_utc, Order.Descending)
+            .OrderBy(c => c.charge_id, Order.Descending)
+            .Select().ConfigureAwait(false)).ToList();
+        var last = (await database.From<vehicle_charge>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(c => c.site_id == site && c.end_utc != null)
+            .GroupBy(c => c.rms_id)
+            .Select(c => new { c.rms_id, At = Function.Max(c.end_utc) }).ConfigureAwait(false))
+            .ToDictionary(c => (int)c.rms_id, c => (DateTime?)c.At);
+        var lastFull = (await database.From<vehicle_charge>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(c => c.site_id == site && c.end_utc != null && c.end_soc >= 100)
+            .GroupBy(c => c.rms_id)
+            .Select(c => new { c.rms_id, At = Function.Max(c.end_utc) }).ConfigureAwait(false))
+            .ToDictionary(c => (int)c.rms_id, c => (DateTime?)c.At);
+        stop.ThrowIfCancellationRequested();
+
         // 只有正常结束的（有结束时间）计入次数；结束电量 100% 的算满充
-        var vehicles = await ReadAsync<VehicleCharge>(database.Context, """
-            SELECT TOP (@Take) v.rms_id AS RmsId, ISNULL(c.Charges, 0) AS Charges, ISNULL(c.FullCharges, 0) AS FullCharges, ISNULL(c.Minutes, 0) AS Minutes,
-                   CONVERT(varchar(19), DATEADD(MINUTE, @Offset, l.LastCharge), 126) AS LastChargeAt,
-                   CONVERT(varchar(19), DATEADD(MINUTE, @Offset, l.LastFull), 126) AS LastFullAt,
-                   v.battey AS Battery, CONVERT(bit, CASE WHEN v.batteing = 1 THEN 1 ELSE 0 END) AS Charging
-            FROM dbo.rms_vehicles v
-            OUTER APPLY (SELECT COUNT(*) AS Charges, SUM(CASE WHEN x.end_soc >= 100 THEN 1 ELSE 0 END) AS FullCharges,
-                                SUM(DATEDIFF(MINUTE, x.start_utc, x.end_utc)) AS Minutes
-                         FROM dbo.vehicle_charge x WHERE x.site_id = @Site AND x.rms_id = v.rms_id AND x.end_utc IS NOT NULL
-                           AND x.start_utc >= @From AND x.start_utc < @Until) c
-            OUTER APPLY (SELECT MAX(x.end_utc) AS LastCharge, MAX(CASE WHEN x.end_soc >= 100 THEN x.end_utc END) AS LastFull
-                         FROM dbo.vehicle_charge x WHERE x.site_id = @Site AND x.rms_id = v.rms_id) l
-            ORDER BY v.rms_id;
-            """, args, stop).ConfigureAwait(false);
-        var items = await ReadAsync<ChargeItem>(database.Context, """
-            SELECT TOP (@Take) job_id AS JobId, rms_id AS RmsId, charger_code AS ChargerCode, start_soc AS StartSoc, end_soc AS EndSoc,
-                   CONVERT(varchar(19), DATEADD(MINUTE, @Offset, start_utc), 126) AS StartAt,
-                   CONVERT(varchar(19), DATEADD(MINUTE, @Offset, end_utc), 126) AS EndAt
-            FROM dbo.vehicle_charge
-            WHERE site_id = @Site AND start_utc >= @From AND start_utc < @Until
-            ORDER BY start_utc DESC, charge_id DESC;
-            """, args, stop).ConfigureAwait(false);
+        var finished = charges.Where(c => c.end_utc.HasValue).ToLookup(c => c.rms_id);
+        var vehicles = cars.Select(v => new VehicleCharge
+        {
+            RmsId = v.rms_id,
+            Charges = finished[v.rms_id].Count(),
+            FullCharges = finished[v.rms_id].Count(c => c.end_soc >= 100),
+            Minutes = finished[v.rms_id].Sum(c => (int)(c.end_utc!.Value.Ticks / TimeSpan.TicksPerMinute - c.start_utc.Ticks / TimeSpan.TicksPerMinute)),
+            LastChargeAt = Local(last.GetValueOrDefault(v.rms_id)),
+            LastFullAt = Local(lastFull.GetValueOrDefault(v.rms_id)),
+            Battery = v.battey,
+            Charging = v.batteing == 1
+        }).ToArray();
+        var items = charges.Take(recent).Select(c => new ChargeItem
+        {
+            JobId = c.job_id,
+            RmsId = c.rms_id,
+            ChargerCode = c.charger_code,
+            StartSoc = c.start_soc,
+            EndSoc = c.end_soc,
+            StartAt = Local(c.start_utc),
+            EndAt = Local(c.end_utc)
+        }).ToArray();
         return new(period, site, today.ToString("yyyy-MM-dd"), from.ToString("yyyy-MM-dd"), until.ToString("yyyy-MM-dd"),
-            vehicles.Items, items.Items.Take(recent).ToArray(), items.Items.Count > recent);
+            vehicles, items, charges.Count > recent);
     }
 }

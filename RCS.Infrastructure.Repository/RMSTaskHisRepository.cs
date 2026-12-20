@@ -1,4 +1,6 @@
-﻿using Kean.Infrastructure.Database.Repository.Default;
+﻿using Kean.Infrastructure.Database;
+using Kean.Infrastructure.Database.Repository.Default;
+using Kean.Infrastructure.Database.Repository.Default.Entities;
 using System;
 using System.Linq;
 using System.Threading.Tasks;
@@ -19,24 +21,56 @@ namespace Kean.Infrastructure.Repository
          */
         public async Task ArchiveRmsTask(long taskNo, DateTime endTime)
         {
-            var firstSent = (await database.QueryAsync<DateTime?>("""
-                SELECT MIN(d.created_at_utc) FROM dbo.rms_tasks t
-                JOIN dbo.device_task d ON d.job_id = t.job_id AND d.rms_id = t.Rms_Id AND d.created_at_utc >= DATEADD(DAY, -30, SYSUTCDATETIME())
-                WHERE t.Task_no = @TaskNo;
-                """, new { TaskNo = taskNo })).FirstOrDefault();
-            DateTime? startTime = firstSent.HasValue ? DateTime.SpecifyKind(firstSent.Value, DateTimeKind.Utc).ToLocalTime() : null;
+            foreach (var task in (await database.From<rms_tasks>().Where(t => t.Task_no == taskNo).Select()).ToList())
+            {
+                DateTime? startTime = task.start_time;
+                if (task.job_id != null)
+                {
+                    var since = DateTime.UtcNow.AddDays(-30);
+                    var first = await database.From<device_task>()
+                        .Where(d => d.job_id == task.job_id && d.rms_id == task.Rms_Id && d.created_at_utc >= since)
+                        .OrderBy(d => d.created_at_utc, Order.Ascending)
+                        .Single();
+                    if (first != null)
+                    {
+                        startTime = DateTime.SpecifyKind(first.created_at_utc, DateTimeKind.Utc).ToLocalTime();
+                    }
+                }
 
-            await database.ExecuteAsync("""
-                DELETE h FROM dbo.rms_tasks_his h JOIN dbo.rms_tasks t ON t.Task_id = h.Task_id WHERE t.Task_no = @TaskNo;
-                INSERT INTO dbo.rms_tasks_his
-                    (Task_id, Task_no, Relative_task_no, Start_Device, Start_cell, End_Device, End_Cell, Current_Cell, Rms_Id, Rms_no,
-                     pallet_barcode, status, origin_pallet_barcode, deal_flag, task_level, remark, task_kind, br_back, start_time, end_time,
-                     create_time, update_time, wait_rms, suspend, wms_flag, Start_Z, End_Z, job_id)
-                SELECT Task_id, Task_no, Relative_task_no, Start_Device, Start_cell, End_Device, End_Cell, End_Cell, Rms_Id, Rms_no,
-                       pallet_barcode, 999, origin_pallet_barcode, deal_flag, task_level, remark, task_kind, br_back, COALESCE(@StartTime, start_time), @EndTime,
-                       create_time, @EndTime, wait_rms, suspend, wms_flag, Start_Z, End_Z, job_id
-                FROM dbo.rms_tasks WHERE Task_no = @TaskNo;
-                """, new { TaskNo = taskNo, StartTime = startTime, EndTime = endTime });
+                await database.From<rms_tasks_his>().Where(h => h.Task_id == task.Task_id).Delete();
+                await database.From<rms_tasks_his>()
+                    .Add(new()
+                    {
+                        Task_id = task.Task_id,
+                        Task_no = task.Task_no,
+                        Relative_task_no = task.Relative_task_no,
+                        Start_Device = task.Start_Device,
+                        Start_cell = task.Start_cell,
+                        End_Device = task.End_Device,
+                        End_Cell = task.End_Cell,
+                        Current_Cell = task.End_Cell,
+                        Rms_Id = task.Rms_Id,
+                        Rms_no = task.Rms_no,
+                        pallet_barcode = task.pallet_barcode,
+                        status = 999,
+                        origin_pallet_barcode = task.origin_pallet_barcode,
+                        deal_flag = task.deal_flag,
+                        task_level = task.task_level,
+                        remark = task.remark,
+                        task_kind = task.task_kind,
+                        br_back = task.br_back,
+                        start_time = startTime,
+                        end_time = endTime,
+                        create_time = task.create_time,
+                        update_time = endTime,
+                        wait_rms = task.wait_rms,
+                        suspend = task.suspend,
+                        wms_flag = task.wms_flag,
+                        Start_Z = task.Start_Z,
+                        End_Z = task.End_Z,
+                        job_id = task.job_id
+                    });
+            }
         }
     }
 }

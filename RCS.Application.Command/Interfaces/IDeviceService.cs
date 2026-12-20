@@ -118,7 +118,7 @@ namespace Kean.Application.Command.Interfaces
         /// <param name="device"></param>
         /// <param name="mode"></param>
         /// <returns></returns>
-        System.Threading.Tasks.Task<bool> stationModeUpdate(string device,int mode,int Number, string pointCode);
+        System.Threading.Tasks.Task<bool> stationModeUpdate(string device, int mode);
 
 
         /// <summary>
@@ -139,8 +139,8 @@ namespace Kean.Application.Command.Interfaces
         /// <param name="destination">目标点</param>
         /// <param name="parameters">指令参数</param>
         /// <param name="barcode">条码</param>
-        /// <returns>失败信息</returns>
-        Task<Failure> ManualInstruction(string device, string type, int? id, string forward, string original, string destination, string parameters, string barcode);
+        /// <returns>失败信息；执行说明（手动换层是已下发还是排队，其他指令为空）</returns>
+        Task<(Failure Failure, string Message)> ManualInstruction(string device, string type, int? id, string forward, string original, string destination, string parameters, string barcode);
 
 
 

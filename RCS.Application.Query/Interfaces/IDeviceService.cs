@@ -105,6 +105,21 @@ namespace Kean.Application.Query.Interfaces
 
 
 
+        /// <summary>
+        /// 扫码申请历史（IO_CONTROL_APPLY_HIS）；date：申请日期 yyyy-MM-dd，也可以只给 yyyy-MM 查整月
+        /// </summary>
+        Task<IEnumerable<VIOControlApplyHis>> GetApplyHisList(string barcode, string device, string date, string sort, int? offset, int? limit);
+
+        /// <summary>
+        /// 扫码申请历史条数
+        /// </summary>
+        Task<int> GetApplyHisCount(string barcode, string device, string date);
+
+        /// <summary>
+        /// 扫码器最近一次申请；没有申请过返回 null
+        /// </summary>
+        Task<VIOControlApplyHis> GetScannerLastApply(string id);
+
         Task<int> GetControlCount(int? id,  string barcode, int? type,  
             string startDeviceCode,  string endDeviceCode, int? status, string error, 
             DateTime? beginTimeFrom, DateTime? beginTimeTo, DateTime? endTimeFrom, DateTime? endTimeTo, string remark, string sort, int? offset, int? limit);

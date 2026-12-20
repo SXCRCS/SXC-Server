@@ -22,7 +22,7 @@ namespace Kean.Application.Query.Implements
 
         public async Task<IEnumerable<KernelDeviceTaskView>> GetAsync(string siteId, string jobId, string routeId, int? rmsId, int limit)
         {
-            var schema = database.From<device_task>();
+            var schema = database.From<device_task>().Lock(Infrastructure.Database.Lock.NoLock);
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             if (!string.IsNullOrWhiteSpace(jobId))
             {
@@ -95,26 +95,26 @@ namespace Kean.Application.Query.Implements
         {
             var tasks = new Dictionary<string, (string, string)>();
             if (jobs.Count == 0) return tasks;
-            foreach (var t in await database.From<rms_tasks_his>().Where(x => jobs.Contains(x.job_id)).Select())
+            foreach (var t in await database.From<rms_tasks_his>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => jobs.Contains(x.job_id)).Select())
                 tasks[t.job_id] = (t.Task_no.ToString(CultureInfo.InvariantCulture), t.pallet_barcode);
-            foreach (var t in await database.From<rms_tasks>().Where(x => jobs.Contains(x.job_id)).Select())
+            foreach (var t in await database.From<rms_tasks>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => jobs.Contains(x.job_id)).Select())
                 tasks[t.job_id] = (t.Task_no.ToString(CultureInfo.InvariantCulture), t.pallet_barcode);
             return tasks;
         }
 
         private async Task<List<string>> RoutesOf(string jobId)
         {
-            var live = await database.From<route>().Where(x => x.job_id == jobId).Select();
-            var requested = await database.From<move_request>().Where(x => x.job_id == jobId).Select();
+            var live = await database.From<route>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId).Select();
+            var requested = await database.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId).Select();
             return live.Select(x => x.route_id).Concat(requested.Select(x => x.current_route_id).Where(x => x != null)).Distinct().ToList();
         }
 
         private async Task<Dictionary<(string Site, string RouteId), Owner>> OwnersOf(List<string> routeIds)
         {
             var owners = new Dictionary<(string, string), Owner>();
-            foreach (var r in await database.From<move_request>().Where(x => routeIds.Contains(x.current_route_id)).Select())
+            foreach (var r in await database.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => routeIds.Contains(x.current_route_id)).Select())
                 owners[(r.site_id, r.current_route_id)] = new Owner(r.job_id, r.expected_build_id);
-            foreach (var r in await database.From<route>().Where(x => routeIds.Contains(x.route_id)).Select())
+            foreach (var r in await database.From<route>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => routeIds.Contains(x.route_id)).Select())
                 owners[(r.site_id, r.route_id)] = new Owner(r.job_id, r.build_id);
             return owners;
         }

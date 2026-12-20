@@ -225,6 +225,16 @@ namespace Kean.Application.Query
 
 
 
+      CreateMap<IO_CONTROL_APPLY_HIS, VIOControlApplyHis>()
+       .ForMember(viewmodel => viewmodel.applyId, options => options.MapFrom(entity => entity.CONTROL_APPLY_ID))
+       .ForMember(viewmodel => viewmodel.createTime, options => options.MapFrom(entity => entity.CREATE_TIME))
+       .ForMember(viewmodel => viewmodel.device, options => options.MapFrom(entity => entity.DEVICE_CODE))
+       .ForMember(viewmodel => viewmodel.barcode, options => options.MapFrom(entity => entity.STOCK_BARCODE))
+       .ForMember(viewmodel => viewmodel.type, options => options.MapFrom(entity => entity.CONTROL_APPLY_TYPE))
+       .ForMember(viewmodel => viewmodel.warehouse, options => options.MapFrom(entity => entity.WAREHOUSE_CODE))
+       .ForMember(viewmodel => viewmodel.weight, options => options.MapFrom(entity => entity.CONTROL_APPLY_PARA01))
+       .ForMember(viewmodel => viewmodel.size, options => options.MapFrom(entity => entity.CONTROL_APPLY_PARA02));
+
       CreateMap<V_IO_CONTROL_HIS, VIOControlHis>()
        .ForMember(viewmodel => viewmodel.controlID, options => options.MapFrom(entity => entity.CONTROL_ID))
        .ForMember(viewmodel => viewmodel.barcode, options => options.MapFrom(entity => entity.STOCK_BARCODE))

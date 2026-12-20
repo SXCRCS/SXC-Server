@@ -77,8 +77,18 @@ namespace Kean.Presentation.Rest.Controllers
         };
 
         [HttpGet("site-runtime")]
-        public async Task<IActionResult> GetSiteRuntime([FromQuery] string siteId = null) =>
-            Ok(await kernelQueryService.GetSiteRuntime(siteId));
+        public async Task<IActionResult> GetSiteRuntime([FromQuery] string siteId = null)
+        {
+            var site = await kernelQueryService.GetSiteRuntime(siteId);
+            if (site != null)
+            {
+                // 库里的 run_state / paused 只在内核启动取写权时写一次，运行状态和暂停派车以内核内存里的为准
+                var kernel = await kernelCommandService.Status();
+                site.RunState = kernel.Running ? kernel.RunState : "Stopped";
+                site.Paused = kernel.DispatchPaused;
+            }
+            return Ok(site);
+        }
 
         [HttpGet("vehicles")]
         public async Task<IActionResult> GetVehicles([FromQuery] string siteId = null, [FromQuery] int? rmsId = null) =>

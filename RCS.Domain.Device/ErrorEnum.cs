@@ -31,14 +31,11 @@
         public const string 当前任务类型不允许修改步骤 = "09023";
         public const string 修改错误危险操作会导致撞车 = "09024";
         public const string 状态未改变 = "09025";
-        public const string 申请选点失败 = "09026";
         public const string ElevatorSend4 = "09027";
         public const string 有货光电未遮挡 = "09028";
         public const string 允许取货 = "09029";
         public const string 允许放货 = "09030";
-        public const string 等待安迈分配货位中 = "09031";
         public const string 提升机未上报入车完成 = "09032";
-        public const string 允许AGV取放 = "09033";
         public const string 内核管理车辆不支持该人工操作 = "09034";
         public const string 内核人工命令未执行 = "09035";
     }

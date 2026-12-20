@@ -440,18 +440,23 @@ static class RestartTests
     }
 
     /// <summary>内存里的 T_DEVICE_TASK：只实现换层台账用到的方法</summary>
-    private sealed class RepoFake : IScopeFactory<IInstructionRepository>
+    private sealed class RepoFake : IBackgroundWorkUnit<IInstructionRepository>
     {
         private int _id;
         public readonly List<Row> Rows = [];
         public sealed class Row : Instruction { public string Error = ""; }
 
-        public IScoped<IInstructionRepository> Create()
+        private IInstructionRepository Open()
         {
             var p = DispatchProxy.Create<IInstructionRepository, Proxy>();
             ((Proxy)(object)p).Owner = this;
-            return new Scoped(p);
+            return p;
         }
+
+        public Task<T> Execute<T>(Func<IInstructionRepository, Task<T>> work, bool replayable = false, CancellationToken cancellationToken = default) => work(Open());
+        public Task Execute(Func<IInstructionRepository, Task> work, bool replayable = false, CancellationToken cancellationToken = default) => work(Open());
+        public T ExecuteSync<T>(Func<IInstructionRepository, Task<T>> work, bool replayable = false) => work(Open()).GetAwaiter().GetResult();
+        public void ExecuteSync(Func<IInstructionRepository, Task> work, bool replayable = false) => work(Open()).GetAwaiter().GetResult();
 
         public IReadOnlyList<Row> Snapshot() { lock (Rows) return Rows.ToList(); }
 
@@ -473,8 +478,6 @@ static class RestartTests
                 return _id;
             }
         }
-
-        private sealed class Scoped(IInstructionRepository s) : IScoped<IInstructionRepository> { public IInstructionRepository Service => s; public void Dispose() { } }
 
         public class Proxy : DispatchProxy
         {

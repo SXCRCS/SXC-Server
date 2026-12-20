@@ -153,7 +153,11 @@ public record SiteSnapshot(
     IReadOnlyList<KernelAuditEvent>? Audit = null,
     // shk：快照版本号——循环线程每构造一次快照加一，严格单调，反映内核状态的先后；策略层据此识别"拿着旧快照晚到"的组合，
     // shk：避免两个线程用新旧快照交替刷新车辆代次（代次抖动导致网关误判依据过期）。0 = 来源不提供版本（测试替身）【迁移方案§5-C-8】
-    long Version = 0);
+    long Version = 0) {
+    /// <summary>该格的充电位是否已人工停用（充电位设施按格号编码，停用状态在资源账本里，随租约落库、重启保留）</summary>
+    public bool IsChargerDisabled(int cellIdx) =>
+        Leases.Any(l => l.Status == LeaseStatus.Quarantined && l.Resource.Kind == ResourceKind.ChargingPoint && l.Resource.Id == cellIdx);
+}
 
 /// <summary>yzc: 人工处置指令（方案 §8.11）</summary>
 public abstract record ManualCommand {

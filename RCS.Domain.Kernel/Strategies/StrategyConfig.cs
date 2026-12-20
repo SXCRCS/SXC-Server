@@ -66,8 +66,8 @@ public sealed record ChargingConfig(
     bool AssumeFullBattery = false,    // yzc: 仅仿真；日志标假设
     string EnergyModelVersion = "demo-1",
     // ---------- 充电档位（用户 2026-12-11 确定）。ChargeThreshold = 低电量线（低于它不派新任务、空闲立即充）；ResumeThreshold = 满电电量 ----------
-    double ShutdownSoc = 5,            // 关机保护线：低于它只告警
-    double ProtectSoc = 20,            // 低电量保护线：低于它不派车也不自动充，告警等人工遥控去充电
+    double ShutdownSoc = 5,            // 关机保护线：低于它只告警，不再自动派去充电
+    double ProtectSoc = 20,            // 低电量保护线：低于它不派搬运、不让位移车，只派去充电
     double WorkSoc = 60,               // 工作电量：低于它空闲 IdleWaitLowSec 秒去充，否则空闲 IdleWaitHighSec 秒去充；闲充的车达到它可被任务叫走
     double? SameLayerOnlySoc = null,   // 达到它只许同层充电；不配 =（工作电量 + 满电电量）/ 2
     bool CrossLayerCharge = true,      // 跨层充电开关（还须有可用提升机）

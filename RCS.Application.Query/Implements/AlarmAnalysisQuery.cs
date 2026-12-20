@@ -98,7 +98,8 @@ public sealed class AlarmAnalysisQuery(IAlarmAnalysisReadModel reader, IAlarmRec
         var points = new Dictionary<string, long>(StringComparer.Ordinal);
         var codes = new Dictionary<string, long>(StringComparer.Ordinal);
         var hours = new long[24];
-        long total = -1, unknownDevice = 0, unknownPoint = 0, unknownCode = 0;
+        // 时段内一条报警都没有时，SQL Server 连合计行也不返回，按 0 条算
+        long total = groups.Count == 0 ? 0 : -1, unknownDevice = 0, unknownPoint = 0, unknownCode = 0;
         foreach (var g in groups)
         {
             long n = g.Quantity;

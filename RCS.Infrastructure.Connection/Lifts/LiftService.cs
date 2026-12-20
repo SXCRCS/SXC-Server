@@ -80,6 +80,7 @@ namespace Kean.Infrastructure.Connection.Lifts
                 {
                     return LiftResult.Fail($"提升机 {lift} 没配 conveyor{layer}，不能到 {layer} 层");
                 }
+                await AckLeftoverAsync(unit, taskNo, ct).ConfigureAwait(false);
                 await WriteAsync(unit, c => c.WriteCommandAsync(ElevatorCommand.Pickup, taskNo, target, ct), ct).ConfigureAwait(false);
                 _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：下发取车，任务号 {TaskNo}，{Layer} 层，目标设备 {Target}。", lift, taskNo, layer, target);
                 return LiftResult.Success;
@@ -148,6 +149,7 @@ namespace Kean.Infrastructure.Connection.Lifts
         public Task<LiftResult> ResendAsync(string lift, ElevatorCommand command, int taskNo, uint target, CancellationToken ct = default) =>
             RunAsync(lift, "重发", ct, async unit =>
             {
+                await AckLeftoverAsync(unit, taskNo, ct).ConfigureAwait(false);
                 await WriteAsync(unit, c => c.WriteCommandAsync(command, taskNo, target, ct), ct).ConfigureAwait(false);
                 _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：人工重发 {Command}，任务号 {TaskNo}，目标设备 {Target}。", lift, command, taskNo, target);
                 return LiftResult.Success;
@@ -183,6 +185,25 @@ namespace Kean.Infrastructure.Connection.Lifts
             {
                 _logger.LogError(DomainParameter.LogEventId, ex, "提升机 {Lift}：{Action}出错。", lift, action);
                 return LiftResult.Fail($"提升机 {lift} {action}出错：{ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 提升机还停在别的任务号的"完成"（上一单在应答前被取消，只写过 6）时不收新命令：先头写 2 应答，等它退出"完成"。
+        /// 没应答上就每秒再写一次，没有超时，只随 ct 取消。
+        /// </summary>
+        private async Task AckLeftoverAsync(Unit unit, int taskNo, CancellationToken ct)
+        {
+            var lastAck = DateTime.MinValue;
+            while (await unit.Channel.ReadStatusAsync(ct).ConfigureAwait(false) is { Completed: true } s && s.TaskNo != taskNo)
+            {
+                if (DateTime.UtcNow - lastAck >= TimeSpan.FromMilliseconds(ReAckIntervalMs))
+                {
+                    await WriteAsync(unit, c => c.WriteHeadAsync(ElevatorProtocol.HeadAck, ct), ct).ConfigureAwait(false);
+                    lastAck = DateTime.UtcNow;
+                    _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：上一单任务号 {TaskNo} 的完成没应答过，先应答（头写 2）再下发。", unit.DeviceId, s.TaskNo);
+                }
+                await Task.Delay(_pollMs, ct).ConfigureAwait(false);
             }
         }
 

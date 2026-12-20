@@ -54,8 +54,6 @@ namespace Kean.Domain.Device.Repositories
         /// <param name="number">指令号</param>
         Task SendInstruction(int id, int number);
 
-        Task SendInstructionAM(int id, int number);
-
         /// <summary>
         /// 运行指令
         /// </summary>
@@ -79,16 +77,5 @@ namespace Kean.Domain.Device.Repositories
 
 
         Task UpdateCurrentLocation(int id, string currentLocation);
-
-        /// <summary>
-        /// Update KUn 3.0 
-        /// 更新任务状态和终点
-        /// </summary>
-        /// <param name="id"></param>
-        /// <param name="state"></param>
-        /// <param name="error"></param>
-        /// <param name="strEnd"></param>
-        /// <returns></returns>
-        Task<bool> UpdateStateAndEnd(int id, InstructionState state, string strEnd ,string error = null);
     }
 }

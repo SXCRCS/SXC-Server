@@ -27,8 +27,7 @@ namespace Kean.Domain.Device.EventHandlers
         IDeviceRepository deviceRepository,             // 设备仓库
         IInstructionRepository instructionRepository,   // 指令仓库
         IInterfaceService interfaceService,              // 接口域共享服务
-        ILogger<AutoReceiveSuccessEventHandler_Instruction> logger,
-        CommonOption com
+        ILogger<AutoReceiveSuccessEventHandler_Instruction> logger
     ) : EventHandler<AutoReceiveSuccessEvent>
     {
         /// <summary>
@@ -87,8 +86,6 @@ namespace Kean.Domain.Device.EventHandlers
                                     }
                                     
                                     await instructionRepository.UpdateState(next.Id, InstructionState.Ready);
-                                    // SHK-Auto-G 2026-12-19: 去掉第三方 WMS/安迈「申请选点」插入 IO_CONTROL_APPLY。
-                                    // 下一节 LanewayVirtual 保持 Ready，由 AutoSend → Sent → AutoGetManageTask 发车等车来接。
                                 }
                             }
                             // 无任务

@@ -51,14 +51,14 @@ namespace Kean.Application.Query
         }
 
         /// <summary>
-        /// 车表状态换算成设备状态，口径同原视图；车表里没有这台车按离线
+        /// 车表状态换算成设备状态（作业中：内核写 2，旧程序写 3）；车表里没有这台车按离线
         /// </summary>
         public static string State(rms_vehicles v) => v switch
         {
             null or { connected: 0 } => "Offline",
             { rms_status: Fault } => "Error",
             { batteing: 1 } => "Charging",
-            { rms_status: 3 } => "Running",
+            { rms_status: 2 or 3 } => "Running",
             { rms_status: 999 } => "Finished",
             _ => "Idle",
         };

@@ -125,43 +125,6 @@ namespace Kean.Domain.Device
 
 
         /*
-         * 实现 Kean.Domain.Shared.IDeviceService.updateDeviceTaskDestiation 方法
-         * 定义更新 Update KUn 3.0
-         */
-        public async Task<bool> updateDeviceTaskDestiation(int task, string strEnd)
-        {
-            bool res = true;
-            var group = await instructionRepository.GetInstructions(("Task", task));
-            if (group.Any(i => i.State == InstructionState.ReadyAm))
-            {
-                // 后续指令就绪
-                var next = group.First(i => i.Type == InstructionType.LanewayVirtual && i.State == InstructionState.ReadyAm);
-                if (next !=null)
-                {
-                    //更新终点位置   TASK_END TASK_END_COORD AutoUpdateInterfaceCommand
-                    var command = new AutoUpdateInterfaceCommand();
-                    await commandBus.Execute(new AutoUpdateInterfaceCommand
-                    {
-                        ID = next.Id,
-                        strEnd = strEnd,
-                        GroupId = next.Task,
-                        send = InstructionState.Sent
-                    });
-
-                    if (notification.FirstOrDefault() != null)
-                    {
-                        return false;
-                    }
-
-                    
-                }
-               
-                //res = await instructionRepository.UpdateStateAndEnd(next.Id, InstructionState.Sent, strEnd);
-            }
-            return res;
-        }
-
-        /*
          * 实现 Kean.Domain.Shared.IDeviceService.ChangePriority 方法
          */
         public async Task ChangePriority(int task, int value)
@@ -202,47 +165,5 @@ namespace Kean.Domain.Device
                 Parameters = parameters
             });
         }
-
-        /*
-         * 实现 Kean.Domain.Shared.IDeviceService.GetSplitBit 方法
-         */
-        public async Task< bool> GetSplitBit(int device, int value)
-        {
-
-            var command1 = new AutoAGVInterfaceCommand();
-            await commandBus.Execute(new AutoAGVInterfaceCommand
-            {
-                device = device,
-                value = value
-
-            });
-
-            //return command1.res;
-            if (notification.FirstOrDefault() != null)
-            {
-                return true;
-            }
-
-            return false;
-
-        }
-
-
-
-        public async Task< bool> writeValue(int device, int value)
-        {
-
-            var command = new AutoZZAGVCommand { Device = device, PLCValue = value };
-            await commandBus.Execute(command);
-            return command.Res;
-        }
-
-
-
-
-
-
-
-
     }
 }

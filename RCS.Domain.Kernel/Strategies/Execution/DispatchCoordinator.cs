@@ -252,6 +252,30 @@ public sealed class DispatchCoordinator
         finally { TrimDiagnostics(); _sync.Release(); }
     }
 
+    /// <summary>
+    /// 停用充电位：先停用（disable，经内核落库），再取消正在去该桩的充电作业，车停稳后由充电评估重新选桩。整个过程在执行器信号量内，不会和选桩交错。
+    /// 已到桩 / 充电中的车不动。途中有电量低于关机保护线或未知的车时不停用（Result 为 null、LowSoc 返回这些车）：取消后策略不再派它，会停在半路
+    /// </summary>
+    public async Task<(ManualResult? Result, IReadOnlyList<int> LowSoc, IReadOnlyList<int> Redirected)> DisableChargerAsync(
+        ChargerConfig charger, Func<Task<ManualResult>> disable, int now, string reason)
+    {
+        await _sync.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var ks = await _builder.CaptureAsync().ConfigureAwait(false);
+            var arrived = ks.Vehicles.Where(v => v.LastConfirmed.CellIdx == charger.CellIdx).Select(v => v.RmsId).ToHashSet();
+            var heading = _store.All().Where(j => j.Kind == IntentKind.Charging && j.ChargerCode == charger.Code && JobRules.IsActive(j.Status)
+                && j.Status != JobStatus.InService && j.ClaimedBy is int r && !arrived.Contains(r)).ToList();
+            var low = heading.Select(j => j.ClaimedBy!.Value).Where(r => !(_builder.SocOf(r) >= _cfg.Charging.ShutdownSoc)).ToList();
+            if (low.Count > 0) return (null, low, []);
+            var result = await disable().ConfigureAwait(false);
+            if (!result.Accepted) return (result, [], []);
+            foreach (var j in heading) await CancelJobCoreAsync(j.JobId, now, false, reason).ConfigureAwait(false);
+            return (result, [], heading.Select(j => j.ClaimedBy!.Value).ToList());
+        }
+        finally { TrimDiagnostics(); _sync.Release(); }
+    }
+
     // shk：取消中的作业（作业号 → 原因）：关闭认领完成回池后再作废；只在内存，重启丢失由调用方（桥接每轮复核业务行）再次取消兜底【迁移方案§2.3.12 E-3】
     private readonly Dictionary<string, string> _cancelPending = new(StringComparer.Ordinal);
 
@@ -831,7 +855,7 @@ public sealed class DispatchCoordinator
             if (await _gateway.CloseClaimAsync(_siteId, jobId, j.ClaimVersion).ConfigureAwait(false) != ClaimCloseState.Closed) return false;
             if (!await _store.TransitionAsync(jobId, j.ClaimVersion, JobStatus.Dispatched, JobStatus.ManualRequired, now, x => { x.ClaimedBy = null; x.RequestId = null; x.UnknownSinceTick = null; x.LostSinceTick = null; }).ConfigureAwait(false)) return false;
             IsDirty = true;
-            AddAlarm($"[{now}] {jobId} 待人工：车{rms} 在起点没有取到货，已解绑（车可接新任务）；请核对货位库存后取消该作业");
+            AddAlarm($"[{now}] {jobId} 待人工：车{rms} 在起点没有取到货，已解绑（车可接新任务）；请核对后完成指令组");
             return true;
         }
         finally { TrimDiagnostics(); _sync.Release(); }
@@ -1211,7 +1235,7 @@ public sealed class DispatchCoordinator
         {
             var v = snap.Vehicles.FirstOrDefault(x => x.RmsId == r);
             if (v is null || !DispatchEligibility.IsCandidate(v) || _map.Cells[v.Pose.CellIdx].Type == CellType.Charger) continue;   // 已有任务 / 去充电的车自己会离开；桩上的车归充电管
-            if (_cfg.Charging.Enabled && _builder.SocOf(r) < _cfg.Charging.ProtectSoc) continue;   // 低电量保护：已告警，等人工
+            if (_cfg.Charging.Enabled && _builder.SocOf(r) < _cfg.Charging.ProtectSoc) continue;   // 低电量保护：不让位移车，只派去充电
             _lastYield[r] = now;
             // 被挡车排在前方的预约不算障碍（它正等着本车让开，动不了），只留它脚下的占用
             var view = heldBy.TryGetValue(r, out int by) ? PlannerFor(snap with { Occupancy = snap.Occupancy
@@ -1313,7 +1337,8 @@ public sealed class DispatchCoordinator
         // 车已停在这个桩上：不用移动，直接进入充电中（停在桩上由车自己控制充电，协议没有单独的充电指令）
         if (v.Pose.Layer == ch.Layer && v.Pose.CellIdx == ch.CellIdx)
         {
-            await _store.TransitionAsync(jobId, claim.ClaimVersion, JobStatus.Claimed, JobStatus.InService, snap.NowTick).ConfigureAwait(false);
+            if (await _store.TransitionAsync(jobId, claim.ClaimVersion, JobStatus.Claimed, JobStatus.InService, snap.NowTick).ConfigureAwait(false))
+                await RecordChargeAsync(_store.ChargeStartedAsync(_store.Get(jobId)!, _builder.SocOf(rms)), jobId, snap.NowTick).ConfigureAwait(false);
             notes.Add($"车{rms} 原地充电（{chargerCode}）");
             return;
         }

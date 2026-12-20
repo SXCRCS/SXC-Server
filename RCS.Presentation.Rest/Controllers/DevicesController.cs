@@ -42,6 +42,18 @@ namespace Kean.Presentation.Rest.Controllers
         }
 
         /// <summary>
+        /// 扫码器最近一次申请的条码和时间（PLC 的条码应答后就清了，所以从申请历史里取）
+        /// </summary>
+        /// <response code="200">成功</response>
+        [HttpPost("scanner-barcode")]
+        [ProducesResponseType(200)]
+        public async Task<IActionResult> GetScannerBarcode([FromMember] string id)
+        {
+            var last = await deviceQueryService.GetScannerLastApply(id);
+            return StatusCode(200, new { barcode = last?.barcode ?? string.Empty, time = last?.createTime ?? string.Empty });
+        }
+
+        /// <summary>
         /// 创建命令 Update KUn 2.0 复位 按钮这些
         /// </summary>
         /// <response code="201">成功</response>

@@ -49,6 +49,12 @@ namespace Kean.Domain.Device.Commands
         public string Barcode { get; set; }
 
         /// <summary>
+        /// 执行说明（手动换层由内核给出：已下发，或排队及原因）；其他指令为空
+        /// </summary>
+        [Output]
+        public string Message { get; private set; }
+
+        /// <summary>
         /// 验证项
         /// </summary>
         protected override void Validation()

@@ -17,11 +17,6 @@
         Ready = 1,
 
         /// <summary>
-        /// 安迈选点
-        /// </summary>
-        ReadyAm = 2,
-
-        /// <summary>
         /// 发送
         /// </summary>
         Sent = 7,

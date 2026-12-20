@@ -46,24 +46,6 @@ public sealed class TelemetryStore
     }
 }
 
-/// <summary>
-/// shk：线程安全的名称集合（按序号比较）：一把锁保护内部 HashSet，提供 Add / Remove / Contains / Clear / Count / 副本。
-/// shk：用于 UnhealthyChargers 这类"业务线程写、快照组合线程读"的小集合，保留原 HashSet 的 Add / Contains 用法，调用方不用改【迁移方案§5-C-8】
-/// </summary>
-public sealed class ConcurrentNameSet
-{
-    private readonly HashSet<string> _set = new(StringComparer.Ordinal);
-    private readonly object _lock = new();
-
-    public bool Add(string name) { lock (_lock) return _set.Add(name); }
-    public bool Remove(string name) { lock (_lock) return _set.Remove(name); }
-    public bool Contains(string name) { lock (_lock) return _set.Contains(name); }
-    public void Clear() { lock (_lock) _set.Clear(); }
-    public int Count { get { lock (_lock) return _set.Count; } }
-    /// <summary>shk：当前内容的副本（遍历用）</summary>
-    public IReadOnlyList<string> Snapshot() { lock (_lock) return _set.ToList(); }
-}
-
 public sealed class StrategySnapshotBuilder
 {
     private readonly string _siteId;
@@ -76,9 +58,6 @@ public sealed class StrategySnapshotBuilder
     private readonly IReadOnlyList<ChargerConfig> _chargers;
     private readonly Func<DateTime> _nowUtc;
     private readonly DateTime _epochUtc;
-
-    // shk：充电桩故障集合改为线程安全集合——业务线程写（标记 / 恢复桩故障）、组合快照线程读，原 HashSet 无同步会并发损坏【迁移方案§5-C-8】
-    public ConcurrentNameSet UnhealthyChargers { get; } = new();
 
     public StrategySnapshotBuilder(string siteId, ISiteRuntime kernel, SiteMap map, Func<StrategyConfig> config, IJobStore store,
         TelemetryStore telemetry, IEnumerable<VehicleProfile> profiles, IEnumerable<ChargerConfig> chargers, Func<DateTime> nowUtc,
@@ -236,7 +215,7 @@ public sealed class StrategySnapshotBuilder
             // yzc: 评审修正：物理占位车没有本桩的活动充电认领 → 停占（不会自己离开），供 ChargerReach.Usable 判不可用
             bool parked = physical is int pr && !jobs.Any(j => j.Kind == IntentKind.Charging && j.ChargerCode == ch.Code
                                                                && j.ClaimedBy == pr && JobRules.IsActive(j.Status));
-            chargers.Add(new ChargerView(ch.Code, ch.Layer, ch.CellIdx, ch.EntryAxis, !UnhealthyChargers.Contains(ch.Code), occupant, queue, parked));
+            chargers.Add(new ChargerView(ch.Code, ch.Layer, ch.CellIdx, ch.EntryAxis, !ks.IsChargerDisabled(ch.CellIdx), occupant, queue, parked));
         }
 
         // ---- 【章节12-Shk-策略模块】巷道视图（§3.2/§3.3：只给 LaneLoad 软项与诊断用巷内车辆，不做派车期容量）----

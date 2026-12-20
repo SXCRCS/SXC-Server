@@ -97,6 +97,12 @@ Check((await View(6)) is { PendingRegisterCell: null } v6 && v6.State != Vehicle
     Check(LayerParking.Pick(Snap([new OccupancyWindow(7, 2, G(2, 3, 1), 90, 110), new OccupancyWindow(8, 2, G(2, 9, 3), 0, Tick.Forever)], [G(2, 5, 0)]), pmap, lc, 2) is null,
         "全部不可用时不选格（人工按层移车拒绝：暂无可用停车格）");
 }
+// ---------- 移车请求排队时的说明 ----------
+{
+    string Text(RouteFailReason why, string msg = "规划失败") => KernelManualCommandHandler.QueuedText(new MoveResult(false, null, why, msg, Queued: true), 1012, "04-08-03");
+    Check(Text(RouteFailReason.BlockedByFrozen) is var t && t.StartsWith("还没下发：车 1012") && t.Contains("04-08-03") && t.Contains("路被其他车占用或锁住") && !t.Contains("BlockedByFrozen"), "排队说明：写明还没下发和原因，不带英文代码");
+    Check(Text(RouteFailReason.GoalOccupied).Contains("目标格被占用") && Text(RouteFailReason.None, "场地恢复中").Contains("场地恢复中"), "排队说明：目标被占用、其他原因照实写");
+}
 await PickupTests.RunAsync(Check);
 Console.WriteLine("人工命令检查通过。");
 

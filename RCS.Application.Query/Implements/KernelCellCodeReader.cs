@@ -13,14 +13,14 @@ namespace Kean.Application.Query.Implements
     {
         /// <summary>站点当前运行的地图版本；站点未运行过时返回 null。</summary>
         internal async Task<long?> CurrentBuildAsync(string site) =>
-            (await database.From<site_runtime>().Where(x => x.site_id == site).Select()).FirstOrDefault()?.build_id;
+            (await database.From<site_runtime>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.site_id == site).Select()).FirstOrDefault()?.build_id;
 
         internal async Task<CellCodeMap> LoadAsync(string site, long build, IEnumerable<(int Layer, int CellIdx)> keys)
         {
             var wanted = keys.ToHashSet();
             if (wanted.Count == 0) return CellCodeMap.Empty;
             var indexes = wanted.Select(k => k.CellIdx).Distinct().ToList();
-            var rows = await database.From<cell>()
+            var rows = await database.From<cell>().Lock(Infrastructure.Database.Lock.NoLock)
                 .Where(x => x.site_id == site && x.build_id == build && indexes.Contains(x.cell_idx))
                 .Select();
             return new(rows.Where(r => wanted.Contains((r.layer, r.cell_idx)))

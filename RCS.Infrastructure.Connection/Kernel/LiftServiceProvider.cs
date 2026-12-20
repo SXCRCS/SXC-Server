@@ -21,7 +21,7 @@ namespace Kean.Infrastructure.Connection.Kernel
     /// shk：按内核提升机清单（编号 → 设备号）把内核的换层单步转给提升机服务 LiftService，换层指令组写 T_DEVICE_TASK。
     /// shk：没有一台配了设备号的提升机返回 null（内核不允许换层）。提升机通道在服务里第一次用到时才建（OPC 连接归原程序）。
     /// </summary>
-    public sealed class LiftServiceProvider(ILiftOperator lifts, IScopeFactory<IInstructionRepository> instructions, ILoggerFactory loggers) : ILiftServiceProvider
+    public sealed class LiftServiceProvider(ILiftOperator lifts, IBackgroundWorkUnit<IInstructionRepository> instructions, ILoggerFactory loggers) : ILiftServiceProvider
     {
         public Task<LiftBinding> CreateAsync(IReadOnlyList<LiftOptions> options, CancellationToken ct = default)
         {
@@ -86,9 +86,10 @@ namespace Kean.Infrastructure.Connection.Kernel
 
     /// <summary>
     /// shk：换层设备指令组台账：写旧设备指令表 T_DEVICE_TASK（约定见 Domain.Device.Lifts.LiftChangeRows）。
+    /// 读写都经后台工作单元：只开作用域不会提交，写入会被回滚。
     /// shk：取车、送车任务号在 1~1000 里循环取，避开表里在用的换层任务号；建组串行，防两台提升机同时取到同一个号。
     /// </summary>
-    internal sealed class LiftTaskLog(ILiftOperator lifts, IReadOnlyDictionary<int, string> devices, IScopeFactory<IInstructionRepository> instructions, ILogger logger) : ILiftTaskLog
+    internal sealed class LiftTaskLog(ILiftOperator lifts, IReadOnlyDictionary<int, string> devices, IBackgroundWorkUnit<IInstructionRepository> instructions, ILogger logger) : ILiftTaskLog
     {
         private static readonly SemaphoreSlim CreateGate = new(1, 1);
         private static int _lastNo = LiftChangeRows.TaskNoMin - 1;
@@ -104,45 +105,47 @@ namespace Kean.Infrastructure.Connection.Kernel
             await CreateGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                using var scope = instructions.Create();
-                var repo = scope.Service;
-                var used = (await repo.GetInstructions().ConfigureAwait(false))
-                    .Where(LiftChangeRows.Is).Select(i => i.Number).ToHashSet();
-                int pickupNo = NextNo(used);
-                used.Add(pickupNo);
-                int sendNo = NextNo(used);
-                var group = new LiftTaskGroup(LiftChangeRows.GroupBase + pickupNo, pickupNo, sendNo);
-                var parameters = new JObject { ["rms"] = rmsId, ["lift"] = liftId, ["from"] = fromLayer, ["to"] = toLayer }.ToString(Newtonsoft.Json.Formatting.None);
-                var now = DateTime.Now;
-                for (int index = 0; index < 4; index++)
+                var group = await instructions.Execute(async repo =>
                 {
-                    var type = LiftChangeRows.StepTypes[index];
-                    await repo.CreateInstruction(new Instruction
+                    var used = (await repo.GetInstructions().ConfigureAwait(false))
+                        .Where(LiftChangeRows.Is).Select(i => i.Number).ToHashSet();
+                    int pickupNo = NextNo(used);
+                    used.Add(pickupNo);
+                    int sendNo = NextNo(used);
+                    var created = new LiftTaskGroup(LiftChangeRows.GroupBase + pickupNo, pickupNo, sendNo);
+                    var parameters = new JObject { ["rms"] = rmsId, ["lift"] = liftId, ["from"] = fromLayer, ["to"] = toLayer }.ToString(Newtonsoft.Json.Formatting.None);
+                    var now = DateTime.Now;
+                    for (int index = 0; index < 4; index++)
                     {
-                        Task = group.Group,
-                        Barcode = $"车{rmsId}",
-                        Index = index,
-                        Type = type,
-                        Original = $"{fromLayer}层",
-                        OriginalDevice = device,
-                        OriginalCoordinate = "",
-                        Destination = $"{toLayer}层",
-                        DestinationDevice = type switch
+                        var type = LiftChangeRows.StepTypes[index];
+                        await repo.CreateInstruction(new Instruction
                         {
-                            InstructionType.ElevatorPickup => from.Found ? from.Target.ToString() : "",
-                            InstructionType.ElevatorSend => to.Found ? to.Target.ToString() : "",
-                            _ => "",
-                        },
-                        DestinationCoordinate = "",
-                        Parameters = parameters,
-                        Number = type switch { InstructionType.ElevatorPickup => pickupNo, InstructionType.ElevatorSend => sendNo, _ => 0 },
-                        State = InstructionState.Created,
-                        Timestamp = now,
-                        remark = $"车{rmsId} 换层 {fromLayer}层→{toLayer}层",
-                    }).ConfigureAwait(false);
-                }
+                            Task = created.Group,
+                            Barcode = $"车{rmsId}",
+                            Index = index,
+                            Type = type,
+                            Original = $"{fromLayer}层",
+                            OriginalDevice = device,
+                            OriginalCoordinate = "",
+                            Destination = $"{toLayer}层",
+                            DestinationDevice = type switch
+                            {
+                                InstructionType.ElevatorPickup => from.Found ? from.Target.ToString() : "",
+                                InstructionType.ElevatorSend => to.Found ? to.Target.ToString() : "",
+                                _ => "",
+                            },
+                            DestinationCoordinate = "",
+                            Parameters = parameters,
+                            Number = type switch { InstructionType.ElevatorPickup => pickupNo, InstructionType.ElevatorSend => sendNo, _ => 0 },
+                            State = InstructionState.Created,
+                            Timestamp = now,
+                            remark = $"车{rmsId} 换层 {fromLayer}层→{toLayer}层",
+                        }).ConfigureAwait(false);
+                    }
+                    return created;
+                }, cancellationToken: ct).ConfigureAwait(false);
                 logger.LogInformation(DomainParameter.LogEventId, "换层指令组 {Group}：车 {Rms}，提升机 {Device}，{From} 层 → {To} 层，取车任务号 {Pickup}，送车任务号 {Send}。",
-                    group.Group, rmsId, device, fromLayer, toLayer, pickupNo, sendNo);
+                    group.Group, rmsId, device, fromLayer, toLayer, group.PickupTaskNo, group.SendTaskNo);
                 return group;
             }
             finally
@@ -153,13 +156,6 @@ namespace Kean.Infrastructure.Connection.Kernel
 
         public async Task MarkAsync(LiftTaskGroup group, LiftStep step, LiftStepState state, string note = null, CancellationToken ct = default)
         {
-            using var scope = instructions.Create();
-            var row = (await scope.Service.GetInstructions((nameof(Instruction.Task), group.Group)).ConfigureAwait(false))
-                .FirstOrDefault(i => i.Index == (int)step);
-            if (row == null)
-            {
-                return;   // shk：行已被人工删除 / 完成
-            }
             var s = state switch
             {
                 LiftStepState.Running => InstructionState.Running,
@@ -167,21 +163,31 @@ namespace Kean.Infrastructure.Connection.Kernel
                 LiftStepState.Fault => InstructionState.Error,
                 _ => InstructionState.Created,
             };
-            await scope.Service.UpdateState(row.Id, s, note).ConfigureAwait(false);
+            await instructions.Execute(async repo =>
+            {
+                var row = (await repo.GetInstructions((nameof(Instruction.Task), group.Group)).ConfigureAwait(false))
+                    .FirstOrDefault(i => i.Index == (int)step);
+                if (row != null)   // shk：行已被人工删除 / 完成时不处理
+                {
+                    await repo.UpdateState(row.Id, s, note).ConfigureAwait(false);
+                }
+            }, cancellationToken: ct).ConfigureAwait(false);
         }
 
         public async Task FinishAsync(LiftTaskGroup group, CancellationToken ct = default)
         {
-            using var scope = instructions.Create();
-            var rows = (await scope.Service.GetInstructions((nameof(Instruction.Task), group.Group)).ConfigureAwait(false)).Select(i => i.Id).ToArray();
-            await scope.Service.DeleteInstruction(rows).ConfigureAwait(false);
+            await instructions.Execute(async repo =>
+            {
+                var rows = (await repo.GetInstructions((nameof(Instruction.Task), group.Group)).ConfigureAwait(false)).Select(i => i.Id).ToArray();
+                await repo.DeleteInstruction(rows).ConfigureAwait(false);
+            }, cancellationToken: ct).ConfigureAwait(false);
             logger.LogInformation(DomainParameter.LogEventId, "换层指令组 {Group} 完成，已删除。", group.Group);
         }
 
         public async Task<IReadOnlyList<LiftOpenGroup>> LoadOpenAsync(CancellationToken ct = default)
         {
-            using var scope = instructions.Create();
-            var rows = (await scope.Service.GetInstructions().ConfigureAwait(false)).Where(LiftChangeRows.Is).ToList();
+            var rows = await instructions.Execute(async repo => (await repo.GetInstructions().ConfigureAwait(false)).Where(LiftChangeRows.Is).ToList(),
+                cancellationToken: ct).ConfigureAwait(false);
             var open = new List<LiftOpenGroup>();
             foreach (var g in rows.GroupBy(i => i.Task))
             {

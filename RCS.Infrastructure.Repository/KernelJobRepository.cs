@@ -40,16 +40,24 @@ namespace Kean.Infrastructure.Repository
         }
 
         public Task InsertChargeAsync(string siteId, string jobId, int rmsId, string chargerCode, DateTime startUtc, int? soc) =>
-            database.ExecuteAsync("""
-                INSERT INTO dbo.vehicle_charge (site_id, job_id, rms_id, charger_code, start_utc, start_soc)
-                VALUES (@Site, @Job, @Rms, @Charger, @Utc, @Soc);
-                """, new { Site = siteId, Job = jobId, Rms = rmsId, Charger = chargerCode, Utc = startUtc, Soc = soc });
+            database.From<vehicle_charge>()
+                .Add(new()
+                {
+                    site_id = siteId,
+                    job_id = jobId,
+                    rms_id = rmsId,
+                    charger_code = chargerCode,
+                    start_utc = startUtc,
+                    start_soc = soc
+                });
 
-        public Task EndChargeAsync(string siteId, string jobId, DateTime endUtc, int? soc) =>
-            database.ExecuteAsync("""
-                UPDATE dbo.vehicle_charge SET end_utc = @Utc, end_soc = @Soc
-                WHERE site_id = @Site AND job_id = @Job AND end_utc IS NULL;
-                """, new { Site = siteId, Job = jobId, Utc = endUtc, Soc = soc });
+        public async Task EndChargeAsync(string siteId, string jobId, DateTime endUtc, int? soc)
+        {
+            await database.From<vehicle_charge>()
+                .Where(c => c.site_id == siteId && c.job_id == jobId && c.end_utc == null)
+                .Update(new { end_utc = endUtc, end_soc = soc })
+                .ConfigureAwait(false);
+        }
 
         public async Task<List<OutboxMsgModel>> GetPendingOutboxAsync(string siteId)
         {

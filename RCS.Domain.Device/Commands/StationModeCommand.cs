@@ -17,11 +17,6 @@ namespace Kean.Domain.Device.Commands
         /// </summary>
         public int Mode { get; set; }
 
-        public string pointCode { get; set; }
-
-
-        public int Number { get; set; }
-
         public bool res { get; set; }
 
         /// <summary>

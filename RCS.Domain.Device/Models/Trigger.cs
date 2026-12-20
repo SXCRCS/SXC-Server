@@ -13,9 +13,6 @@ namespace Kean.Domain.Device.Models
         /// </summary>
         public int Id { get; set; }
 
-
-        public int requestTaskType { get; set; }
-
         /// <summary>
         /// 库房
         /// </summary>

@@ -51,6 +51,7 @@ namespace Kean.Domain.Device.CommandHandlers
                 if (dest is { Length: >= 1 and <= 2 } && dest.All(char.IsAsciiDigit))
                 {
                     var (done, message) = await kernelManual.MoveToLayer(kernelVehicle, int.Parse(dest), "手动换层（系统选停车格）", KernelManualRoute.Operator);
+                    Output(nameof(command.Message), message);
                     if (!done)
                     {
                         await commandBus.Notify(nameof(command.DestinationCoordinate), ErrorEnum.内核人工命令未执行, $"{command.Device} → 第 {dest} 层：{message}",
@@ -65,8 +66,8 @@ namespace Kean.Domain.Device.CommandHandlers
                         cancellationToken: cancellationToken);
                     return;
                 }
-                await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, "Move", kernelVehicle, target.cell_code,
-                    "手动换层", nameof(command.Device), command.Device, cancellationToken);
+                Output(nameof(command.Message), await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, "Move", kernelVehicle, target.cell_code,
+                    "手动换层", nameof(command.Device), command.Device, cancellationToken));
                 return;
             }
             if (command.ValidationResult.IsValid)

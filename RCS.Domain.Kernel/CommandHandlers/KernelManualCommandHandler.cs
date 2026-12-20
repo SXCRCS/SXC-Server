@@ -66,7 +66,8 @@ namespace Kean.Domain.Kernel.CommandHandlers
             {
                 var (targetType, targetId) = command.Action switch
                 {
-                    KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.SetCellGoods => ("cell", command.Cell ?? ""),
+                    KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.SetCellGoods
+                        or KernelManualAction.DisableCharger or KernelManualAction.EnableCharger => ("cell", command.Cell ?? ""),
                     KernelManualAction.CancelJob => ("job", command.JobId ?? ""),
                     KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch => ("site", options.SiteId),
                     _ => ("vehicle", command.Vehicle?.ToString() ?? ""),
@@ -106,7 +107,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
 
             bool needVehicle = c.Action is not (KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.SetCellGoods
                 or KernelManualAction.CancelJob or KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch
-                or KernelManualAction.RegisterAllPositions);
+                or KernelManualAction.RegisterAllPositions or KernelManualAction.DisableCharger or KernelManualAction.EnableCharger);
             VehicleView? v = null;
             if (needVehicle)
             {
@@ -156,6 +157,33 @@ namespace Kean.Domain.Kernel.CommandHandlers
                     if (!TryCell(s, c.Cell, out int cell, out var why))
                         return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, c.Cell, why);
                     return Result(await rt.ManualAsync(new ManualCommand.ReleaseQuarantine(cell)).ConfigureAwait(false), nameof(c.Cell), c.Cell);
+                }
+                case KernelManualAction.DisableCharger:
+                case KernelManualAction.EnableCharger:
+                {
+                    if (s.Chargers.FirstOrDefault(x => x.Code == c.Cell?.Trim()) is not { } charger)
+                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, c.Cell, $"{c.Cell} 不是内核地图上的充电位");
+                    var res = Resource.ChargingPoint(charger.CellIdx);
+                    bool disabled = (await rt.QueryAsync().ConfigureAwait(false)).IsChargerDisabled(charger.CellIdx);
+                    if (c.Action == KernelManualAction.EnableCharger)
+                    {
+                        if (!disabled) return ManualOutcome.Ok($"充电位 {charger.Code} 没有停用，无需启用");
+                        var enabled = await rt.ManualAsync(new ManualCommand.ReleaseResourceQuarantine(res)).ConfigureAwait(false);
+                        return enabled.Accepted ? ManualOutcome.Ok($"已启用充电位 {charger.Code}") : Result(enabled, nameof(c.Cell), c.Cell);
+                    }
+                    if (disabled) return ManualOutcome.Ok($"充电位 {charger.Code} 已经是停用状态");
+                    if (s.Coordinator == null)
+                        return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, "派车执行器未运行", nameof(ErrorCode.Precondition));
+                    var (result, lowSoc, redirected) = await s.Coordinator.DisableChargerAsync(charger,
+                        () => rt.ManualAsync(new ManualCommand.QuarantineResource(res, reason)), s.NowTick, reason).ConfigureAwait(false);
+                    if (lowSoc.Count > 0)
+                    {
+                        string why = $"车 {string.Join("、", lowSoc)} 正在去充电位 {charger.Code}，电量过低或未知，取消后会停在半路；请等它到桩后再停用";
+                        return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.内核拒绝, why, why, nameof(ErrorCode.Conflict));
+                    }
+                    if (result is not { Accepted: true }) return Result(result!, nameof(c.Cell), c.Cell);
+                    return ManualOutcome.Ok($"已停用充电位 {charger.Code}" + (redirected.Count == 0 ? ""
+                        : $"；车 {string.Join("、", redirected)} 正在去该桩，已取消，停稳后重新选桩"));
                 }
                 case KernelManualAction.RegisterPosition:
                 {
@@ -322,13 +350,24 @@ namespace Kean.Domain.Kernel.CommandHandlers
             // shk：【P0-A】人工移车同样经内核准入（来源 Manual：不要求认领、可去充电位、不校验依据），不再是绕过入口
             var m = await rt.SubmitMoveAsync(MoveAdmission.Manual, rms, cell, requestId: $"MAN-{rms}-{Guid.NewGuid():N}").ConfigureAwait(false);
             // 排队时尚未下发（Accepted=false），内核会自动重试，不能提示操作员重复提交。
-            if (m.Queued)
-                return ManualOutcome.Ok(m.FailReason == RouteFailReason.GoalOccupied
-                    ? $"目标格 {label} 被占用，车辆 {rms} 的移车请求已排队，目标腾空后自动重试"
-                    : $"移车到 {label} 已受理，{m.Message}");
+            if (m.Queued) return ManualOutcome.Ok(QueuedText(m, rms, label));
             if (m.Accepted) return ManualOutcome.Ok($"已下发移车到 {label}");
             // 前端按错误码显示标题，attemptedValue 只带具体原因。规划失败时 Message 已包含原因。
             return ManualOutcome.Reject(property, ErrorEnum.内核拒绝, m.Message, $"内核拒绝移车：{m.Message}");
+        }
+
+        /// <summary>移车请求排队时给操作员看的说明：车还没动、为什么、之后怎么办</summary>
+        public static string QueuedText(MoveResult m, int rms, string label)
+        {
+            string why = m.FailReason switch
+            {
+                RouteFailReason.GoalOccupied => "目标格被占用",
+                RouteFailReason.BlockedByParked => "路上停着别的车",
+                RouteFailReason.BlockedByFrozen => "路被其他车占用或锁住",
+                RouteFailReason.BlockedByQuarantine => "路上有隔离格",
+                _ => m.Message,
+            };
+            return $"还没下发：车 {rms} 移到 {label} 的请求在排队（{why}），条件满足后自动执行；车长时间没动时，请查看报警记录后重新下发";
         }
 
         private static ManualOutcome Result(ManualResult r, string property, object? attempted)

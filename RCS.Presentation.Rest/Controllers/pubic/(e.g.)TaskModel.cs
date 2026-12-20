@@ -8,35 +8,12 @@ namespace Kean.Presentation.Rest.Controllers.Public
 
 
 
-    public class UpdateTaskPointBack
-    {
-        public string taskId { get; set; }
-        public string locationGroup { get; set; } = "";
-        public string pointCode { get; set; }
-        public string msgTime { get; set; } = "";
-    }
-
     public class UpdateStationMode
     {
         public string stationNode { get; set; }
         public int inOutModel { get; set; }
         public string msgTime { get; set; } = "";
     }
-
-
-
-    public class AGVStatus
-    {
-        public int code { get; set; }
-        public string msg { get; set; }
-        public DataSB data { get; set; }
-    }
-
-    public class DataSB
-    {
-        public string taskId { get; set; }
-    }
-
 
 
 
@@ -181,57 +158,4 @@ namespace Kean.Presentation.Rest.Controllers.Public
         public int priority { get; set; }
         public string msgTime { get; set; } = "";
     }
-
-
-
-
-    public class GetStationStatusM
-    {
-        public string taskId { get; set; } = "";
-        public int pickPut { get; set; }
-        public string containerCode { get; set; } = "";
-        public string childContainerCode { get; set; } = "";
-        public string toStation { get; set; }
-        public string whArea { get; set; } = "H111";
-        public bool isReshaping { get; set; } = false;
-        public int cargoType { get; set; } = 0;
-    }
-
-
-    public class ReturnAGV
-    {
-        public int code { get; set; }
-        public string msg { get; set; }
-        public object data { get; set; }
-    }
-
-    public class Data
-    {
-        public string taskId { get; set; }
-        public int putStatus { get; set; }
-    }
-
-    public class SubmitAgvStatus
-    {
-        public string taskId { get; set; } = "";
-        public string toStation { get; set; } = "";
-       
-        public int agvTaskStatus { get; set; }
-
-        public string whArea { get; set; } = "";
-    }
-
-
-    public class SubmitAgvStatusRe
-    {
-        public int code { get; set; }
-        public string msg { get; set; }
-        public Data1 data { get; set; }
-    }
-
-    public class Data1
-    {
-        public string taskId { get; set; }
-    }
-
 }

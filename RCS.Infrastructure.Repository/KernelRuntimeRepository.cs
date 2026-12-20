@@ -313,10 +313,20 @@ namespace Kean.Infrastructure.Repository
 
         public async Task<IReadOnlyList<MoveRequestModel>> GetOpenMoveRequestsAsync(string siteId)
         {
-            const string sql =
-                "SELECT m.* FROM move_request m WHERE m.site_id = @siteId AND (m.state = 'Admitted' OR (m.job_id IS NOT NULL AND NOT EXISTS (" +
-                "SELECT 1 FROM claim_fence f WHERE f.site_id = m.site_id AND f.job_id = m.job_id AND f.claim_version = m.claim_version)))";
-            var rows = await database.QueryAsync<move_request>(sql, new { siteId }).ConfigureAwait(false);
+            // 还在执行的，加上认领没有关闭的。内核恢复时据此判断，不加 NoLock
+            var ids = (await database.From<move_request, claim_fence>()
+                .Join(Join.Left, (m, f) => m.site_id == f.site_id && m.job_id == f.job_id && m.claim_version == f.claim_version)
+                .Where((m, f) => m.site_id == siteId && (m.state == "Admitted" || (m.job_id != null && f.job_id == null)))
+                .Select((m, f) => new { m.request_id })
+                .ConfigureAwait(false)).Select(r => (string)r.request_id).ToList();
+            var rows = new List<move_request>();
+            foreach (var part in ids.Chunk(1000))
+            {
+                rows.AddRange(await database.From<move_request>()
+                    .Where(m => m.site_id == siteId && part.Contains(m.request_id))
+                    .Select()
+                    .ConfigureAwait(false));
+            }
             return mapper.Map<List<MoveRequestModel>>(rows);
         }
 

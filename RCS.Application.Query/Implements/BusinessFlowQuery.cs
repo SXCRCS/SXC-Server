@@ -86,7 +86,7 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
     private static (string State, string Note) Device(string? value) => value switch
     {
         "Created" => ("Pending", "等待前序完成"),
-        "Ready" or "ReadyAm" => ("Waiting", "已就绪，待启动"),
+        "Ready" => ("Waiting", "已就绪，待启动"),
         "Sent" => ("Current", "指令已下发"),
         "Running" => ("Current", "正在运行"),
         "Error" => ("Error", "设备执行异常"),
@@ -326,7 +326,7 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
 
                 if (d.JobId == null)
                 {
-                    if (d.DeviceState is "Created" or "Ready" or "ReadyAm")
+                    if (d.DeviceState is "Created" or "Ready")
                     {
                         var waitNote = d.DeviceState == "Created"
                             ? "等待前序输送/提升机完成后派车"

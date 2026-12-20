@@ -1,6 +1,6 @@
-﻿using Dapper;
-using Google.Protobuf.WellKnownTypes;
+﻿using Google.Protobuf.WellKnownTypes;
 using Kean.Infrastructure.Database;
+using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Kean.Infrastructure.Database.Repository.Wms;
 using Kean.Infrastructure.Database.Repository.Wms.Entities;
 using Newtonsoft.Json.Linq;
@@ -182,44 +182,6 @@ namespace Kean.Infrastructure.Interface.Wms
         //           });
         //}
 
-        /*
-         * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.GetApply 方法
-         * Update KUn 3.0 为了优化给安迈接口用
-         * 1.当前申请能不能被处理在当前里面做逻辑
-         * 任务表里不存在 到当前起点为终点的任务存在   四向车 和 输送线的二段式
-         */
-        public async Task<JArray> GetApply()
-        {
-            var array = new JArray();
-            foreach (var item in await database.From<IO_CONTROL_APPLY>().Select())
-            {
-                // 如果存在一个目标设备为当前申请设备的未完成任务，则认为作业拥塞，后续周期再做处理
-                //用来给多段输送用 防止串
-                if ((await database.From<IO_CONTROL>()
-                    .Where(c => c.STOCK_BARCODE == item.STOCK_BARCODE && c.END_DEVICE_CODE == item.DEVICE_CODE&& c.CONTROL_STATUS !=999)
-                    .Single(c => new { Count = Function.Count(c.CONTROL_ID) })).Count > 0)
-                {
-                    continue;
-                }
-                array.Add(new JObject
-                {
-                    ["Unique"] = item.CONTROL_APPLY_ID,
-                    ["Relative"] = item.CONTROL_ID ?? 0,
-                    ["Type"] = int.TryParse(item.CONTROL_APPLY_TYPE, out var i) ? i : 0,
-                    ["Warehouse"] = item.WAREHOUSE_CODE,
-                    ["Device"] = item.DEVICE_CODE,
-                    ["Barcode"] = item.STOCK_BARCODE,
-                    ["Parameter"] = item.CONTROL_APPLY_PARAMETER,
-                    ["weight"] = item.CONTROL_APPLY_PARA01,
-                    ["RequestTHeight"] = item.CONTROL_APPLY_PARA02,
-                    ["Timestamp"] = DateTime.TryParse(item.CREATE_TIME, out var dt) ? dt : DateTime.Now
-                });
-            }
-            return array;
-        }
-
-
-
         public async Task<IEnumerable<JObject>> GetTasksChangeLayer()
         {
             return (await database.From<IO_CONTROL>()
@@ -276,17 +238,6 @@ namespace Kean.Infrastructure.Interface.Wms
         }
 
 
-        /**
-         * Update KUn 3.0 实现当前行申请的删除
-         */
-        public async Task<int> ApplyDelete(string unique)
-        {
-            int intUnique = Convert.ToInt32(unique);
-            var resCount = await database.From<IO_CONTROL_APPLY>()
-                   .Where(c => c.CONTROL_APPLY_ID == intUnique).Delete();
-                   
-            return  resCount;
-        }
         /**
         * Update KUn 3.0 实现当前行申请的删除
         */
@@ -558,20 +509,6 @@ namespace Kean.Infrastructure.Interface.Wms
         }
 
 
-        public async Task<int> IOControlApplyStation(int id, string value)
-        {
-            var res = await database.From<IO_CONTROL>()
-                     .Where(c => c.CONTROL_ID == id)
-                     .Update(new { END_DEVICE_CODE = value });
-            return res;
-
-
-        }
-
-
-
-
-
         public async Task<int> changePriorityWmsTask(string id, string value)
         {
             var res = await database.From<IO_CONTROL>()
@@ -688,44 +625,39 @@ namespace Kean.Infrastructure.Interface.Wms
 
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.ApplyTask 方法
+         * 写申请表，同时记到历史表；两次写入在同一个工作单元里，一起提交
          */
         public async Task ApplyTask(int type, int warehouse, string device, JObject parameter, DateTime timestamp)
         {
-            var barcode = parameter.Value<string>("barcode") ?? "111111";
-            //新增的 CONTROL_APPLY_PARAMETER = parameter.Value<string>("Parameter"), Update KUn 3.0
-            await database.From<IO_CONTROL_APPLY>()
-                .Add(new()
-                {
-                    CONTROL_APPLY_TYPE = type.ToString(),
-                    WAREHOUSE_CODE = warehouse.ToString(),
-                    DEVICE_CODE = device,
-                    STOCK_BARCODE = barcode,
-                    CREATE_TIME = timestamp.ToString("yyyy-MM-dd HH:mm:ss"),
-                    CONTROL_APPLY_PARAMETER = parameter.Value<string>("Parameter"),
-                    CONTROL_APPLY_PARA02 = parameter.Value<string>("size")
-                });
-        }
+            var apply = new IO_CONTROL_APPLY
+            {
+                CONTROL_APPLY_TYPE = type.ToString(),
+                WAREHOUSE_CODE = warehouse.ToString(),
+                DEVICE_CODE = device,
+                STOCK_BARCODE = parameter.Value<string>("barcode") ?? "111111",
+                APPLY_TASK_STATUS = 0,
+                CREATE_TIME = timestamp.ToString("yyyy-MM-dd HH:mm:ss"),
+                CONTROL_APPLY_PARAMETER = parameter.Value<string>("Parameter"),
+                CONTROL_APPLY_PARA01 = parameter.Value<string>("weight"),
+                CONTROL_APPLY_PARA02 = parameter.Value<string>("size")
+            };
+            var id = await database.From<IO_CONTROL_APPLY>().Add(apply);
 
-        /*
-        *  安迈申请增加 Update KUn 3.0
-        */
-        public async Task ApplyTask(int type,int requestTaskType,int warehouse, string device, JObject parameter, DateTime timestamp)
-        {
-            //1 底货 2 高货
-            var barcode = parameter.Value<string>("barcode") ?? "EmptyPallet";
-                    
-            await database.From<IO_CONTROL_APPLY>()
+            await database.From<IO_CONTROL_APPLY_HIS>()
                 .Add(new()
                 {
-                    CONTROL_APPLY_TYPE = type.ToString(),
-                    WAREHOUSE_CODE = warehouse.ToString(),
-                    DEVICE_CODE = device,
-                    STOCK_BARCODE = barcode,
-                    CREATE_TIME = timestamp.ToString("yyyy-MM-dd HH:mm:ss"),
-                    CONTROL_APPLY_PARAMETER = requestTaskType.ToString(),
-                    CONTROL_APPLY_PARA01 = parameter.Value<string>("weight"),
-                    CONTROL_APPLY_PARA02 = parameter.Value<string>("size"),
-                    APPLY_TASK_STATUS =0
+                    CONTROL_APPLY_ID = Convert.ToInt32(id),
+                    CONTROL_ID = apply.CONTROL_ID,
+                    CONTROL_APPLY_TYPE = apply.CONTROL_APPLY_TYPE,
+                    WAREHOUSE_CODE = apply.WAREHOUSE_CODE,
+                    DEVICE_CODE = apply.DEVICE_CODE,
+                    STOCK_BARCODE = apply.STOCK_BARCODE,
+                    APPLY_TASK_STATUS = apply.APPLY_TASK_STATUS,
+                    CREATE_TIME = apply.CREATE_TIME,
+                    CONTROL_APPLY_PARAMETER = apply.CONTROL_APPLY_PARAMETER,
+                    CONTROL_APPLY_REMARK = apply.CONTROL_APPLY_REMARK,
+                    CONTROL_APPLY_PARA01 = apply.CONTROL_APPLY_PARA01,
+                    CONTROL_APPLY_PARA02 = apply.CONTROL_APPLY_PARA02
                 });
         }
 
@@ -834,40 +766,39 @@ namespace Kean.Infrastructure.Interface.Wms
         {
             try
             {
-                const string sql = """
-                    IF OBJECT_ID(N'dbo.business_flow_trace', N'U') IS NOT NULL
-                    BEGIN
-                        IF EXISTS (SELECT 1 FROM dbo.business_flow_trace WHERE control_id = @ControlId)
-                            UPDATE dbo.business_flow_trace
-                            SET task_kind = COALESCE(@TaskKind, task_kind),
-                                barcode = COALESCE(@Barcode, barcode),
-                                manage_id = COALESCE(@ManageId, manage_id),
-                                plc_scan_at_local = COALESCE(@PlcScanAt, plc_scan_at_local),
-                                plc_scan_device = COALESCE(@PlcScanDevice, plc_scan_device),
-                                wms_received_at_local = COALESCE(@WmsReceivedAt, wms_received_at_local),
-                                updated_at_utc = SYSUTCDATETIME()
-                            WHERE control_id = @ControlId;
-                        ELSE
-                            INSERT INTO dbo.business_flow_trace
-                                (control_id, task_kind, barcode, manage_id, plc_scan_at_local, plc_scan_device, wms_received_at_local)
-                            VALUES
-                                (@ControlId, @TaskKind, @Barcode, @ManageId, @PlcScanAt, @PlcScanDevice, @WmsReceivedAt);
-                    END
-                    """;
-                var ctx = database.Context;
-                await ctx.Connection.ExecuteAsync(
-                    sql,
-                    new
-                    {
-                        ControlId = controlId,
-                        TaskKind = taskKind,
-                        Barcode = string.IsNullOrWhiteSpace(barcode) ? null : barcode.Trim(),
-                        ManageId = string.IsNullOrWhiteSpace(manageId) ? null : manageId.Trim(),
-                        PlcScanAt = plcScanAtLocal,
-                        PlcScanDevice = string.IsNullOrWhiteSpace(plcScanDevice) ? null : plcScanDevice.Trim(),
-                        WmsReceivedAt = wmsReceivedAtLocal
-                    },
-                    ctx.Transaction);
+                barcode = string.IsNullOrWhiteSpace(barcode) ? null : barcode.Trim();
+                manageId = string.IsNullOrWhiteSpace(manageId) ? null : manageId.Trim();
+                plcScanDevice = string.IsNullOrWhiteSpace(plcScanDevice) ? null : plcScanDevice.Trim();
+
+                var trace = await database.From<business_flow_trace>().Where(t => t.control_id == controlId).Single();
+                if (trace == null)
+                {
+                    await database.From<business_flow_trace>()
+                        .Add(new()
+                        {
+                            control_id = controlId,
+                            task_kind = taskKind,
+                            barcode = barcode,
+                            manage_id = manageId,
+                            plc_scan_at_local = plcScanAtLocal,
+                            plc_scan_device = plcScanDevice,
+                            wms_received_at_local = wmsReceivedAtLocal,
+                            created_at_utc = DateTime.UtcNow,
+                            updated_at_utc = DateTime.UtcNow
+                        });
+                }
+                else
+                {
+                    // 没传的字段保留原值
+                    trace.task_kind = taskKind;
+                    trace.barcode = barcode ?? trace.barcode;
+                    trace.manage_id = manageId ?? trace.manage_id;
+                    trace.plc_scan_at_local = plcScanAtLocal ?? trace.plc_scan_at_local;
+                    trace.plc_scan_device = plcScanDevice ?? trace.plc_scan_device;
+                    trace.wms_received_at_local = wmsReceivedAtLocal ?? trace.wms_received_at_local;
+                    trace.updated_at_utc = DateTime.UtcNow;
+                    await database.From<business_flow_trace>().Update(trace);
+                }
             }
             catch
             {
@@ -889,19 +820,40 @@ namespace Kean.Infrastructure.Interface.Wms
         /// </summary>
         private async Task<int> ArchiveTask(int id)
         {
-            const string sql = """
-                DELETE FROM dbo.IO_CONTROL_HIS WHERE CONTROL_ID = @Id AND EXISTS (SELECT 1 FROM dbo.IO_CONTROL WHERE CONTROL_ID = @Id);
-                INSERT INTO dbo.IO_CONTROL_HIS
-                    (CONTROL_ID, RELATIVE_CONTROL_ID, MANAGE_ID, STOCK_BARCODE, MANAGE_TASK_TYPE, CONTROL_TASK_TYPE, CONTROL_TASK_LEVEL,
-                     START_WAREHOUSE_CODE, START_DEVICE_CODE, END_WAREHOUSE_CODE, END_DEVICE_CODE, PRE_CONTROL_STATUS, CONTROL_STATUS, ERROR_TEXT,
-                     CONTROL_BEGIN_TIME, CONTROL_END_TIME, CONTROL_REMARK, CONTROL_BATCH, GOODS_BARCODE, DEVICE_CODE, MATERIALNAME, INTERFACE1, INTERFACE2)
-                SELECT CONTROL_ID, RELATIVE_CONTROL_ID, MANAGE_ID, STOCK_BARCODE, MANAGE_TASK_TYPE, CONTROL_TASK_TYPE, CONTROL_TASK_LEVEL,
-                       START_WAREHOUSE_CODE, START_DEVICE_CODE, END_WAREHOUSE_CODE, END_DEVICE_CODE, PRE_CONTROL_STATUS, CONTROL_STATUS, ERROR_TEXT,
-                       CONVERT(varchar(19), CONTROL_BEGIN_TIME, 120), CONVERT(varchar(19), CONTROL_END_TIME, 120),
-                       CONTROL_REMARK, CONTROL_BATCH, GOODS_BARCODE, DEVICE_CODE, MATERIALNAME, INTERFACE1, '-'
-                FROM dbo.IO_CONTROL WHERE CONTROL_ID = @Id;
-                """;
-            return await database.ExecuteAsync(sql, new { Id = id });
+            var task = await database.From<IO_CONTROL>().Where(c => c.CONTROL_ID == id).Single();
+            if (task == null)
+            {
+                return 0;
+            }
+            await database.From<IO_CONTROL_HIS>().Where(c => c.CONTROL_ID == id).Delete();
+            await database.From<IO_CONTROL_HIS>()
+                .Add(new()
+                {
+                    CONTROL_ID = task.CONTROL_ID,
+                    RELATIVE_CONTROL_ID = task.RELATIVE_CONTROL_ID,
+                    MANAGE_ID = task.MANAGE_ID,
+                    STOCK_BARCODE = task.STOCK_BARCODE,
+                    MANAGE_TASK_TYPE = task.MANAGE_TASK_TYPE,
+                    CONTROL_TASK_TYPE = task.CONTROL_TASK_TYPE,
+                    CONTROL_TASK_LEVEL = task.CONTROL_TASK_LEVEL,
+                    START_WAREHOUSE_CODE = task.START_WAREHOUSE_CODE,
+                    START_DEVICE_CODE = task.START_DEVICE_CODE,
+                    END_WAREHOUSE_CODE = task.END_WAREHOUSE_CODE,
+                    END_DEVICE_CODE = task.END_DEVICE_CODE,
+                    PRE_CONTROL_STATUS = task.PRE_CONTROL_STATUS,
+                    CONTROL_STATUS = task.CONTROL_STATUS,
+                    ERROR_TEXT = task.ERROR_TEXT,
+                    CONTROL_BEGIN_TIME = task.CONTROL_BEGIN_TIME?.ToString("yyyy-MM-dd HH:mm:ss"),
+                    CONTROL_END_TIME = task.CONTROL_END_TIME?.ToString("yyyy-MM-dd HH:mm:ss"),
+                    CONTROL_REMARK = task.CONTROL_REMARK,
+                    CONTROL_BATCH = task.CONTROL_BATCH,
+                    GOODS_BARCODE = task.GOODS_BARCODE,
+                    DEVICE_CODE = task.DEVICE_CODE,
+                    MATERIALNAME = task.MATERIALNAME,
+                    INTERFACE1 = task.INTERFACE1,
+                    INTERFACE2 = "-"
+                });
+            return 1;
         }
     }
 }
