@@ -108,5 +108,25 @@ namespace Kean.Application.Query.ViewModels
         public DateTime? CompletedTime { get; set; }
 
         public string CurrenLocation { get; set; }
+
+        /// <summary>
+        /// 创建时间
+        /// </summary>
+        public DateTime CreateTime { get; set; }
+
+        /// <summary>
+        /// 更新时间
+        /// </summary>
+        public DateTime UpdateTime { get; set; }
+
+        /// <summary>
+        /// 发送次数
+        /// </summary>
+        public int SendCount { get; set; }
+
+        /// <summary>
+        /// 备注
+        /// </summary>
+        public string Remark { get; set; }
     }
 }

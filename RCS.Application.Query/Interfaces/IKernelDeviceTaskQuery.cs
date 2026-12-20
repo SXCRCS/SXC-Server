@@ -5,11 +5,14 @@ using System.Threading.Tasks;
 namespace Kean.Application.Query.Interfaces
 {
     /// <summary>
-    /// 四向车物理动作帧（dbo.device_task）只读查询
+    /// 四向车设备指令（dbo.device_task 实时表 + dbo.device_task_his 历史表）只读查询
     /// </summary>
     public interface IKernelDeviceTaskQuery
     {
-        /// <summary>按作业（经 route 关联）、路线或车号过滤，按创建时间倒序取最近若干帧。</summary>
-        Task<IEnumerable<KernelDeviceTaskView>> GetAsync(string siteId, string jobId, string routeId, int? rmsId, int limit);
+        /// <summary>
+        /// 按作业（经 route 关联）、路线或车号过滤，按创建时间倒序取最近若干条。
+        /// 带作业或路线时实时表和历史表一起查；否则 history 为 false 查实时表、为 true 查历史表。
+        /// </summary>
+        Task<IEnumerable<KernelDeviceTaskView>> GetAsync(string siteId, string jobId, string routeId, int? rmsId, bool history, int limit);
     }
 }

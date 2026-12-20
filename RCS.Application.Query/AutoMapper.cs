@@ -109,7 +109,14 @@ namespace Kean.Application.Query
                 .ForMember(viewmodel => viewmodel.GeneratedTime, options => options.MapFrom(entity => entity.TASK_TIME))
                 .ForMember(viewmodel => viewmodel.StartedTime, options => options.MapFrom(entity => entity.START_TIME))
                 .ForMember(viewmodel => viewmodel.CompletedTime, options => options.MapFrom(entity => entity.END_TIME))
-                .ForMember(viewmodel => viewmodel.CurrenLocation, options => options.MapFrom(entity => entity.CURRENT_LOCATION));
+                .ForMember(viewmodel => viewmodel.CurrenLocation, options => options.MapFrom(entity => entity.CURRENT_LOCATION))
+                .ForMember(viewmodel => viewmodel.CreateTime, options => options.MapFrom(entity => entity.CREATE_TIME))
+                .ForMember(viewmodel => viewmodel.UpdateTime, options => options.MapFrom(entity => entity.UPDATE_TIME))
+                .ForMember(viewmodel => viewmodel.SendCount, options => options.MapFrom(entity => entity.SEND_COUNT))
+                .ForMember(viewmodel => viewmodel.Remark, options => options.MapFrom(entity => entity.REMARK));
+
+            // 设备任务历史与实时表列相同，查询时统一按 device_task 处理
+            CreateMap<device_task_his, device_task>();
 
             CreateMap<T_DEVICE_ERROR, Error>()
                 .ForMember(viewmodel => viewmodel.Id, options => options.MapFrom(entity => entity.ERROR_ID))
@@ -224,6 +231,27 @@ namespace Kean.Application.Query
            .ForMember(viewmodel => viewmodel.interface1, options => options.MapFrom(entity => entity.INTERFACE1));
 
 
+
+      CreateMap<rms_tasks_his, RmsTaskHis>()
+       .ForMember(viewmodel => viewmodel.TaskNo, options => options.MapFrom(entity => entity.Task_no))
+       .ForMember(viewmodel => viewmodel.RelativeTaskNo, options => options.MapFrom(entity => entity.Relative_task_no))
+       .ForMember(viewmodel => viewmodel.TaskKind, options => options.MapFrom(entity => entity.task_kind))
+       .ForMember(viewmodel => viewmodel.TaskLevel, options => options.MapFrom(entity => entity.task_level))
+       .ForMember(viewmodel => viewmodel.StartDevice, options => options.MapFrom(entity => entity.Start_Device))
+       .ForMember(viewmodel => viewmodel.StartCell, options => options.MapFrom(entity => entity.Start_cell))
+       .ForMember(viewmodel => viewmodel.EndDevice, options => options.MapFrom(entity => entity.End_Device))
+       .ForMember(viewmodel => viewmodel.EndCell, options => options.MapFrom(entity => entity.End_Cell))
+       .ForMember(viewmodel => viewmodel.CurrentCell, options => options.MapFrom(entity => entity.Current_Cell))
+       .ForMember(viewmodel => viewmodel.RmsNo, options => options.MapFrom(entity => entity.Rms_no))
+       .ForMember(viewmodel => viewmodel.PalletBarcode, options => options.MapFrom(entity => entity.pallet_barcode))
+       .ForMember(viewmodel => viewmodel.OriginPalletBarcode, options => options.MapFrom(entity => entity.origin_pallet_barcode))
+       .ForMember(viewmodel => viewmodel.Status, options => options.MapFrom(entity => entity.status))
+       .ForMember(viewmodel => viewmodel.Remark, options => options.MapFrom(entity => entity.remark))
+       .ForMember(viewmodel => viewmodel.JobId, options => options.MapFrom(entity => entity.job_id))
+       .ForMember(viewmodel => viewmodel.CreateTime, options => options.MapFrom(entity => entity.create_time))
+       .ForMember(viewmodel => viewmodel.StartTime, options => options.MapFrom(entity => entity.start_time))
+       .ForMember(viewmodel => viewmodel.EndTime, options => options.MapFrom(entity => entity.end_time))
+       .ForMember(viewmodel => viewmodel.UpdateTime, options => options.MapFrom(entity => entity.update_time));
 
       CreateMap<IO_CONTROL_APPLY_HIS, VIOControlApplyHis>()
        .ForMember(viewmodel => viewmodel.applyId, options => options.MapFrom(entity => entity.CONTROL_APPLY_ID))

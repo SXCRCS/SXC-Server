@@ -17,6 +17,7 @@ namespace Kean.Infrastructure.Repository
         /*
          * 实现 Kean.Domain.Device.Repositories.IRMSTaskHisRepository.ArchiveRmsTask 方法
          * 开始时间 = 完成任务的这台车收到第一段命令的时刻（换过车的不算前一台车）；没有分段记录时用 rms_tasks.start_time（作业派给车的时刻）
+         * 已结束的分段会定时迁入 device_task_his，第一段多半已在历史表，两张表取较早的
          * 历史表主键沿用 rms_tasks.Task_id，重复归档覆盖
          */
         public async Task ArchiveRmsTask(long taskNo, DateTime endTime)
@@ -27,13 +28,18 @@ namespace Kean.Infrastructure.Repository
                 if (task.job_id != null)
                 {
                     var since = DateTime.UtcNow.AddDays(-30);
-                    var first = await database.From<device_task>()
+                    var live = await database.From<device_task>()
                         .Where(d => d.job_id == task.job_id && d.rms_id == task.Rms_Id && d.created_at_utc >= since)
                         .OrderBy(d => d.created_at_utc, Order.Ascending)
                         .Single();
-                    if (first != null)
+                    var archived = await database.From<device_task_his>().Lock(Lock.NoLock)
+                        .Where(d => d.job_id == task.job_id && d.rms_id == task.Rms_Id && d.created_at_utc >= since)
+                        .OrderBy(d => d.created_at_utc, Order.Ascending)
+                        .Single();
+                    var firstAt = new[] { live?.created_at_utc, archived?.created_at_utc }.Where(t => t.HasValue).Min();
+                    if (firstAt.HasValue)
                     {
-                        startTime = DateTime.SpecifyKind(first.created_at_utc, DateTimeKind.Utc).ToLocalTime();
+                        startTime = DateTime.SpecifyKind(firstAt.Value, DateTimeKind.Utc).ToLocalTime();
                     }
                 }
 

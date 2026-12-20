@@ -116,6 +116,16 @@ namespace Kean.Application.Query.Interfaces
         Task<int> GetApplyHisCount(string barcode, string device, string date);
 
         /// <summary>
+        /// 四向车工单历史（rms_tasks_his）；endTimeFrom / endTimeTo：结束时间范围（含起不含止）
+        /// </summary>
+        Task<IEnumerable<RmsTaskHis>> GetRmsTaskHisList(long? taskNo, long? relativeTaskNo, int? kind, int? rmsNo, string barcode, DateTime? endTimeFrom, DateTime? endTimeTo, string sort, int? offset, int? limit);
+
+        /// <summary>
+        /// 四向车工单历史条数
+        /// </summary>
+        Task<int> GetRmsTaskHisCount(long? taskNo, long? relativeTaskNo, int? kind, int? rmsNo, string barcode, DateTime? endTimeFrom, DateTime? endTimeTo);
+
+        /// <summary>
         /// 扫码器最近一次申请；没有申请过返回 null
         /// </summary>
         Task<VIOControlApplyHis> GetScannerLastApply(string id);

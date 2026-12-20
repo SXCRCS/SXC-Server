@@ -133,27 +133,37 @@ namespace Kean.Application.Query.Implements
                 (r.site_id, r.pickup_layer, r.pickup_cell_idx), (r.site_id, r.dropoff_layer, r.dropoff_cell_idx)
             }));
             var origins = await new KernelJobOriginReadModel(database).ReadAsync(rows.Select(r => r.job_id));
-            return rows.Select(r => new KernelJobView
+            var tickets = await new KernelJobTicketReadModel(database).ReadAsync(rows.Select(r => r.job_id));
+            return rows.Select(r =>
             {
-                SiteId = r.site_id,
-                JobId = r.job_id,
-                Kind = r.kind,
-                Status = r.status,
-                Active = r.active,
-                Priority = r.priority,
-                PickupLayer = r.pickup_layer,
-                PickupCellIdx = r.pickup_cell_idx,
-                PickupCellCode = codes[r.site_id].Code(r.pickup_layer, r.pickup_cell_idx),
-                DropoffLayer = r.dropoff_layer,
-                DropoffCellIdx = r.dropoff_cell_idx,
-                DropoffCellCode = codes[r.site_id].Code(r.dropoff_layer, r.dropoff_cell_idx),
-                ControlId = origins.TryGetValue(r.job_id, out var origin) ? origin.ControlId : null,
-                Barcode = origin?.Barcode,
-                Segment = r.segment,
-                ClaimedBy = r.claimed_by,
-                RequestId = r.request_id,
-                OrderTimeUtc = DateTime.SpecifyKind(r.order_time_utc, DateTimeKind.Utc),
-                UpdatedAtUtc = DateTime.SpecifyKind(r.updated_at_utc, DateTimeKind.Utc),
+                var ticket = tickets.GetValueOrDefault(r.job_id);
+                return new KernelJobView
+                {
+                    SiteId = r.site_id,
+                    JobId = r.job_id,
+                    Kind = r.kind,
+                    Status = r.status,
+                    Active = r.active,
+                    Priority = r.priority,
+                    PickupLayer = r.pickup_layer,
+                    PickupCellIdx = r.pickup_cell_idx,
+                    PickupCellCode = codes[r.site_id].Code(r.pickup_layer, r.pickup_cell_idx),
+                    DropoffLayer = r.dropoff_layer,
+                    DropoffCellIdx = r.dropoff_cell_idx,
+                    DropoffCellCode = codes[r.site_id].Code(r.dropoff_layer, r.dropoff_cell_idx),
+                    ControlId = origins.TryGetValue(r.job_id, out var origin) ? origin.ControlId : null,
+                    Barcode = origin?.Barcode,
+                    TaskNo = ticket?.TaskNo,
+                    RelativeTaskNo = ticket?.RelativeTaskNo,
+                    PalletBarcode = ticket?.PalletBarcode,
+                    TaskLevel = ticket?.TaskLevel,
+                    TaskKind = ticket?.TaskKind,
+                    Segment = r.segment,
+                    ClaimedBy = r.claimed_by,
+                    RequestId = r.request_id,
+                    OrderTimeUtc = DateTime.SpecifyKind(r.order_time_utc, DateTimeKind.Utc),
+                    UpdatedAtUtc = DateTime.SpecifyKind(r.updated_at_utc, DateTimeKind.Utc),
+                };
             }).ToList();
         }
 

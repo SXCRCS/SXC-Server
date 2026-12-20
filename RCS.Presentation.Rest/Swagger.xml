@@ -667,6 +667,22 @@
              <response code="201">成功</response>
              <response code="422">请求内容错误</response>
         </member>
+        <member name="T:Kean.Presentation.Rest.Controllers.RmsTaskHisController">
+            <summary>
+            四向车工单历史（rms_tasks_his）
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.RmsTaskHisController.#ctor(Kean.Application.Query.Interfaces.IDeviceService)">
+            <summary>
+            四向车工单历史（rms_tasks_his）
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.RmsTaskHisController.GetList(System.Nullable{System.Int64},System.Nullable{System.Int64},System.Nullable{System.Int32},System.Nullable{System.Int32},System.String,System.Nullable{System.DateTime},System.Nullable{System.DateTime},System.String,System.Nullable{System.Int32},System.Nullable{System.Int32})">
+            <summary>
+            获取四向车工单历史列表
+            </summary>
+            <response code="200">成功</response>
+        </member>
         <member name="T:Kean.Presentation.Rest.Controllers.RolesController">
             <summary>
             角色服务
@@ -1003,6 +1019,16 @@
         <member name="M:Kean.Presentation.Rest.Jobs.AutoSafeDoorJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
             <summary>
             自动换层
+            </summary>
+        </member>
+        <member name="T:Kean.Presentation.Rest.Jobs.DeviceTaskArchiveJob">
+            <summary>
+            设备任务归档作业：已结束的四向车设备任务从 device_task 迁入 device_task_his
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Jobs.DeviceTaskArchiveJob.#ctor(Kean.Application.Command.Interfaces.IKernelService)">
+            <summary>
+            设备任务归档作业：已结束的四向车设备任务从 device_task 迁入 device_task_his
             </summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Jobs.InstructionCompleteJob">
@@ -1479,6 +1505,9 @@
         </member>
         <member name="F:Kean.Presentation.Rest.Menus.ControlHis">
             <summary>历史任务记录</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.RmsTaskHis">
+            <summary>四向车工单记录</summary>
         </member>
         <member name="F:Kean.Presentation.Rest.Menus.Dispatch">
             <summary>四向车调度台</summary>

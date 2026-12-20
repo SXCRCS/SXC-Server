@@ -472,6 +472,8 @@ namespace Kean.Infrastructure.Repository
 
             // 内核持久化表 <-> 模型（Kean.Domain.Kernel.Models.*Model，字段与实体同名，按名映射；读库时间先经 KernelEntityUtc.AsUtc 标 UTC 再映射）
             CreateMap<DeviceTaskModel, device_task>().ReverseMap();
+            // 设备任务归档：device_task → device_task_his（列同名，按名映射）
+            CreateMap<device_task, device_task_his>();
             CreateMap<KernelJobModel, kernel_job>().ReverseMap();
             CreateMap<OutboxMsgModel, outbox_msg>().ReverseMap();
             CreateMap<KernelAuditModel, kernel_audit>().ReverseMap();

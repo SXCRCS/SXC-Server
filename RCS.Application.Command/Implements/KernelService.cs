@@ -39,6 +39,23 @@ namespace Kean.Application.Command.Implements
         }
 
         /*
+         * 实现 Kean.Application.Command.Interfaces.IKernelService.ArchiveDeviceTasks 方法
+         * 每批一个工作单元；积压时连续迁几批，单次最多 20 批，剩下的留给下一次定时作业
+         */
+        public async Task<int> ArchiveDeviceTasks(CancellationToken cancellationToken = default)
+        {
+            int total = 0;
+            for (int round = 0; round < 20; round++)
+            {
+                var command = new ArchiveDeviceTaskCommand();
+                await commandBus.Execute(command, cancellationToken);
+                total += command.Archived;
+                if (command.Archived < Domain.Kernel.CommandHandlers.ArchiveDeviceTaskCommandHandler.Batch) break;
+            }
+            return total;
+        }
+
+        /*
          * 实现 Kean.Application.Command.Interfaces.IKernelService.Manual 方法
          */
         public async Task<(bool Done, string Message, Guid OperationId, Failure Failure)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId)

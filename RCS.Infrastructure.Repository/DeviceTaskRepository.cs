@@ -6,6 +6,7 @@ using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Repository
@@ -98,6 +99,29 @@ namespace Kean.Infrastructure.Repository
                 .Where(t => t.site_id == siteId)
                 .Delete()
                 .ConfigureAwait(false);
+        }
+
+        /*
+         * 实现 Kean.Domain.Kernel.Repositories.IDeviceTaskRepository.ArchiveFinishedAsync 方法
+         * 内核只读写执行中的行（LoadActiveAsync / 按 task_id 更新），结束超过宽限期的行不会再被改，可以整行迁走。
+         * 历史表主键沿用 task_id，重复归档覆盖；事务由命令总线的工作单元提供。
+         */
+        public async Task<int> ArchiveFinishedAsync(DateTime updatedBeforeUtc, int batch)
+        {
+            var rows = (await database.From<device_task>()
+                .Where(t => t.active == false && t.updated_at_utc < updatedBeforeUtc)
+                .OrderBy(t => t.task_id, Order.Ascending)
+                .Take(batch)
+                .Select()
+                .ConfigureAwait(false)).ToList();
+            if (rows.Count == 0) return 0;
+
+            var ids = rows.Select(t => t.task_id).ToList();
+            await database.From<device_task_his>().Where(h => ids.Contains(h.task_id)).Delete().ConfigureAwait(false);
+            await database.From<device_task_his>().AddRange(mapper.Map<List<device_task_his>>(rows)).ConfigureAwait(false);
+            await database.From<device_task>().Where(t => ids.Contains(t.task_id)).Delete().ConfigureAwait(false);
+            logger.LogDebug("设备任务归档 {Count} 条（task_id {First}～{Last}）", rows.Count, ids[0], ids[^1]);
+            return rows.Count;
         }
     }
 }

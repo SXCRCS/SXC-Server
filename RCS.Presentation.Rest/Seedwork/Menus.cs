@@ -13,6 +13,8 @@ namespace Kean.Presentation.Rest
         public const string ApplyHis = "/device/applyhis";
         /// <summary>历史任务记录</summary>
         public const string ControlHis = "/device/controlhis";
+        /// <summary>四向车工单记录</summary>
+        public const string RmsTaskHis = "/device/rmstaskhis";
         /// <summary>四向车调度台</summary>
         public const string Dispatch = "/device/vtask";
         /// <summary>业务单据</summary>

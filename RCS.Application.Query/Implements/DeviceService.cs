@@ -149,6 +149,61 @@ namespace Kean.Application.Query.Implements
         /*
          * 组织 GetApplyHis 相关方法的条件
          */
+        /*
+         * 实现 Kean.Application.Query.Interfaces.IDeviceService.GetRmsTaskHisList 方法
+         */
+        public async Task<IEnumerable<RmsTaskHis>> GetRmsTaskHisList(long? taskNo, long? relativeTaskNo, int? kind, int? rmsNo, string barcode, DateTime? endTimeFrom, DateTime? endTimeTo, string sort, int? offset, int? limit)
+        {
+            return mapper.Map<IEnumerable<RmsTaskHis>>(await GetRmsTaskHisSchema(taskNo, relativeTaskNo, kind, rmsNo, barcode, endTimeFrom, endTimeTo)
+                .Sort<rms_tasks_his, RmsTaskHis>(sort ?? "~endTime", mapper)
+                .Page(offset, limit)
+                .Select());
+        }
+
+        /*
+         * 实现 Kean.Application.Query.Interfaces.IDeviceService.GetRmsTaskHisCount 方法
+         */
+        public async Task<int> GetRmsTaskHisCount(long? taskNo, long? relativeTaskNo, int? kind, int? rmsNo, string barcode, DateTime? endTimeFrom, DateTime? endTimeTo)
+        {
+            return (int)(await GetRmsTaskHisSchema(taskNo, relativeTaskNo, kind, rmsNo, barcode, endTimeFrom, endTimeTo)
+                .Single(h => new { Count = Function.Count(h.Task_id) }))
+                .Count;
+        }
+
+        private ISchema<rms_tasks_his> GetRmsTaskHisSchema(long? taskNo, long? relativeTaskNo, int? kind, int? rmsNo, string barcode, DateTime? endTimeFrom, DateTime? endTimeTo)
+        {
+            var schema = database.From<rms_tasks_his>().Lock(Infrastructure.Database.Lock.NoLock);
+            if (taskNo.HasValue)
+            {
+                schema = schema.Where(h => h.Task_no == taskNo.Value);
+            }
+            if (relativeTaskNo.HasValue)
+            {
+                schema = schema.Where(h => h.Relative_task_no == relativeTaskNo.Value);
+            }
+            if (kind.HasValue)
+            {
+                schema = schema.Where(h => h.task_kind == kind.Value);
+            }
+            if (rmsNo.HasValue)
+            {
+                schema = schema.Where(h => h.Rms_no == rmsNo.Value);
+            }
+            if (barcode != null)
+            {
+                schema = schema.Where(h => h.pallet_barcode.Contains(barcode));
+            }
+            if (endTimeFrom.HasValue)
+            {
+                schema = schema.Where(h => h.end_time >= endTimeFrom.Value);
+            }
+            if (endTimeTo.HasValue)
+            {
+                schema = schema.Where(h => h.end_time < endTimeTo.Value);
+            }
+            return schema;
+        }
+
         private ISchema<IO_CONTROL_APPLY_HIS> GetApplyHisSchema(string barcode, string device, string date)
         {
             var schema = wmsDb.From<IO_CONTROL_APPLY_HIS>().Lock(Infrastructure.Database.Lock.NoLock);

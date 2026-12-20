@@ -1,4 +1,5 @@
 #nullable enable
+using AutoMapper;
 using Kean.Application.Query.Interfaces;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
@@ -13,8 +14,8 @@ using System.Threading.Tasks;
 
 namespace Kean.Application.Query.Implements;
 
-/// <summary>任务历史导出与充电统计：每类最多 2 万行，多读一行判断是否截断</summary>
-internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms) : IHistoryQuery
+/// <summary>任务历史导出与充电统计：每类最多 2 万行，多读一行判断是否截断。设备任务分段读实时表 device_task 与历史表 device_task_his</summary>
+internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms, IMapper mapper) : IHistoryQuery
 {
     private const int Window = 20000;
 
@@ -70,9 +71,14 @@ internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms) : IHistoryQu
             .Take(Window + 1)
             .Select().ConfigureAwait(false)).ToList();
         stop.ThrowIfCancellationRequested();
-        var segments = (await QueryHelper.SelectIn(tasks.Select(t => t.job_id), part => database.From<device_task>().Lock(Infrastructure.Database.Lock.NoLock)
+        // 完成的工单其分段多半已归档，实时表与历史表都读
+        var liveLegs = await QueryHelper.SelectIn(tasks.Select(t => t.job_id), part => database.From<device_task>().Lock(Infrastructure.Database.Lock.NoLock)
             .Where(d => part.Contains(d.job_id))
-            .Select(d => new { d.job_id, d.rms_id, d.created_at_utc, d.started_at_utc, d.finished_at_utc })).ConfigureAwait(false))
+            .Select(d => new { d.job_id, d.rms_id, d.created_at_utc, d.started_at_utc, d.finished_at_utc })).ConfigureAwait(false);
+        var archivedLegs = await QueryHelper.SelectIn(tasks.Select(t => t.job_id), part => database.From<device_task_his>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(d => part.Contains(d.job_id))
+            .Select(d => new { d.job_id, d.rms_id, d.created_at_utc, d.started_at_utc, d.finished_at_utc })).ConfigureAwait(false);
+        var segments = liveLegs.Concat(archivedLegs)
             .ToLookup(d => ((string)d.job_id, (long)(int)d.rms_id), d =>
             {
                 DateTime? start = (DateTime?)d.started_at_utc ?? (DateTime)d.created_at_utc, end = d.finished_at_utc;
@@ -106,12 +112,23 @@ internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms) : IHistoryQu
     {
         int offset = SitePeriod.OffsetMinutes(zone, from);
         DateTime begin = Midnight(from).AddMinutes(-offset), until = Midnight(to.AddDays(1)).AddMinutes(-offset);
-        var rows = (await database.From<device_task>().Lock(Infrastructure.Database.Lock.NoLock)
+        var liveRows = await database.From<device_task>().Lock(Infrastructure.Database.Lock.NoLock)
             .Where(d => d.site_id == site && d.created_at_utc >= begin && d.created_at_utc < until)
             .OrderBy(d => d.created_at_utc, Order.Descending)
             .OrderBy(d => d.task_id, Order.Descending)
             .Take(Window + 1)
-            .Select().ConfigureAwait(false)).ToList();
+            .Select().ConfigureAwait(false);
+        var archivedRows = await database.From<device_task_his>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(d => d.site_id == site && d.created_at_utc >= begin && d.created_at_utc < until)
+            .OrderBy(d => d.created_at_utc, Order.Descending)
+            .OrderBy(d => d.task_id, Order.Descending)
+            .Take(Window + 1)
+            .Select().ConfigureAwait(false);
+        var rows = liveRows.Concat(mapper.Map<IEnumerable<device_task>>(archivedRows))
+            .OrderByDescending(d => d.created_at_utc)
+            .ThenByDescending(d => d.task_id)
+            .Take(Window + 1)
+            .ToList();
         stop.ThrowIfCancellationRequested();
 
         var build = (await database.From<site_runtime>().Lock(Infrastructure.Database.Lock.NoLock).Where(r => r.site_id == site).Single().ConfigureAwait(false))?.build_id ?? 0;

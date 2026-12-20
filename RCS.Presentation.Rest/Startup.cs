@@ -125,6 +125,8 @@ namespace Kean.Presentation.Rest
                     options.RecurringJobs.Add<Jobs.InstructionSendJob>();
                     ////okLJ3
                     options.RecurringJobs.Add<Jobs.InstructionCompleteJob>();
+                    // 已结束的四向车设备任务迁入 device_task_his
+                    options.RecurringJobs.Add<Jobs.DeviceTaskArchiveJob>();
                     ////////ok
                     ////options.RecurringJobs.Add<Jobs.AutoEmptyApplyTaskJob>();
 

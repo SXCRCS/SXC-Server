@@ -28,5 +28,7 @@ namespace Kean.Domain.Kernel.Repositories
         Task<List<DeviceTaskModel>> GetByVehicleAsync(string siteId, int rmsId);
         Task<List<DeviceTaskModel>> GetActiveAsync(string siteId);
         Task ClearBySiteAsync(string siteId);
+        /// <summary>把已结束且最后更新早于 updatedBeforeUtc 的设备任务迁入 device_task_his（按 task_id 升序，一次至多 batch 条），返回迁移条数</summary>
+        Task<int> ArchiveFinishedAsync(DateTime updatedBeforeUtc, int batch);
     }
 }

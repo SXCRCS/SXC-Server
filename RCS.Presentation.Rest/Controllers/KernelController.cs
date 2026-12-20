@@ -106,10 +106,10 @@ namespace Kean.Presentation.Rest.Controllers
 
         [HttpGet("device-tasks")]
         public async Task<IActionResult> GetDeviceTasks([FromQuery] string siteId = null, [FromQuery] string jobId = null, [FromQuery] string routeId = null,
-            [FromQuery] int? rmsId = null, [FromQuery] int limit = 50) =>
+            [FromQuery] int? rmsId = null, [FromQuery] bool history = false, [FromQuery] int limit = 50) =>
             limit is < 1 or > 200
                 ? BadRequest(new { message = "limit 须在 1~200 之间" })
-                : Ok(await deviceTaskQuery.GetAsync(siteId, jobId, routeId, rmsId, limit));
+                : Ok(await deviceTaskQuery.GetAsync(siteId, jobId, routeId, rmsId, history, limit));
 
         [HttpGet("alarms")]
         public async Task<IActionResult> GetAlarms([FromQuery] string siteId = null, [FromQuery] int? rmsId = null, [FromQuery] int? limit = 100) =>

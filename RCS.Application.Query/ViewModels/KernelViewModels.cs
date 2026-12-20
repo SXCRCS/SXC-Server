@@ -92,6 +92,16 @@ namespace Kean.Application.Query.ViewModels
         public long? ControlId { get; set; }
         /// <summary>托盘条码（经 rms_tasks.job_id 反查）</summary>
         public string Barcode { get; set; }
+        /// <summary>四向车工单号 Task_no（rms_tasks / rms_tasks_his；内核自生作业为空）</summary>
+        public long? TaskNo { get; set; }
+        /// <summary>业务单号 Relative_task_no（-1 表示无关联业务单）</summary>
+        public long? RelativeTaskNo { get; set; }
+        /// <summary>工单托盘条码 pallet_barcode</summary>
+        public string PalletBarcode { get; set; }
+        /// <summary>工单优先级 task_level</summary>
+        public int? TaskLevel { get; set; }
+        /// <summary>工单类型 task_kind：0 倒库 1 入库 2 出库 3 移库 4 站台移库 5 换层 97 开始充电 98 结束充电 99 前往充电 100 手工避让</summary>
+        public int? TaskKind { get; set; }
         public int Segment { get; set; }
         public int? ClaimedBy { get; set; }
         public string RequestId { get; set; }
@@ -134,7 +144,7 @@ namespace Kean.Application.Query.ViewModels
         public DateTime RequestedAtUtc { get; set; }
     }
 
-    /// <summary>四向车物理动作帧（dbo.device_task）查询视图，格码按该帧所属路线的地图版本还原</summary>
+    /// <summary>四向车设备指令（dbo.device_task / device_task_his）查询视图，格码按该帧所属路线的地图版本还原</summary>
     public sealed class KernelDeviceTaskView
     {
         /// <summary>帧号（雪花式 bigint，超出 JS 安全整数，按字符串输出）</summary>
@@ -150,6 +160,9 @@ namespace Kean.Application.Query.ViewModels
         public int ToStep { get; set; }
         public string FromCell { get; set; }
         public string ToCell { get; set; }
+        /// <summary>所在轨：0 主轨 / 1 子轨</summary>
+        public byte Axis { get; set; }
+        /// <summary>下发 PLC 指令号</summary>
         public string WireCommandId { get; set; }
         public string TaskNo { get; set; }
         public string Barcode { get; set; }
