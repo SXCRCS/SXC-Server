@@ -58,6 +58,8 @@ internal sealed class VehicleRuntime {
     public DateTime? RestoredOfflineSinceUtc;
     // shk：执行器已报"换层结束"（写过出车完成 6）的提升机编号：提升机租约要等它报了才释放（不落库：重启后由人工删除 / 完成换层指令组或人工登记兜底）
     public readonly HashSet<int> LiftsReleased = new();
+    /// <summary>最近一条请求是去取放货的：它的认领。认领没关、车还在通道里，通道就一直归它（取放货时车没有路线）。只在内存，重启后不补</summary>
+    public (string JobId, long ClaimVersion)? ServiceClaim;
 
     /// <summary>
     /// yzc: 【章节8.3-Shk-车辆状态机】§8.3.1 对外状态投影：定位中 + 不在线 = 离线；可调度 + 有路线 = 作业中、无路线 = 空闲（由路线派生，单一真源）；
@@ -146,6 +148,10 @@ internal sealed class VehicleRuntime {
 
     // yzc: 重规划计数（方案 §9.2，只做统计）。避让规格 §16.2：预算不再按"确认步推进"清零，改由 ReqProgress 按原目标距离创新低记账
     public int ReplanCount;
+    /// <summary>最近几次临时退让的拍（算退让负担用，只在内存）</summary>
+    public readonly List<int> EvadedAtTicks = new();
+    /// <summary>正在退让：堵在哪个路段、从哪一拍开始（避让统计用，只在内存）</summary>
+    public (int Segment, int Tick)? EvadeSince;
     public int ResequenceRetryTick;   // yzc: 晚点重排限流：本车下一次可被重排的拍（每次尝试后顺延一个挂起超时周期）
 
     // yzc: 避让规格 §16.2：当前业务请求的进展记账（按 RequestId 绑定，随临时退让 / 续程 / 重启不变；null = 没有未结束的请求）

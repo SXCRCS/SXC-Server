@@ -52,6 +52,14 @@ public interface IMoveGateway
     Task<bool> CancelRequestAsync(string requestId);
     /// <summary>yzc: 先持久关闭该版本所有段（fence 拦截迟到/未登记段），再安全收回已登记请求；全部收尾才 Closed。</summary>
     Task<ClaimCloseState> CloseClaimAsync(string siteId, string jobId, long claimVersion);
+    /// <summary>告诉内核任务占用了哪些格（选停点用）</summary>
+    Task SetTrafficPlanAsync(TrafficPlan plan);
+    /// <summary>取走内核攒下的避让统计（按路段）</summary>
+    Task<IReadOnlyList<SegmentStat>> DrainEvasionStatsAsync();
+    /// <summary>启用的软单向路段：路段编号 → 是不是格号变大的方向</summary>
+    Task SetOneWayAsync(IReadOnlyDictionary<int, bool> segments);
+    /// <summary>请内核给停着的车选一个久停的点；选不出返回 null</summary>
+    Task<int?> PickParkingAsync(int rmsId, int? goal = null, int? yieldTo = null, IReadOnlySet<int>? avoid = null);
 }
 
 /// <summary>
@@ -73,7 +81,8 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
         // shk：【P0-A】段2（取货后送货）不带车辆依据：车与目标在认领时已定，不是按快照选车的决策，有效性由认领 fence 保证；
         // shk：取货刚完成时车的载货 / 高度 / 位姿还在变，按实时状态比对会误判"依据过期"，而段2 被拒会让载货作业直接转人工
         var admission = new MoveAdmission(AuthorityOf(r.Purpose), PayloadHash(r), r.Segment,
-                                          r.ExpectedBuildId, r.ExpectedConfigVersion, r.Segment >= 2 ? null : r.ExpectedVehicleGeneration, r.YieldTo);
+                                          r.ExpectedBuildId, r.ExpectedConfigVersion, r.Segment >= 2 ? null : r.ExpectedVehicleGeneration, r.YieldTo,
+                                          Service: r.Purpose is DispatchPurpose.JobEmpty or DispatchPurpose.JobLoaded);
         try
         {
             // yzc: 统一时间键：传作业创建 UTC（OrderTimeUtc），不让内核用提交拍刷新年龄（§6.2 / D4）
@@ -105,6 +114,11 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
         }
         return res;
     }
+
+    public Task SetTrafficPlanAsync(TrafficPlan plan) => kernel.SetTrafficPlanAsync(plan);
+    public Task<IReadOnlyList<SegmentStat>> DrainEvasionStatsAsync() => kernel.DrainEvasionStatsAsync();
+    public Task SetOneWayAsync(IReadOnlyDictionary<int, bool> segments) => kernel.SetOneWayAsync(segments);
+    public Task<int?> PickParkingAsync(int rmsId, int? goal, int? yieldTo, IReadOnlySet<int>? avoid) => kernel.PickParkingAsync(rmsId, goal, yieldTo is int y ? [y] : null, avoid);
 
     public Task<bool> CancelRequestAsync(string requestId) => kernel.CancelRequestAsync(requestId);
 

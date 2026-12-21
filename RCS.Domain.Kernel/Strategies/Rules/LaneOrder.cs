@@ -9,10 +9,11 @@ public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = n
     public const string
         Inner = "lane.wait_inner",           // 等里侧货位先入库
         Hole = "lane.inner_empty",           // 里侧货位空着、没有入库任务
-        Blocked = "lane.blocked",            // 被货位上的货挡住，那托货没有出库任务
+        Blocked = "lane.blocked",            // 路被货挡住：Cell = 从车能进来的那头数、最先挡住的货位
         Outbound = "lane.wait_outbound",     // 等货位先出库
         Inbound = "lane.wait_inbound",       // 起点的货还没入库
-        Endpoint = "endpoint.occupied";      // 起点或终点停着别的车
+        Endpoint = "endpoint.occupied",      // 起点或终点停着别的车
+        Vehicle = "vehicle.blocking";        // 故障、离线、手动的车挡住了任务，或者等的那单在它手上
 
     /// <summary>不会自己解除、要人处理的原因</summary>
     public bool NeedsHuman => Code is Hole or Blocked;
@@ -96,24 +97,28 @@ public sealed class LaneOrder
         return null;
     }
 
+    /// <summary>通道里这些格不能过时，要去 cell 最先碰到哪一格；去得了为 null。不在通道里的格只看它自己</summary>
+    public int? BlockedBy(int cell, IReadOnlySet<int> blocks) => blocks.Contains(cell) ? cell : _at.TryGetValue(cell, out var l) ? Blocker(l, cell, blocks) : null;
+
     private static TaskWait Obstacle(int cell, IReadOnlyDictionary<int, PlannedCargo> outgoing) =>
         outgoing.TryGetValue(cell, out var o) ? new TaskWait(TaskWait.Outbound, cell, o.Barcode) : new TaskWait(TaskWait.Blocked, cell);
 
-    /// <summary>载货车从通道两头都到不了这一格时，返回离它最近的挡路货；到得了为 null</summary>
+    /// <summary>载货车从通道两头都到不了这一格时，返回从车能进来的那头数、最先挡住路的货位（两头都能进时取要移走的货少的一头）；到得了为 null</summary>
     private static int? Blocker((IReadOnlyList<int> Cells, int Index, bool Low, bool High) l, int cell, IReadOnlySet<int> goods)
     {
         int at = -1;
         for (int i = 0; i < l.Cells.Count; i++) if (l.Cells[i] == cell) { at = i; break; }
-        int? near = null;
-        int dist = int.MaxValue;
+        int? first = null;
+        int least = int.MaxValue;
         foreach (var (open, dir) in new[] { (l.Low, -1), (l.High, 1) })
         {
             if (!open) continue;
-            int? hit = null;
-            for (int i = at + dir; i >= 0 && i < l.Cells.Count; i += dir) if (goods.Contains(l.Cells[i])) { hit = i; break; }
-            if (hit is not int h) return null;
-            if (Math.Abs(h - at) < dist) { dist = Math.Abs(h - at); near = l.Cells[h]; }
+            int? outer = null;
+            int count = 0;
+            for (int i = at + dir; i >= 0 && i < l.Cells.Count; i += dir) if (goods.Contains(l.Cells[i])) { outer = l.Cells[i]; count++; }
+            if (outer is null) return null;
+            if (count < least) (least, first) = (count, outer);
         }
-        return near;
+        return first;
     }
 }

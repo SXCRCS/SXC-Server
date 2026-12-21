@@ -23,9 +23,11 @@ internal sealed class LeaseService
     private readonly SiteState _state;
     private readonly KernelIo _io;
     private readonly KernelJournal _journal;
+    private readonly RequestTracker _requests;
 
-    public LeaseService(RuntimeContext ctx)
+    public LeaseService(RuntimeContext ctx, RequestTracker requests)
     {
+        _requests = requests;
         _catalog = ctx.Catalog;
         _ledger = ctx.Ledger;
         _lanes = ctx.Lanes;
@@ -97,14 +99,15 @@ internal sealed class LeaseService
     /// <summary>
     /// yzc: 【章节8.1-Shk-资源类型】按类别的释放规则（§8.1），对一台车判一次：
     /// yzc:   设施（提升机 / 充电位）：执行期占用（含车尾、残余、附加冻结格）与成员格不相交 → 释放；空闲 / 冻结车只要还压着就继续持有（"无离开证据不释放"）；
-    /// yzc:   巷道：执行期占用与巷道不相交，或车没有活跃路线且没有残余 → 释放（停驻车只靠物理占用挡路）。
+    /// yzc:   巷道：执行期占用与巷道不相交，或车没有活跃路线、没有残余、也不是在取放货 → 释放（停驻车只靠物理占用挡路，不占巷道，免得锁死）。
     /// yzc: 触发：占用可能缩小的事件之后 + 每拍兜底（Pump）+ 重启后扫描。释放写入异步、可丢——丢了重启时这条规则会再判一次
     /// </summary>
     public void ReconcileLeases(VehicleRuntime v) {
         var owned = _ledger.OwnedBy(v.RmsId);
         if (owned.Count == 0) return;
         var occ = v.OccupiedCells();
-        bool moving = v.Route != null || v.Residual != null;
+        if (v.ServiceClaim is { } sc && _requests.IsFenced(sc.JobId, sc.ClaimVersion)) v.ServiceClaim = null;   // 作业做完、取消或解绑
+        bool moving = v.Route != null || v.Residual != null || v.ServiceClaim != null;
         foreach (var l in owned.ToList()) {
             bool keep = l.Resource.Kind switch {
                 ResourceKind.Lane => moving && occ.Overlaps(_catalog.CellsOf(l.Resource)),

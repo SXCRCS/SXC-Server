@@ -255,12 +255,12 @@ static class PickupTests
         await RunCasesAsync(cases);
     }
 
-    private const int Dock = 6 * W + 8, Dock2 = 6 * W + 10, Deep = 3 * W + 5, Mid = 2 * W + 5, Outer = 1 * W + 5, Park = 7 * W + 1;
+    private const int Dock = 6 * W + 8, Dock2 = 6 * W + 10, Deep = 3 * W + 5, Mid = 2 * W + 5, Outer = 1 * W + 5, Park = 7 * W + 1, Shelf = 6 * W + 1;
 
     /// <summary>同一通道出入库先后、小黑屋、改终点：单通道深 3（Outer → Mid → Deep，只有 Outer 那头通主轨道），一台车</summary>
     public static async Task LaneAsync(Action<bool, string> check)
     {
-        static async Task<Site> BeginAsync() { var s = new Site(lane: true); await s.StartAsync(); return s; }
+        static async Task<Site> BeginAsync(bool shelf = false) { var s = new Site(lane: true, shelf); await s.StartAsync(); return s; }
         string? Code(Site s) => s.Table.Remark(1) is { } t && t.StartsWith('{') ? System.Text.Json.JsonDocument.Parse(t).RootElement.GetProperty("code").GetString() : null;
         var cases = new List<Func<Task>>();
         cases.Add(async () =>
@@ -325,6 +325,36 @@ static class PickupTests
             await s.RunUntilAsync(() => s.Table.Done.Contains(1));
             check(s.Car.Goods.SetEquals([Mid, Deep]), "重启后里侧放好：照样接着送完");
         });
+        cases.Add(async () =>
+        {
+            await using var s = await BeginAsync();
+            s.Car.Goods.Add(Dock);
+            s.Table.Add(1, Dock, Mid);
+            await s.RunUntilAsync(() => s.Car.Cell == Park && s.Car.Raised && Code(s) == "lane.inner_empty");
+            await s.RunAsync(100);
+            check(s.Table.Dropped.Count == 0 && s.Table.Remark(1)!.Contains(s.Table.Code(Deep)), "里侧空着又没任务：只提示，不自动放外侧");
+            await s.Runtime.SetGoodsStateAsync(Deep, true);
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1));
+            check(s.Car.Goods.SetEquals([Mid]), "人把里侧改成有货后：外侧自动接着放");
+        });
+        cases.Add(async () =>
+        {
+            await using var s = await BeginAsync(shelf: true);
+            s.Car.Goods.Add(Shelf);
+            await s.Runtime.SetGoodsStateAsync(Shelf, true);
+            s.Table.Add(1, Shelf, Mid);
+            await s.RunUntilAsync(() => Code(s) == "lane.inner_empty");
+            await s.RunAsync(60);
+            check(s.Job is { Status: JobStatus.New } && s.Car.Goods.SetEquals([Shelf]) && s.Table.Picked.Count == 0 && !s.Car.Raised, "移库终点放不了：不派车、不取货");
+            await s.Runtime.SetGoodsStateAsync(Deep, true);
+            await s.RunUntilAsync(() => s.Job is { Status: JobStatus.Dispatched });
+            await s.Runtime.SetGoodsStateAsync(Outer, true);
+            await s.RunUntilAsync(() => s.Job is { Status: JobStatus.New, ClaimedBy: null });
+            check(s.Car.Goods.SetEquals([Shelf]) && Code(s) == "lane.blocked", "移库派了车、还没取货时终点被堵：放回待派");
+            await s.Runtime.SetGoodsStateAsync(Outer, false);
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1));
+            check(s.Car.Goods.SetEquals([Mid]), "移库终点能放了：再派车做完");
+        });
         await RunCasesAsync(cases);
     }
 
@@ -353,13 +383,14 @@ static class PickupTests
         /// <summary>重发：loaded = 人确认货在车上</summary>
         public Task<(bool Done, string Message)> ResendAsync(bool? loaded) => _bridge.ManualStepAsync(KernelManualAction.ResendJob, "RMS-1", loaded);
 
-        public Site(bool lane = false)
+        public Site(bool lane = false, bool shelf = false)
         {
             _lane = lane;
             CellMeta Meta(int i)
             {
                 int x = i % W, y = i / W;
                 if (!lane) return new CellMeta(i, x, y, i is Start or End or Empty or Far ? CellType.Cell : CellType.Road);
+                if (shelf && i == Shelf) return new CellMeta(i, x, y, CellType.Cell);
                 if (i is Outer or Mid or Deep) return new CellMeta(i, x, y, CellType.Cell, EdgeMask.Vertical);
                 return new CellMeta(i, x, y, x is >= 4 and <= 6 && y is >= 1 and <= 4 ? CellType.Wall : CellType.Road);
             }

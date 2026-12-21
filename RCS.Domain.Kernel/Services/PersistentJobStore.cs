@@ -214,6 +214,13 @@ namespace Kean.Domain.Kernel.Services
         public Task ChargeEndedAsync(string jobId, double? soc) =>
             uow.Execute(repo => repo.EndChargeAsync(_site, jobId, DateTime.UtcNow, Percent(soc)));
 
+        public Task AddEvasionStatsAsync(DateTime day, IReadOnlyList<SegmentDay> rows) => uow.Execute(repo => repo.AddEvasionStatsAsync(_site, day, rows));
+
+        public Task SetEvasionAdviceAsync(DateTime day, IReadOnlyList<SegmentDay> rows) => uow.Execute(repo => repo.SetEvasionAdviceAsync(_site, day, rows));
+
+        public async Task<IReadOnlyList<SegmentDay>> LoadEvasionStatsAsync(DateTime since) =>
+            await uow.Execute(repo => repo.GetEvasionStatsAsync(_site, since)).ConfigureAwait(false);
+
         private static int? Percent(double? soc) => soc is double s ? (int)Math.Round(Math.Clamp(s, 0, 100)) : null;
 
         public async Task AppendOutboxAsync(OutboxEvent e)

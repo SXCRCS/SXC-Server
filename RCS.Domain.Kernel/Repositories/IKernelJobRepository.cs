@@ -21,6 +21,11 @@ namespace Kean.Domain.Kernel.Repositories
         Task<List<KernelJobModel>> GetActiveJobsAsync(string siteId);
         /// <summary>sinceUtc 之后正常完成的充电作业（充电次数统计用）</summary>
         Task<List<KernelJobModel>> GetCompletedChargingJobsAsync(string siteId, DateTime sinceUtc);
+        /// <summary>避让统计加到这一天各路段的行上，没有就建一行</summary>
+        Task AddEvasionStatsAsync(string siteId, DateTime day, IReadOnlyList<SegmentDay> rows);
+        /// <summary>更新这一天各路段的建议，不在 rows 里的清掉</summary>
+        Task SetEvasionAdviceAsync(string siteId, DateTime day, IReadOnlyList<SegmentDay> rows);
+        Task<IReadOnlyList<SegmentDay>> GetEvasionStatsAsync(string siteId, DateTime since);
         Task InsertChargeAsync(string siteId, string jobId, int rmsId, string? chargerCode, DateTime startUtc, int? soc);
         Task EndChargeAsync(string siteId, string jobId, DateTime endUtc, int? soc);
         Task<List<OutboxMsgModel>> GetPendingOutboxAsync(string siteId);

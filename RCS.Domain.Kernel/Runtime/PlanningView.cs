@@ -34,6 +34,9 @@ internal sealed class PlanningView {
     // yzc: 【章节13-编排层】他车软预约的投影区间 [From, End)（规则①：顺延 + 跟车间隔、已许可未走完从现在起占），按格索引，构造后只读
     private readonly Dictionary<int, List<(int From, int End)>> _soft = new();
 
+    /// <summary>软单向：逆向的一步（从格、到格）→ 多算几秒；没有启用为 null</summary>
+    public IReadOnlyDictionary<(int From, int To), double>? Against { get; init; }
+
     public PlanningView(IReadOnlyDictionary<int, VehicleRuntime> vehicles, ReservationTable table, ResourceLedger ledger,
                         KernelConfig cfg, int layer, int now, int selfRmsId, IEnumerable<int>? extraBlocked,
                         IReadOnlySet<int>? excludeSoftOf = null, int? footCell = null) {

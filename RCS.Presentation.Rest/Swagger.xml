@@ -378,6 +378,9 @@
         <member name="M:Kean.Presentation.Rest.Controllers.KernelController.GetUserOpHistory(System.String,System.String,System.String,System.String,System.Nullable{System.DateTimeOffset},System.Nullable{System.DateTimeOffset},System.Int32,System.Int32)">
             <summary>业务操作日志页：人工操作记录按条件分页查询，时间须带时区</summary>
         </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.KernelController.GetEvasionStats(System.DateTime,System.DateTime,System.String)">
+            <summary>避让热点页：from ~ to（含当天，本地日期）按路段汇总退让次数、耽误时间和系统建议</summary>
+        </member>
         <member name="T:Kean.Presentation.Rest.Controllers.LogsController">
             <summary>
             日志服务
@@ -1520,6 +1523,9 @@
         </member>
         <member name="F:Kean.Presentation.Rest.Menus.RmsTaskHis">
             <summary>四向车工单记录</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.Evasion">
+            <summary>避让热点</summary>
         </member>
         <member name="F:Kean.Presentation.Rest.Menus.UserOps">
             <summary>业务操作日志</summary>

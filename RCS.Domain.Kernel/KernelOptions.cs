@@ -54,7 +54,7 @@ namespace Kean.Domain.Kernel
         /// <summary>工作电量（%）：低于它空闲 IdleWaitLowSec 秒去充，达到它空闲 IdleWaitHighSec 秒去充；充电中的车达到它可被新任务叫走</summary>
         public double WorkSoc { get; set; } = 60;
 
-        /// <summary>同层充电线（%）：达到它只许同层充电；不配 =（工作电量 + 满电电量）/ 2</summary>
+        /// <summary>同层充电线（%）：达到它只许同层充电；不配 = 工作电量</summary>
         public double? SameLayerOnlySoc { get; set; }
 
         /// <summary>跨层充电开关：电量低于同层充电线时允许跨层找桩</summary>
@@ -64,7 +64,7 @@ namespace Kean.Domain.Kernel
         public bool LeaveWhenFull { get; set; } = true;
 
         /// <summary>再充线（%）：离桩后低于它才再次闲充，防止在满电线附近来回跑；设成与满电电量相同 = 不防抖</summary>
-        public double RechargeBelowSoc { get; set; } = 85;
+        public double RechargeBelowSoc { get; set; } = 80;
 
         /// <summary>电量低于工作电量时，空闲多少秒后去充</summary>
         public double IdleWaitLowSec { get; set; } = 30;
@@ -80,6 +80,13 @@ namespace Kean.Domain.Kernel
 
         /// <summary>充电中电量多少分钟没变化就告警；0 = 不告警</summary>
         public double StallAlarmMinutes { get; set; } = 15;
+
+        /// <summary>换桩（本层没有空桩时）：来车低于低电量保护线，桩上的车到这个电量（%）就让出来</summary>
+        public double SwapUrgentSoc { get; set; } = 45;
+
+        /// <summary>换桩：来车低于低电量线，桩上的车到这个电量（%）、又充够 SwapMinMinutes 分钟才让；强制充满的只让给低于保护线的车</summary>
+        public double SwapSoc { get; set; } = 60;
+        public double SwapMinMinutes { get; set; } = 10;
 
         /// <summary>shk：每桩排队上限（旧系统一桩一车 = 0）</summary>
         public int MaxQueueLength { get; set; } = 0;
@@ -148,6 +155,9 @@ namespace Kean.Domain.Kernel
 
         /// <summary>同一辆车两次让位的最小间隔（拍）</summary>
         public int YieldCooldownTicks { get; set; } = 30;
+
+        /// <summary>驮着货等的车挡住别的任务时，来车少等的秒数比它来回多跑的秒数多出这么多，才让它走开</summary>
+        public double YieldGainSeconds { get; set; } = 10;
     }
 
     /// <summary>
@@ -223,6 +233,9 @@ namespace Kean.Domain.Kernel
 
         /// <summary>派车参数（Active）</summary>
         public DispatchOptions Dispatch { get; set; } = new();
+
+        /// <summary>避让系数（选停点的代价）</summary>
+        public EvasionConfig Evasion { get; set; } = new();
 
         /// <summary>换层参数（每层车数上限、自动调车）</summary>
         public LayerOptions Layer { get; set; } = new();

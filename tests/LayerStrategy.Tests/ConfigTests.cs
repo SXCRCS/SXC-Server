@@ -30,6 +30,8 @@ static class ConfigTests
         check(normal.MaxVehicles is { Count: 3 } all && all.Values.All(n => n == 2), "上限一个都不填：每层默认 2 台");
         check((await Load(new() { ["Kernel:Layer:DefaultMaxVehicles"] = "0" })).Config.MaxVehicles is null, "默认上限设 0：不限");
         check(warnings.Count(x => x.Contains("MaxVehicles")) == 2, "无效的上限项写告警日志");
+        var ev = new ConfigurationBuilder().AddJsonFile(Path.GetFullPath(file)).AddInMemoryCollection(new Dictionary<string, string?> { ["Kernel:Evasion:TrackSeconds"] = "7" }).Build().GetSection("Kernel").Get<KernelOptions>()!.Evasion;
+        check(ev == new Kean.Domain.Kernel.Models.EvasionConfig { TrackSeconds = 7 }, "避让系数能从 appsettings.json 读入，没改过的和代码默认值一致");
     }
 
     private static string Here([CallerFilePath] string path = "") => path;

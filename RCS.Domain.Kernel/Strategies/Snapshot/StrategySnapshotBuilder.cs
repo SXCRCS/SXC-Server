@@ -71,11 +71,14 @@ public sealed class StrategySnapshotBuilder
 
     public SiteMap Map => _map;
 
+    /// <summary>正按路线在走：故障、掉线、收尾、取消中的车停在原地，后面没走的路线不作数（与内核规划视图同一口径）</summary>
+    private static bool Driving(VehicleView v) => v.RouteId is not null && v.State == VehicleState.Working && !v.Closing && !v.CancelPending;
+
     /// <summary>长期占着该格的车（静止车的脚下 / 占用格、行驶车的路线终点），升序；执行器判断"挂起的任务能不能重新算"用</summary>
     public static IReadOnlyList<int> HoldersOf(SiteSnapshot ks, int cell)
     {
         var ends = ks.Routes.Where(r => RouteStateRules.IsActive(r.Status)).ToDictionary(r => r.Route.RouteId, r => r.Route.Poses[^1].CellIdx);
-        return ks.Vehicles.Where(v => v.RouteId is not null && ends.TryGetValue(v.RouteId, out int end) ? end == cell
+        return ks.Vehicles.Where(v => Driving(v) && ends.TryGetValue(v.RouteId!, out int end) ? end == cell
                 : v.LastConfirmed.CellIdx == cell || v.OccupiedCells.Contains(cell))
             .Select(v => v.RmsId).OrderBy(x => x).ToList();
     }
@@ -173,7 +176,7 @@ public sealed class StrategySnapshotBuilder
                 claim?.JobId, purpose, remainWh, remainEnd, heading.Count > 0 ? heading : null));
 
             // ---- 占用投影 ----
-            if (activeRoute)
+            if (activeRoute && Driving(v))
             {
                 var route = rv!.Route;
                 int from = Math.Max(0, v.ConfirmedStep);

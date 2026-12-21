@@ -20,5 +20,7 @@ namespace Kean.Application.Query.Interfaces
         /// <summary>人工操作记录分页查询，按时间倒序；时间为 UTC，keyword 模糊匹配对象编号和参数（车号 / 格码 / 作业号）</summary>
         Task<(IEnumerable<KernelUserOpView> Items, int Total)> GetUserOpHistory(string opType, string state, string operatorId, string keyword,
             DateTime? fromUtc, DateTime? toUtc, int offset, int limit);
+        /// <summary>避让热点：from ~ to（含当天，本地日期）按路段汇总，耽误最多的在前；只返回有退让、没处退或有建议的路段</summary>
+        Task<IEnumerable<KernelEvasionView>> GetEvasionStats(string siteId, DateTime from, DateTime to);
     }
 }

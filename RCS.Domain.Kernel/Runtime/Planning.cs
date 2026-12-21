@@ -303,7 +303,7 @@ internal sealed class PathPlanner {
                        : RouteFailReason.NoPath;
             return Fail(routeId, reason);
         }
-        return Build(routeId, goal, startTick, map, tickSec, W);   // shk：多层：逐步按格求层【迁移方案§2.3.10】
+        return Build(routeId, goal, startTick, map, tickSec, W, view);   // shk：多层：逐步按格求层【迁移方案§2.3.10】
 
         // yzc: ---------- 局部函数 ----------
 
@@ -352,7 +352,7 @@ internal sealed class PathPlanner {
             var child = new Node {
                 Cell = next, Axis = opt.Next.Axis, Stopped = !rolling, T = A, IvEnd = iv,
                 PrevCell = rolling ? cur.Cell : -1,
-                G = cur.G + (waitTicksCost + n) * tickSec,
+                G = cur.G + (waitTicksCost + n) * tickSec + Against(view, cur.Cell, next),
                 Moves = cur.Moves + 1,
                 Parent = cur, ActionIn = act, ActionTicks = n, NeedsIn = opt.Needs,
                 Consumed = consumed,
@@ -482,7 +482,7 @@ internal sealed class PathPlanner {
     /// yzc: 到达拍 / 出发拍按"上一步出发 + 本步量化拍数""到达 + 等待"同一条链顺推，TotalDuration / TotalCost 也由这条链算出，不再补 finalDecel。
     /// yzc: #28：MoveOption.Needs 按步写入 Route.Needs。
     /// </summary>
-    private static Route Build(string routeId, Node goal, int startTick, SiteMap map, double tickSec, Func<int, double> w) {
+    private static Route Build(string routeId, Node goal, int startTick, SiteMap map, double tickSec, Func<int, double> w, PlanningView view) {
         var path = new List<Node>();
         for (var n = goal; n != null; n = n.Parent) path.Add(n);
         path.Reverse();
@@ -520,13 +520,16 @@ internal sealed class PathPlanner {
             if (!needs.Any(x => x.Step == 1 && x.Resource == res)) needs.Add(new ResourceNeed(1, res));
         }
         double duration = (arrive[k] - startTick) * tickSec;
-        double cost = duration + waitPenalty * tickSec;
+        double cost = duration + waitPenalty * tickSec + path.Skip(1).Sum(n => Against(view, n.Parent!.Cell, n.Cell));
         if (!(Math.Abs(cost - goal.G) < 1e-6)) throw new PlannerInvariantException("顺推代价与搜索代价不一致");   // yzc: 编排层：规划器自检失败抛异常（不用 Debug.Assert 直接终止进程），由 SiteRuntime.PlanRoute 告警并按规划失败处理
         return new Route(routeId, poses, actions, windows, needs,
             TotalDuration: duration,
             TotalCost: cost,
             Success: true);
     }
+
+    /// <summary>软单向：逆向走一步多算的秒数（只影响选哪条路，不影响时间）</summary>
+    private static double Against(PlanningView view, int from, int to) => view.Against?.GetValueOrDefault((from, to)) ?? 0;
 
     /// <summary>shk：全局格号所属的提升机编号（不属于任何提升机返回 null）</summary>
     private static int? LiftAt(SiteMap map, int cell) {

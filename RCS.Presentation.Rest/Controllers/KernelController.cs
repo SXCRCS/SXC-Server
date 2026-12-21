@@ -131,5 +131,13 @@ namespace Kean.Presentation.Rest.Controllers
             var (items, total) = await kernelQueryService.GetUserOpHistory(opType, state, operatorId, keyword, from?.UtcDateTime, to?.UtcDateTime, offset, limit);
             return Ok(new { items, total });
         }
+
+        /// <summary>避让热点页：from ~ to（含当天，本地日期）按路段汇总退让次数、耽误时间和系统建议</summary>
+        [HttpGet("evasion-stats"), Menu(Menus.Evasion)]
+        public async Task<IActionResult> GetEvasionStats([FromQuery] DateTime from, [FromQuery] DateTime to, [FromQuery] string siteId = null)
+        {
+            if (from == default || to < from || (to - from).TotalDays > 366) return BadRequest(new { message = "日期不对：结束日期不能早于开始日期，最多查一年" });
+            return Ok(await kernelQueryService.GetEvasionStats(siteId, from.Date, to.Date));
+        }
     }
 }

@@ -45,7 +45,7 @@ internal static class ManualProjection
             var atGoal = status == "Completed";
             var stepReason = status switch {
                 "ManualRequired" => "内核已暂停自动处理，需人工核实原请求" + (row.WaitReason == null ? "" : $" · {row.WaitReason}"),
-                "Closing" => "收尾中，等待停稳证据，不提前释放占用",
+                "Closing" => "自动取消终止，等待停稳证据，不提前释放占用",
                 "Blocked" when car?.Online == false => "车辆离线，等待恢复报位",
                 "Blocked" when car?.Freeze != null || car?.DispatchUnknown == true => "指令或存储状态未确认，许可冻结",
                 "Blocked" when block != null => $"阻挡：{block.Reason} · {block.CellCode}",

@@ -10,5 +10,5 @@ export out bin
 grep -v '^\s*$' | xargs -P "$jobs" -L 1 bash -c 'n=$0; timeout 3000 "./$bin/DispatchStress.Tests.exe" "$@" > "$out/$n.txt" 2>&1; echo "退出码 $?" >> "$out/$n.txt"'
 for f in "$out"/*.txt; do
   echo "=== $(basename "$f" .txt)：$(tail -1 "$f")，停 10 分钟 $(grep -c '停了 10 分钟' "$f") 次"
-  grep -E '^(结束|!!!|每层车数|派车轮|危险动作|最后一轮)|Unhandled|^   at ' "$f" | cut -c1-420 | head -8
+  grep -E '^(结束|退让|!!!|每层车数|派车轮|危险动作|最后一轮)|Unhandled|^   at ' "$f" | cut -c1-420 | head -8
 done

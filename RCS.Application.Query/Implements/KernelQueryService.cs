@@ -222,6 +222,33 @@ namespace Kean.Application.Query.Implements
             return (rows.Select(UserOpView).ToList(), total);
         }
 
+        public async Task<IEnumerable<KernelEvasionView>> GetEvasionStats(string siteId, DateTime from, DateTime to)
+        {
+            var schema = database.From<evasion_stat>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.stat_date >= from && x.stat_date <= to);
+            if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
+            var rows = await schema.Select();
+            return rows.GroupBy(x => (x.site_id, x.segment_cell)).Select(g =>
+            {
+                var last = g.Where(x => x.stat_date == g.Max(y => y.stat_date)).ToList();   // 当天启停过单向的有两行
+                return new KernelEvasionView
+                {
+                    Segment = g.Key.segment_cell,
+                    From = last[0].from_code,
+                    To = last[0].to_code,
+                    Evades = g.Sum(x => x.evades),
+                    DelaySeconds = g.Sum(x => x.delay_seconds),
+                    HeadOn = g.Sum(x => x.head_on),
+                    NoSpot = g.Sum(x => x.no_spot),
+                    Forward = g.Sum(x => x.forward_count),
+                    Backward = g.Sum(x => x.backward_count),
+                    OneWay = last.OrderByDescending(x => x.stat_id).First().one_way,
+                    Advice = last.Select(x => x.advice).FirstOrDefault(x => !string.IsNullOrEmpty(x)),
+                    Days = g.GroupBy(x => x.stat_date).OrderBy(d => d.Key).Select(d => new KernelEvasionDay(d.Key, d.Sum(x => x.evades), d.Sum(x => x.delay_seconds))).ToList(),
+                };
+            }).Where(x => x.Evades > 0 || x.NoSpot > 0 || x.OneWay || x.Advice != null)
+              .OrderByDescending(x => x.DelaySeconds).ThenByDescending(x => x.NoSpot).ThenBy(x => x.Segment).ToList();
+        }
+
         private static KernelUserOpView UserOpView(wcs_user_op r)
         {
             var evidence = Evidence(r.evidence_json);

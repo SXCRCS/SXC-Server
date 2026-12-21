@@ -25,6 +25,12 @@ public interface IJobStore
     Task ChargeStartedAsync(JobRecord job, double? soc) => Task.CompletedTask;
     /// <summary>记一次充电的正常结束：结束时间与电量</summary>
     Task ChargeEndedAsync(string jobId, double? soc) => Task.CompletedTask;
+    /// <summary>把这一天新增的避让统计加到对应路段上</summary>
+    Task AddEvasionStatsAsync(DateTime day, IReadOnlyList<SegmentDay> rows);
+    /// <summary>更新这一天各路段的建议：不在 rows 里的清掉</summary>
+    Task SetEvasionAdviceAsync(DateTime day, IReadOnlyList<SegmentDay> rows);
+    /// <summary>从 since 这天起的避让统计</summary>
+    Task<IReadOnlyList<SegmentDay>> LoadEvasionStatsAsync(DateTime since);
 }
 
 /// <summary>持久化写穿作业存储端口</summary>

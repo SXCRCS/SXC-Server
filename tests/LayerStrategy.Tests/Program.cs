@@ -16,6 +16,8 @@ static void Check(bool ok, string what)
     Console.WriteLine("通过 " + what);
 }
 
+if (args is ["evasion"]) { await EvasionTests.RunAsync(Check); return; }   // 只跑避让这一组
+
 var t0 = new DateTime(2026, 12, 18, 0, 0, 0, DateTimeKind.Utc);
 
 // ---------- 每层车数口径 ----------
@@ -220,5 +222,6 @@ string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => 
 await ConfigTests.RunAsync(Check);
 await KernelTests.RunAsync(Check);
 await StandoffTests.RunAsync(Check);
+await EvasionTests.RunAsync(Check);
 Simulation.Run(Check, args.Contains("sim"));
 Console.WriteLine("换层策略检查通过。");

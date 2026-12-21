@@ -18,6 +18,7 @@ namespace Kean.Domain.Kernel.Runtime;
 internal sealed class LivenessMonitor
 {
     private readonly SiteMap _map;
+    private readonly LaneIndex _lanes;
     private readonly KernelConfig _cfg;
     private readonly IVehicleCommandPort _cmd;
     private readonly Dictionary<int, VehicleRuntime> _vehicles;
@@ -45,6 +46,7 @@ internal sealed class LivenessMonitor
     public LivenessMonitor(RuntimeContext ctx, VehicleFlags flags, LeaseService leases, PermitService permits, RequestTracker requests, RouteLifecycle routes, VehicleLifecycle life, ExecutionTracker exec, RouteDispatcher dispatch, EvasionService evasion)
     {
         _map = ctx.Map;
+        _lanes = ctx.Lanes;
         _cfg = ctx.Cfg;
         _cmd = ctx.Cmd;
         _vehicles = ctx.Vehicles;
@@ -232,26 +234,27 @@ internal sealed class LivenessMonitor
                 _cycleRegistry.OnResolved(fp);
                 continue;
             }
-            // yzc: 【章节9.3-Shk-死锁与活性】L8：候选 = 统一优先序从低到高，不合格者带原因进审计（不再静默跳过）
-            var cands = VictimSelection.Order(members.Select(id => new VictimCandidate(id, PermitService.KeyOf(_vehicles[id]), VictimIneligibleReason(_vehicles[id]))));
+            // 环内别的车占着的格、它们的车号（编排层 #25：牺牲车规划 / 提交时排除环内其他车的软预约，它们的计划已经失真，真实占用仍永久挡）
+            HashSet<int> CellsOf(int victim) => members.Where(id => id != victim).SelectMany(id => _vehicles[id].OccupiedCells()).ToHashSet();
+            HashSet<int> OthersOf(int victim) => members.Where(id => id != victim).ToHashSet();
+            // 按退让负担选谁退；不合格的带原因进审计
+            var cands = VictimSelection.Order(members.Select(id => (V: _vehicles[id], Bad: VictimIneligibleReason(_vehicles[id]))).Select(x => new VictimCandidate(x.V.RmsId, PermitService.KeyOf(x.V), x.Bad,
+                x.Bad is null ? _evasion.BurdenOf(x.V, CellsOf(x.V.RmsId), EvasionService.ConflictCellOf(x.V), OthersOf(x.V.RmsId)) : double.PositiveInfinity)));
             bool resolved = false;
             foreach (var cand in cands) {
                 if (cand.Ineligible != null) continue;
                 var victim = _vehicles[cand.RmsId];
-                var obstacles = members.Where(id => id != victim.RmsId).SelectMany(id => _vehicles[id].OccupiedCells()).ToHashSet();
-                // yzc: 避让模块（§9.2 a 绕行 → b 临时退让，§11.3）：退让停点不能落在环内其他车的剩余路线 / 占用上
-                var avoid = members.Where(id => id != victim.RmsId).SelectMany(id => _evasion.RemainingCells(_vehicles[id])).ToHashSet();
-                var trig = new EvasionTrigger(victim.HoldBlocker?.BlockedByRmsId, EvasionService.ConflictCellOf(victim), avoid);
-                // yzc: 编排层 #25：牺牲车规划 / 提交时排除环内其他车的软预约（它们的计划已经失真），真实占用仍按 obstacles 永久挡；脚下格不豁免
-                var excludeSoft = members.Where(id => id != victim.RmsId).ToHashSet();
-                if (await TryReplanAsync(victim, obstacles, "死锁解除", trig, excludeSoft, cycleResolution: true).ConfigureAwait(false)) {
+                var trig = new EvasionTrigger(victim.HoldBlocker?.BlockedByRmsId, EvasionService.ConflictCellOf(victim));
+                if (await TryReplanAsync(victim, CellsOf(victim.RmsId), "死锁解除", trig, OthersOf(victim.RmsId), cycleResolution: true).ConfigureAwait(false)) {
                     resolved = true;
                     AuditLiveness(LivenessEventKind.CycleResolved, members, victim.RmsId, fp, $"牺牲车 车{victim.RmsId} 重规划成功（第 {entry.Attempts + 1} 轮尝试）");
                     _cycleRegistry.OnResolved(fp);
                     break;
                 }
             }
-            if (resolved) continue;
+            if (resolved) { if (members.Count == 2) _evasion.HeadOn(_vehicles[members[0]]); continue; }
+            // 环里的车都退不了：向外让挡住退路的车先走
+            if (await _evasion.EvadeOutwardAsync(cands.Where(c => c.Ineligible == null).Select(c => _vehicles[c.RmsId]).ToList(), "死锁解除").ConfigureAwait(false)) { _cycleRegistry.OnResolved(fp); continue; }
             string why = string.Join("；", cands.Where(c => c.Ineligible != null).Select(c => $"车{c.RmsId}：{c.Ineligible}"));
             string detail = $"全员失败（第 {entry.Attempts + 1} 轮）" + (why.Length > 0 ? $"，不合格候选：{why}" : "");
             bool first = _cycleRegistry.OnFailed(entry, now, _cfg.DeadlockRetryTicks);
@@ -286,16 +289,14 @@ internal sealed class LivenessMonitor
             // yzc: 避让模块（§11.3）：只有阻塞方会动、且它的剩余路线要经过本车占着的格时，本车临时退让才有用（让它过去）；
             // yzc: 阻塞方冻结 / 停着不动 / 隔离格，本车退让解不开，只绕行。多个阻塞车时取第一个满足条件的会动的阻塞车。
             // 阻塞方没有路线但有排队 / 续程目标也算会动：它脚下的格被本车的路线预定着，本车不让开它就规划不出来
-            // （层间线上一台取完货要出来、一台带货要进去；或前车要进里格、后车预定了外格）
-            EvasionTrigger? trig = null;
-            foreach (var u in found) {
-                if (u.IsFrozen) continue;
-                var remaining = _evasion.RemainingCells(u);
-                if (u.Route != null ? remaining.Overlaps(v.OccupiedCells()) : RequestTracker.WaitingGoal(u) != null) { trig = new EvasionTrigger(u.RmsId, EvasionService.ConflictCellOf(v), remaining); break; }
-            }
+            // （层间线上一台取完货要出来、一台带货要进去；或前车要进里格、后车预定了外格）。
+            // 停着没有目标、又被堵着出不来的车也算（驮着货等终点能放的，充满了要离桩的）：本车不让开它就永远在那里
+            var facing = found.FirstOrDefault(u => !u.IsFrozen && (u.Route != null ? _evasion.RemainingCells(u).Overlaps(v.OccupiedCells()) : RequestTracker.WaitingGoal(u) != null || _evasion.ShutInBy(u, v)));
             if (await TryGrantNowAsync(v).ConfigureAwait(false)) continue;   // yzc: 编排层 #19 防抖①：挂起超时启动绕行前先重评估，能签就不规划
             string who = found.Count == 0 ? "隔离格" : string.Join("、", found.Select(u => "车" + u.RmsId));
-            var outcome = await ReplanWithOutcomeAsync(v, obstacles, "挂起超时绕行", trig).ConfigureAwait(false);
+            // 绕不开、又和对面的车互相堵着：两台里退让负担小的退
+            var outcome = await ReplanWithOutcomeAsync(v, obstacles, "挂起超时绕行").ConfigureAwait(false);
+            if (outcome == ReplanOutcome.Failed && facing != null && await EvadeByBurdenAsync(v, facing, "挂起超时绕行").ConfigureAwait(false)) outcome = ReplanOutcome.Replanned;
             // yzc: 【章节9.2】闸门拒绝（距上次重规划不足 #19③）不是"绕不开"：不告警、不重置 HoldSinceTick、不写 HoldTimeoutStuck，下拍再判
             if (outcome == ReplanOutcome.Gated) continue;
             if (outcome == ReplanOutcome.Failed) {   // yzc: 【章节9.2】只有真正规划失败才走"绕不开继续等并告警"
@@ -308,23 +309,45 @@ internal sealed class LivenessMonitor
         await BreakParkedStandoffsAsync(now).ConfigureAwait(false);
     }
 
+    /// <summary>两台车互相堵着：退让负担小的一台临时退让，退不成再换另一台。返回有没有退成</summary>
+    private async Task<bool> EvadeByBurdenAsync(VehicleRuntime a, VehicleRuntime b, string why) {
+        // 停下来在等的车（许可走完）或没有路线在排队的车才能退
+        static bool Still(VehicleRuntime v) => v.Route != null ? IsWaiting(v) : v.State == VehicleState.Idle && RequestTracker.WaitingGoal(v) != null;
+        string? Bad(VehicleRuntime v) => !Still(v) ? "还在走" : RouteDispatcher.CommitBlockedReason(v) ?? (v.Route != null ? VictimIneligibleReason(v) : null);
+        VehicleRuntime Other(VehicleRuntime v) => v == a ? b : a;
+        var cands = VictimSelection.Order(new[] { a, b }.Select(v => (V: v, Bad: Bad(v))).Select(x => new VictimCandidate(x.V.RmsId, EvasionService.JobOf(x.V)?.Key ?? PermitService.KeyOf(x.V), x.Bad,
+            x.Bad is null ? _evasion.BurdenOf(x.V, Other(x.V).OccupiedCells(), EvasionService.ConflictCellOf(x.V), null) : double.PositiveInfinity)));
+        foreach (var c in cands.Where(c => c.Ineligible is null && !double.IsPositiveInfinity(c.Burden))) {
+            var v = _vehicles[c.RmsId];
+            if (!await _requests.RecoveryAllowedAsync(v, why).ConfigureAwait(false)) continue;
+            v.LastReplanTick = _ticks.Now;
+            if (!await _evasion.TryEvadeAsync(v, Other(v).OccupiedCells(), new EvasionTrigger(Other(v).RmsId, EvasionService.ConflictCellOf(v)), why).ConfigureAwait(false)) continue;
+            await _requests.CountRecoveryAsync(v).ConfigureAwait(false);
+            _evasion.HeadOn(v);
+            return true;
+        }
+        return await _evasion.EvadeOutwardAsync(cands.Where(c => c.Ineligible is null).Select(c => _vehicles[c.RmsId]).ToList(), why).ConfigureAwait(false);
+    }
+
     /// <summary>
-    /// 两台都没有路线、都在排队或等续程，各自要走的路被对方占着：没有挂起记录，等待图看不到。优先序低的一台临时退让，退不开再换另一台
+    /// 停着的车互相堵着，没有挂起记录、等待图看不到：两台都在排队或等续程，各自要走的路被对方占着；或一台在排队，另一台没有目标、被它堵在里面出不来
     /// </summary>
     private async Task BreakParkedStandoffsAsync(int now) {
         var waiting = _vehicles.Values.Where(v => v.State == VehicleState.Idle && v.Route == null && RequestTracker.WaitingGoal(v) != null && RouteDispatcher.CommitBlockedReason(v) == null)
-            .OrderByDescending(v => (v.Pending?.Job ?? v.Continuation!.Job).Key).ToList();
-        if (waiting.Count < 2) return;
+            .OrderBy(v => v.RmsId).ToList();
+        if (waiting.Count == 0) return;
         var path = waiting.ToDictionary(v => v, _evasion.RemainingCells);
+        // 停着的车挡住的格：脚下，加上它在通道里前后相邻的保护格（两台车在通道里不能挨着）
+        HashSet<int> Held(VehicleRuntime v) => v.OccupiedCells().SelectMany(c => _lanes.GuardOf(c).Append(c)).ToHashSet();
+        var held = waiting.ToDictionary(v => v, Held);
         var settled = new HashSet<VehicleRuntime>();
         foreach (var v in waiting) {
             if (settled.Contains(v) || !LivenessRules.ReplanGate(now, v.LastReplanTick, _cfg.MinReplanIntervalTicks, false)) continue;
-            var u = waiting.FirstOrDefault(u => u != v && path[v].Overlaps(u.OccupiedCells()) && path[u].Overlaps(v.OccupiedCells()));
-            if (u == null || settled.Contains(u) || !await _requests.RecoveryAllowedAsync(v, "互相堵路").ConfigureAwait(false)) continue;
-            v.LastReplanTick = now;
-            if (!await _evasion.TryEvadeAsync(v, u.OccupiedCells(), new EvasionTrigger(u.RmsId, null, path[u]), "互相堵路").ConfigureAwait(false)) continue;
+            var u = waiting.FirstOrDefault(u => u != v && path[v].Overlaps(held[u]) && path[u].Overlaps(held[v]))
+                ?? _vehicles.Values.FirstOrDefault(u => u != v && u.State == VehicleState.Idle && u.LastConfirmed.Layer == v.LastConfirmed.Layer && !held.ContainsKey(u) && path[v].Overlaps(Held(u)) && _evasion.ShutInBy(u, v));
+            if (u == null || settled.Contains(u)) continue;
             settled.Add(v); settled.Add(u);
-            await _requests.CountRecoveryAsync(v).ConfigureAwait(false);
+            await EvadeByBurdenAsync(v, u, "互相堵路").ConfigureAwait(false);
         }
     }
 

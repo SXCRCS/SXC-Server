@@ -97,13 +97,26 @@ static class KernelTests
             await s.TickAsync(() => s.Store.Get(job)!.Status == JobStatus.Completed);
             check(true, "真实内核：桩已停用，桩上的车照常充完结束");
         }
+        // 充到一半被遥控开走：停稳、位置确认后充电作业自动作废，电量还低就重新派去充
+        await using (var s = await Site.CreateAsync(cap: null, charger: new ChargerConfig("C1", 1, World.Cell(1, 100))))
+        {
+            await s.TickAsync(() => s.Store.All().Any(j => j.Kind == IntentKind.Charging && j.Status == JobStatus.InService));
+            string job = s.Store.All().Single(j => j.Kind == IntentKind.Charging).JobId;
+            var moved = await s.Runtime.ManualAsync(new ManualCommand.RegisterPosition(1, World.Cell(1, 105), "测试"));
+            s.Vehicles.Report(1, 1, World.Cell(1, 105));
+            await s.TickAsync(() => s.Store.Get(job)!.Status == JobStatus.Cancelled);
+            check(moved.Accepted && s.Store.Get(job)!.ClaimedBy is null && s.Coordinator.AlarmsSnapshot().Count(a => a.Contains(job) && a.Contains("已自动作废")) == 1,
+                "真实内核：充到一半离开充电位，充电作业自动作废并报警一次");
+            await s.TickAsync(() => s.Store.All().Any(j => j.JobId != job && j.Kind == IntentKind.Charging && j is { Status: JobStatus.Dispatched, ClaimedBy: 1 }));
+            check(true, "真实内核：作废后车不再被占着，电量还低就重新派去充电");
+        }
     }
 
     private sealed class Site : IAsyncDisposable
     {
         public required SiteRuntime Runtime; public required DispatchCoordinator Coordinator; public required StrategySnapshotBuilder Builder;
         public required InMemoryJobStore Store; public required StrategyConfig Config;
-        public required TelemetryStore Telemetry; public required List<string> Charges;
+        public required TelemetryStore Telemetry; public required List<string> Charges; public required FakeVehicles Vehicles;
         private int _n;
 
         public static async Task<Site> CreateAsync(int? cap, bool auto = false, ChargerConfig? charger = null, ChargerConfig[]? chargers = null)
@@ -136,7 +149,7 @@ static class KernelTests
             var builder = new StrategySnapshotBuilder("s", rt, map, () => cfg, store, telemetry, [], chargers, () => DateTime.UtcNow, DateTime.UtcNow);
             var co = new DispatchCoordinator("s", cfg, map, new Dictionary<string, IVehicleAdapter> { ["m"] = model }, store, new KernelMoveGateway(rt), builder,
                 new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => DateTime.UtcNow);
-            return new Site { Runtime = rt, Coordinator = co, Builder = builder, Store = memory, Config = cfg, Telemetry = telemetry, Charges = charges };
+            return new Site { Runtime = rt, Coordinator = co, Builder = builder, Store = memory, Config = cfg, Telemetry = telemetry, Charges = charges, Vehicles = io };
         }
 
         public async Task<(ManualResult? Result, IReadOnlyList<int> LowSoc, IReadOnlyList<int> Redirected)> DisableAsync(ChargerConfig c) =>
@@ -180,6 +193,9 @@ static class KernelTests
         public Task<IReadOnlyList<OutboxEvent>> DrainOutboxAsync() => inner.DrainOutboxAsync();
         public Task AppendOutboxAsync(OutboxEvent e) => inner.AppendOutboxAsync(e);
         public Task ChargeStartedAsync(JobRecord job, double? soc) { log.Add($"开始 {job.JobId} 车{job.ClaimedBy} {job.ChargerCode} {soc}"); return Task.CompletedTask; }
+        public Task AddEvasionStatsAsync(DateTime day, IReadOnlyList<SegmentDay> rows) => inner.AddEvasionStatsAsync(day, rows);
+        public Task SetEvasionAdviceAsync(DateTime day, IReadOnlyList<SegmentDay> rows) => inner.SetEvasionAdviceAsync(day, rows);
+        public Task<IReadOnlyList<SegmentDay>> LoadEvasionStatsAsync(DateTime since) => inner.LoadEvasionStatsAsync(since);
         public Task ChargeEndedAsync(string jobId, double? soc) { log.Add($"结束 {jobId} {soc}"); return Task.CompletedTask; }
     }
 

@@ -59,6 +59,57 @@ namespace Kean.Infrastructure.Repository
                 .ConfigureAwait(false);
         }
 
+        private async Task<Dictionary<(int, bool), evasion_stat>> EvasionStatsOfAsync(string siteId, DateTime day) =>
+            (await database.From<evasion_stat>().Where(e => e.site_id == siteId && e.stat_date == day).Select().ConfigureAwait(false)).ToDictionary(e => (e.segment_cell, e.one_way));
+
+        private Task AddEvasionRowAsync(string siteId, SegmentDay x) => database.From<evasion_stat>().Add(new()
+        {
+            site_id = siteId, stat_date = x.Day, segment_cell = x.Stat.Segment, one_way = x.OneWay, from_code = x.From, to_code = x.To,
+            evades = x.Stat.Evades, delay_seconds = x.Stat.DelaySeconds, head_on = x.Stat.HeadOn, no_spot = x.Stat.NoSpot,
+            forward_count = x.Stat.Forward, backward_count = x.Stat.Backward, advice = x.Advice
+        });
+
+        public async Task AddEvasionStatsAsync(string siteId, DateTime day, IReadOnlyList<SegmentDay> rows)
+        {
+            var today = await EvasionStatsOfAsync(siteId, day).ConfigureAwait(false);
+            foreach (var x in rows)
+            {
+                var s = x.Stat;
+                if (!today.TryGetValue((s.Segment, x.OneWay), out var old))
+                {
+                    await AddEvasionRowAsync(siteId, x).ConfigureAwait(false);
+                    continue;
+                }
+                long id = old.stat_id;
+                await database.From<evasion_stat>().Where(e => e.stat_id == id).Update(new
+                {
+                    evades = old.evades + s.Evades, delay_seconds = old.delay_seconds + s.DelaySeconds, head_on = old.head_on + s.HeadOn, no_spot = old.no_spot + s.NoSpot,
+                    forward_count = old.forward_count + s.Forward, backward_count = old.backward_count + s.Backward
+                }).ConfigureAwait(false);
+            }
+        }
+
+        public async Task SetEvasionAdviceAsync(string siteId, DateTime day, IReadOnlyList<SegmentDay> rows)
+        {
+            var today = await EvasionStatsOfAsync(siteId, day).ConfigureAwait(false);
+            var want = rows.ToDictionary(x => (x.Stat.Segment, x.OneWay));
+            foreach (var (key, x) in want)
+                if (!today.ContainsKey(key)) await AddEvasionRowAsync(siteId, x).ConfigureAwait(false);
+            foreach (var (key, old) in today)
+            {
+                string advice = want.TryGetValue(key, out var x) ? x.Advice : null;
+                if (old.advice == advice) continue;
+                long id = old.stat_id;
+                await database.From<evasion_stat>().Where(e => e.stat_id == id).Update(new { advice }).ConfigureAwait(false);
+            }
+        }
+
+        public async Task<IReadOnlyList<SegmentDay>> GetEvasionStatsAsync(string siteId, DateTime since)
+        {
+            var rows = await database.From<evasion_stat>().Lock(Lock.NoLock).Where(e => e.site_id == siteId && e.stat_date >= since).Select().ConfigureAwait(false);
+            return rows.Select(e => new SegmentDay(e.stat_date, new SegmentStat(e.segment_cell, e.evades, e.delay_seconds, e.head_on, e.forward_count, e.backward_count, e.no_spot), e.one_way, e.from_code, e.to_code, e.advice)).ToList();
+        }
+
         public async Task<List<OutboxMsgModel>> GetPendingOutboxAsync(string siteId)
         {
             var rows = await database.From<outbox_msg>()

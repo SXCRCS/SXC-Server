@@ -56,9 +56,9 @@ public static class HistoryProjection
         else
         {
             var message = j.Status switch {
-                "Cancelled" => "已取消", "ManualRequired" => "等待人工介入", "Closing" => "收尾中，等待停稳证据",
+                "Cancelled" => "已取消", "ManualRequired" => "等待人工介入", "Closing" => "自动取消终止，等待停稳证据",
                 "New" => "尚未派车", "Queued" => "排队中", "Claimed" => "已认领，等待下发", "Dispatched" => "已下发",
-                "PickedUp" => "已取货", "InService" => "服务中", _ => j.Status
+                "PickedUp" => "已取货", "InService" => "充电中", _ => j.Status
             };
             steps.Add(new("state",message,exception ? "Error" : "Waiting",j.StatusUtc,
                 terminal ? j.StatusUtc : null,"只读记录，不代表当前内核仍在执行","kernel_job.status"));

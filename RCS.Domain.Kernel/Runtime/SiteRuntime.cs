@@ -41,8 +41,6 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
     private readonly ZoneIndex _zones;
     private readonly DistanceCache _dist;
     private readonly PathPlanner _planner = new();
-    // yzc: 避让模块（方案 §11.2）：评分器可替换，默认 DefaultEvasionScorer；系数来自 SiteMap.Evasion.Weights
-    private readonly IEvasionScorer _evasionScorer;
     private readonly EvasionConfig _evasionCfg;
     private readonly IReadOnlySet<int> _keyCells;
     private readonly Dictionary<int, VehicleRuntime> _vehicles = new();
@@ -77,7 +75,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
 
     public SiteRuntime(SiteMap map, IEnumerable<IVehicleAdapter> models,
                        IVehicleCommandPort commandPort, IVehicleEventPort eventPort,
-                       IClock clock, IKernelStore? store = null, IEvasionScorer? evasionScorer = null,
+                       IClock clock, IKernelStore? store = null,
                        IKernelInputRecorder? inputRecorder = null,   // yzc: 【章节13-编排层】可选输入消息记录器（回放日志）
                        IKernelAuditSink? auditSink = null) {   // shk：可选审计 / 告警外发端口，放在末尾不影响现有构造调用【迁移方案§1.2-阶段0】
         // 有序外发通道最先建：之后任何 Raise 都经它外发告警（2026-12-09 自 Host 抽出为 HostOutbox）
@@ -94,7 +92,6 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         // shk：生产配置要求必须注入持久化实现；漏配时直接拒绝启动，而不是静默退回内存库（重启会丢全部占用）【迁移方案§1.2-阶段0】
         if (store == null && _cfg.RequireStore)
             throw new ArgumentNullException(nameof(store), "KernelConfig.RequireStore=true：生产模式必须注入 IKernelStore，不允许退回内存库");
-        _evasionScorer = evasionScorer ?? new DefaultEvasionScorer();   // yzc: 避让模块
         _evasionCfg = map.Evasion ?? new EvasionConfig();
         _keyCells = new HashSet<int>(map.KeyCells ?? Array.Empty<int>());
         _models = models.ToDictionary(m => m.ModelId);
@@ -118,18 +115,18 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
             Map = map, Cfg = _cfg, Clock = clock, Cmd = _cmd, Store = _store, Models = _models,
             Vehicles = _vehicles, Table = _table, Catalog = _catalog, Ledger = _ledger, Lanes = _lanes, Zones = _zones,
             Dist = _dist, Planner = _planner, State = _state, Ticks = _ticks, Io = _io, Journal = _journal,
-            Pushes = _pushes, CycleRegistry = _cycleRegistry, EvasionScorer = _evasionScorer, EvasionCfg = _evasionCfg, KeyCells = _keyCells,
+            Pushes = _pushes, CycleRegistry = _cycleRegistry, EvasionCfg = _evasionCfg, KeyCells = _keyCells,
         };
         _requests = new RequestTracker(ctx);
         _flags = new VehicleFlags(ctx);
-        _leases = new LeaseService(ctx);
+        _leases = new LeaseService(ctx, _requests);
         _goods = new GoodsState(map);
         _permits = new PermitService(ctx, _flags, _leases, _goods);
         _routes = new RouteLifecycle(ctx, _flags, _leases, _requests);
         _life = new VehicleLifecycle(ctx, _flags, _leases, _permits, _requests, _routes);
         _exec = new ExecutionTracker(ctx, _flags, _leases, _permits, _requests, _routes, _life);
         _dispatch = new RouteDispatcher(ctx, _flags, _leases, _goods, _permits, _requests, _routes, _life, _exec);
-        _evasion = new EvasionService(ctx, _requests, _dispatch);
+        _evasion = new EvasionService(ctx, _goods, _requests, _dispatch);
         _liveness = new LivenessMonitor(ctx, _flags, _leases, _permits, _requests, _routes, _life, _exec, _dispatch, _evasion);
         _recovery = new RecoveryService(ctx, _leases, _life, _liveness, _requests);
 
@@ -368,6 +365,8 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
             }
         }
         var st = await SubmitBeginAsync(a, null).ConfigureAwait(false);
+        if (!a.DryRun && _vehicles.TryGetValue(a.RmsId, out var sv) && st.Final is null or { Accepted: true } or { Queued: true })
+            sv!.ServiceClaim = a.Admission?.Service == true && a.JobId is string jobId && a.ClaimVersion is long cv ? (jobId, cv) : null;
         if (st.Final is MoveResult done) _requests.LedgerSettle(a, done.RequestId ?? a.RequestId, done);
         else if (!a.DryRun && st.Draft!.ReqId is string rid) _requests.LedgerAdmit(st.Draft.Args, rid, planning: true);
         return st;

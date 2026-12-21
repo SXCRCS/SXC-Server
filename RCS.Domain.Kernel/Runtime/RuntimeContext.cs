@@ -32,7 +32,6 @@ internal sealed class RuntimeContext
     public required KernelJournal Journal { get; init; }
     public required List<PermitPush> Pushes { get; init; }
     public required CycleRegistry CycleRegistry { get; init; }
-    public required IEvasionScorer EvasionScorer { get; init; }
     public required EvasionConfig EvasionCfg { get; init; }
     public required IReadOnlySet<int> KeyCells { get; init; }
 }

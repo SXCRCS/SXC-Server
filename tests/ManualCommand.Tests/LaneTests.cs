@@ -32,6 +32,8 @@ static class LaneTests
         check(In(One[3], [One[4]], null, [One[4]]) == $"lane.wait_outbound@{One[4]}", "单通道：里侧的货先下单要出库，等它出来再放");
         check(Out(One[4], [One[3], One[4]], null, [One[3]]) == $"lane.wait_outbound@{One[3]}" && Out(One[3], [One[3], One[4]]) == "取", "单通道出库：外侧先取，里侧等外侧");
 
+        check(In(One[4], [One[1], One[3]]) == $"lane.blocked@{One[1]}", "单通道：挡路的有好几托，提示从口上数最先挡住的货位");
+
         var (a, b, c, d, e, f) = (Two[0], Two[1], Two[2], Two[3], Two[4], Two[5]);
         check(In(c, []) == "放" && In(d, []) == "放" && In(a, []) == "放", "双通道全空：单独一单都能放，另一头还通着");
         check(In(a, [], [c, b]) == $"lane.wait_inner@{c}" && In(c, [], [a, f]) == "放", "双通道全空：几单里最靠中间的先放");
@@ -39,6 +41,7 @@ static class LaneTests
         check(In(a, [c], [b]) == $"lane.wait_inner@{b}" && In(a, [c]) == $"lane.inner_empty@{b}", "双通道：会把里侧空格两头堵死的不放");
         check(In(d, [c, e]) == $"lane.blocked@{c}" || In(d, [c, e]) == $"lane.blocked@{e}", "双通道：两头都被挡住，提示挡路的货位");
         check(Out(c, [a, c]) == "取" && Out(c, [b, c, d]) is var x && x.StartsWith("lane.blocked@"), "双通道出库：有一头通就能取，两头都挡着不能取");
+        check(Out(c, [a, b, c, e]) == $"lane.blocked@{e}", "双通道：两头都挡着，提示要移走的货少的那一头");
         check(lane.Dropoff(At(0, 0), t0, new HashSet<int>(), P(), P()) is null, "终点是主轨道、站台：不管先后");
 
         // ---------- 两台车不能挨着 ----------

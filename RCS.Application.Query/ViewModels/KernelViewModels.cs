@@ -133,6 +133,31 @@ namespace Kean.Application.Query.ViewModels
         public DateTime? ClearedAtUtc { get; set; }
     }
 
+    /// <summary>避让热点：一个路段在所查日期内的合计</summary>
+    public sealed class KernelEvasionView
+    {
+        public int Segment { get; set; }
+        /// <summary>路段两头的格码；只有一格时两个相同</summary>
+        public string From { get; set; }
+        public string To { get; set; }
+        public int Evades { get; set; }
+        public double DelaySeconds { get; set; }
+        public int HeadOn { get; set; }
+        /// <summary>附近没有空位可退的次数</summary>
+        public int NoSpot { get; set; }
+        /// <summary>From → To 方向、反方向经过的车次；只对能设单向的路段记</summary>
+        public int Forward { get; set; }
+        public int Backward { get; set; }
+        /// <summary>最近一天软单向是不是启用着</summary>
+        public bool OneWay { get; set; }
+        /// <summary>最近一天的建议："oneWay:起点>终点"、"stopped:起点>终点"、"reserve:格码"，分号隔开</summary>
+        public string Advice { get; set; }
+        /// <summary>每天耽误的秒数，按日期先后</summary>
+        public IEnumerable<KernelEvasionDay> Days { get; set; }
+    }
+
+    public sealed record KernelEvasionDay(DateTime Date, int Evades, double DelaySeconds);
+
     /// <summary>调度内核人工操作记录查询视图</summary>
     public sealed class KernelUserOpView
     {

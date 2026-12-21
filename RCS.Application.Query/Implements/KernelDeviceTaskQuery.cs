@@ -104,6 +104,7 @@ namespace Kean.Application.Query.Implements
             if (!string.IsNullOrWhiteSpace(routeId)) schema = schema.Where(x => x.route_id == routeId);
             if (rmsId.HasValue) schema = schema.Where(x => x.rms_id == rmsId.Value);
             return await schema
+                .OrderBy(x => x.active, Order.Descending) // 未结束的优先，不被刚结束的挤出条数上限
                 .OrderBy(x => x.created_at_utc, Order.Descending)
                 .OrderBy(x => x.task_id, Order.Descending)
                 .Take(limit)

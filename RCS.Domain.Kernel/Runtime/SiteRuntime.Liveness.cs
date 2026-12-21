@@ -9,6 +9,14 @@ namespace Kean.Domain.Kernel.Runtime;
 // yzc: 定时拍：晚点顺延、停滞检测、活性闭环（等待图判环 / 挂起超时重规划）、预放行、在线不变量（方案 §7.3、§9、§1.3.5）
 public sealed partial class SiteRuntime {
 
+    public Task SetTrafficPlanAsync(TrafficPlan plan) => RunAsync(() => { _evasion.Traffic = plan; return Task.CompletedTask; }, null, "SetTrafficPlan");
+
+    public Task SetOneWayAsync(IReadOnlyDictionary<int, bool> segments) => RunAsync(() => { _evasion.SetOneWay(segments); return Task.CompletedTask; }, null, "SetOneWay");
+    public Task<IReadOnlyList<SegmentStat>> DrainEvasionStatsAsync() => RunAsync(() => Task.FromResult(_evasion.DrainStats()), null, "DrainEvasionStats");
+
+    public Task<int?> PickParkingAsync(int rmsId, int? goal, IReadOnlyList<int>? yieldTo, IReadOnlySet<int>? avoid) =>
+        RunAsync(() => Task.FromResult(_evasion.PickParking(rmsId, new EvasionService.SpotQuery(goal, Avoid: avoid, ExcludeSoft: yieldTo?.ToHashSet()))), rmsId, "PickParking");
+
     public Task PumpAsync() => RunAsync(async () => {
         int now = Now;
         await _dispatch.ServiceFreezesAsync(now).ConfigureAwait(false);   // yzc: 编排层 #3/#15：同号重发 / 落库对账，恢复期也要做（冻结与对账不依赖软预约）
@@ -35,6 +43,7 @@ public sealed partial class SiteRuntime {
         await _permits.ReevaluateAsync().ConfigureAwait(false);                // yzc: 段许可更新 兜底重算（含待重评估清单里的车，§8.9 开发规格 3.6-四）
         _liveness.ScanPendingReeval(now);      // yzc: 段许可更新 重算后仍在清单里、停在许可末端超时的 → 告警"无阻塞方滞留"
         _liveness.CheckInvariants();
+        _evasion.TrackStats();
     }, name: "Pump");
 
     // ==================== 完成滞留（§9.4，L5）====================

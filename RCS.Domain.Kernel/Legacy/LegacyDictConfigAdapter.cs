@@ -201,6 +201,7 @@ public sealed class LegacyDictConfigAdapter(
             CrossLayerCharge = c.CrossLayerCharge, LeaveWhenFull = c.LeaveWhenFull, RechargeBelowSoc = c.RechargeBelowSoc,
             IdleWaitLowSec = c.IdleWaitLowSec, IdleWaitHighSec = c.IdleWaitHighSec, ForceFullEvery = c.ForceFullEvery,
             EvalPeriodSeconds = c.EvalPeriodSeconds, StallAlarmMinutes = c.StallAlarmMinutes,
+            SwapUrgentSoc = c.SwapUrgentSoc, SwapSoc = c.SwapSoc, SwapMinMinutes = c.SwapMinMinutes,
         };
     }
 

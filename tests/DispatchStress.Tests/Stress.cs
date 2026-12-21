@@ -135,7 +135,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         _codes = new CellCodeIndex(built.Codes);
         _map = built.Map with
         {
-            ConfigVersion = 1,
+            ConfigVersion = 1, Evasion = options.Evasion,
             Config = KernelConfig.ForProduction(built.Map.Config, 20000, 20000) with { AutoRecoverOnReconnect = true, RecoveryTimeoutTicks = 2, OfflineMaintenanceTicks = 0 },
         };
         if (scenario == "map")
@@ -204,7 +204,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             Dispatch = d.Dispatch with
             {
                 K = o.K, KMax = Math.Max(o.K, o.KMax), RetryIncompleteTicks = o.RetryIncompleteTicks, RetryWaitingTicks = o.RetryWaitingTicks,
-                YieldIdleBlockers = o.YieldIdleBlockers, YieldHoldTicks = o.YieldHoldTicks, YieldCooldownTicks = o.YieldCooldownTicks,
+                YieldIdleBlockers = o.YieldIdleBlockers, YieldHoldTicks = o.YieldHoldTicks, YieldCooldownTicks = o.YieldCooldownTicks, YieldGainSeconds = o.YieldGainSeconds,
             },
         }).Validate();
         var builder = new StrategySnapshotBuilder("S", rt, _map, () => cfg, store, telemetry, _fleet.Cars.Keys.Select(r => new VehicleProfile(r)),
@@ -224,6 +224,10 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         var over = new HashSet<(int, int)>();
         var slow = new List<(double Ms, string Text)>();
         var blocked = new HashSet<string>();
+        var evading = new HashSet<int>();
+        var yields = new HashSet<string>();
+        long evadeSteps = 0, yieldSteps = 0, holdSteps = 0;
+        int evades = 0, stops = 0;
         bool stalled = false;
         Alarm? lastAlarm = null;
         var start = _clock.UtcNow;
@@ -268,6 +272,12 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             await Task.Delay(1);   // 让邮箱、提升机轮询这些后台任务跑一跑
 
             // ---------- 统计 ----------
+            foreach (var v in ks.Vehicles)
+            {
+                if (v.ContinuationGoal is not null) { evadeSteps++; if (evading.Add(v.RmsId)) evades++; } else evading.Remove(v.RmsId);
+                if (v.HoldBlocker is { Blockers.Count: > 0 }) holdSteps++;
+            }
+            foreach (var j in store.All().Where(j => j.Kind == IntentKind.Relocation && j.JobId.StartsWith("YLD-") && JobRules.IsActive(j.Status))) { yieldSteps++; yields.Add(j.JobId); }
             foreach (var g in _fleet.Cars.Values.GroupBy(c => _map.LayerOf(c.Cell)))
             {
                 peak[g.Key] = Math.Max(peak[g.Key], g.Count());
@@ -289,7 +299,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                     if (still[c.Id].Cell != c.Cell) { still[c.Id] = (c.Cell, s); continue; }
                     if (s - still[c.Id].Step == 360 && active.TryGetValue(c.Id, out var js) && js.Kind != IntentKind.Charging && !liftOf.ContainsKey(c.Cell))
                         await DumpLayer(rt, c.Id, store, "停了 3 分钟");
-                    if (s - still[c.Id].Step == 1200 && active.TryGetValue(c.Id, out var j) && j.Kind != IntentKind.Charging)
+                    if (s - still[c.Id].Step == 1200 && active.TryGetValue(c.Id, out var j) && j.Kind != IntentKind.Charging && ++stops > 0)
                         Console.WriteLine($"[{s / 120} 分] 车{c.Id} 带着 {j.JobId}（{j.Status} 段{j.Segment} {_codes.CodeOf(j.Pickup.CellIdx)}→{_codes.CodeOf(j.Dropoff.CellIdx)}）在 {_codes.CodeOf(c.Cell)} 停了 10 分钟：{await Why(rt, c.Id)}");
                     if (s - still[c.Id].Step == 1200 && active.TryGetValue(c.Id, out var jh) && jh.Kind != IntentKind.Charging)
                         Console.WriteLine($"    占着终点的车：{await Holders(rt, store, jh.Segment == 1 ? jh.Pickup.CellIdx : jh.Dropoff.CellIdx)}");
@@ -314,6 +324,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         Report(stalled ? "!!! 30 分钟没有完成任何任务，停止" : "结束");
         Console.WriteLine($"每层车数最高 {string.Join(" ", peak.Select(p => $"{p.Key}:{p.Value}"))}；有单待派时车空闲 {idleSteps * 100.0 / Math.Max(1, (long)s * 13):F1}%；"
             + $"电量 {_fleet.Cars.Values.Min(c => c.Battery):F0}~{_fleet.Cars.Values.Max(c => c.Battery):F0}%；提升机运行 {_plcs.Average(p => p.BusySteps * 100.0 / Math.Max(1, s)):F0}%；没结束的换层组 {repo.Groups}");
+        Console.WriteLine($"退让 {evades} 次共 {evadeSteps / 2} 秒；空闲让位 {yields.Count} 次共 {yieldSteps / 2} 秒；被别的车挡住共 {holdSteps / 2} 秒；停 10 分钟以上 {stops} 次；超层数上限 {over.Count} 种");
         Console.WriteLine($"派车轮 {rounds} 次，平均 {sumRound / Math.Max(1, rounds):F0} ms，最长 {maxRound:F0} ms；执行器拍平均 {sumTick / Math.Max(1, s):F1} ms，最长 {maxTick:F0} ms；桥接拍最长 {maxBridge:F0} ms；{wall.Elapsed.TotalSeconds:F0} 秒跑完 {s / (double)StepsPerHour:F2} 小时");
         if (slow.Count > 0) Console.WriteLine($"派车轮超过 1 秒 {slow.Count} 次，最慢几次：" + string.Concat(slow.OrderByDescending(x => x.Ms).Take(5).Select(x => "\n  " + x.Text)));
         var oldest = _table.All().Where(r => r.Status == 0).OrderBy(r => r.CreateTime).Take(3).ToList();

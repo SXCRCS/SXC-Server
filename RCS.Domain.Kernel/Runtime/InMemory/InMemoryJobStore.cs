@@ -63,6 +63,15 @@ public sealed class InMemoryJobStore(string siteId, IReadOnlyDictionary<string, 
         lock (_tx) { bool ok = _machine.Complete(jobId, claimVersion, nowTick); if (ok) _machine.PublishSnapshot(); return Task.FromResult(ok); }
     }
 
+    private readonly List<SegmentDay> _evasions = new();
+    public Task AddEvasionStatsAsync(DateTime day, IReadOnlyList<SegmentDay> rows) { lock (_tx) _evasions.AddRange(rows); return Task.CompletedTask; }
+    public Task SetEvasionAdviceAsync(DateTime day, IReadOnlyList<SegmentDay> rows)
+    {
+        lock (_tx) { _evasions.RemoveAll(x => x.Day == day && x.Advice is not null); _evasions.AddRange(rows); }
+        return Task.CompletedTask;
+    }
+    public Task<IReadOnlyList<SegmentDay>> LoadEvasionStatsAsync(DateTime since) { lock (_tx) return Task.FromResult<IReadOnlyList<SegmentDay>>(_evasions.Where(x => x.Day >= since).ToList()); }
+
     public IReadOnlyDictionary<string, int> PortRemaining() => _machine.PortRemainingSnapshot();
 
     public Task AppendOutboxAsync(OutboxEvent e) { lock (_tx) _machine.AppendOutbox(e); return Task.CompletedTask; }

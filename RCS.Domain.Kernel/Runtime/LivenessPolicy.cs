@@ -140,14 +140,14 @@ public enum ReplanOutcome {
     Failed,
 }
 
-/// <summary>yzc: 【章节9.3-Shk-死锁与活性】牺牲车候选：Ineligible = 不合格原因（null = 合格），进审计，现场能看出为什么这台没试</summary>
-public readonly record struct VictimCandidate(int RmsId, OrderKey Key, string? Ineligible);
+/// <summary>yzc: 【章节9.3-Shk-死锁与活性】牺牲车候选：Ineligible = 不合格原因（null = 合格），进审计，现场能看出为什么这台没试；Burden = 退让负担（EvasionService.BurdenOf，没算的填 0）</summary>
+public readonly record struct VictimCandidate(int RmsId, OrderKey Key, string? Ineligible, double Burden = 0);
 
 /// <summary>yzc: 【章节9.3-Shk-死锁与活性】牺牲车选择（纯函数）</summary>
 public static class VictimSelection {
-    /// <summary>yzc: 按统一优先序从低到高排（OrderKey 逆序，与原 OrderByDescending(KeyOf) 一致）；资格由调用方按 Ineligible 过滤</summary>
+    /// <summary>退让负担小的在前；相同时按统一优先序从低到高（下单晚的、车号大的先退）。资格由调用方按 Ineligible 过滤</summary>
     public static IReadOnlyList<VictimCandidate> Order(IEnumerable<VictimCandidate> members) =>
-        members.OrderByDescending(m => m.Key).ToList();
+        members.OrderBy(m => m.Burden).ThenByDescending(m => m.Key).ToList();
 }
 
 /// <summary>

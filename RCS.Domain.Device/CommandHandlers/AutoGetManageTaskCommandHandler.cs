@@ -316,14 +316,6 @@ namespace Kean.Domain.Device.CommandHandlers
                 #region  执行Insert数据库的操作 WCS_Task 表
 
 
-                //转换时间  
-                string customFormat = create_time.ToString("yyyy-MM-dd HH:mm:ss"); // 24小时制
-                                                                                  // 输出：2025-07-22 00:00:00
-
-                string amPmFormat = create_time.ToString("yyyy/MM/dd hh:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
-                DateTimeOffset dateTimeOffset = DateTimeOffset.Parse(amPmFormat);
-                DateTime dateTime = dateTimeOffset.DateTime;
-
                 //换层 避让 充电任务  起点要跟终点一样
                 if (task_kind>=5)
                 {
@@ -346,7 +338,7 @@ namespace Kean.Domain.Device.CommandHandlers
                     task_level = task_level,
                     task_kind =task_kind,
                     br_back = br_back,
-                    create_time = dateTime,
+                    create_time = create_time,
                     Start_Z = Start_Z,
                     End_Z = End_Z,
                     Error_SplitStatus = Error_SplitStatus
@@ -359,7 +351,7 @@ namespace Kean.Domain.Device.CommandHandlers
                 if (re)
                 {
                     await instructionRepository.UpdateState(taskId, InstructionState.Running);
-                    logger.LogInformation(1,"AutoGetManageTaskCommand" + "获取任务,任务号:" + Task_no.ToString() + "**** 条码：" + pallet_barcode.ToString() + "**** 下发时间:" + dateTime.ToString());
+                    logger.LogInformation(1,"AutoGetManageTaskCommand" + "获取任务,任务号:" + Task_no.ToString() + "**** 条码：" + pallet_barcode.ToString() + "**** 下发时间:" + create_time.ToString());
                     //  同时 给下个任务变ready
                     //var group = await instructionRepository.GetInstructions((nameof(Instruction.Task), controlID));
                     //if (group.Any(i => i.Index > taskOrder))
@@ -374,7 +366,7 @@ namespace Kean.Domain.Device.CommandHandlers
                 #endregion
 
                 //获取任务记录日志
-               // logger.LogInformation("AutoGetManageTaskCommand" + "获取任务,任务号:" + TaskNo.ToString() + "**** 条码：" + barcode.ToString() + "**** WMS下发时间:" + dateTime.ToString());
+               // logger.LogInformation("AutoGetManageTaskCommand" + "获取任务,任务号:" + TaskNo.ToString() + "**** 条码：" + barcode.ToString() + "**** WMS下发时间:" + create_time.ToString());
 
             }
         }

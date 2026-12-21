@@ -36,7 +36,8 @@ public sealed record DispatchConfig(
     int RetryWaitingTicks = 60,        // 有单确定派不出且仍有空闲车时的兜底重试间隔
     bool YieldIdleBlockers = true,     // 空闲车占住任务起终点 / 挡住行驶中的车时，自动移到自由避让点
     int YieldHoldTicks = 5,            // 行驶中的车被空闲车挡住多久后让空闲车移开
-    int YieldCooldownTicks = 30)       // 同一辆车两次让位（含找不到停车点）的最小间隔
+    int YieldCooldownTicks = 30,       // 同一辆车两次让位（含找不到停车点）的最小间隔
+    double YieldGainSeconds = 10)      // 驮着货等的车挡住别的任务：来车少等的秒数比它来回多跑的秒数多出这么多，才让它走开
 {
     public DispatchBudget EffectiveBudget => Budget ?? new DispatchBudget();
 }
@@ -69,18 +70,21 @@ public sealed record ChargingConfig(
     double ShutdownSoc = 5,            // 关机保护线：低于它只告警，不再自动派去充电
     double ProtectSoc = 20,            // 低电量保护线：低于它不派搬运、不让位移车，只派去充电
     double WorkSoc = 60,               // 工作电量：低于它空闲 IdleWaitLowSec 秒去充，否则空闲 IdleWaitHighSec 秒去充；闲充的车达到它可被任务叫走
-    double? SameLayerOnlySoc = null,   // 达到它只许同层充电；不配 =（工作电量 + 满电电量）/ 2
+    double? SameLayerOnlySoc = null,   // 达到它只许同层充电；不配 = 工作电量（为补一点电占提升机不划算）
     bool CrossLayerCharge = true,      // 跨层充电开关（还须有可用提升机）
     bool LeaveWhenFull = true,         // true = 到满电电量结束并离桩；false = 充到 100% 后原地待机
-    double RechargeBelowSoc = 85,      // 离桩后电量低于它才再次闲充，防止在满电线附近来回跑
+    double RechargeBelowSoc = 80,      // 离桩后电量低于它才再次闲充，防止在满电线附近来回跑
     double IdleWaitLowSec = 30,
     double IdleWaitHighSec = 60,
     int ForceFullEvery = 10,           // 正常充完这么多次后，下一次强制充到 100% 才能工作；0 = 不强制
     double EvalPeriodSeconds = 5,      // 充电评估周期（独立于派车轮）
-    double StallAlarmMinutes = 15)     // 充电中电量这么久没变化就告警；0 = 不告警
+    double StallAlarmMinutes = 15,     // 充电中电量这么久没变化就告警；0 = 不告警
+    double SwapUrgentSoc = 45,         // 换桩：本层没有空桩，来车低于 ProtectSoc 时，桩上的车到这个电量就让出来
+    double SwapSoc = 60,               // 换桩：来车低于 ChargeThreshold 时，桩上的车到这个电量、又充够 SwapMinMinutes 分钟才让；强制充满的不让
+    double SwapMinMinutes = 10)
 {
     public PowerTable EffectivePower => Power ?? new PowerTable();
-    public double EffectiveSameLayerOnlySoc => SameLayerOnlySoc ?? (WorkSoc + ResumeThreshold) / 2;
+    public double EffectiveSameLayerOnlySoc => SameLayerOnlySoc ?? WorkSoc;
 }
 
 // 换层参数：前三组来自旧字典 sys_dict_data，其余来自 appsettings 的 Kernel:Layer（见 LayerOptions）。
@@ -146,6 +150,7 @@ public sealed record StrategyConfig(
                 "充电档位必须满足 关机 ≤ 保护 ≤ 低电量 ≤ 工作 ≤ 满电");
             Require(c.RechargeBelowSoc <= c.ResumeThreshold && c.EffectiveSameLayerOnlySoc is >= 0 and <= 100, "再充线须 ≤ 满电电量，同层充电线须在 0–100");
             Require(c.IdleWaitLowSec >= 0 && c.IdleWaitHighSec >= 0 && c.ForceFullEvery >= 0 && c.EvalPeriodSeconds > 0 && c.StallAlarmMinutes >= 0, "充电等待 / 次数 / 周期非法");
+            Require(c.SwapUrgentSoc > c.ProtectSoc && c.SwapSoc > c.ChargeThreshold && c.SwapMinMinutes >= 0, "换桩电量须高于来车的电量线");
             Require(c.SafetyFactor > 1, "k安全 必须 >1");
             Require(c.EffectiveCapacityWh > 0 && c.ReserveWh >= 0, "容量/保底非法");
             Require(c.ChargerReachCongestionFactor >= 1, "到桩估算系数必须 ≥1");

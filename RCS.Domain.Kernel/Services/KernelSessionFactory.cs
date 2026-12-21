@@ -70,6 +70,16 @@ public sealed class KernelSessionFactory(
         }
     }
 
+    /// <summary>"起点格码>终点格码"，分号隔开；格码写错的不启用，写告警日志</summary>
+    private List<(int From, int To)> OneWayOf(string text, CellCodeIndex codes)
+    {
+        var list = new List<(int, int)>();
+        foreach (var item in (text ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            if (item.Split('>', StringSplitOptions.TrimEntries) is [var a, var b] && codes.TryGetCell(a, out int from) && codes.TryGetCell(b, out int to)) list.Add((from, to));
+            else logger.LogWarning(DomainParameter.LogEventId, "软单向配置 {Item} 写法不对或没有这个格，不启用；应为 起点格码>终点格码", item);
+        return list;
+    }
+
     private async Task<KernelSession> BuildCoreAsync(KernelMode mode, string op, Stack<Func<ValueTask>> cleanup, CancellationToken ct)
     {
         // shk：地图字典名与提升机清单由 Legacy 适配器填（提升机取 T_DEVICE_MAIN），发布地图与建提升机端口用同一份
@@ -77,7 +87,7 @@ public sealed class KernelSessionFactory(
         var pub = await maps.PublishAsync(mapOptions, op).ConfigureAwait(false);
         foreach (var w in pub.Warnings) logger.LogWarning(DomainParameter.LogEventId, "地图发布告警：{Warning}", w);
 
-        var map = pub.Map with { Config = KernelConfig.ForProduction(pub.Map.Config, options.DevicePortTimeoutMs, options.StoreTimeoutMs) with {
+        var map = pub.Map with { Evasion = options.Evasion, Config = KernelConfig.ForProduction(pub.Map.Config, options.DevicePortTimeoutMs, options.StoreTimeoutMs) with {
                                      AutoRecoverOnReconnect = options.AutoRecoverOnReconnect,
                                      RecoveryTimeoutTicks = Math.Max(0, options.RecoveryTimeoutTicks),
                                      OfflineMaintenanceTicks = options.AutoRecoverOnReconnect ? 0 : Math.Max(0, options.OfflineMaintenanceTicks),
@@ -168,7 +178,7 @@ public sealed class KernelSessionFactory(
         var dispatch = baseCfg.Dispatch with
         {
             K = o.K, KMax = Math.Max(o.K, o.KMax), RetryIncompleteTicks = o.RetryIncompleteTicks, RetryWaitingTicks = o.RetryWaitingTicks,
-            YieldIdleBlockers = o.YieldIdleBlockers, YieldHoldTicks = o.YieldHoldTicks, YieldCooldownTicks = o.YieldCooldownTicks,
+            YieldIdleBlockers = o.YieldIdleBlockers, YieldHoldTicks = o.YieldHoldTicks, YieldCooldownTicks = o.YieldCooldownTicks, YieldGainSeconds = o.YieldGainSeconds,
         };
         var cfg = (baseCfg with { Dispatch = dispatch, Charging = charging, Layer = layer }).Validate();
         var chargers = ChargersOf(map, session.Publication.Codes);
@@ -190,6 +200,7 @@ public sealed class KernelSessionFactory(
             TasksOfJob = gateway.Store.LoadByJobAsync,
             OnManualCheck = runtime.RaiseManualCheckAsync,
             CodeOf = session.Publication.Codes.CodeOf,
+            OneWay = OneWayOf(options.Evasion.OneWay, session.Publication.Codes),
         };
 
         var bridge = new BusinessBridge(map, session.Publication.Codes, business, sessionJobs, coordinator, moves,

@@ -135,7 +135,11 @@ internal sealed class RouteDispatcher
         return null;
     }
 
-    public PlanBasis MakePlanBasis(VehicleRuntime v, IEnumerable<int>? obstacles, IReadOnlySet<int>? excludeSoft = null, int? goalCell = null) {
+    /// <summary>软单向：逆向的一步 → 多算几秒；没有启用为 null</summary>
+    public IReadOnlyDictionary<(int From, int To), double>? Against { get; set; }
+
+    /// <summary>规划依据。gone = 当作已经开走的车（向外扩散时试算用，这样的依据不能拿去提交）</summary>
+    public PlanBasis MakePlanBasis(VehicleRuntime v, IEnumerable<int>? obstacles, IReadOnlySet<int>? excludeSoft = null, int? goalCell = null, IReadOnlySet<int>? gone = null) {
         int now = _ticks.Now;
         _exec.UpdateDelays(now);   // yzc: 编排层 #23：规划前先刷新各车顺延量（不等到下一拍），投影按当前实际进度
         Pose start; int startTick;
@@ -148,7 +152,8 @@ internal sealed class RouteDispatcher
         }
         var obs = obstacles as IReadOnlyCollection<int> ?? obstacles?.ToList();
         var goodsBlocked = _goods.ComputeLoadedGoodsBlocked(start.CellIdx, goalCell, v.Load);
-        var view = new PlanningView(_vehicles, _table, _ledger, _cfg, _map.Layer, now, v.RmsId, MergeObstacles(obs, goodsBlocked), excludeSoft, start.CellIdx);
+        var others = gone is { Count: > 0 } ? _vehicles.Where(x => !gone.Contains(x.Key)).ToDictionary(x => x.Key, x => x.Value) : _vehicles;
+        var view = new PlanningView(others, _table, _ledger, _cfg, _map.Layer, now, v.RmsId, MergeObstacles(obs, goodsBlocked), excludeSoft, start.CellIdx) { Against = Against };
         return new PlanBasis(start, startTick, view, v.Generation, v.Route?.RouteId, v.Route != null ? v.GrantedStep : -1,
                              v.Height, v.Load, obs, excludeSoft, now, goalCell, _goods.Version, goodsBlocked);
     }

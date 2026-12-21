@@ -28,10 +28,11 @@ public enum CommitOutcome { NotCommitted, ConflictNoSideEffect, PersistFailed, C
 /// shk：【P0-A】移动请求的准入信息（原网关 KernelMoveGateway 在单写者外做的首次登记校验，现在随提交消息进循环，与登记、接收同一时刻核对）。
 /// shk：PayloadHash = 请求内容摘要（同号不同内容 → IdempotencyConflict；null 不比较）；三项依据为 null 表示不校验（人工移车）。
 /// shk：ExpectedVehicleBasis = 下决策时该车的依据指纹（VehicleBasis.Of），内核按当前车辆视图重算比对
+/// Service = 到位后要取放货：认领关闭前车所在的通道一直归它
 /// </summary>
 public sealed record MoveAdmission(MoveAuthority Authority, string? PayloadHash = null, int Segment = 0,
                                    long? ExpectedBuildId = null, long? ExpectedConfigVersion = null, long? ExpectedVehicleBasis = null,
-                                   IReadOnlyList<int>? YieldTo = null) {   // 为哪些车让路：规划与许可顺序不把它们的预约当冲突（同死锁避让的豁免口径），实际占用仍然避让
+                                   IReadOnlyList<int>? YieldTo = null, bool Service = false) {   // 为哪些车让路：规划与许可顺序不把它们的预约当冲突（同死锁避让的豁免口径），实际占用仍然避让
     /// <summary>shk：人工移车：不要求认领、不校验依据</summary>
     public static MoveAdmission Manual { get; } = new(MoveAuthority.Manual);
 }
@@ -228,6 +229,18 @@ public interface ISiteRuntime {
 
     /// <summary>只读快照（异步）</summary>
     Task<SiteSnapshot> QueryAsync();
+
+    /// <summary>派车层更新任务占用（选停点用）</summary>
+    Task SetTrafficPlanAsync(TrafficPlan plan);
+
+    /// <summary>给停着的车选一个久停的点。goal = 之后要去的终点；yieldTo = 正等着它让开的车；avoid = 另外不能停的格。选不出返回 null</summary>
+    Task<int?> PickParkingAsync(int rmsId, int? goal, IReadOnlyList<int>? yieldTo, IReadOnlySet<int>? avoid);
+
+    /// <summary>取走攒下的避让统计（按路段）</summary>
+    Task<IReadOnlyList<SegmentStat>> DrainEvasionStatsAsync();
+
+    /// <summary>启用的软单向路段：路段编号 → 是不是格号变大的方向；替换原来的</summary>
+    Task SetOneWayAsync(IReadOnlyDictionary<int, bool> segments);
 
     /// <summary>重置（界面"重置"按钮用）</summary>
     Task ResetAllAsync();

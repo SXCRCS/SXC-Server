@@ -17,13 +17,14 @@ namespace Kean.Domain.Kernel.Strategies;
 //        SoC < 低电量线        不派新任务；空闲立即充，有任务的做完（转空闲）再充
 //        SoC < 工作电量        空闲满 IdleWaitLowSec 秒去充
 //        SoC < 再充线          空闲满 IdleWaitHighSec 秒去充（闲时充电）
+//        本层没有空桩时换桩（SwapOut）：低电量的车来充，桩上电量够了的车让出来，见 Swap
 //        SoC < 同层充电线      且开关打开才允许跨层充电，否则只选同层桩
 //        结束：满电电量（LeaveWhenFull，随后离桩）/ 100%（不离桩，或本次为强制充满）
 //      能量安全口径保留：Eneed = E到桩 + E排队上界；Eavail ≤ k安全×Eneed + E保底 → 不等空闲时间立即充；Eavail < Eneed → Unreachable。
 //      在途车：Eavail − k安全×(E剩余意图 + E意图终点到桩) − E保底 < 0 → EnergyRisk（只通知业务，不覆盖载货路线）。
 //      【偏离接口】Advise 额外接收试算服务（到桩可达与能耗）与业务侧去抖记忆：纯函数不能自带状态。
 
-public enum ChargingLevel { MustCharge, ShouldCharge, Unreachable, EnergyRisk, EnergyUnknown, EndCharging, LeaveCharger }
+public enum ChargingLevel { MustCharge, ShouldCharge, Unreachable, EnergyRisk, EnergyUnknown, EndCharging, LeaveCharger, SwapOut }
 
 /// <param name="FullCharge">本次必须充到 100%（强制充满，或配置为满电不离桩）</param>
 public sealed record ChargingAdvice(int RmsId, ChargingLevel Level, string? ChargerCode, double? EavailWh, double? EneedWh, string Reason, bool FullCharge = false);
@@ -31,8 +32,9 @@ public sealed record ChargingAdvice(int RmsId, ChargingLevel Level, string? Char
 /// <summary>yzc: 业务侧去抖记忆（由执行器按采纳的建议更新），策略只读。</summary>
 /// <param name="IdleSinceUtc">各车从何时起空闲；整体不传 = 不计空闲时间（按已满足处理）</param>
 /// <param name="ForceFull">充电次数已满、下一次必须充到 100% 的车</param>
+/// <param name="ChargingSinceUtc">正在充电的车从何时开始充</param>
 public sealed record ChargingMemory(IReadOnlyDictionary<int, int> LastAdviceTick, IReadOnlyDictionary<int, int> LastUnreachableTick,
-    IReadOnlyDictionary<int, DateTime>? IdleSinceUtc = null, IReadOnlySet<int>? ForceFull = null)
+    IReadOnlyDictionary<int, DateTime>? IdleSinceUtc = null, IReadOnlySet<int>? ForceFull = null, IReadOnlyDictionary<int, DateTime>? ChargingSinceUtc = null)
 {
     public static ChargingMemory Empty { get; } = new(new Dictionary<int, int>(), new Dictionary<int, int>());
 }
@@ -136,9 +138,14 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
                 .ThenBy(o => o.EtoWh)
                 .ThenBy(o => o.Charger.Code, StringComparer.Ordinal)
                 .ToList();
-            if (options.Count == 0)
+            if (options.Count == 0 && !low)
             {
                 if (why is not null) Warn(ChargingLevel.Unreachable, null, null, cross ? "无正常可达充电位（含别层车数已到上限的）" : "本层无正常可达充电位（当前不允许跨层充电）");
+                continue;
+            }
+            if (options.Count == 0)
+            {
+                pending.Add((v, ChargingLevel.MustCharge, avail, soc, why!, options));   // 低电量：没有空桩也往下走，看能不能换桩
                 continue;
             }
             var best = options[0];
@@ -156,16 +163,23 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
         }
 
         // yzc: 选车（§4.4）：MustCharge 先于 ShouldCharge；同级低电量优先；平局 RmsId。每桩 1 台 + 有界排队
+        var swapped = new HashSet<int>();   // 这一轮已经要让桩的车
         var load = snap.Chargers.ToDictionary(ch => ch.Code, ch => (ch.OccupiedByRmsId is null ? 0 : 1) + ch.QueueLength, StringComparer.Ordinal);
         foreach (var p in pending.OrderBy(p => p.Level == ChargingLevel.MustCharge ? 0 : 1).ThenBy(p => p.Soc).ThenBy(p => p.V.RmsId))
         {
             // yzc: 本车自己停着的桩不算被占
             var pick = p.Options.FirstOrDefault(o => load[o.Charger.Code] - (o.Charger.OccupiedByRmsId == p.V.RmsId ? 1 : 0) < 1 + c.MaxQueueLength
                 && capacity.FullLayer(p.V.RmsId, o.Charger.Layer) is null);
+            // 本层没有空桩：先看本层桩上的车能不能让，换桩比跨层快；正在让的就等它走
+            if (p.Soc < c.ChargeThreshold && pick?.Charger.Layer != p.V.Pose.Layer && Swap(p.V, p.Soc) is { } swap)
+            {
+                if (swap.Out is { } o) advices.Add(o);
+                continue;
+            }
             if (pick is null)
             {
                 if (!Cooling(memory.LastUnreachableTick, p.V.RmsId, snap.NowTick, c.CooldownTicks))
-                    advices.Add(new ChargingAdvice(p.V.RmsId, ChargingLevel.Unreachable, null, p.Eavail, null, "可用桩已满（有界排队）"));
+                    advices.Add(new ChargingAdvice(p.V.RmsId, ChargingLevel.Unreachable, null, p.Eavail, null, p.Options.Count > 0 ? "可用桩已满（有界排队）" : _cfg.Layer.AllowChangeLayer && c.CrossLayerCharge ? "无正常可达充电位（含别层车数已到上限的），桩上的车也还不能让" : "本层无正常可达充电位（当前不允许跨层充电），桩上的车也还不能让"));
                 continue;
             }
             load[pick.Charger.Code]++;
@@ -174,6 +188,24 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
             advices.Add(new ChargingAdvice(p.V.RmsId, p.Level, pick.Charger.Code, p.Eavail, pick.EtoWh + ChargerReach.QueueWh(pick.Charger, c), p.Why, full));
         }
         return advices.OrderBy(a => a.RmsId).ToList();
+
+        // 来车低于保护线：桩上的车到 SwapUrgentSoc 就让；低于低电量线：到 SwapSoc 又充够时间才让，免得两台车来回换，强制充满的不让。返回 null = 换不了；Out 为 null = 桩上的车正要走，等着就行
+        (ChargingAdvice? Out, int Rms)? Swap(StrategyVehicle v, double soc)
+        {
+            bool urgent = soc < c.ProtectSoc;
+            foreach (var ch in snap.Chargers.Where(ch => ch.Healthy && ch.Layer == v.Pose.Layer).OrderBy(ch => ch.Code, StringComparer.Ordinal))
+            {
+                if (snap.Vehicles.FirstOrDefault(x => x.RmsId != v.RmsId && x.RmsId == ch.OccupiedByRmsId && (x.Pose.Layer, x.Pose.CellIdx) == (ch.Layer, ch.CellIdx)) is not { } on || swapped.Contains(on.RmsId)) continue;
+                if (on.ActiveClaimJobId is not null && on.ActivePurpose != DispatchPurpose.Charging) return (null, on.RmsId);
+                if (on.ActivePurpose != DispatchPurpose.Charging || on.RouteId is not null || on.State is not (VehicleState.Idle or VehicleState.Working) || EnergyEstimator.Of(on, snap, c).SocPercent is not double has) continue;
+                bool full = JobRules.IsFullChargeJob(on.ActiveClaimJobId);
+                double minutes = memory.ChargingSinceUtc?.TryGetValue(on.RmsId, out var since) == true ? (snap.NowUtc - since).TotalMinutes : 0;
+                if (urgent ? has < c.SwapUrgentSoc : full || has < c.SwapSoc || minutes < c.SwapMinMinutes) continue;
+                swapped.Add(on.RmsId);
+                return (new ChargingAdvice(on.RmsId, ChargingLevel.SwapOut, ch.Code, null, null, $"电量 {has:F0}%，桩 {ch.Code} 让给电量 {soc:F0}% 的车{v.RmsId}"), on.RmsId);
+            }
+            return null;
+        }
     }
 
     private static bool Cooling(IReadOnlyDictionary<int, int> last, int rms, int now, int cooldown) =>
