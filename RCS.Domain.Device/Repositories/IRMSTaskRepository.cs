@@ -342,11 +342,11 @@ namespace Kean.Domain.Device.Repositories
 
 
         /// <summary>
-        ///手动删除
+        ///人工结束任务：999 完成，900 取消，901 人工完成（没绑车的）；remark 不为空时一起写备注
         /// </summary>
         /// <param name="taskId"></param>
         /// <returns></returns>
-        Task<bool> updateRmsStatusBayHand(long taskId, int status);
+        Task<bool> updateRmsStatusBayHand(long taskId, int status, string remark = null);
 
 
         Task<bool> updateRmsStatusAndCancle(RMSTasks taskId);

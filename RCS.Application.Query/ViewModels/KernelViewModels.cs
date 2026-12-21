@@ -102,7 +102,7 @@ namespace Kean.Application.Query.ViewModels
         public int? TaskLevel { get; set; }
         /// <summary>工单类型 task_kind：0 倒库 1 入库 2 出库 3 移库 4 站台移库 5 换层 97 开始充电 98 结束充电 99 前往充电 100 手工避让</summary>
         public int? TaskKind { get; set; }
-        /// <summary>工单状态 rms_tasks.status：0 待派车 1 空车去起点 2 取货 3 载货去终点 4 放货；600 改车 900 取消</summary>
+        /// <summary>工单状态 rms_tasks.status：0 待派车 1 空车去起点 2 取货 3 载货去终点 4 放货；600 改车 900 取消 901 人工完成</summary>
         public int? TaskStatus { get; set; }
         /// <summary>现在不能执行的原因 rms_tasks.remark：JSON { code, cell, barcode, rmsId }，由前端按语言翻译；"-" = 没有</summary>
         public string Remark { get; set; }
@@ -145,6 +145,12 @@ namespace Kean.Application.Query.ViewModels
         public string OperatorId { get; set; }
         public string Reason { get; set; }
         public string AuthorizationState { get; set; }
+        /// <summary>目标格码（取自 evidence_json）</summary>
+        public string Cell { get; set; }
+        /// <summary>目标层（取自 evidence_json）</summary>
+        public int? Layer { get; set; }
+        /// <summary>执行结果或被拒原因（取自 evidence_json）</summary>
+        public string Message { get; set; }
         public DateTime RequestedAtUtc { get; set; }
     }
 

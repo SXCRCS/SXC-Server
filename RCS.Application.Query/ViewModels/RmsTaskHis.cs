@@ -36,7 +36,7 @@ namespace Kean.Application.Query.ViewModels
 
         public string OriginPalletBarcode { get; set; }
 
-        /// <summary>结束状态：999 完成，900 取消</summary>
+        /// <summary>结束状态：999 完成，900 取消，901 人工完成</summary>
         public int Status { get; set; }
 
         public string Remark { get; set; }

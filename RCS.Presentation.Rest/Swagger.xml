@@ -375,6 +375,9 @@
         <member name="P:Kean.Presentation.Rest.Controllers.KernelController.ManualRequest.Loaded">
             <summary>人工确认货在不在车上（ResendJob 必填）</summary>
         </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.KernelController.GetUserOpHistory(System.String,System.String,System.String,System.String,System.Nullable{System.DateTimeOffset},System.Nullable{System.DateTimeOffset},System.Int32,System.Int32)">
+            <summary>业务操作日志页：人工操作记录按条件分页查询，时间须带时区</summary>
+        </member>
         <member name="T:Kean.Presentation.Rest.Controllers.LogsController">
             <summary>
             日志服务
@@ -1517,6 +1520,9 @@
         </member>
         <member name="F:Kean.Presentation.Rest.Menus.RmsTaskHis">
             <summary>四向车工单记录</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.UserOps">
+            <summary>业务操作日志</summary>
         </member>
         <member name="F:Kean.Presentation.Rest.Menus.Dispatch">
             <summary>四向车调度台</summary>

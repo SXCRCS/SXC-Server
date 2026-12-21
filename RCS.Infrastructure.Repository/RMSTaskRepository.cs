@@ -642,10 +642,12 @@ namespace Kean.Infrastructure.Repository
             }
             return result;
         }
-        public async Task<bool> updateRmsStatusBayHand(long taskId, int status)
+        public async Task<bool> updateRmsStatusBayHand(long taskId, int status, string remark = null)
         {
-            var num = await database.From<rms_tasks>().Where(s => s.Task_no == taskId)
-                    .Update(new { status = status });
+            var row = database.From<rms_tasks>().Where(s => s.Task_no == taskId);
+            var num = remark == null
+                ? await row.Update(new { status })
+                : await row.Update(new { status, remark });
             bool result = false;
             if (num != 0)
             {

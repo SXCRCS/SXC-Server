@@ -3,6 +3,7 @@ using Kean.Application.Command.ViewModels;
 using Kean.Application.Query.Interfaces;
 using Kean.Domain;
 using Microsoft.AspNetCore.Mvc;
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -120,5 +121,15 @@ namespace Kean.Presentation.Rest.Controllers
         [HttpGet("user-ops")]
         public async Task<IActionResult> GetUserOps([FromQuery] string siteId = null, [FromQuery] int? limit = 100) =>
             Ok(await kernelQueryService.GetUserOps(siteId, limit));
+
+        /// <summary>业务操作日志页：人工操作记录按条件分页查询，时间须带时区</summary>
+        [HttpGet("user-ops/history"), Menu(Menus.UserOps)]
+        public async Task<IActionResult> GetUserOpHistory([FromQuery] string opType, [FromQuery] string state, [FromQuery] string operatorId,
+            [FromQuery] string keyword, [FromQuery] DateTimeOffset? from, [FromQuery] DateTimeOffset? to, [FromQuery] int offset = 0, [FromQuery] int limit = 20)
+        {
+            if (offset < 0 || limit is < 1 or > 20000) return BadRequest(new { message = "offset 不能小于 0，limit 须在 1~20000 之间" });
+            var (items, total) = await kernelQueryService.GetUserOpHistory(opType, state, operatorId, keyword, from?.UtcDateTime, to?.UtcDateTime, offset, limit);
+            return Ok(new { items, total });
+        }
     }
 }

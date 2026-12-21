@@ -183,8 +183,9 @@ namespace Kean.Application.Command.Interfaces
         /// 完成指令
         /// </summary>
         /// <param name="id">指令标识</param>
+        /// <param name="operator">完成人</param>
         /// <returns>失败信息</returns>
-        Task<(Failure Failure, int Control, string Barcode, bool Whole)> CompleteInstruction(int id);
+        Task<(Failure Failure, int Control, string Barcode, bool Whole)> CompleteInstruction(int id, string @operator);
 
         /// <summary>
         /// 启停设备

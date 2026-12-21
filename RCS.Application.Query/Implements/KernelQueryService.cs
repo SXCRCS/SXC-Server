@@ -6,6 +6,7 @@ using Kean.Infrastructure.Database.Repository.Default.Entities;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 
 namespace Kean.Application.Query.Implements
@@ -199,7 +200,32 @@ namespace Kean.Application.Query.Implements
             var schema = database.From<wcs_user_op>().Lock(Infrastructure.Database.Lock.NoLock);
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             var rows = await schema.OrderBy(x => x.op_id, Order.Descending).Take(Window(limit, 100)).Select();
-            return rows.Select(r => new KernelUserOpView
+            return rows.Select(UserOpView).ToList();
+        }
+
+        public async Task<(IEnumerable<KernelUserOpView> Items, int Total)> GetUserOpHistory(string opType, string state, string operatorId, string keyword,
+            DateTime? fromUtc, DateTime? toUtc, int offset, int limit)
+        {
+            ISchema<wcs_user_op> Schema()
+            {
+                var schema = database.From<wcs_user_op>().Lock(Infrastructure.Database.Lock.NoLock);
+                if (!string.IsNullOrWhiteSpace(opType)) schema = schema.Where(x => x.op_type == opType);
+                if (!string.IsNullOrWhiteSpace(state)) schema = schema.Where(x => x.authorization_state == state);
+                if (!string.IsNullOrWhiteSpace(operatorId)) schema = schema.Where(x => x.operator_id.Contains(operatorId));
+                if (!string.IsNullOrWhiteSpace(keyword)) schema = schema.Where(x => x.target_id.Contains(keyword) || x.evidence_json.Contains(keyword));
+                if (fromUtc.HasValue) schema = schema.Where(x => x.requested_at_utc >= fromUtc.Value);
+                if (toUtc.HasValue) schema = schema.Where(x => x.requested_at_utc < toUtc.Value);
+                return schema;
+            }
+            var rows = await Schema().OrderBy(x => x.op_id, Order.Descending).Page(offset, limit).Select();
+            var total = (int)(await Schema().Single(x => new { Count = Function.Count(x.op_id) })).Count;
+            return (rows.Select(UserOpView).ToList(), total);
+        }
+
+        private static KernelUserOpView UserOpView(wcs_user_op r)
+        {
+            var evidence = Evidence(r.evidence_json);
+            return new KernelUserOpView
             {
                 OpId = r.op_id,
                 SiteId = r.site_id,
@@ -210,8 +236,22 @@ namespace Kean.Application.Query.Implements
                 OperatorId = r.operator_id,
                 Reason = r.reason,
                 AuthorizationState = r.authorization_state,
+                Cell = evidence?.Cell,
+                Layer = evidence?.Layer,
+                Message = evidence?.Message,
                 RequestedAtUtc = DateTime.SpecifyKind(r.requested_at_utc, DateTimeKind.Utc),
-            }).ToList();
+            };
+        }
+
+        // evidence_json 里页面要显示的几项；内容不是合法 JSON 时只是不显示，不影响整页
+        private sealed record UserOpEvidence(string Cell, int? Layer, string Message);
+
+        private static readonly JsonSerializerOptions EvidenceOptions = new(JsonSerializerDefaults.Web);
+
+        private static UserOpEvidence Evidence(string json)
+        {
+            try { return string.IsNullOrWhiteSpace(json) ? null : JsonSerializer.Deserialize<UserOpEvidence>(json, EvidenceOptions); }
+            catch (JsonException) { return null; }
         }
 
         private const int MaxWindow = 500;

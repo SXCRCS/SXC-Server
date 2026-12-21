@@ -70,7 +70,7 @@ var rmsRepo = Fake<IRMSTaskRepository>((m, a) =>
     switch (m)
     {
         case "GetRmsTaskByTaskNo": return Task.FromResult(rms.GetValueOrDefault((long)a[0]));
-        case "updateRmsStatusBayHand": rms[(long)a[0]].status = (int)a[1]; return Task.FromResult(true);
+        case "updateRmsStatusBayHand": rms[(long)a[0]].status = (int)a[1]; if (a[2] != null) rms[(long)a[0]].remark = (string)a[2]; return Task.FromResult(true);
         case "UpdateAsyncTaskLevel":
             var t = (RMSTasks)a[0];
             if (rms.TryGetValue(t.Task_no, out var row)) row.task_level = t.task_level;
@@ -166,14 +166,32 @@ var rejected = new List<string>();
 var completeBus = Fake<ICommandBus>((m, a) => { rejected.Add(m); return Task.CompletedTask; });
 var kernel = Fake<Kean.Domain.Shared.IKernelManualPort>((m, a) => m is "get_IsActive" or "Manages" ? true : throw new NotSupportedException(m));
 Task Complete(int id) => ((IRequestHandler<ManualCompleteCommand>)new ManualCompleteCommandHandler(NullLogger<ManualCompleteCommandHandler>.Instance, completeBus, devices, instructionRepo, wms, rmsRepo, cellRepo, kernel))
-    .Handle(new ManualCompleteCommand { Id = id }, default);
+    .Handle(new ManualCompleteCommand { Id = id, Operator = "zhang" }, default);
 Accepted("OUT11", 2001, rmsId: 1001);
 await Complete(-2001);
 Check(rejected.Count == 1 && instructions.Count == 1 && rms[2001].status == 0, "车还在做的任务：不能人工完成");
 rms[2001].Rms_Id = 0;   // 取货空后内核已解绑
 rms[2001].status = 2;
 await Complete(-2001);
-Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 900 && log.Last() == $"WMS.Complete {io["OUT11"]["Id"]}", "取货空已解绑：完成指令组，作业作废，WMS 收到完成");
+Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 && rms[2001].remark == "完成人：zhang" && log.Last() == $"WMS.Complete {io["OUT11"]["Id"]}", "取货空已解绑：完成指令组，作业作废，WMS 收到完成");
+
+// ---------- 出库已解绑，货已人工放到输送机：完成四向车段，后面的输送段继续 ----------
+{
+    int order = (int)io["OUT11"]["Id"];
+    instructions.Clear(); log.Clear();
+    instructions.Add(new Instruction { Id = 2001, Number = 2001, Task = order, Index = 0, Type = InstructionType.LanewayVirtual, State = InstructionState.Sent, OriginalDevice = "1801" });
+    instructions.Add(new Instruction { Id = 2002, Number = 2002, Task = order, Index = 1, Type = InstructionType.ConveyorSend, State = InstructionState.Created, OriginalDevice = "12004" });
+    rms[2001].status = 3; rms[2001].remark = null;
+    await Complete(2001);
+    Check(instructions.Select(i => i.State).SequenceEqual([InstructionState.Completed, InstructionState.Ready]) && rms[2001].status == 901 && log.SequenceEqual([$"WMS.VehicleComplete {order}"]),
+        "完成本段：输送段置 Ready，工单记人工完成，WMS 收到四向车已放货（12），不报整单完成");
+    // 入库：四向车是最后一段，完成本段就是整单完成
+    instructions.Clear(); log.Clear();
+    instructions.Add(new Instruction { Id = 2002, Number = 2002, Task = order, Index = 0, Type = InstructionType.ConveyorSend, State = InstructionState.Completed, OriginalDevice = "12004" });
+    instructions.Add(new Instruction { Id = 2001, Number = 2001, Task = order, Index = 1, Type = InstructionType.LanewayVirtual, State = InstructionState.Sent, OriginalDevice = "1801" });
+    await Complete(2001);
+    Check(instructions.Count == 0 && log.SequenceEqual([$"WMS.Complete {order}"]), "四向车是最后一段：完成后整组结束，WMS 收到完成");
+}
 
 // ---------- 固定设备任务页：取消本段 / 取消整单 ----------
 {
@@ -248,6 +266,9 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 900 
     steps.Clear();
     await repo.CompleteTaskAndAdvanceInstructionsAsync(ended);
     Check(steps.SequenceEqual(["ArchiveRmsTask 3001 999", "CompleteInstructionsTask", "DeleteRmsTask"]), "完成工单：按已完成（999）归档，再删行");
+    steps.Clear();
+    await repo.CancelTaskRecordsAsync(ended with { Status = 901 });
+    Check(steps[0] == "ArchiveRmsTask 3001 901", "人工完成的工单：按人工完成（901）归档，不记成取消");
 
     // 内核取消：指令组和业务单一起结束；人工删除 / 完成指令引起的取消不再动指令组
     var freed = new List<string>();

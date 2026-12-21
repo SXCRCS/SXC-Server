@@ -351,9 +351,9 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.DeleteInstruction 方法
          */
-        public async Task<(Failure Failure, int Control, string Barcode, bool Whole)> CompleteInstruction(int id)
+        public async Task<(Failure Failure, int Control, string Barcode, bool Whole)> CompleteInstruction(int id, string @operator)
         {
-            var command = new ManualCompleteCommand { Id = id };
+            var command = new ManualCompleteCommand { Id = id, Operator = @operator };
             await commandBus.Execute(command);
             return (notification.FirstOrDefault(), command.Control, command.Barcode, id < 0);
         }

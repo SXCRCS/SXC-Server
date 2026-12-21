@@ -1,4 +1,5 @@
 using Kean.Application.Query.ViewModels;
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 
@@ -16,5 +17,8 @@ namespace Kean.Application.Query.Interfaces
         Task<IEnumerable<KernelJobView>> GetJobs(string siteId, bool activeOnly = true, int? limit = 200);
         Task<IEnumerable<KernelAlarmView>> GetAlarms(string siteId, int? rmsId = null, int? limit = 100);
         Task<IEnumerable<KernelUserOpView>> GetUserOps(string siteId, int? limit = 100);
+        /// <summary>人工操作记录分页查询，按时间倒序；时间为 UTC，keyword 模糊匹配对象编号和参数（车号 / 格码 / 作业号）</summary>
+        Task<(IEnumerable<KernelUserOpView> Items, int Total)> GetUserOpHistory(string opType, string state, string operatorId, string keyword,
+            DateTime? fromUtc, DateTime? toUtc, int offset, int limit);
     }
 }

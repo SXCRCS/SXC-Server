@@ -65,7 +65,7 @@ internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms, IMapper mapp
     {
         DateTime begin = Midnight(from), until = Midnight(to.AddDays(1));
         var tasks = (await database.From<rms_tasks_his>().Lock(Infrastructure.Database.Lock.NoLock)
-            .Where(h => h.end_time >= begin && h.end_time < until && h.status != 900)   // 取消的不算车任务
+            .Where(h => h.end_time >= begin && h.end_time < until && h.status != 900 && h.status != 901)   // 取消和人工完成的不算车任务
             .OrderBy(h => h.end_time, Order.Descending)
             .OrderBy(h => h.Task_id, Order.Descending)
             .Take(Window + 1)

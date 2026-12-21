@@ -99,9 +99,10 @@ namespace Kean.Presentation.Rest.Controllers
             (Failure Failure, int Control, string Barcode, bool Whole) result;
             try
             {
+                var account = (await identityQueryService.GetUser(session))?.Account;
                 result = forward ?
-                    await deviceCommandService.CompleteInstruction(id) :
-                    await deviceCommandService.DeleteInstruction(id, (await identityQueryService.GetUser(session))?.Account);
+                    await deviceCommandService.CompleteInstruction(id, account) :
+                    await deviceCommandService.DeleteInstruction(id, account);
             }
             catch (Exception ex)
             {

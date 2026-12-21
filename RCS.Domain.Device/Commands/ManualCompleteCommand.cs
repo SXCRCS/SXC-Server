@@ -13,6 +13,11 @@ namespace Kean.Domain.Device.Commands
         public int Id { get; set; }
 
         /// <summary>
+        /// 完成人（记入四向车工单历史）
+        /// </summary>
+        public string Operator { get; set; }
+
+        /// <summary>
         /// 控制单号（写操作日志用，0 = 没有关联控制单）
         /// </summary>
         [Output]

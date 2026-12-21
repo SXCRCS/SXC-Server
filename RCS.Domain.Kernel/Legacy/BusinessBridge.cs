@@ -185,7 +185,7 @@ public sealed class BusinessBridge
     {
         var controls = await _repo.OpenControlsAsync().ConfigureAwait(false);
         var orders = controls.GroupBy(c => c.ControlId).ToDictionary(g => g.Key, g => g.First().Order);
-        var rows = _rows.Values.Where(r => r.Status != 900).ToList();
+        var rows = _rows.Values.Where(r => !r.Ended).ToList();
         var picked = rows.Where(r => r.Status == 3 || r.Status == 4).Select(r => r.RelativeTaskNo).ToHashSet();   // 已取走：起点不再算待出库
         var incoming = new Dictionary<int, PlannedCargo>();
         var outgoing = new Dictionary<int, PlannedCargo>();
@@ -255,7 +255,7 @@ public sealed class BusinessBridge
         string jobId = JobIdOf(r.TaskNo);
         // 作业已建但 job_id 没写上：不再看业务状态，先补绑（期间作业可能已派出，业务也可能已取消 / 改车，绑上后按已入池的行处理）
         if (_jobs.Get(jobId) is { Status: not (JobStatus.Completed or JobStatus.Cancelled) }) return jobId;
-        if (r.Status == 900)   // 还没入池就取消：没有作业要收，直接删行
+        if (r.Ended)   // 还没入池就取消或人工完成：没有作业要收，直接删行
         {
             await _repo.CancelledAsync(r).ConfigureAwait(false);
             Forget(r);
@@ -299,21 +299,21 @@ public sealed class BusinessBridge
         Abortable = true,
     };
 
-    /// <summary>shk：已入池的业务行：处理取消（900）/ 改车（600），以及作业库里查不到或已作废的作业【迁移方案§2.3.12 E-3】</summary>
+    /// <summary>shk：已入池的业务行：处理取消（900）/ 人工完成（901）/ 改车（600），以及作业库里查不到或已作废的作业【迁移方案§2.3.12 E-3】</summary>
     private async Task BoundRowAsync(BusinessTask r)
     {
         var j = _jobs.Get(r.JobId!);
         int now = _nowTick();
-        if (r.Status == 900 || j?.Status == JobStatus.Cancelled)
+        if (r.Ended || j?.Status == JobStatus.Cancelled)
         {
-            var res = j is null || j.Status == JobStatus.Cancelled ? null : await _coordinator.CancelJobAsync(r.JobId!, now, false, $"业务取消（rms_tasks {r.TaskNo} status = 900）").ConfigureAwait(false);
+            var res = j is null || j.Status == JobStatus.Cancelled ? null : await _coordinator.CancelJobAsync(r.JobId!, now, false, $"业务取消（rms_tasks {r.TaskNo} status = {r.Status}）").ConfigureAwait(false);
             j = _jobs.Get(r.JobId!);
             if (j is null || j.Status == JobStatus.Cancelled)
             {
                 await _repo.CancelledAsync(r, _cancelledBy.GetValueOrDefault(r.JobId!)).ConfigureAwait(false);
                 NoteCancelledBy(r.JobId!, null);
                 Forget(r);
-                Event($"取消 {r.JobId}：作业已作废，业务行已删除");
+                Event($"{(r.Status == 901 ? "人工完成" : "取消")} {r.JobId}：作业已作废，业务行已删除");
             }
             else if (res is { State: CancelJobState.Rejected })
                 Warn($"cancel:{r.TaskNo}", $"rms_tasks {r.TaskNo} 取消被拒：{res.Reason}");
@@ -467,8 +467,8 @@ public sealed class BusinessBridge
     private static string ManualText(JobRecord j, BusinessTask r) => j switch
     {
         { ClaimedBy: int rms } => $"车 {rms} 停在第 {StepOf(j, r)} 步（{StepName(StepOf(j, r))}），请到现场核对后处理",
-        { Segment: 1 } => $"起点 {r.StartCell} 没有取到货（取货空），请核对后完成指令组",
-        _ => "已与车解绑，请核对货物位置后重新绑车，或完成 / 删除指令组",
+        { Segment: 1 } => $"起点 {r.StartCell} 没有取到货（取货空），请核对后人工完成",
+        _ => "已与车解绑，请核对货物位置后重新绑车，或人工完成 / 取消",
     };
 
     /// <summary>待人工的搬运作业停在第几步：取自 rms_tasks.status（2 取货、3 载货去终点、4 放货）；第 1 步出问题自动退回排队，不会停在那里</summary>

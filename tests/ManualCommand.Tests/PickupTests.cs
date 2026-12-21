@@ -55,7 +55,7 @@ static class PickupTests
             s.Table.Add(3, Start, End);
             await s.RunUntilAsync(() => s.Table.Done.Contains(3));
             check(s.Car.Rejected == 0, "起点没货：同一台车接着做下一单");
-            s.Table.Set(2, r => r with { Status = 900 });
+            s.Table.Set(2, r => r with { Status = 901 });   // 人工完成
             await s.RunUntilAsync(() => s.Store.Get("RMS-2")!.Status == JobStatus.Cancelled && !s.Table.Has(2));
             check(true, "起点没货：业务取消后作业作废、业务行删除");
         }

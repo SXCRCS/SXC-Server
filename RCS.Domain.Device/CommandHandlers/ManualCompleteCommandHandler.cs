@@ -73,8 +73,8 @@ namespace Kean.Domain.Device.CommandHandlers
                             var task =  await  rMSTaskRepository.GetRmsTaskByTaskNo(item.Number);
                             if (task != null)
                             {
-                                // 有车的标 999 再清车锁；没车的（排队中、取货空已解绑）标 900，由内核作废作业并删行，否则指令没了车还会去做
-                                var re = await rMSTaskRepository.updateRmsStatusBayHand(item.Number, task.Rms_Id != 0 ? 999 : 900);
+                                // 有车的标 999 再清车锁；没车的（排队中、已解绑）标 901 人工完成，由内核作废作业并归档删行，否则指令没了车还会去做
+                                var re = await rMSTaskRepository.updateRmsStatusBayHand(item.Number, task.Rms_Id != 0 ? 999 : 901, $"完成人：{command.Operator}");
                                 if (re && task.Rms_Id != 0)
                                 {
                                    await cellCommonRepository.UpdateRunStatusRms(task.Rms_Id);
@@ -135,8 +135,8 @@ namespace Kean.Domain.Device.CommandHandlers
                             var task = await rMSTaskRepository.GetRmsTaskByTaskNo(instruction.Number);
                             if (task != null)
                             {
-                                // 有车的标 999 再清车锁；没车的（排队中、取货空已解绑）标 900，由内核作废作业并删行，否则指令没了车还会去做
-                                var re = await rMSTaskRepository.updateRmsStatusBayHand(instruction.Number, task.Rms_Id != 0 ? 999 : 900);
+                                // 有车的标 999 再清车锁；没车的（排队中、已解绑）标 901 人工完成，由内核作废作业并归档删行，否则指令没了车还会去做
+                                var re = await rMSTaskRepository.updateRmsStatusBayHand(instruction.Number, task.Rms_Id != 0 ? 999 : 901, $"完成人：{command.Operator}");
                                 if (re && task.Rms_Id != 0)
                                 {
                                     await cellCommonRepository.UpdateRunStatusRms(task.Rms_Id);
@@ -153,6 +153,11 @@ namespace Kean.Domain.Device.CommandHandlers
                             if (next is { State: InstructionState.Created })
                             {
                                 await instructionRepository.UpdateState(next.Id, InstructionState.Ready);
+                            }
+                            // 和车正常放货一样报 12，同时清掉控制单上的待人工原因
+                            if (instruction.Type == InstructionType.LanewayVirtual)
+                            {
+                                await interfaceService.SyncOutput("WMS", "VehicleComplete", instruction.Task.ToString(), null, null);
                             }
                         }
                         else

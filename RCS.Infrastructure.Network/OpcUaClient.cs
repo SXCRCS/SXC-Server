@@ -111,7 +111,7 @@ namespace Kean.Infrastructure.Network
                     }
                 },
                 //OPC UA 客户端传输层配额  限制客户端 和 服务端之间的消息包大小 数据长度  单位是毫秒  字节
-                //OperationTimeout 100分钟- 客户端发出请求，超过这个时间没有收到服务端应答，直接判定超时，返回 `Bad_Timeout`。
+                //OperationTimeout 10秒- 客户端发出请求，超过这个时间没有收到服务端应答，直接判定超时，返回 `Bad_Timeout`。
                 //注意：只管单次 RPC 调用，**不是会话超时(SessionTimeout) * *。
                 //MaxStringLength  OPC UA 里 `String` 类型节点，解码时如果字符串字节超过这个值 → 直接拒绝、抛错误
                 //MaxByteStringLength 对应 OPC UA `ByteString` 类型（原始二进制、blob）。
@@ -120,7 +120,7 @@ namespace Kean.Infrastructure.Network
                 //MaxBufferSize **底层传输分片缓冲区大小**，TCP 通道的单块分片 buffer
                 TransportQuotas = new TransportQuotas
                 {
-                    OperationTimeout = 6000000,
+                    OperationTimeout = 10000,
                     MaxStringLength = int.MaxValue,
                     MaxByteStringLength = int.MaxValue,
                     MaxArrayLength = 65535,

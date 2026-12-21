@@ -222,13 +222,13 @@ namespace Kean.Infrastructure.Repository
             await wms.From<IO_CONTROL>().Where(c => c.CONTROL_ID == controlId).Update(new { END_DEVICE_CODE = cell.cell_code }).ConfigureAwait(false);
         }
 
-        /// <summary>取消任务：删除所在指令组，归档到 rms_tasks_his（状态 900），删除小任务与 rms_tasks 行；返回是否删了指令组</summary>
+        /// <summary>取消任务：删除所在指令组，归档到 rms_tasks_his（900 取消，901 人工完成），删除小任务与 rms_tasks 行；返回是否删了指令组</summary>
         public async Task<bool> CancelTaskRecordsAsync(BusinessTask task)
         {
             var model = Model(task);
             // 删指令前要记流程快照，快照从 rms_tasks 取作业号，所以先删指令组再删行
             bool ended = await DeleteInstructionGroupAsync(task).ConfigureAwait(false);
-            await rmsTasksHis.ArchiveRmsTask(task.TaskNo, DateTime.Now, 900).ConfigureAwait(false);
+            await rmsTasksHis.ArchiveRmsTask(task.TaskNo, DateTime.Now, task.Status == 901 ? 901 : 900).ConfigureAwait(false);
             await rmsInstructions.DeleteInstructionsFinshTask(model).ConfigureAwait(false);
             await rmsTasks.DeleteRmsTask(model).ConfigureAwait(false);
             return ended;
