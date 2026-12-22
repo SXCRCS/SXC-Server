@@ -12,7 +12,8 @@ namespace Kean.Presentation.Rest.Controllers
     [ApiController, Route("api/devices")]
     public class DevicesController(
         Application.Command.Interfaces.IDeviceService deviceCommandService, // 设备命令服务
-        Application.Query.Interfaces.IDeviceService deviceQueryService      // 设备查询服务
+        Application.Query.Interfaces.IDeviceService deviceQueryService,     // 设备查询服务
+        Application.Query.Interfaces.IIdentityService identityQueryService
     ) : ControllerBase
     {
         /// <summary>
@@ -77,16 +78,17 @@ namespace Kean.Presentation.Rest.Controllers
         [Log("人工设备操作", Data = ["command"])]
         public async Task<IActionResult> ManualCreate(
             [FromRoute] string id,
-            [FromMember] string command)
+            [FromMember] string command,
+            [FromMiddleware] int session)
         {
             Failure failure;
             switch (command)
             {
                 case "enable":
-                    failure = await deviceCommandService.EnableDevice(id, true);
+                    failure = await deviceCommandService.EnableDevice(id, true, (await identityQueryService.GetUser(session))?.Account);
                     break;
                 case "disable":
-                    failure = await deviceCommandService.EnableDevice(id, false);
+                    failure = await deviceCommandService.EnableDevice(id, false, (await identityQueryService.GetUser(session))?.Account);
                     break;
                 case "acknowledge":
                     failure = await deviceCommandService.AcknowledgeDevice(id);

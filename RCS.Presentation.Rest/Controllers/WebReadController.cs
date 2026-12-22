@@ -76,6 +76,10 @@ public sealed class WebReadController(IWebReadSite scope, KernelOptions options,
             ? Ok(await query.GetOrdersAsync(r.From, r.To, stop))
             : InvalidParameters(), "from", "to");
 
+    [HttpGet("device/corridors"), Menu(Menus.DeviceRoute)]
+    public Task<IActionResult> Corridors([FromServices] IRouteCorridorQuery query) =>
+        Read(false, async (site, stop) => Ok(await query.GetAsync(site, stop)));
+
     [HttpGet("kernel/flows"), Menu(Menus.Dispatch)]
     public Task<IActionResult> KernelFlows([FromServices] IKernelFlowQuery query, [FromQuery] int limit = 50) =>
         Read(false, async (site, stop) =>

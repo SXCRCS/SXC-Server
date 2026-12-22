@@ -23,5 +23,7 @@ namespace Kean.Presentation.Rest
         public const string Dispatch = "/device/vtask";
         /// <summary>业务单据</summary>
         public const string Orders = "/device/vcontrol";
+        /// <summary>路径状态（出入库通路）</summary>
+        public const string DeviceRoute = "/device/deviceroute";
     }
 }

@@ -20,6 +20,11 @@ namespace Kean.Domain.Device.Commands
         public string Enabled { get; set; }
 
         /// <summary>
+        /// 操作人账号（写入路径变化记录）
+        /// </summary>
+        public string Operator { get; set; }
+
+        /// <summary>
         /// 验证项
         /// </summary>
         protected override void Validation()

@@ -50,7 +50,7 @@ namespace Kean.Domain.Device.CommandHandlers
                         {
                             if (!disabled.Any(d => d.Routes.Contains(item)))
                             {
-                                await deviceRepository.EnableRoutes(item);
+                                await deviceRepository.EnableRoutes([item], "device", command.Operator, device.Id);
                             }
                         }
                     }
@@ -60,7 +60,7 @@ namespace Kean.Domain.Device.CommandHandlers
                     await deviceRepository.DisableDevice(device.Id);
                     if (device.Routes.Any())
                     {
-                        await deviceRepository.DisableRoutes([.. device.Routes]);
+                        await deviceRepository.DisableRoutes([.. device.Routes], "device", command.Operator, device.Id);
                     }
                 }
                 // 读下位机

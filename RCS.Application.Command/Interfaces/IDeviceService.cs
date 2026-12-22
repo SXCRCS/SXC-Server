@@ -177,7 +177,7 @@ namespace Kean.Application.Command.Interfaces
         /// <param name="intFlag"></param>
         /// <param name="status"></param>
         /// <returns></returns>
-        Task<Failure> UpdateRouteStatus(int id,int intFlag,string status);
+        Task<Failure> UpdateRouteStatus(int id, int intFlag, string status, string @operator = null);
 
         /// <summary>
         /// 完成指令
@@ -193,7 +193,7 @@ namespace Kean.Application.Command.Interfaces
         /// <param name="id">设备号</param>
         /// <param name="enabled">可用性</param>
         /// <returns>失败信息</returns>
-        Task<Failure> EnableDevice(string id, bool enabled);
+        Task<Failure> EnableDevice(string id, bool enabled, string @operator = null);
 
         /// <summary>
         /// 应答设备

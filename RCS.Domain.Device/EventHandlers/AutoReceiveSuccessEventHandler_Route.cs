@@ -97,7 +97,7 @@ namespace Kean.Domain.Device.EventHandlers
                                 if (route?.Healthy == false && _routeNodes[item].All(n => !errorDevices.ContainsKey(n)))
                                 {
                                     //路径不健康了 权重会变大
-                                    await deviceRepository.UpdateRoute(item, true);
+                                    await deviceRepository.UpdateRoute(item, true, @event.Device.Id, "recovered", null);
                                 }
                             }
                         }
@@ -121,9 +121,11 @@ namespace Kean.Domain.Device.EventHandlers
                         // 当设备转为报警或离线状态时，关联路径将变为不健康状态
                         if (@event.Device.State != DeviceState.Error && @event.Device.State != DeviceState.Offline)
                         {
+                            var healthState = @event.State == DeviceState.Error ? "fault" : "offline";
+                            int? errCode = @event.State == DeviceState.Error && @event.Error is > 0 ? (int)@event.Error.Value : null;
                             foreach (var item in @event.Device.Routes)
                             {
-                                await deviceRepository.UpdateRoute(item, false);
+                                await deviceRepository.UpdateRoute(item, false, @event.Device.Id, healthState, errCode);
                             }
                         }
                         break;

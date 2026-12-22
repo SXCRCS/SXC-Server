@@ -36,6 +36,7 @@ namespace Kean.Application.Query
             services.AddScoped<IKernelFlowQuery, KernelFlowQuery>();
             services.AddScoped<IDailyTaskReadModel, DailyTaskReadModel>();
             services.AddScoped<IDailyTaskQuery, DailyTaskQuery>();
+            services.AddScoped<IRouteCorridorQuery, RouteCorridorQuery>();
         }
     }
 }

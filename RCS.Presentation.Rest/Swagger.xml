@@ -245,7 +245,7 @@
             设备服务
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.DevicesController.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Controllers.DevicesController.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IIdentityService)">
             <summary>
             设备服务
             </summary>
@@ -268,7 +268,7 @@
             </summary>
             <response code="200">成功</response>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.DevicesController.ManualCreate(System.String,System.String)">
+        <member name="M:Kean.Presentation.Rest.Controllers.DevicesController.ManualCreate(System.String,System.String,System.Int32)">
             <summary>
             创建命令 Update KUn 2.0 复位 按钮这些
             </summary>
@@ -553,7 +553,7 @@
             路径表
              </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.RmsDeviceRouteController.#ctor(Kean.Application.Query.Interfaces.IDeviceService,Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Controllers.RmsDeviceRouteController.#ctor(Kean.Application.Query.Interfaces.IDeviceService,Kean.Application.Command.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IIdentityService)">
              <summary>
             路径表
              </summary>
@@ -564,7 +564,7 @@
             </summary>
             <response code="200">成功</response>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.RmsDeviceRouteController.ForrbiddenRoute(System.Int32,System.String)">
+        <member name="M:Kean.Presentation.Rest.Controllers.RmsDeviceRouteController.ForrbiddenRoute(System.Int32,System.String,System.Int32)">
             <summary>
             Update KUn 3.0  新增 
             </summary>
@@ -1541,6 +1541,9 @@
         </member>
         <member name="F:Kean.Presentation.Rest.Menus.Orders">
             <summary>业务单据</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.DeviceRoute">
+            <summary>路径状态（出入库通路）</summary>
         </member>
         <member name="T:Kean.Presentation.Rest.ServerErrorFallbackAttribute">
             <summary>

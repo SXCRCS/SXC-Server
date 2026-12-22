@@ -130,16 +130,31 @@ namespace Kean.Domain.Device.Repositories
         Task UpdateRoute(int id, bool healthy);
 
         /// <summary>
+        /// 更新路径健康状态（仅在健康值真正变化时写入最近一次变化记录）
+        /// </summary>
+        Task UpdateRoute(int id, bool healthy, string triggerDevice, string healthState, int? errorCode);
+
+        /// <summary>
         /// 启用路径
         /// </summary>
         /// <param name="id">路径</param>
         Task EnableRoutes(params int[] id);
 
         /// <summary>
+        /// 启用路径（仅在启停值真正变化时写入最近一次变化记录）
+        /// </summary>
+        Task EnableRoutes(int[] id, string source, string changedBy, string triggerDevice);
+
+        /// <summary>
         /// 停用路径
         /// </summary>
         /// <param name="id">路径</param>
         Task DisableRoutes(params int[] id);
+
+        /// <summary>
+        /// 停用路径（仅在启停值真正变化时写入最近一次变化记录）
+        /// </summary>
+        Task DisableRoutes(int[] id, string source, string changedBy, string triggerDevice);
 
         /// <summary>
         /// 归档故障

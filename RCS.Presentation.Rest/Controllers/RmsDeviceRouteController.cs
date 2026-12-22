@@ -14,7 +14,8 @@ namespace Kean.Presentation.Rest.Controllers
     [ApiController, Route("api/deviceroute")]
     public class RmsDeviceRouteController(
         Application.Query.Interfaces.IDeviceService deviceQueryService,    // 设备查询服务
-        Application.Command.Interfaces.IDeviceService deviceCommandService
+        Application.Command.Interfaces.IDeviceService deviceCommandService,
+        Application.Query.Interfaces.IIdentityService identityQueryService
     ) : ControllerBase
     {
         /// <summary>
@@ -55,10 +56,12 @@ namespace Kean.Presentation.Rest.Controllers
         [Log("人工修改路径状态", Data = ["routeId", "status"])]
         public async Task<IActionResult> ForrbiddenRoute(
             [FromRoute] int routeId,
-            [FromMember] string status
+            [FromMember] string status,
+            [FromMiddleware] int session
          )
         {
-           var res =  await deviceCommandService.UpdateRouteStatus(routeId,1, status);
+           var account = (await identityQueryService.GetUser(session))?.Account;
+           var res = await deviceCommandService.UpdateRouteStatus(routeId, 1, status, account);
             if (res !=null)
             {
                 return StatusCode(405, new

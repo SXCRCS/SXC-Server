@@ -339,9 +339,9 @@ namespace Kean.Application.Command.Implements
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.UpdateRouteStatus 方法
          */
 
-        public async Task<Failure> UpdateRouteStatus(int id, int intFlag, string status)
+        public async Task<Failure> UpdateRouteStatus(int id, int intFlag, string status, string @operator = null)
         {
-            await commandBus.Execute(new ManualEnableRouteCommand { ID = id,flag = intFlag, Enabled  = status });
+            await commandBus.Execute(new ManualEnableRouteCommand { ID = id, flag = intFlag, Enabled = status, Operator = @operator });
             return notification.FirstOrDefault();
         }
 
@@ -361,12 +361,13 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.EnableDevice 方法
          */
-        public async Task<Failure> EnableDevice(string id, bool enabled)
+        public async Task<Failure> EnableDevice(string id, bool enabled, string @operator = null)
         {
             await commandBus.Execute(new ManualEnableCommand
             {
                 Device = id,
-                Enabled = enabled
+                Enabled = enabled,
+                Operator = @operator
             });
             return notification.FirstOrDefault();
         }

@@ -265,13 +265,19 @@ namespace Kean.Infrastructure.Repository
         /*
          * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.UpdateRoute 方法
          */
-        public async Task UpdateRoute(int id, bool healthy)
+        public Task UpdateRoute(int id, bool healthy) => UpdateRoute(id, healthy, null, null, null);
+
+        public async Task UpdateRoute(int id, bool healthy, string triggerDevice, string healthState, int? errorCode)
         {
             await database.From<T_DEVICE_ROUTE>()
-                .Where(r => r.ROUTE_ID == id)
+                .Where(r => r.ROUTE_ID == id && r.ROUTE_STATUS != healthy)
                 .Update(new
                 {
                     ROUTE_STATUS = healthy,
+                    HEALTH_CHANGED_AT = DateTime.Now,
+                    HEALTH_CHANGE_DEVICE = triggerDevice,
+                    HEALTH_CHANGE_STATE = healthState ?? (healthy ? "recovered" : "fault"),
+                    HEALTH_CHANGE_ERROR = errorCode,
                     UPDATE_TIME = DateTime.Now
                 });
         }
@@ -279,13 +285,20 @@ namespace Kean.Infrastructure.Repository
         /*
          * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.EnableRoutes 方法
          */
-        public async Task EnableRoutes(params int[] id)
+        public Task EnableRoutes(params int[] id) => EnableRoutes(id, null, null, null);
+
+        public async Task EnableRoutes(int[] id, string source, string changedBy, string triggerDevice)
         {
-          var a=  await database.From<T_DEVICE_ROUTE>()
-                .Where(r => id.Contains(r.ROUTE_ID))
+            if (id == null || id.Length == 0) return;
+            await database.From<T_DEVICE_ROUTE>()
+                .Where(r => id.Contains(r.ROUTE_ID) && r.ROUTE_FLAG == false)
                 .Update(new
                 {
                     ROUTE_FLAG = true,
+                    FLAG_CHANGED_AT = DateTime.Now,
+                    FLAG_CHANGE_SOURCE = source,
+                    FLAG_CHANGED_BY = changedBy,
+                    FLAG_CHANGE_DEVICE = triggerDevice,
                     UPDATE_TIME = DateTime.Now
                 });
         }
@@ -293,13 +306,20 @@ namespace Kean.Infrastructure.Repository
         /*
          * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.DisableRoutes 方法
          */
-        public async Task DisableRoutes(params int[] id)
+        public Task DisableRoutes(params int[] id) => DisableRoutes(id, null, null, null);
+
+        public async Task DisableRoutes(int[] id, string source, string changedBy, string triggerDevice)
         {
+            if (id == null || id.Length == 0) return;
             await database.From<T_DEVICE_ROUTE>()
-                .Where(r => id.Contains(r.ROUTE_ID))
+                .Where(r => id.Contains(r.ROUTE_ID) && r.ROUTE_FLAG == true)
                 .Update(new
                 {
                     ROUTE_FLAG = false,
+                    FLAG_CHANGED_AT = DateTime.Now,
+                    FLAG_CHANGE_SOURCE = source,
+                    FLAG_CHANGED_BY = changedBy,
+                    FLAG_CHANGE_DEVICE = triggerDevice,
                     UPDATE_TIME = DateTime.Now
                 });
         }
