@@ -57,9 +57,9 @@ internal sealed class EvasionService
 
     // ==================== 选停点 ====================
 
-    /// <summary>选点条件。Obstacles = 当障碍的格；Avoid = 另外不能停的格；ExcludeSoft = 不看这些车的预约（它们正等着本车让开）；GoalCell = 之后要去的终点；ShortStop = 顶死短停，允许停轨道；Gone = 当作已经开走的车（向外扩散试算用）</summary>
+    /// <summary>选点条件。Obstacles = 当障碍的格；Avoid = 另外不能停的格；ExcludeSoft = 不看这些车的预约（它们正等着本车让开）；GoalCell = 之后要去的终点；NearGoal = 驮着货等，停得离终点近；ShortStop = 顶死短停，允许停轨道；Gone = 当作已经开走的车（向外扩散试算用）</summary>
     public sealed record SpotQuery(int? GoalCell = null, int? ConflictCell = null, IReadOnlySet<int>? Obstacles = null, IReadOnlySet<int>? Avoid = null,
-        IReadOnlySet<int>? ExcludeSoft = null, bool ShortStop = false, IReadOnlySet<int>? Gone = null);
+        IReadOnlySet<int>? ExcludeSoft = null, bool ShortStop = false, IReadOnlySet<int>? Gone = null, bool NearGoal = false);
 
     public sealed record Spot(int CellIdx, Route Route, PlanBasis Basis, SpotCost Cost);
 
@@ -76,23 +76,27 @@ internal sealed class EvasionService
         var blocked = v.Load == LoadState.Loaded ? f.Occupied.Union(_goods.Loaded()).ToHashSet() : f.Occupied;
         double perCell = CellSeconds(v);
         int[]? toGoal = q.GoalCell is int g && _map.LayerOf(g) == f.Start.Layer ? _dist.Get(_map, _map.Layer, v.Model, g) : null;
-        double Return(int c) => toGoal is null || toGoal[c] >= DistanceCache.Unreachable || toGoal[f.Start.CellIdx] >= DistanceCache.Unreachable
-            ? 0 : Math.Max(0, toGoal[c] - toGoal[f.Start.CellIdx]) * perCell;
+        bool reachable = toGoal is not null && toGoal[f.Start.CellIdx] < DistanceCache.Unreachable;
+        // 去程、回程的代价。平时：去程 + 回程比现在多走的；驮着货等：绕路 + 停点到终点（等的时候顺路往前开，能放了马上就到）
+        (double Travel, double Return) Way(int c, double travel) => !reachable || toGoal![c] >= DistanceCache.Unreachable ? (travel, 0)
+            : q.NearGoal ? (Math.Max(0, travel + (toGoal[c] - toGoal[f.Start.CellIdx]) * perCell), toGoal[c] * perCell)
+            : (travel, Math.Max(0, toGoal[c] - toGoal[f.Start.CellIdx]) * perCell);
+        SpotCost Cost(int c, double travel, double overlap) => Way(c, travel) is var w ? new SpotCost(w.Travel, w.Return, overlap, StopSeconds(c, f)) : null!;
         var ranked = v.Model.GenerateEvasionCandidates(_map, new EvasionRequest(f.Start, v.Load, v.Height, blocked))
             .Where(c => StopReject(v, c.CellIdx, q, f) is null)
-            .Select(c => (c.CellIdx, Rough: new SpotCost(c.Hops * perCell, Return(c.CellIdx), 0, StopSeconds(c.CellIdx, f))))
+            .Select(c => (c.CellIdx, Rough: Cost(c.CellIdx, c.Hops * perCell, 0)))
             .OrderBy(x => x.Rough.Total).ThenBy(x => x.CellIdx).Take(_evasionCfg.MaxPlans).ToList();
         PlanBasis? shared = null;
         foreach (var batch in ranked.Chunk(Math.Max(1, _evasionCfg.PlanBatch)))
         {
             var found = new List<Spot>();
-            foreach (var (cell, rough) in batch)
+            foreach (var (cell, _) in batch)
             {
                 // 载货车按“终点就是这个停点”算禁穿，才进得去里面有货的通道的空格；空车不受货影响，共用一份依据
                 var basis = v.Load == LoadState.Loaded ? _dispatch.MakePlanBasis(v, q.Obstacles, q.ExcludeSoft, cell, q.Gone) : shared ??= _dispatch.MakePlanBasis(v, q.Obstacles, q.ExcludeSoft, gone: q.Gone);
                 var r = _dispatch.PlanRoute(v, basis, cell, $"EV-V{v.RmsId}");
                 if (!r.Success || FinalStopReject(v, r, q, f) is not null) continue;
-                found.Add(new Spot(cell, r, basis, rough with { Travel = r.TotalDuration, Overlap = SpotCost.OverlapOf(r, _evasionCfg, f.OtherCells, f.OtherMoves) }));
+                found.Add(new Spot(cell, r, basis, Cost(cell, r.TotalDuration, SpotCost.OverlapOf(r, _evasionCfg, f.OtherCells, f.OtherMoves))));
             }
             if (found.Count > 0) return found.OrderBy(x => x.Cost.Total).ThenBy(x => x.CellIdx).ToList();
         }

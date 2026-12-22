@@ -54,6 +54,17 @@ namespace Kean.Presentation.Rest.Controllers
         }
 
         /// <summary>
+        /// 站台现在是不是逻辑有货；设备不是站台时 hasGoods 为 null
+        /// </summary>
+        /// <response code="200">成功</response>
+        [HttpGet("{id}/logic-goods")]
+        [ProducesResponseType(200)]
+        public async Task<IActionResult> GetLogicGoods([FromRoute] string id)
+        {
+            return StatusCode(200, new { hasGoods = await deviceQueryService.GetLogicGoods(id) });
+        }
+
+        /// <summary>
         /// 创建命令 Update KUn 2.0 复位 按钮这些
         /// </summary>
         /// <response code="201">成功</response>
@@ -82,6 +93,12 @@ namespace Kean.Presentation.Rest.Controllers
                     break;
                 case "reset":
                     failure = await deviceCommandService.ResetDevice(id);
+                    break;
+                case "logic-on":
+                    failure = await deviceCommandService.SetLogicGoods(id, true);
+                    break;
+                case "logic-off":
+                    failure = await deviceCommandService.SetLogicGoods(id, false);
                     break;
                 case "refresh":
                     failure = await deviceCommandService.RefreshDevice(id);

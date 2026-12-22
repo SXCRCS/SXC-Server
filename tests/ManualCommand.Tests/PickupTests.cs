@@ -358,6 +358,85 @@ static class PickupTests
         await RunCasesAsync(cases);
     }
 
+    /// <summary>站台：没有货不派车去取；放不下就驮着货在外面等，能放了再送；取放货之前读到的结果不算数</summary>
+    public static async Task PortsAsync(Action<bool, string> check)
+    {
+        const int In = 0 * W + 4, Out = 7 * W + 10, Out2 = 0 * W + 10;   // 通道上的格当站台
+        var cases = new List<Func<Task>>();
+        cases.Add(async () =>
+        {
+            var station = new Station { Drop = StationState.Goods };
+            await using var s = new Site(stations: station);
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, Out);
+            await s.RunUntilAsync(() => s.Job is { Status: JobStatus.PickedUp } && s.Table.Remark(1)?.Contains("port.goods") == true);
+            await s.RunAsync(60);
+            check(s.Table.Dropped.Count == 0 && s.Car.Raised && s.Car.Cell != Out, "出口有货：车驮着货在外面等，不进口");
+            check(s.Table.Remark(1)!.Contains("since") && s.Table.Failed.Count == 0, "出口有货：写明原因和从什么时候开始等，不转人工");
+            station.Drop = StationState.Ready;
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1));
+            check(s.Car.Goods.SetEquals([Out]) && s.Car.Rejected == 0, "出口清空：接着送完");
+        });
+        cases.Add(async () =>
+        {
+            var station = new Station { Pick = StationState.Empty };
+            await using var s = new Site(stations: station);
+            await s.StartAsync();
+            s.Car.Goods.Add(In);
+            s.Table.Add(1, In, End);
+            await s.RunUntilAsync(() => s.Table.Remark(1)?.Contains("port.empty") == true);
+            await s.RunAsync(30);
+            check(!s.Car.Done.Contains(Types.Lift) && s.Job is { Status: JobStatus.New, ClaimedBy: null }, "入口还没货：不派车");
+            station.Pick = StationState.Ready;
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1));
+            check(s.Car.Goods.SetEquals([End]), "入口到货：派车取走送到货位");
+        });
+        cases.Add(async () =>
+        {
+            var station = new Station();
+            await using var s = new Site(stations: station);
+            await s.StartAsync();
+            s.Car.Goods.UnionWith([Start, Empty]);
+            s.Table.Add(1, Start, Out);
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1));
+            station.Gate = new TaskCompletionSource();   // 从现在起读不回结果
+            await s.RunAsync(4);
+            s.Table.Add(2, Empty, Out);
+            await s.RunUntilAsync(() => s.Store.Get("RMS-2") is not null);
+            s.Coordinator.SetStations(new Dictionary<(string, bool), StationState> { [("RMS-2", true)] = StationState.Ready }, stamp: 0);   // 上一车放货之前读的
+            await s.RunAsync(60);
+            check(!s.Table.Dropped.Contains(2) && s.Car.Cell != Out, "检测结果是上一车放货之前读的：不凭它放行");
+            s.Car.Goods.Remove(Out);
+            var gate = station.Gate; station.Gate = null; gate.SetResult();
+            await s.RunUntilAsync(() => s.Table.Done.Contains(2));
+            check(s.Car.Rejected == 0, "重新读到能放：接着送完");
+        });
+        cases.Add(async () =>
+        {
+            var station = new Station { Drop = StationState.Unreadable };
+            await using var s = new Site(stations: station);
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, Out2);
+            await s.RunUntilAsync(() => s.Table.Remark(1)?.Contains("port.error") == true);
+            await s.RunAsync(40);
+            check(s.Table.Dropped.Count == 0, "出口读不到：不放行");
+        });
+        await RunCasesAsync(cases);
+    }
+
+    private sealed class Station : IStationCheckPort
+    {
+        public volatile StationState Pick, Drop;
+        public volatile TaskCompletionSource? Gate;
+        public async Task<IReadOnlyDictionary<StationCheckRequest, StationResult>> CheckAsync(IReadOnlyList<StationCheckRequest> items)
+        {
+            if (Gate is { } g) await g.Task;
+            return items.ToDictionary(x => x, x => new StationResult(x.Drop ? Drop : Pick));
+        }
+    }
+
     private static async Task RunCasesAsync(List<Func<Task>> cases)
     {
         var failed = new List<string>();
@@ -383,9 +462,12 @@ static class PickupTests
         /// <summary>重发：loaded = 人确认货在车上</summary>
         public Task<(bool Done, string Message)> ResendAsync(bool? loaded) => _bridge.ManualStepAsync(KernelManualAction.ResendJob, "RMS-1", loaded);
 
-        public Site(bool lane = false, bool shelf = false)
+        private readonly IStationCheckPort? _stations;
+
+        public Site(bool lane = false, bool shelf = false, IStationCheckPort? stations = null)
         {
             _lane = lane;
+            _stations = stations;
             CellMeta Meta(int i)
             {
                 int x = i % W, y = i / W;
@@ -424,9 +506,9 @@ static class PickupTests
             var builder = new StrategySnapshotBuilder("s", _rt, map, () => cfg, Store, telemetry, [new VehicleProfile(1)], [], () => _clock.UtcNow, _rt.UtcOfTick(0));
             var moves = new KernelMoveGateway(_rt);
             Coordinator = new DispatchCoordinator("s", cfg, map, new Dictionary<string, IVehicleAdapter> { ["m"] = model }, Store, moves, builder,
-                new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = _tasks.LoadByJobAsync, OnManualCheck = _rt.RaiseManualCheckAsync, CodeOf = codes.CodeOf };
+                new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = _tasks.LoadByJobAsync, CheckStations = _stations is not null, OnManualCheck = _rt.RaiseManualCheckAsync, CodeOf = codes.CodeOf };
             _bridge = new BusinessBridge(map, codes, Table, Store, Coordinator, moves, (r, k, c) => _gateway.ServiceAsync(r, k, c), async () => (await _rt.QueryAsync()).Vehicles,
-                () => _now, () => _clock.UtcNow, new BridgeOptions(), onGoodsChanged: (c, g) => { GoodsChanged.Add((c, g)); return _rt.SetGoodsStateAsync(c, g); });
+                () => _now, () => _clock.UtcNow, new BridgeOptions(), onGoodsChanged: (c, g) => { GoodsChanged.Add((c, g)); return _rt.SetGoodsStateAsync(c, g); }, stations: _stations);
         }
 
         public async Task StartAsync()

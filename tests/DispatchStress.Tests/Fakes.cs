@@ -69,6 +69,7 @@ sealed class Fleet(SiteMap map) : IVehicleLink
     public readonly List<string> Violations = [];
     public Action<int, string> Trace = (_, _) => { };      // 车号、做了什么
     public Action<int, string> OnBad = (_, _) => { };      // 第一时间抓现场
+    public Action<int, int>? OnStationDrop;                // 车号、放货的站台格
     public event Action<int, byte[]>? FrameReceived { add { } remove { } }
     public event Action<int>? Disconnected { add { } remove { } }
 
@@ -89,7 +90,7 @@ sealed class Fleet(SiteMap map) : IVehicleLink
         return Task.CompletedTask;
     }
 
-    private void Bad(string s, int rms = 0) { if (Violations.Count < 50) Violations.Add(s); OnBad(rms, s); }
+    public void Bad(string s, int rms = 0) { if (Violations.Count < 50) Violations.Add(s); OnBad(rms, s); }
 
     /// <summary>走 0.5 秒：空车每格 1.5 秒，载货每格 2 秒</summary>
     public void Step()
@@ -121,6 +122,7 @@ sealed class Fleet(SiteMap map) : IVehicleLink
                         break;
                     case VehicleCommandKind.DropOff:
                         if (car.Loaded && storage && !Goods.Add(car.Cell)) Bad($"车{car.Id} 放到已有货的格 {car.Cell}");
+                        if (car.Loaded && !storage) OnStationDrop?.Invoke(car.Id, car.Cell);
                         car.Raised = car.Loaded = false;
                         break;
                     case VehicleCommandKind.SetPosition:
@@ -224,6 +226,42 @@ sealed class PlcSim : IOpcTagIo
     }
 
     public Task<byte[]> ReadTagAsync(string server, string tag, CancellationToken ct = default) { lock (_lock) return Task.FromResult((byte[])_db2.Clone()); }
+}
+
+/// <summary>假站台：出口放下货以后，隔一段时间才被取走；没取走又放、或两台驮货车同时在一个口里，都记为危险动作</summary>
+sealed class Stations(SiteMap map, CellCodeIndex codes, IClock clock, double seconds, Random rnd) : IStationCheckPort
+{
+    private readonly object _lock = new();
+    private readonly Dictionary<int, DateTime> _until = [];   // 出口（放货格）→ 货被取走的时间
+    public readonly List<double> Gaps = [];                   // 货取走到下一托放下，隔了多少秒
+    public int Drops;
+
+    public void Dropped(int rms, int cell, Action<string> bad)
+    {
+        lock (_lock)
+        {
+            if (_until.TryGetValue(cell, out var until))
+            {
+                if (until > clock.UtcNow) bad($"车{rms} 放到还有货的站台 {codes.CodeOf(cell)}");
+                Gaps.Add((clock.UtcNow - until).TotalSeconds);
+            }
+            Drops++;
+            _until[cell] = clock.UtcNow.AddSeconds(seconds * (0.5 + rnd.NextDouble()));
+        }
+    }
+
+    public void Watch(IEnumerable<Fleet.Car> cars, Action<string> bad)
+    {
+        foreach (var g in cars.Where(c => c.Loaded && map.Cells[c.Cell] is { Type: CellType.Road, Y: <= 2 }).GroupBy(c => (map.LayerOf(c.Cell), map.Cells[c.Cell].X)))
+            if (g.Count() > 1) bad($"第 {g.Key.Item1} 层 X{g.Key.X + 1} 口里同时有车 {string.Join("、", g.Select(c => c.Id))}");
+    }
+
+    public Task<IReadOnlyDictionary<StationCheckRequest, StationResult>> CheckAsync(IReadOnlyList<StationCheckRequest> items)
+    {
+        lock (_lock)
+            return Task.FromResult<IReadOnlyDictionary<StationCheckRequest, StationResult>>(items.ToDictionary(x => x, x => new StationResult(
+                x.Drop && codes.TryGetCell(x.CellCode, out int c) && _until.TryGetValue(c, out var until) && until > clock.UtcNow ? StationState.Goods : StationState.Ready)));
+    }
 }
 
 /// <summary>假业务表 rms_tasks</summary>

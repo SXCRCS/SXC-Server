@@ -47,6 +47,7 @@ namespace Kean.Infrastructure.Connection
             services.AddSingleton<Domain.Kernel.Vehicles.IVehicleLinkProvider, Kernel.GalaxisVehicleLinkProvider>();
             services.AddSingleton<Domain.Kernel.Vehicles.IVehicleModelProvider, Kernel.GalaxisFourWayModelProvider>();
             services.AddSingleton<Domain.Kernel.Vehicles.ILiftServiceProvider, Kernel.LiftServiceProvider>();
+            services.AddSingleton<Domain.Kernel.Runtime.IStationCheckPort, Kernel.StationCheckProvider>();
             services.AddSingleton<Domain.Kernel.Connections.IKernelFrontendNotifier, Kernel.KernelFrontendNotifier>();
         }
     }

@@ -130,6 +130,12 @@ namespace Kean.Application.Query.Interfaces
         /// </summary>
         Task<VIOControlApplyHis> GetScannerLastApply(string id);
 
+        /// <summary>
+        /// 站台现在是不是逻辑有货；设备不是站台（WCS_CELL 没有它的格）返回 null
+        /// </summary>
+        /// <param name="id">设备号</param>
+        Task<bool?> GetLogicGoods(string id);
+
         Task<int> GetControlCount(int? id,  string barcode, int? type,  
             string startDeviceCode,  string endDeviceCode, int? status, string error, 
             DateTime? beginTimeFrom, DateTime? beginTimeTo, DateTime? endTimeFrom, DateTime? endTimeTo, string remark, string sort, int? offset, int? limit);

@@ -82,12 +82,23 @@ namespace Kean.Domain.Device.Checks
         }
 
         /// <summary>
+        /// 一项不满足（Term 为空 = 写法不对）；Unreadable = 设备读不到
+        /// </summary>
+        public sealed record Failure(Term Term, string Text, bool Unreadable = false);
+
+        /// <summary>
         /// 检测；返回不满足的项（空 = 全部满足）
         /// </summary>
-        public async Task<List<string>> Evaluate(string expression)
+        public async Task<List<string>> Evaluate(string expression) => (await Check(expression)).ConvertAll(f => f.Text);
+
+        /// <summary>
+        /// 检测；返回不满足的项。strict：有连接的设备没读到字节，除逻辑有货外都算不满足（否则 "D-" 会把读不到当成没货）
+        /// </summary>
+        public async Task<List<Failure>> Check(string expression, bool strict = false)
         {
-            var failed = new List<string>();
-            var terms = Parse(expression, failed);
+            var errors = new List<string>();
+            var terms = Parse(expression, errors);
+            var failed = errors.ConvertAll(e => new Failure(null, e));
             var snapshots = new Dictionary<string, Snapshot>();
             foreach (var term in terms)
             {
@@ -97,13 +108,18 @@ namespace Kean.Domain.Device.Checks
                 }
                 if (snap.Error != null)
                 {
-                    failed.Add($"{term.Text}：{snap.Error}");
+                    failed.Add(new Failure(term, $"{term.Text}：{snap.Error}", true));
+                    continue;
+                }
+                if (strict && snap.Bytes == null && term.Kind != 'L')
+                {
+                    failed.Add(new Failure(term, $"{term.Text}：{term.Device} 读不到原始字节", true));
                     continue;
                 }
                 var (ok, actual) = await Judge(term, snap);
                 if (ok == term.Not)
                 {
-                    failed.Add($"{term.Text}：{actual}");
+                    failed.Add(new Failure(term, $"{term.Text}：{actual}"));
                 }
             }
             return failed;

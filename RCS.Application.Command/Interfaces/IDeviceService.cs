@@ -210,6 +210,14 @@ namespace Kean.Application.Command.Interfaces
         Task<Failure> ResetDevice(string id);
 
         /// <summary>
+        /// 置位 / 清除站台逻辑有货（只改标记，不写 PLC）
+        /// </summary>
+        /// <param name="id">设备号</param>
+        /// <param name="hasGoods">true = 置位，false = 清除</param>
+        /// <returns>失败信息</returns>
+        Task<Failure> SetLogicGoods(string id, bool hasGoods);
+
+        /// <summary>
         /// 刷新设备
         /// </summary>
         /// <param name="id">设备号</param>

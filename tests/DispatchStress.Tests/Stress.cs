@@ -14,6 +14,7 @@ using Kean.Domain.Kernel.Services;
 using Kean.Domain.Kernel.Strategies;
 using Kean.Domain.Kernel.Strategies.Dispatch;
 using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Rules;
 using Kean.Domain.Kernel.Strategies.Snapshot;
 using Kean.Domain.Kernel.Vehicles;
 using Kean.Infrastructure.Connection.Kernel;
@@ -60,6 +61,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
     private SiteMap _map = null!;
     private CellCodeIndex _codes = null!;
     private Fleet _fleet = null!;
+    private readonly double _stationSeconds = extra.TryGetValue("stations", out var sec) ? double.Parse(sec!) : 0;   // 出口的货平均多少秒被取走；0 = 不模拟站台
 
     private readonly Queue<(DateTime At, int Rms, int Lift, string Text)> _trace = new();
     private readonly HashSet<string> _dumped = [];
@@ -205,16 +207,19 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             {
                 K = o.K, KMax = Math.Max(o.K, o.KMax), RetryIncompleteTicks = o.RetryIncompleteTicks, RetryWaitingTicks = o.RetryWaitingTicks,
                 YieldIdleBlockers = o.YieldIdleBlockers, YieldHoldTicks = o.YieldHoldTicks, YieldCooldownTicks = o.YieldCooldownTicks, YieldGainSeconds = o.YieldGainSeconds,
+                InOutRatio = InOutTurn.Parse(o.InOutRatio), MaxOutboundPerPort = _stationSeconds > 0 ? options.Port.MaxOutboundPerPort : 0,
             },
         }).Validate();
         var builder = new StrategySnapshotBuilder("S", rt, _map, () => cfg, store, telemetry, _fleet.Cars.Keys.Select(r => new VehicleProfile(r)),
             KernelSessionFactory.ChargersOf(_map, _codes), () => _clock.UtcNow, rt.UtcOfTick(0));
         var moves = new KernelMoveGateway(rt);
         var co = new DispatchCoordinator("S", cfg, _map, new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model }, store, moves, builder,
-            new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = tasks.LoadByJobAsync };
+            new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = tasks.LoadByJobAsync, CheckStations = _stationSeconds > 0, CodeOf = _codes.CodeOf };
+        var stations = _stationSeconds > 0 ? new Stations(_map, _codes, _clock, _stationSeconds, new Random(seed)) : null;
+        if (stations is not null) _fleet.OnStationDrop = (id, c) => stations.Dropped(id, c, t => _fleet.Bad(t, id));
         int now = 0;
         var bridge = new BusinessBridge(_map, _codes, _table, store, co, moves, (r, k, c) => gateway.ServiceAsync(r, k, c), async () => (await rt.QueryAsync()).Vehicles,
-            () => now, () => _clock.UtcNow, options.Bridge, warn: s => Log("桥接 " + s), onGoodsChanged: (c, g) => rt.SetGoodsStateAsync(c, g));
+            () => now, () => _clock.UtcNow, options.Bridge, warn: s => Log("桥接 " + s), onGoodsChanged: (c, g) => rt.SetGoodsStateAsync(c, g), stations: stations);
 
         // ---------- 跑 ----------
         int steps = (int)(hours * StepsPerHour), doneSeen = 0, doneStep = 0, alarms = 0, rounds = 0, s = 0;
@@ -240,6 +245,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                 if (_future[i].At <= _clock.UtcNow) { _table.Add(_future[i].Row); _future.RemoveAt(i); }
             if (scenario == "fault") InjectFault(s, liftOf);
             _fleet.Step();
+            stations?.Watch(_fleet.Cars.Values, t => { if (!_fleet.Violations.Contains(t)) _fleet.Bad(t); });
             foreach (var p in _plcs) p.Step();
             foreach (var (id, st) in _fleet.Statuses()) gateway.PostStatus(id, st);
             if (s % 2 == 0) await rt.PumpAsync();
@@ -308,6 +314,9 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                         Console.WriteLine($"    {jj.JobId} 终点巷道（{_codes.CodeOf(jj.Dropoff.CellIdx)}）：" + string.Join(" ", Enumerable.Range(0, _map.Height).Select(y => _map.GlobalOf(_map.LayerOf(jj.Dropoff.CellIdx), y * _map.Width + _map.Cells[jj.Dropoff.CellIdx].X)).Select(x => _map.Cells[x].Type != CellType.Cell ? "|" : _fleet.Goods.Contains(x) ? "货" : x == jj.Dropoff.CellIdx ? "★" : "空")));
                 }
             }
+            if (stations is not null && cfg.Dispatch.MaxOutboundPerPort is > 0 and var limit)
+                foreach (var g in store.All().Where(j => j.ClaimedBy is not null && JobRules.IsActive(j.Status) && j.JobId.StartsWith("RMS-") && _map.Cells[j.Dropoff.CellIdx].Type == CellType.Road).GroupBy(j => j.Dropoff.CellIdx).Where(g => g.Count() > limit))
+                    if ($"出口 {_codes.CodeOf(g.Key)} 在途 {g.Count()} 台车，超过 {limit}" is var t2 && !_fleet.Violations.Contains(t2)) _fleet.Bad(t2);
             if (_table.Done.Count != doneSeen) { doneSeen = _table.Done.Count; doneStep = s; }
             if (s - doneStep > 3600) { stalled = true; break; }
             if (s % StepsPerHour == StepsPerHour - 1) Report($"第 {(s + 1) / StepsPerHour} 小时");
@@ -338,6 +347,9 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                     + string.Join(",", store.All().Where(j => j.ClaimedBy == id && JobRules.IsActive(j.Status)).Select(j => $"{j.JobId} {j.Status} 段{j.Segment} {_codes.CodeOf(j.Pickup.CellIdx)}→{_codes.CodeOf(j.Dropoff.CellIdx)}")));
             foreach (var p in _plcs) Console.WriteLine("  提升机 " + p.Text);
         }
+        bool Outbound(BusinessTask r) => _map.Cells[Cell(r.EndCell)].Type == CellType.Road;
+        Console.WriteLine($"完成入库 {_table.Done.Count(x => !Outbound(x.Task))}，出库 {_table.Done.Count(x => Outbound(x.Task))}"
+            + (stations is null ? "" : $"；出口放货 {stations.Drops} 次，货取走后平均 {stations.Gaps.DefaultIfEmpty().Average():F0} 秒放下一托"));
         Console.WriteLine($"危险动作 {_fleet.Violations.Count} 条" + string.Concat(_fleet.Violations.Take(8).Select(v => "\n  " + v)));
         Console.WriteLine("日志 / 告警：" + string.Concat(_logs.Values.OrderByDescending(x => x.Count).Take(16).Select(x => $"\n  {x.Count,6} 次 {(x.Sample.Length > 210 ? x.Sample[..210] : x.Sample)}")));
         co.RequestStop();
@@ -386,7 +398,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                 bool inbound = _rnd.Next(2) == 0;
                 var can = Enumerable.Range(0, lanes.Count).Where(i => !recent.Contains(i) && (inbound ? full[i] < lanes[i].Count : full[i] > 0)).ToList();
                 if (can.Count == 0) continue;
-                int k = can[_rnd.Next(can.Count)], line = new[] { 2, 4, 7, 9 }[_rnd.Next(4)];
+                int k = can[_rnd.Next(can.Count)], line = _stationSeconds > 0 ? (inbound ? new[] { 2, 7 } : [4, 9])[_rnd.Next(2)] : new[] { 2, 4, 7, 9 }[_rnd.Next(4)];   // 模拟站台时同现场：X2、X7 入库，X4、X9 出库
                 recent.Enqueue(k);
                 if (recent.Count > gap) recent.Dequeue();
                 var at = scenario switch

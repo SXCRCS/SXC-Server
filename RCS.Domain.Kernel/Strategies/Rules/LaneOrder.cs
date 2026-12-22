@@ -3,8 +3,8 @@ using Kean.Domain.Kernel.Models;
 
 namespace Kean.Domain.Kernel.Strategies.Rules;
 
-/// <summary>任务现在不能执行的原因：Code + 参数，文字由前端按语言翻译（写进 rms_tasks.remark）。Cell = 要等的货位（全局格号）</summary>
-public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = null, int? RmsId = null)
+/// <summary>任务现在不能执行的原因：Code + 参数，文字由前端按语言翻译（写进 rms_tasks.remark）。Cell = 要等的货位或站台（全局格号），Since = 从什么时候开始等（本地时间）</summary>
+public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = null, int? RmsId = null, DateTime? Since = null)
 {
     public const string
         Inner = "lane.wait_inner",           // 等里侧货位先入库
@@ -13,10 +13,20 @@ public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = n
         Outbound = "lane.wait_outbound",     // 等货位先出库
         Inbound = "lane.wait_inbound",       // 起点的货还没入库
         Endpoint = "endpoint.occupied",      // 起点或终点停着别的车
-        Vehicle = "vehicle.blocking";        // 故障、离线、手动的车挡住了任务，或者等的那单在它手上
+        Vehicle = "vehicle.blocking",        // 故障、离线、手动的车挡住了任务，或者等的那单在它手上
+        PortGoods = "port.goods",            // 出口有货，等人取走
+        PortLogic = "port.logic",            // 出口没货，但还有逻辑有货
+        PortEmpty = "port.empty",            // 入口还没有货
+        PortBusy = "port.busy",              // 站台设备没准备好
+        PortError = "port.error",            // 站台读不到
+        PortCar = "port.car",                // 口里有别的车，或前面的车还没做完
+        PortFull = "port.full";              // 去这个出口的车够多了
 
     /// <summary>不会自己解除、要人处理的原因</summary>
-    public bool NeedsHuman => Code is Hole or Blocked;
+    public bool NeedsHuman => Code is Hole or Blocked or PortLogic or PortError;
+
+    /// <summary>等站台口：排队、等人取货都是正常的，不算异常</summary>
+    public bool IsPort => Code.StartsWith("port.", StringComparison.Ordinal);
 }
 
 /// <summary>还没做完的货：入库 = 正要放到这一格，出库 = 正要从这一格取走。Order = 下单先后</summary>

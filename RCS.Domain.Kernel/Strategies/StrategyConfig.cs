@@ -37,7 +37,9 @@ public sealed record DispatchConfig(
     bool YieldIdleBlockers = true,     // 空闲车占住任务起终点 / 挡住行驶中的车时，自动移到自由避让点
     int YieldHoldTicks = 5,            // 行驶中的车被空闲车挡住多久后让空闲车移开
     int YieldCooldownTicks = 30,       // 同一辆车两次让位（含找不到停车点）的最小间隔
-    double YieldGainSeconds = 10)      // 驮着货等的车挡住别的任务：来车少等的秒数比它来回多跑的秒数多出这么多，才让它走开
+    double YieldGainSeconds = 10,      // 驮着货等的车挡住别的任务：来车少等的秒数比它来回多跑的秒数多出这么多，才让它走开；排队等出口时，能近这么多秒才换地方等
+    (int In, int Out)? InOutRatio = null,   // 同层出入库都有活时按这个份额轮流派；null = 只按下单先后
+    int MaxOutboundPerPort = 0)        // 每个出口同时最多几台车在途（派车起到放完为止）；0 = 不限
 {
     public DispatchBudget EffectiveBudget => Budget ?? new DispatchBudget();
 }

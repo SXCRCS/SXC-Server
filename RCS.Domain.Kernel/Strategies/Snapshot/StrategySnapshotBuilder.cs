@@ -202,7 +202,7 @@ public sealed class StrategySnapshotBuilder
 
         var strategyJobs = jobs.Where(j => j.Kind == IntentKind.Transport && j.Status != JobStatus.Completed && j.Status != JobStatus.Cancelled)
             .Select(j => new StrategyJob(j.JobId, j.Segment, j.Pickup, j.Dropoff, j.Priority, j.OrderTimeUtc, j.DeadlineTick, j.Version, j.Status,
-                j.Requirement, j.ServicePointKey, j.PortKey, j.Lane, j.PreconditionsMet))
+                j.Requirement, j.ServicePointKey, j.PortKey, j.Lane, j.PreconditionsMet, FlowOf(j)))
             .ToList();
 
         // ---- 充电位：物理占用者优先，其次按认领先后排队 ----
@@ -263,6 +263,13 @@ public sealed class StrategySnapshotBuilder
             if (IndexIn(lane, rv.Route.Poses[s].CellIdx) < 0) return true;
         return false;
     }
+
+    private JobFlow FlowOf(JobRecord j) => (PortGate.IsPort(_map, j.Pickup.CellIdx), PortGate.IsPort(_map, j.Dropoff.CellIdx)) switch
+    {
+        (true, false) => JobFlow.In,
+        (false, true) => JobFlow.Out,
+        _ => JobFlow.Other,
+    };
 
     private static int IndexIn(Lane lane, int cell)
     {

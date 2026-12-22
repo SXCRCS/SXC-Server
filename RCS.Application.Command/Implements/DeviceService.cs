@@ -390,6 +390,15 @@ namespace Kean.Application.Command.Implements
         }
 
         /*
+         * 实现 Kean.Application.Command.Interfaces.IDeviceService.SetLogicGoods 方法
+         */
+        public async Task<Failure> SetLogicGoods(string id, bool hasGoods)
+        {
+            await commandBus.Execute(new ManualLogicGoodsCommand { Device = id, HasGoods = hasGoods });
+            return notification.FirstOrDefault();
+        }
+
+        /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.RefreshDevice 方法
          */
         public async Task<Failure> RefreshDevice(string id)

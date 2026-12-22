@@ -102,7 +102,8 @@ public sealed record StrategyJob(
     string? ServicePointKey = null,   // yzc: 独占服务点/同货物互斥键：每轮只准入原键最前的一单
     string? PortKey = null,           // yzc: 容量口键：容量由 Ports 给出
     JobLaneRef? Lane = null,
-    bool PreconditionsMet = true);    // yzc: 依赖/货物可用等业务前置条件
+    bool PreconditionsMet = true,     // yzc: 依赖/货物可用等业务前置条件
+    JobFlow Flow = JobFlow.Other);    // 入库 / 出库，按起终点是不是站台定
 
 /// <summary>yzc: 充电位只读视图（§2 Resources；一桩一 ChargingPoint，不用 Zone 计容量 §4.4）。</summary>
 // yzc: ParkedBlocked = 物理占位车没有该桩的活动充电认领（只是停在桩上的空闲车），排队不会被它释放
@@ -152,7 +153,8 @@ public sealed record StrategySnapshot(
     IReadOnlyList<int> BlockedCells,                  // yzc: 隔离格等永久不可入
     DispatchBudget Budget,
     int MinFollowGapTicks = 1,
-    int PlanHorizonTicks = 600);
+    int PlanHorizonTicks = 600,
+    IReadOnlyDictionary<int, InOutTurn>? InOut = null);   // 各层出入库轮到谁
 
 #endregion
 

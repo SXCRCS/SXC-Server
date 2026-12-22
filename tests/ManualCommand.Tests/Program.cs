@@ -105,6 +105,8 @@ Check((await View(6)) is { PendingRegisterCell: null } v6 && v6.State != Vehicle
 }
 await PickupTests.RunAsync(Check);
 await PickupTests.LaneAsync(Check);
+await PickupTests.PortsAsync(Check);
+PortTests.Run(Check);
 await LaneTests.RunAsync(Check);
 Console.WriteLine("人工命令检查通过。");
 

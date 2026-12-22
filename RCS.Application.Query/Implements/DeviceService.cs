@@ -147,6 +147,17 @@ namespace Kean.Application.Query.Implements
         }
 
         /*
+         * 实现 Kean.Application.Query.Interfaces.IDeviceService.GetLogicGoods 方法
+         */
+        public async Task<bool?> GetLogicGoods(string id)
+        {
+            var cells = (await database.From<WCS_CELL>().Lock(Infrastructure.Database.Lock.NoLock)
+                .Where(c => c.cell_code_wms == id)
+                .Select()).ToList();
+            return cells.Count == 0 ? null : cells.Any(c => c.is_delete == true);
+        }
+
+        /*
          * 组织 GetApplyHis 相关方法的条件
          */
         /*

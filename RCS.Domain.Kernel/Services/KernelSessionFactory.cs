@@ -6,6 +6,7 @@ using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Runtime;
 using Kean.Domain.Kernel.Strategies;
 using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Rules;
 using Kean.Domain.Kernel.Strategies.Snapshot;
 using Kean.Domain.Kernel.Vehicles;
 using Microsoft.Extensions.Logging;
@@ -40,6 +41,7 @@ public sealed class KernelSessionFactory(
     IVehicleModelProvider vehicleModels,
     ILiftServiceProvider liftPorts,
     IBusinessTaskPort business,
+    IStationCheckPort stations,
     IKernelProjectionSink projection,
     IKernelPolicyFactory policies,
     ILegacyDictConfigAdapter legacyDictConfig
@@ -179,7 +181,10 @@ public sealed class KernelSessionFactory(
         {
             K = o.K, KMax = Math.Max(o.K, o.KMax), RetryIncompleteTicks = o.RetryIncompleteTicks, RetryWaitingTicks = o.RetryWaitingTicks,
             YieldIdleBlockers = o.YieldIdleBlockers, YieldHoldTicks = o.YieldHoldTicks, YieldCooldownTicks = o.YieldCooldownTicks, YieldGainSeconds = o.YieldGainSeconds,
+            InOutRatio = InOutTurn.Parse(o.InOutRatio), MaxOutboundPerPort = options.Port.MaxOutboundPerPort,
         };
+        if (dispatch.InOutRatio is null && !string.IsNullOrWhiteSpace(o.InOutRatio))
+            logger.LogWarning(DomainParameter.LogEventId, "Kernel:Dispatch:InOutRatio 的 {Value} 写法不对，应为 入库:出库，如 1:1；这次按下单先后派车。", o.InOutRatio);
         var cfg = (baseCfg with { Dispatch = dispatch, Charging = charging, Layer = layer }).Validate();
         var chargers = ChargersOf(map, session.Publication.Codes);
         if (cfg.Layer.MaxVehicles is { } caps && map.Layers is { Count: > 1 } ls && ls.All(caps.ContainsKey) && ls.Sum(l => caps[l]) <= session.Link.DeviceNos.Count)
@@ -200,6 +205,7 @@ public sealed class KernelSessionFactory(
             TasksOfJob = gateway.Store.LoadByJobAsync,
             OnManualCheck = runtime.RaiseManualCheckAsync,
             CodeOf = session.Publication.Codes.CodeOf,
+            CheckStations = true,
             OneWay = OneWayOf(options.Evasion.OneWay, session.Publication.Codes),
         };
 
@@ -207,7 +213,8 @@ public sealed class KernelSessionFactory(
             (rms, kind, claim) => gateway.ServiceAsync(rms, kind, claim), async () => (await runtime.QueryAsync().ConfigureAwait(false)).Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,
             info: s => logger.LogInformation(DomainParameter.LogEventId, "业务桥接：{Message}", s),
             warn: s => logger.LogWarning(DomainParameter.LogEventId, "业务桥接：{Message}", s),
-            onGoodsChanged: (cell, hasGoods) => runtime.SetGoodsStateAsync(cell, hasGoods));
+            onGoodsChanged: (cell, hasGoods) => runtime.SetGoodsStateAsync(cell, hasGoods),
+            stations: stations);
         session.AttachDispatch(coordinator, sessionJobs, moves, bridge, cfg, chargers);
 
         logger.LogInformation(DomainParameter.LogEventId, "派车执行器已组装：加载未结束作业 {Jobs} 条（策略配置版本 {Version}，充电 {Charging}，触发 {Low}% / 结束 {Full}%，充电位 {Chargers} 个）。",

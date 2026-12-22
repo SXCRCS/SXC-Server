@@ -15,7 +15,7 @@ public sealed partial class SiteRuntime {
     public Task<IReadOnlyList<SegmentStat>> DrainEvasionStatsAsync() => RunAsync(() => Task.FromResult(_evasion.DrainStats()), null, "DrainEvasionStats");
 
     public Task<int?> PickParkingAsync(int rmsId, int? goal, IReadOnlyList<int>? yieldTo, IReadOnlySet<int>? avoid) =>
-        RunAsync(() => Task.FromResult(_evasion.PickParking(rmsId, new EvasionService.SpotQuery(goal, Avoid: avoid, ExcludeSoft: yieldTo?.ToHashSet()))), rmsId, "PickParking");
+        RunAsync(() => Task.FromResult(_evasion.PickParking(rmsId, new EvasionService.SpotQuery(goal, Avoid: avoid, ExcludeSoft: yieldTo?.ToHashSet(), NearGoal: goal is not null))), rmsId, "PickParking");
 
     public Task PumpAsync() => RunAsync(async () => {
         int now = Now;

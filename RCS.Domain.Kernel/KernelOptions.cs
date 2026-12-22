@@ -158,6 +158,25 @@ namespace Kean.Domain.Kernel
 
         /// <summary>驮着货等的车挡住别的任务时，来车少等的秒数比它来回多跑的秒数多出这么多，才让它走开</summary>
         public double YieldGainSeconds { get; set; } = 10;
+
+        /// <summary>同一层出入库都有活时按份额轮流派车，"入库:出库"，如 "1:1"、"2:1"；只有一边有活时全给它。空 = 只按下单先后</summary>
+        public string InOutRatio { get; set; } = "1:1";
+    }
+
+    /// <summary>
+    /// 站台取放货（Kernel:Port 节）。检测规则所有站台共用：每一项不写设备号，按车要去的站台自动补上（写法见 Domain.Device 的 SendCheck）；
+    /// 按任务是取货还是放货选规则，和站台是单向还是双向无关。某条线特殊时，在 T_DEVICE_ROUTE.ROUTE_CHECK 里填那条边（写完整设备号），填了就代替这里的
+    /// </summary>
+    public sealed class PortOptions
+    {
+        /// <summary>派车去站台取货之前查；空 = 不查</summary>
+        public string PickCheck { get; set; } = "D;I";
+
+        /// <summary>车驮着货进站台口之前查；空 = 不查</summary>
+        public string DropCheck { get; set; } = "D-;I;L-";
+
+        /// <summary>每个出库口同时最多几台车在途（派车起算，放完为止），超出的单先不派；0 = 不限</summary>
+        public int MaxOutboundPerPort { get; set; } = 2;
     }
 
     /// <summary>
@@ -233,6 +252,9 @@ namespace Kean.Domain.Kernel
 
         /// <summary>派车参数（Active）</summary>
         public DispatchOptions Dispatch { get; set; } = new();
+
+        /// <summary>站台取放货检测、出口在途车数</summary>
+        public PortOptions Port { get; set; } = new();
 
         /// <summary>避让系数（选停点的代价）</summary>
         public EvasionConfig Evasion { get; set; } = new();

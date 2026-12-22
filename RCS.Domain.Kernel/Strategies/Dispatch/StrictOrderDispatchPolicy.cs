@@ -58,6 +58,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         var endpoints = new EndpointOccupancy(snap);
         var capacity = new LayerCapacity(snap, _cfg.Layer);
         var ordered = OrderJobs(snap, vehicles, energy, endpoints);
+        if (d.InOutRatio is { } ratio) ordered = InOutTurn.Order(ordered, ratio, snap.InOut);
         var skipped = new List<SkippedJob>();
         var rows = new List<Row>();
         var scannedIds = new List<string>();

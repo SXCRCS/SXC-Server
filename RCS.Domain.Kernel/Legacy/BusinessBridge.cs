@@ -63,18 +63,21 @@ public sealed class BusinessBridge
     private readonly Dictionary<string, DateTime> _warned = new(StringComparer.Ordinal);
     private readonly List<string> _events = new();
     private readonly Func<int, bool, Task>? _onGoodsChanged;
+    private readonly IStationCheckPort? _stations;
+    private Task _stationTask = Task.CompletedTask;
 
     /// <summary>shk：构造：依赖都由 StartKernel 的 Active 组装传入（网关原地服务、内核快照、执行器、作业库、移动网关）【迁移方案§2.3.12 E-3】</summary>
     public BusinessBridge(SiteMap map, CellCodeIndex codes, IBusinessTaskPort repo, IJobStore jobs, DispatchCoordinator coordinator, IMoveGateway moves,
                           Func<int, MoveKind, long, Task<VehicleServiceResult>> service, Func<Task<IReadOnlyList<VehicleView>>> vehicles,
                           Func<int> nowTick, Func<DateTime> utcNow, BridgeOptions options, Action<string>? info = null, Action<string>? warn = null,
-                          Func<int, bool, Task>? onGoodsChanged = null)
+                          Func<int, bool, Task>? onGoodsChanged = null, IStationCheckPort? stations = null)
     {
         _map = map; _codes = codes; _repo = repo; _jobs = jobs; _coordinator = coordinator; _moves = moves;
         _service = service; _vehicles = vehicles; _nowTick = nowTick; _utcNow = utcNow; _opt = options;
         _info = info ?? (_ => { });
         _warn = warn ?? (_ => { });
         _onGoodsChanged = onGoodsChanged;
+        _stations = stations;
     }
 
     /// <summary>记下作业的取消人；null = 取消没成，清掉</summary>
@@ -108,6 +111,7 @@ public sealed class BusinessBridge
                 scanned = true;
             }
             await ProgressAsync(scanned).ConfigureAwait(false);
+            if (scanned && _stations is not null && _stationTask.IsCompleted) _stationTask = CheckStationsAsync(_stations);   // 后台读，设备慢不拖住取放货；没读完不开下一次
             await WriteRemarksAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -208,6 +212,27 @@ public sealed class BusinessBridge
         _coordinator.SetPlanned(incoming, outgoing);
     }
 
+    /// <summary>现读各任务要用的站台能不能取放货，交给派车执行器放行：没派车的查起点，没放完的查终点</summary>
+    private async Task CheckStationsAsync(IStationCheckPort stations)
+    {
+        try
+        {
+            long stamp = _coordinator.StationStamp;
+            var items = new Dictionary<StationCheckRequest, (string JobId, bool Drop)>();
+            foreach (var r in _rows.Values.Where(r => r.JobId is not null && !r.Ended))
+            {
+                if (_jobs.Get(r.JobId!) is not { Status: not (JobStatus.Completed or JobStatus.Cancelled) } j) continue;
+                if (j.Status == JobStatus.New && PortGate.IsPort(_map, j.Pickup.CellIdx)) items[new(r.TaskNo, r.StartCell, false)] = (j.JobId, false);
+                if (PortGate.IsPort(_map, j.Dropoff.CellIdx)) items[new(r.TaskNo, r.EndCell, true)] = (j.JobId, true);
+            }
+            var results = items.Count == 0 ? new Dictionary<StationCheckRequest, StationResult>() : await stations.CheckAsync(items.Keys.ToList()).ConfigureAwait(false);
+            foreach (var x in results.Where(x => x.Value.State == StationState.Unreadable).DistinctBy(x => x.Key.CellCode))
+                Warn($"station:{x.Key.CellCode}", $"站台 {x.Key.CellCode} 检测不了，先不放行：{x.Value.Detail}");
+            _coordinator.SetStations(results.ToDictionary(x => items[x.Key], x => x.Value.State), stamp);
+        }
+        catch (Exception ex) { Warn("stations", $"站台检测失败，先不放行：{ex.GetBaseException().Message}"); }
+    }
+
     /// <summary>等待原因写进 rms_tasks.remark：只存代码和参数（JSON），文字由前端按语言翻译；原因变了才写，不等了写回 "-"</summary>
     private async Task WriteRemarksAsync()
     {
@@ -224,7 +249,7 @@ public sealed class BusinessBridge
     }
 
     private string RemarkOf(TaskWait w) => System.Text.Json.JsonSerializer.Serialize(
-        new { code = w.Code, cell = w.Cell is int c ? _codes.CodeOf(c) : null, barcode = w.Barcode, rmsId = w.RmsId },
+        new { code = w.Code, cell = w.Cell is int c ? _codes.CodeOf(c) : null, barcode = w.Barcode, rmsId = w.RmsId, since = w.IsPort ? w.Since?.ToString("MM-dd HH:mm") : null },
         new System.Text.Json.JsonSerializerOptions { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
 
     /// <summary>人工改终点：货位要空着、没分配给别人；还没开始送的任务才能改。改完由派车执行器按新终点重新判断能不能放</summary>

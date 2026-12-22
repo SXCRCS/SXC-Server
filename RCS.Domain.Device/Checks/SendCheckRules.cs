@@ -3,6 +3,7 @@ using Kean.Domain.Device.Models;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace Kean.Domain.Device.Checks
@@ -15,7 +16,8 @@ namespace Kean.Domain.Device.Checks
     ///   穿梭车 取货：起点有货、起点空闲；终点（同任务紧跟的送货目标）没货、空闲、没有逻辑有货
     ///                                                                                → D{F};I{F};D-{T};I{T};L-{T}
     ///   穿梭车 送货：终点空闲、终点没货                                                  → I{T};D-{T}
-    ///   其它（穿梭车运动、四向车、提升机）：不查
+    ///   四向车：这里不查。发送时还没派车，查了也没用；由调度内核在派车去取货前、放货进站台口前查（规则 Kernel:Port，见 ForStation）
+    ///   其它（穿梭车运动、提升机）：不查
     /// 穿梭车取货分两段：取货这条边配了 ROUTE_CHECK 就替换"起点"那段；紧跟的送货边配了就替换"终点"那段。
     /// "D 不写位"按设备类型默认：输送机 = 第 4 字节 .0。
     /// </summary>
@@ -64,10 +66,17 @@ namespace Kean.Domain.Device.Checks
                     }
                 case InstructionType.RgvSend:
                     return await Custom(instruction.Route) ?? $"I{t};D-{t}";
+                case InstructionType.LanewayVirtual:
+                    return string.Empty;
                 default:
                     return await Custom(instruction.Route) ?? string.Empty;
             }
         }
+
+        /// <summary>
+        /// 不写设备号的规则补上站台号：D;I → D12033;I12033，L- → L-12034，D.4.3 → D12034.4.3
+        /// </summary>
+        public static string ForStation(string rule, string station) => Regex.Replace(rule ?? string.Empty, @"([DILTJ]-?)\s*(?=\.|;|；|$|\s)", $"${{1}}{station}", RegexOptions.IgnoreCase);
 
         /// <summary>
         /// 穿梭车取货后紧跟的送货（中间的"运动"跳过；遇到别的动作就算没有）
