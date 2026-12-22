@@ -332,6 +332,25 @@ static class EvasionTests
             bool ok = await s.RunAsync(() => s.Cell(1) == Charger && s.Cell(2) != Charger, 120);
             check(ok && Storage.Contains(s.Cell(2)), $"低电量换桩：桩上 50% 的车先出来停到货位，15% 的车再进去（车1 在 {s.Cell(1)}，车2 在 {s.Cell(2)}）");
         }
+        // 人工结束充电：离桩后不再自动回去闲充；再人工去充电就开回桩上
+        await using (var s = await Site.CreateAsync(Storage, charger: Charger))
+        {
+            await s.AddAsync(2, Charger);
+            s.Soc[2] = 50;
+            var (store, co) = s.StartDispatch(charging with { IdleWaitLowSec = 0, IdleWaitHighSec = 0, EvalPeriodSeconds = 0.1, CooldownTicks = 1 });
+            bool Charging() => store.All().Any(j => j.ClaimedBy == 2 && j.Kind == IntentKind.Charging && j.Status == JobStatus.InService);
+            check(await s.RunAsync(Charging, 20), "人工结束充电：桩上的车在充电");
+            var end = await co.EndChargeAsync(2, 0);
+            check(end.Done && !Charging() && await s.RunAsync(() => s.Cell(2) != Charger && store.All().All(j => !JobRules.IsActive(j.Status)), 60), "人工结束充电：车离开了桩：" + end.Message);
+            int parked = s.Cell(2);
+            check(!await s.RunAsync(() => store.All().Any(j => JobRules.IsActive(j.Status)), 5) && s.Cell(2) == parked, "人工结束充电：电量 50% 停着也不自动回去充");
+            var go = await co.GoChargeAsync(2);
+            check(go.Done && await s.RunAsync(() => s.Cell(2) == Charger && s.Idle(2), 60), "人工去充电：开回桩上：" + go.Message);
+            string job = store.All().Single(j => j.ClaimedBy == 2 && JobRules.IsActive(j.Status)).JobId;
+            check(await co.EndChargeAsync(2, 0) is { Done: false } && store.Get(job)!.Status == JobStatus.Dispatched, "人工结束充电：刚到桩、还没开始充，稍后再结束");
+            await co.ConfirmChargingStartedAsync(job, 0);   // 平时由业务桥在到桩后确认
+            check(Charging() && (await co.EndChargeAsync(2, 0)).Done, "人工结束充电：开始充以后可以结束");
+        }
         // 驮着货等的车（车 1）停的通道有别的单要用；它等的里侧那单在车 2 手上
         foreach (bool soon in new[] { true, false })
         {

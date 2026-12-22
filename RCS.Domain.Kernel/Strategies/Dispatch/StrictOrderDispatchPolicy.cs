@@ -423,6 +423,9 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
             new MatchingScope(Array.Empty<string>(), Array.Empty<string>(), Array.Empty<int>(), ""), 0, 0, 0, hash, true, reason);
 }
 
+/// <summary>一个能去的桩；EtoWh = 预计到桩耗能</summary>
+public sealed record ChargerOption(ChargerView Charger, double EtoWh);
+
 /// <summary>yzc: 到桩能耗估算（派车电量硬项与充电策略共用同一安全口径，§4.2）。</summary>
 public static class ChargerReach
 {
@@ -448,6 +451,30 @@ public static class ChargerReach
         snap.Chargers.Where(ch => ch.Healthy && (!ch.ParkedBlocked || ch.OccupiedByRmsId == forRms)
                                   && (ch.OccupiedByRmsId is null || ch.OccupiedByRmsId == forRms || ch.QueueLength < c.MaxQueueLength))
             .OrderBy(ch => ch.Code, StringComparer.Ordinal);
+
+    /// <summary>一辆车能去的桩，按优先顺序排好（自动充电、人工去充电共用）；cross = 可以跨层</summary>
+    public static List<ChargerOption> Options(StrategySnapshot snap, ITrialPlanner planner, StrategyVehicle v, ChargingConfig c, LayerCapacity capacity, bool cross)
+    {
+        var options = new List<ChargerOption>();
+        foreach (var ch in Usable(snap, c, v.RmsId))
+        {
+            if (!cross && ch.Layer != v.Pose.Layer) continue;
+            if (capacity.FullLayer(v.RmsId, ch.Layer) is not null) continue;
+            var r = planner.StaticDuration(v.ModelId, v.TimingMultiplier, v.Pose, new PoseGoal(ch.Layer, ch.CellIdx, new[] { ch.EntryAxis }),
+                new MotionContext(v.Pose.Axis, v.Context.Height, LoadState.Empty, true, v.TimingMultiplier), new SearchLimit(snap.Budget.SearchNodeLimit));
+            if (ch.OccupiedByRmsId == v.RmsId) options.Add(new ChargerOption(ch, 0));
+            else if (r.Status == TrialStatus.Ok) options.Add(new ChargerOption(ch, r.EnergyWh * c.ChargerReachCongestionFactor));
+        }
+        // yzc: 选位顺序（§4.4）：本车所在桩 → 当前层 → 空闲 → 排队最少；平局按预计到桩耗能、Code
+        return options
+            .OrderBy(o => o.Charger.OccupiedByRmsId == v.RmsId ? 0 : 1)
+            .ThenBy(o => o.Charger.Layer == v.Pose.Layer ? 0 : 1)
+            .ThenBy(o => o.Charger.OccupiedByRmsId is null ? 0 : 1)
+            .ThenBy(o => o.Charger.QueueLength)
+            .ThenBy(o => o.EtoWh)
+            .ThenBy(o => o.Charger.Code, StringComparer.Ordinal)
+            .ToList();
+    }
 
     public static double QueueWh(ChargerView ch, ChargingConfig c) =>
         ch.OccupiedByRmsId is null && ch.QueueLength == 0 ? 0 : c.EffectivePower.WaitW * c.MaxQueueWaitSec / 3600.0;

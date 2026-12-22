@@ -307,8 +307,9 @@ namespace Kean.Infrastructure.Repository
         /*
          * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.ArchiveError 方法
          */
-        public async Task ArchiveError(string device, int error, DateTime start, DateTime end, Instruction instruction = null)
+        public async Task ArchiveError(string device, int error, DateTime start, DateTime end, Instruction instruction = null, string location = null)
         {
+            location ??= instruction?.currentLocation;
             var timestamp = DateTime.Now;
             await database.From<T_DEVICE_ERROR>().Add(new()
             {
@@ -318,7 +319,7 @@ namespace Kean.Infrastructure.Repository
                 ERROR_END = end,
                 ERROR_TASK = instruction?.Number,
                 ERROR_BARCODE = instruction?.Barcode,
-                ERROR_LOCATION = string.IsNullOrWhiteSpace(instruction?.currentLocation) ? device : instruction.currentLocation,
+                ERROR_LOCATION = string.IsNullOrWhiteSpace(location) ? device : location,
                 ERROR_REMARK = instruction == null ? null : $"{instruction.Type} {instruction.Original} → {instruction.Destination}",
                 CREATE_TIME = timestamp,
                 UPDATE_TIME = timestamp

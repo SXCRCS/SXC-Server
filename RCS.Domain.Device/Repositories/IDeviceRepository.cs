@@ -148,6 +148,6 @@ namespace Kean.Domain.Device.Repositories
         /// <param name="error">故障</param>
         /// <param name="start">开始时间</param>
         /// <param name="end">结束时间</param>
-        Task ArchiveError(string device, int error, DateTime start, DateTime end, Instruction instruction = null);
+        Task ArchiveError(string device, int error, DateTime start, DateTime end, Instruction instruction = null, string location = null);
     }
 }

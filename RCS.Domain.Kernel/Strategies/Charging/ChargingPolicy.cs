@@ -43,14 +43,12 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
 {
     private readonly StrategyConfig _cfg = config.Validate();
 
-    private sealed record Option(ChargerView Charger, double EtoWh);
-
     public IReadOnlyList<ChargingAdvice> Advise(StrategySnapshot snap, ITrialPlanner planner, ChargingMemory memory)
     {
         var c = _cfg.Charging;
         var advices = new List<ChargingAdvice>();
         if (!c.Enabled) return advices;
-        var pending = new List<(StrategyVehicle V, ChargingLevel Level, double Eavail, double Soc, string Why, List<Option> Options)>();
+        var pending = new List<(StrategyVehicle V, ChargingLevel Level, double Eavail, double Soc, string Why, List<ChargerOption> Options)>();
         var capacity = new LayerCapacity(snap, _cfg.Layer);   // 跨层充电也受每层车数上限限制
         var chargerCells = snap.Chargers.Select(ch => (ch.Layer, ch.CellIdx)).ToHashSet();
 
@@ -119,25 +117,7 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
 
             // yzc: 枚举正常可用桩（可达性/电量安全优先于层偏好）；本车停在桩上时可原地充电
             bool cross = _cfg.Layer.AllowChangeLayer && c.CrossLayerCharge && soc < c.EffectiveSameLayerOnlySoc;
-            var options = new List<Option>();
-            foreach (var ch in ChargerReach.Usable(snap, c, v.RmsId))
-            {
-                if (!cross && ch.Layer != v.Pose.Layer) continue;
-                if (capacity.FullLayer(v.RmsId, ch.Layer) is not null) continue;
-                var r = planner.StaticDuration(v.ModelId, v.TimingMultiplier, v.Pose, new PoseGoal(ch.Layer, ch.CellIdx, new[] { ch.EntryAxis }),
-                    new MotionContext(v.Pose.Axis, v.Context.Height, LoadState.Empty, true, v.TimingMultiplier), new SearchLimit(snap.Budget.SearchNodeLimit));
-                if (ch.OccupiedByRmsId == v.RmsId) options.Add(new Option(ch, 0));
-                else if (r.Status == TrialStatus.Ok) options.Add(new Option(ch, r.EnergyWh * c.ChargerReachCongestionFactor));
-            }
-            // yzc: 选位顺序（§4.4）：本车所在桩 → 当前层 → 空闲 → 排队最少；平局按预计到桩耗能、Code
-            options = options
-                .OrderBy(o => o.Charger.OccupiedByRmsId == v.RmsId ? 0 : 1)
-                .ThenBy(o => o.Charger.Layer == v.Pose.Layer ? 0 : 1)
-                .ThenBy(o => o.Charger.OccupiedByRmsId is null ? 0 : 1)
-                .ThenBy(o => o.Charger.QueueLength)
-                .ThenBy(o => o.EtoWh)
-                .ThenBy(o => o.Charger.Code, StringComparer.Ordinal)
-                .ToList();
+            var options = ChargerReach.Options(snap, planner, v, c, capacity, cross);
             if (options.Count == 0 && !low)
             {
                 if (why is not null) Warn(ChargingLevel.Unreachable, null, null, cross ? "无正常可达充电位（含别层车数已到上限的）" : "本层无正常可达充电位（当前不允许跨层充电）");

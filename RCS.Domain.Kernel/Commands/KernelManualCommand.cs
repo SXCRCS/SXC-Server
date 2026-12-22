@@ -45,6 +45,10 @@ namespace Kean.Domain.Kernel.Commands
         RebindJob,
         /// <summary>还没开始送的搬运作业（作业号 + 格码）：改终点</summary>
         ChangeEnd,
+        /// <summary>去充电（车号）：系统选桩，充到 100%，中途不接任务</summary>
+        GoCharge,
+        /// <summary>结束充电（车号）：离开充电位；还在去的路上就取消。之后电量低于低电量线才自动去充</summary>
+        EndCharge,
     }
 
     /// <summary>

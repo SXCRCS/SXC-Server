@@ -55,6 +55,15 @@ public sealed class SimulationResetStore(string connectionString, string simulat
 
     public async Task<string> ResetAsync(string site, bool full, int userId, CancellationToken ct)
     {
+        try { return await ResetCoreAsync(site, full, userId, ct); }
+        catch (SqlException ex) when (ex.Number is 1205 or 1222)   // 死锁、等锁超时：事务已回滚，提示稍后再试
+        {
+            throw new ResetRejectedException("数据表正被其他操作占用，这次没有清理，数据没有变化。请稍后再点一次。");
+        }
+    }
+
+    private async Task<string> ResetCoreAsync(string site, bool full, int userId, CancellationToken ct)
+    {
         await using var db = OpenLocal();
         await db.OpenAsync(ct);
         await using var tx = await db.BeginTransactionAsync(IsolationLevel.Serializable, ct);

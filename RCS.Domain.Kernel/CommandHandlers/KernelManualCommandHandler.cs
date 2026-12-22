@@ -301,6 +301,16 @@ namespace Kean.Domain.Kernel.CommandHandlers
                     var (done, message) = c.Action == KernelManualAction.ChangeEnd ? await s.Bridge.ChangeEndAsync(c.JobId!, c.Cell).ConfigureAwait(false) : await s.Bridge.ManualStepAsync(c.Action, c.JobId!, c.Loaded).ConfigureAwait(false);
                     return done ? ManualOutcome.Ok(message) : ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.内核拒绝, $"{c.JobId}：{message}", message, nameof(ErrorCode.Conflict));
                 }
+                case KernelManualAction.GoCharge:
+                case KernelManualAction.EndCharge:
+                {
+                    if (s.Coordinator == null)
+                        return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, "派车执行器未运行", nameof(ErrorCode.Precondition));
+                    var (done, message) = c.Action == KernelManualAction.GoCharge
+                        ? await s.Coordinator.GoChargeAsync(rms).ConfigureAwait(false)
+                        : await s.Coordinator.EndChargeAsync(rms, s.NowTick).ConfigureAwait(false);
+                    return done ? ManualOutcome.Ok(message) : ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, message, message, nameof(ErrorCode.Conflict));
+                }
                 case KernelManualAction.ClearOrphan:
                     if (s.Coordinator == null)
                         return ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, "派车执行器未运行", nameof(ErrorCode.Precondition));

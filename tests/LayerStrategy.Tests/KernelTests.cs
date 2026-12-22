@@ -110,6 +110,44 @@ static class KernelTests
             await s.TickAsync(() => s.Store.All().Any(j => j.JobId != job && j.Kind == IntentKind.Charging && j is { Status: JobStatus.Dispatched, ClaimedBy: 1 }));
             check(true, "真实内核：作废后车不再被占着，电量还低就重新派去充电");
         }
+        // 人工去充电 / 结束充电：2 号车在 140 格，电量 80
+        var quick = new ChargingConfig(Enabled: true, IdleWaitLowSec: 0, IdleWaitHighSec: 0, EvalPeriodSeconds: 0.05, CooldownTicks: 1, RechargeBelowSoc: 70, MaxQueueLength: 0);
+        await using (var s = await Site.CreateAsync(cap: null, charger: new ChargerConfig("C1", 1, World.Cell(1, 110)), charging: quick))
+        {
+            JobRecord? Of(int rms) => s.Store.All().SingleOrDefault(j => j.Kind == IntentKind.Charging && j.ClaimedBy == rms && JobRules.IsActive(j.Status));
+            async Task RunAsync(int ms) { var until = DateTime.UtcNow.AddMilliseconds(ms); await s.TickAsync(() => DateTime.UtcNow > until); }
+            s.Telemetry.Report(1, 90, DateTime.UtcNow, 2);
+            check(await s.Coordinator.GoChargeAsync(2) is { Done: false }, "人工去充电：内核还没恢复时不接受");
+            await RunAsync(300);
+            check(s.Store.All().All(j => j.Kind != IntentKind.Charging), "人工去充电：电量 80% 自动不会去充");
+            var go = await s.Coordinator.GoChargeAsync(2);
+            var job = Of(2);
+            check(go.Done && job is { Status: JobStatus.Dispatched, ChargerCode: "C1" } && JobRules.IsFullChargeJob(job.JobId), "人工去充电：选好桩就出发，充到 100% 才算完：" + go.Message);
+            check(await s.Coordinator.GoChargeAsync(2) is { Done: false }, "人工去充电：已经在去的路上，不重复下发");
+            check(await s.Coordinator.GoChargeAsync(1) is { Done: false }, "人工去充电：桩有车要去了，别的车不能再去");
+            check(await s.Coordinator.GoChargeAsync(3) is { Done: false }, "人工去充电：检修中的车不能去");
+            s.Telemetry.Report(2, 25, DateTime.UtcNow, 2);
+            check(await s.Coordinator.EndChargeAsync(2, 0) is { Done: false } && Of(2) is not null, "人工结束充电：电量低于低电量线时不让结束");
+            s.Telemetry.Report(2, 50, DateTime.UtcNow, 3);
+            var end = await s.Coordinator.EndChargeAsync(2, 0);
+            check(end.Done, "人工结束充电：还在路上就取消：" + end.Message);
+            await s.TickAsync(() => s.Store.Get(job!.JobId)!.Status == JobStatus.Cancelled);
+            await RunAsync(600);
+            check(Of(2) is null, "人工结束充电：之后电量 50% 空闲也不自动去充");
+            check(await s.Coordinator.EndChargeAsync(2, 0) is { Done: false }, "人工结束充电：没在充电的车没有可结束的");
+            s.Telemetry.Report(2, 20, DateTime.UtcNow, 4);
+            await s.TickAsync(() => Of(2) is { Status: JobStatus.Dispatched });
+            check(true, "人工结束充电：电量低于低电量线照样自动去充");
+        }
+        await using (var s = await Site.CreateAsync(cap: null, charger: new ChargerConfig("C1", 1, World.Cell(1, 140)), charging: quick))
+        {
+            s.Telemetry.Report(1, 90, DateTime.UtcNow, 2);
+            await s.TickAsync(() => s.Store.All().Any(j => j.Kind == IntentKind.Charging && j.Status == JobStatus.InService));
+            string job = s.Store.All().Single(j => j.Kind == IntentKind.Charging).JobId;
+            check(await s.Coordinator.GoChargeAsync(2) is { Done: false }, "人工去充电：已经在桩上充电，不重复下发");
+            var end = await s.Coordinator.EndChargeAsync(2, 0);
+            check(!end.Done && s.Store.Get(job)!.Status == JobStatus.InService, "人工结束充电：没有能停的点就不结束，接着充：" + end.Message);
+        }
     }
 
     private sealed class Site : IAsyncDisposable
@@ -119,7 +157,7 @@ static class KernelTests
         public required TelemetryStore Telemetry; public required List<string> Charges; public required FakeVehicles Vehicles;
         private int _n;
 
-        public static async Task<Site> CreateAsync(int? cap, bool auto = false, ChargerConfig? charger = null, ChargerConfig[]? chargers = null)
+        public static async Task<Site> CreateAsync(int? cap, bool auto = false, ChargerConfig? charger = null, ChargerConfig[]? chargers = null, ChargingConfig? charging = null)
         {
             chargers ??= charger == null ? [] : [charger];
             var map = World.Map(3) with { TickMs = 100, Config = new KernelConfig(AutoRecoverOnReconnect: false) };
@@ -142,7 +180,7 @@ static class KernelTests
                     FreeParkingCells = new Dictionary<int, IReadOnlyList<int>> { [2] = [World.Cell(2, 45)], [3] = [World.Cell(3, 45)] } } };
             var telemetry = new TelemetryStore();
             foreach (int id in new[] { 1, 2, 3 }) telemetry.Report(id, chargers.Length > 0 && id == 1 ? 25 : 80, DateTime.UtcNow, 1);
-            if (chargers.Length > 0) cfg = cfg with { Charging = new ChargingConfig(Enabled: true) };
+            if (chargers.Length > 0) cfg = cfg with { Charging = charging ?? new ChargingConfig(Enabled: true) };
             var memory = new InMemoryJobStore("s");
             var charges = new List<string>();
             var store = new ChargeLog(memory, charges);

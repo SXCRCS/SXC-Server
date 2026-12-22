@@ -39,8 +39,10 @@ namespace Kean.Domain.Device.CommandHandlers
 
         private static Dictionary<int, int> _oppositeRoute; // 反向路径
 
-        // shk：每条指令上一次的发送检测失败原因；原因没变就不再重复通知、不重复写库（每轮发送都会检测一次）
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, string> _checkFailures = new();
+        private const int CHECK_HINT_MINUTES = 5; // 发送检测一直不满足时，每隔几分钟更新一次“已等多久”的提示（只提示，不报警）
+
+        // shk：每条指令上一次的发送检测失败原因和开始不满足的时间；原因没变就不再重复通知、不重复写库（每轮发送都会检测一次）
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, (string Reason, DateTime Since)> _checkFailures = new();
 
         /// <summary>
         /// 处理程序
@@ -202,15 +204,17 @@ namespace Kean.Domain.Device.CommandHandlers
                     var failed = await new Checks.SendCheck(serviceProvider).Evaluate(checkExpression);
                     if (failed.Count > 0)
                     {
-                        var reason = $"发送检测不满足：{string.Join("；", failed)}";
-                        if (!_checkFailures.TryGetValue(instruction.Id, out var last) || last != reason)
+                        var since = _checkFailures.TryGetValue(instruction.Id, out var last) ? last.Since : DateTime.Now;
+                        var waited = (int)(DateTime.Now - since).TotalMinutes / CHECK_HINT_MINUTES * CHECK_HINT_MINUTES;
+                        var reason = $"发送检测不满足{(waited > 0 ? $"（已等 {waited} 分钟，请到现场核对）" : "")}：{string.Join("；", failed)}";
+                        if (last.Reason != reason)
                         {
                             if (_checkFailures.Count > 1000)
                             {
                                 // 已删除指令的残留记录，攒多了清一次
                                 _checkFailures.Clear();
                             }
-                            _checkFailures[instruction.Id] = reason;
+                            _checkFailures[instruction.Id] = (reason, since);
                             await commandBus.Notify("Device", reason, device.Id, cancellationToken: cancellationToken);
                             await eventBus.Publish("Device.Unsent", (instruction.Id, reason), cancellationToken);
                         }

@@ -15,6 +15,8 @@ var moving = new GalaxisCodec.Status(
     CarStatus: 2, PalletStatus: 0, ReserveStatus: 0x24, DriveDirection: 1, HasRack: 1,
     Electric: 87, Warnings: new byte[15], ComponentType: 0, Usage: 0);
 
+await FaultHistoryTests.RunAsync(Check);
+
 static void Check(bool ok, string message)
 {
     if (!ok) throw new InvalidOperationException(message);

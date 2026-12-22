@@ -262,6 +262,12 @@
             </summary>
             <response code="200">成功</response>
         </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.DevicesController.GetLogicGoods(System.String)">
+            <summary>
+            站台现在是不是逻辑有货；设备不是站台时 hasGoods 为 null
+            </summary>
+            <response code="200">成功</response>
+        </member>
         <member name="M:Kean.Presentation.Rest.Controllers.DevicesController.ManualCreate(System.String,System.String)">
             <summary>
             创建命令 Update KUn 2.0 复位 按钮这些
