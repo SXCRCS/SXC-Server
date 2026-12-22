@@ -115,11 +115,14 @@ namespace Kean.Presentation.Rest
                 })
                 .AddHangfire(options =>
                 {
-                    //ok 获取IOC 100%  LJ3 拆分任务
-                    options.RecurringJobs.Add<Jobs.InstructionGenerateJob>();
-
                     //1.获取 IO_CONTROL  到  T_DEVICE_TASK 直接拆分成指令
                     options.RecurringJobs.Add<Jobs.AutoGetManageTaskJob>();
+
+
+
+
+                    //ok 获取IOC 100%  LJ3 拆分任务
+                    options.RecurringJobs.Add<Jobs.InstructionGenerateJob>();
 
                     //////Send Conveyor ok  100% lJ3测试
                     options.RecurringJobs.Add<Jobs.InstructionSendJob>();

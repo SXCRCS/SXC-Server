@@ -63,6 +63,7 @@ namespace Kean.Domain.Device.CommandHandlers
         /// 实现领域层 / 应用层定义的接口（比如 IRepository）
         /// 封装数据库、网络、缓存、消息队列、定时任务等第三方技术细节、
         /// 4. Presentation 表现层（入口）
+        /// shk :2026-12-22
         /// </summary>
         public override async Task Handle(AutoGenerateCommand command, CancellationToken cancellationToken)
         {

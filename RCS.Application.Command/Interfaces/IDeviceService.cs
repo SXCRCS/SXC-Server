@@ -17,8 +17,6 @@ namespace Kean.Application.Command.Interfaces
         /// <returns></returns>
         System.Threading.Tasks.Task InitDictDataRep();
 
-
-
         /// <summary>
         /// 接受连接
         /// </summary>
