@@ -5,6 +5,7 @@ using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Microsoft.Extensions.Logging;
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 
@@ -47,6 +48,22 @@ namespace Kean.Infrastructure.Repository
             await database.From<kernel_audit>()
                 .Add(mapper.Map<kernel_audit>(model))
                 .ConfigureAwait(false);
+        }
+
+        /// <summary>把 beforeUtc 之前的内核审计迁入历史表</summary>
+        public async Task<int> ArchiveAuditAsync(string siteId, DateTime beforeUtc, int batch)
+        {
+            var rows = (await database.From<kernel_audit>()
+                .Where(a => a.site_id == siteId && a.at_utc < beforeUtc)
+                .Take(batch)
+                .Select()
+                .ConfigureAwait(false)).ToList();
+            if (rows.Count == 0) return 0;
+
+            var ids = rows.Select(a => a.audit_id).ToList();
+            await database.From<kernel_audit_his>().AddRange(mapper.Map<List<kernel_audit_his>>(rows)).ConfigureAwait(false);
+            await database.From<kernel_audit>().Where(a => ids.Contains(a.audit_id)).Delete().ConfigureAwait(false);
+            return rows.Count;
         }
 
         /// <summary>插入一条车辆告警记录</summary>

@@ -80,10 +80,10 @@ namespace Kean.Domain.Device.CommandHandlers
                     {
                         if (await rMSTaskRepository.GetRmsTaskByTaskNo(item.Number) is { } task) tasks.Add(task);
                     }
-                    // 已派给内核管理的车：货可能在车上，要在四向车页面取消，由内核收完车再结束整单
-                    if (tasks.FirstOrDefault(t => t.Rms_Id != 0 && kernelManual.IsActive && kernelManual.Manages(t.Rms_Id)) is { } busy)
+                    // 已由内核派给车：货可能在车上，要在四向车页面取消，由内核收完车再结束整单。内核停着也一样：启动后会接着做
+                    if (tasks.FirstOrDefault(t => t.Rms_Id != 0 && (!string.IsNullOrEmpty(t.job_id) || kernelManual.Manages(t.Rms_Id))) is { } busy)
                     {
-                        await commandBus.Notify(nameof(command.Id), ErrorEnum.指令取消被拒, $"控制单 {instruction.Task} 已派给四向车 {busy.Rms_Id}，请到四向车页面取消作业",
+                        await commandBus.Notify(nameof(command.Id), ErrorEnum.指令取消被拒, $"控制单 {instruction.Task} 已派给四向车 {busy.Rms_Id}，请{(kernelManual.IsActive ? "" : "先启动调度内核，再")}到四向车页面取消作业",
                             cancellationToken: cancellationToken);
                         return;
                     }

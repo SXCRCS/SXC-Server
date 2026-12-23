@@ -57,8 +57,8 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         // ---------- ① 作业准入（按作业键：优先级降序 → OrderTimeUtc 升序 → JobId）----------
         var endpoints = new EndpointOccupancy(snap);
         var capacity = new LayerCapacity(snap, _cfg.Layer);
-        var ordered = OrderJobs(snap, vehicles, energy, endpoints);
-        if (d.InOutRatio is { } ratio) ordered = InOutTurn.Order(ordered, ratio, snap.InOut);
+        var (ordered, last) = OrderJobs(snap, vehicles, energy, endpoints);
+        if (d.InOutRatio is { } ratio) ordered = InOutTurn.Order(ordered, ratio, snap.InOut, last);
         var skipped = new List<SkippedJob>();
         var rows = new List<Row>();
         var scannedIds = new List<string>();
@@ -299,38 +299,43 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         job.Pickup.Layer == job.Dropoff.Layer ? new[] { job.Pickup.Layer } : new[] { job.Pickup.Layer, job.Dropoff.Layer };
 
     /// <summary>
-    /// 新作业的排队顺序：优先级降序 → 下单时间升序 → JobId。
+    /// 新作业的排队顺序：优先级降序 → 通道里有车在忙的往后放 → 下单时间升序 → JobId；Last = 往后放的单。
     /// 层多车少时，严格按下单时间会让车做一单换一层，时间都花在提升机上。所以同优先级内，本层正好有车能做的单按原时间排，
     /// 要别层的车过来做的单按晚下单 CrossLayerOrderDelaySec 秒排：车先做完本层的活再走，而别层的单最多被晚这么久的单插到前面，不会一直等。
-    /// 一层有几台能接单的车，就有几单算"本层能做"；同层各单的先后不变。
+    /// 一层有几台能接单的车，就有几单算"本层能做"，起点通道里已有车在忙的最后才算：后到的车只能停在口上等。
+    /// 通道在忙、本层又没有多余的车的，等别的单都派完再派，不让车闲着
     /// </summary>
-    private List<StrategyJob> OrderJobs(StrategySnapshot snap, List<StrategyVehicle> vehicles, IReadOnlyDictionary<int, EnergyEstimator.Available> energy, EndpointOccupancy endpoints)
+    private (List<StrategyJob> Jobs, IReadOnlySet<string> Last) OrderJobs(StrategySnapshot snap, List<StrategyVehicle> vehicles, IReadOnlyDictionary<int, EnergyEstimator.Available> energy, EndpointOccupancy endpoints)
     {
         var ordered = snap.Jobs
             .Where(j => j.Status == JobStatus.New && j.Segment == 1)   // yzc: 段2续派不是新作业，不重新指派
             .OrderByDescending(j => j.Priority).ThenBy(j => j.OrderTimeUtc).ThenBy(j => j.JobId, StringComparer.Ordinal)
             .ToList();
-        int delay = _cfg.Layer.CrossLayerOrderDelaySec;
-        if (delay <= 0 || !_cfg.Layer.AllowChangeLayer) return ordered;
+        int delay = _cfg.Layer.AllowChangeLayer ? _cfg.Layer.CrossLayerOrderDelaySec : 0;
         var free = vehicles.GroupBy(v => v.Pose.Layer).ToDictionary(g => g.Key, g => g.ToList());
+        var busy = snap.Lanes.Where(l => l.Busy).Select(l => l.LaneId).ToHashSet();
         var at = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        var last = new HashSet<string>(StringComparer.Ordinal);
+        bool Can(StrategyJob j, StrategyVehicle v) => EdgeFilter(j, v, energy[v.RmsId]) is null && endpoints.Of(j.Pickup, j.Dropoff) is { Quarantined: false } held && held.Vehicles.All(r => r == v.RmsId);
+        bool Take(StrategyJob j)
+        {
+            var own = j.PreconditionsMet && free.TryGetValue(j.Pickup.Layer, out var here) ? here.FirstOrDefault(v => Can(j, v)) : null;
+            at[j.JobId] = own is null ? j.OrderTimeUtc.AddSeconds(delay) : j.OrderTimeUtc;
+            return own is not null && free[j.Pickup.Layer].Remove(own);
+        }
+        var later = new List<StrategyJob>();
         foreach (var j in ordered)
         {
-            bool local = false;
-            if (j.PreconditionsMet && free.TryGetValue(j.Pickup.Layer, out var here)
-                && endpoints.Of(j.Pickup, j.Dropoff) is { Quarantined: false } held
-                && here.FirstOrDefault(v => EdgeFilter(j, v, energy[v.RmsId]) is null && held.Vehicles.All(r => r == v.RmsId)) is { } own)
-            {
-                here.Remove(own);
-                local = true;
-            }
-            at[j.JobId] = local ? j.OrderTimeUtc : j.OrderTimeUtc.AddSeconds(delay);
+            if (j.PickupLane is int lane && busy.Contains(lane)) later.Add(j);
+            else if (Take(j) && j.PickupLane is int entered) busy.Add(entered);   // 这一轮前面已有一单要进去
         }
-        return ordered.OrderByDescending(j => j.Priority).ThenBy(j => at[j.JobId]).ThenBy(j => j.JobId, StringComparer.Ordinal).ToList();
+        foreach (var j in later) if (!Take(j)) last.Add(j.JobId);
+        return (ordered.OrderByDescending(j => j.Priority).ThenBy(j => last.Contains(j.JobId)).ThenBy(j => at[j.JobId]).ThenBy(j => j.JobId, StringComparer.Ordinal).ToList(), last);
     }
 
     private SkipReason? EdgeFilter(StrategyJob job, StrategyVehicle v, EnergyEstimator.Available e)
     {
+        if (job.Barred?.Contains(v.RmsId) == true) return SkipReason.Jammed;
         var cap = v.Capability;
         if (job.Requirement.LoadKg > cap.MaxLoadKg) return SkipReason.CapabilityMismatch;
         if (job.Requirement.ForkKind is not null && cap.ForkKind is not null && job.Requirement.ForkKind != cap.ForkKind) return SkipReason.CapabilityMismatch;
@@ -348,7 +353,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
     private static SkipReason MostSpecific(List<SkipReason> reasons)
     {
         // yzc: 多车各自原因不同时，取"最接近可行"的原因，便于业务判断留池等待
-        foreach (var r in new[] { SkipReason.EndpointOccupied, SkipReason.LayerFull, SkipReason.EnergyUnknown, SkipReason.EnergyInsufficient, SkipReason.Infeasible,
+        foreach (var r in new[] { SkipReason.EndpointOccupied, SkipReason.LayerFull, SkipReason.EnergyUnknown, SkipReason.EnergyInsufficient, SkipReason.Jammed, SkipReason.Infeasible,
                      SkipReason.LayerChangeForbidden, SkipReason.CapabilityMismatch })
             if (reasons.Contains(r)) return r;
         return SkipReason.NoCandidateVehicle;
@@ -385,8 +390,9 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         if (!c.Enabled) return true;
         if (e.Wh is null) { note = e.Note; return false; }
         var toCharger = ChargerReach.MinEnergyToCharger(snap, planner, v, res.EndPose, c);
-        if (toCharger is null) { note = "作业终点无可达正常充电位"; return false; }
-        double need = c.SafetyFactor * (res.EnergyWh + toCharger.Value) + c.ReserveWh;
+        // 充电位全停用或都到不了：电量到工作电量的车照常派（用户 2026-12-22 定）
+        if (toCharger is null && !(e.SocPercent >= c.WorkSoc)) { note = "作业终点无可达正常充电位"; return false; }
+        double need = c.SafetyFactor * (res.EnergyWh + (toCharger ?? 0)) + c.ReserveWh;
         note = $"Eavail={e.Wh:F1} need={need:F1}";
         return e.Wh.Value >= need;
     }
@@ -429,11 +435,12 @@ public sealed record ChargerOption(ChargerView Charger, double EtoWh);
 /// <summary>yzc: 到桩能耗估算（派车电量硬项与充电策略共用同一安全口径，§4.2）。</summary>
 public static class ChargerReach
 {
-    /// <summary>yzc: 从 from 到任一正常可达桩的最小 (静态能耗×拥堵系数 + 排队能耗上界)；无可达桩返回 null。</summary>
+    /// <summary>yzc: 从 from 到任一正常可达桩的最小 (静态能耗×拥堵系数 + 排队能耗上界)；无可达桩返回 null。
+    /// 只算做完这单还够不够开到桩：现在桩上有没有车不管，做完时多半已经换了，占着的按排队多算能耗</summary>
     public static double? MinEnergyToCharger(StrategySnapshot snap, ITrialPlanner planner, StrategyVehicle v, Pose from, ChargingConfig c)
     {
         double? best = null;
-        foreach (var ch in Usable(snap, c, v.RmsId))
+        foreach (var ch in snap.Chargers.Where(ch => ch.Healthy))
         {
             var r = planner.StaticDuration(v.ModelId, v.TimingMultiplier, from, new PoseGoal(ch.Layer, ch.CellIdx, new[] { ch.EntryAxis }),
                 new MotionContext(from.Axis, v.Context.Height, LoadState.Empty, true, v.TimingMultiplier), new SearchLimit(snap.Budget.SearchNodeLimit));

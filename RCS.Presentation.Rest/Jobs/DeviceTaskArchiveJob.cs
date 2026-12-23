@@ -4,7 +4,7 @@ using System.Threading.Tasks;
 namespace Kean.Presentation.Rest.Jobs
 {
     /// <summary>
-    /// 设备任务归档作业：已结束的四向车设备任务从 device_task 迁入 device_task_his
+    /// 归档作业：已结束的四向车设备任务、作业、行走请求、作业状态消息、内核审计迁入各自的 _his 表；写库回执、行走意图、资源占用到期删除
     /// </summary>
     public class DeviceTaskArchiveJob(
         Application.Command.Interfaces.IKernelService kernelService // 内核命令服务
@@ -16,7 +16,7 @@ namespace Kean.Presentation.Rest.Jobs
         [DisallowConcurrentExecution]
         public async Task Execute()
         {
-            await kernelService.ArchiveDeviceTasks();
+            await kernelService.ArchiveFinished();
         }
     }
 }

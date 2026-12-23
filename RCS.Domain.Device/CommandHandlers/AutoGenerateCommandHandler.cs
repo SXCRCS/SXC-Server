@@ -19,8 +19,7 @@ using System.Threading.Tasks;
 namespace Kean.Domain.Device.CommandHandlers
 {
     /// <summary>
-    /// 生成指令命令处理程序
-    /// 获取拆分IO_Control
+    /// 生成指令命令处理程序  版本：2026-12-22
     /// </summary>
     public sealed class AutoGenerateCommandHandler(
         ILogger<AutoGenerateCommandHandler> logger,     // 日志
@@ -38,7 +37,7 @@ namespace Kean.Domain.Device.CommandHandlers
         private readonly RouteContext<RouteStrategy_Dijkstra> _routeContext = new(serviceProvider); // 路径策略
 
         /// <summary>
-        /// 处理程序 开关升级的 先与运算 后异或运算
+        /// 
         /// 获取拆分任务
         /// T_DEVICE_TASK
         /// Update KUn 3.0  20260427 完成100%
@@ -63,7 +62,8 @@ namespace Kean.Domain.Device.CommandHandlers
         /// 实现领域层 / 应用层定义的接口（比如 IRepository）
         /// 封装数据库、网络、缓存、消息队列、定时任务等第三方技术细节、
         /// 4. Presentation 表现层（入口）
-        /// shk :2026-12-22
+        /// 版本更新：2026-12-22  新的内核版本  
+        /// 更新内容: 1.去掉处理程序 开关升级的 先与运算 后异或运算
         /// </summary>
         public override async Task Handle(AutoGenerateCommand command, CancellationToken cancellationToken)
         {
@@ -115,26 +115,28 @@ namespace Kean.Domain.Device.CommandHandlers
                 var destination = await warehouseRepository.GetDeviceCode(task.Value<string>("Destination"));
                 var remark = task.Value<string>("Remark");
                 var priority = int.TryParse(task.Value<string>("Priority"), out var p) ? p : 0;
+
+
+                #region KingKUn 1.1.0.0  2026-12-22   内核独立接管换层提升机换层任务
                 //通过接口取出IO_CONTROL表信息（任务类型）
-                var IOControlMessage = await interfaceService.SyncOutput("WMS", "Get", null, null, id) as JObject;
+                //var IOControlMessage = await interfaceService.SyncOutput("WMS", "Get", null, null, id) as JObject;
+                ////取值为空 设置为3  管理把这任务删了这种
+                //var task_kind = IOControlMessage?.Value<int>("Type") ?? 100;
 
-                //取值为空 设置为3  管理把这任务删了这种
-                var task_kind = IOControlMessage?.Value<int>("Type") ?? 100;
+                //// shk 2026-12-18：旧 WMS 换层任务（IO_CONTROL Type = 5）不再接收：换层由内核产生（跨层作业、层均衡、跨层充电、手动换层），
+                //// shk：提升机只由内核提升机端口控制，旧路径建了换层任务也走不通
+                //if (task_kind == 5)
+                //{
+                //    logger.LogWarning(DomainParameter.LogEventId, "WMS 任务 {Id} 是旧换层任务（Type = 5），不再接收，换层由内核执行。", id);
+                //    return;
+                //}
 
-                // shk 2026-12-18：旧 WMS 换层任务（IO_CONTROL Type = 5）不再接收：换层由内核产生（跨层作业、层均衡、跨层充电、手动换层），
-                // shk：提升机只由内核提升机端口控制，旧路径建了换层任务也走不通
-                if (task_kind == 5)
-                {
-                    logger.LogWarning(DomainParameter.LogEventId, "WMS 任务 {Id} 是旧换层任务（Type = 5），不再接收，换层由内核执行。", id);
-                    return;
-                }
-
-                //Update KUn 4.0 防止下错任务
-                if (task_kind == 2 && destination.Value.ToString().Length>6)
-                {
-                    return;
-                }
-
+                ////Update KUn 4.0 防止下错任务
+                //if (task_kind == 2 && destination.Value.ToString().Length>6)
+                //{
+                //    return;
+                //}
+                #endregion
 
 
                 // 已占用负载的路由边（生成失败时退回）
@@ -148,7 +150,7 @@ namespace Kean.Domain.Device.CommandHandlers
                     {
                         await deviceRepository.LoadRoute(loaded, -1);
                     }
-                    if (IOControlMessage?.Value<string>("Error") == reason) return;   // 每几秒重试一次，原因没变就不重复写
+                    //if (IOControlMessage?.Value<string>("Error") == reason) return;   // 每几秒重试一次，原因没变就不重复写
                     await interfaceService.SyncOutput("WMS", "Fail", id.ToString(), null, reason);
                     logger.LogWarning(DomainParameter.LogEventId, "WMS 任务 {Id} 没有生成指令：{Reason}", id, reason);
                 }
@@ -179,7 +181,6 @@ namespace Kean.Domain.Device.CommandHandlers
 
                 foreach (var item in routes)
                 {
-                    //* 老咕噜棒子  类似
                     var device = await deviceRepository.GetDevice(item.Start.TrimEnd('*'));
                     var driver = Factory.CreateDriverInstance(device.Driver, serviceProvider);
 

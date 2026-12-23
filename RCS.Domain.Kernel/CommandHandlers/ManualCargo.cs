@@ -12,9 +12,9 @@ namespace Kean.Domain.Kernel.CommandHandlers
         /// <summary>不能执行的原因；null = 可以执行</summary>
         public static string? RejectReason(bool pickUp, bool carrying) => pickUp && carrying ? "车上已经有货" : null;
 
-        /// <summary>动作完成后该格是否有货；null = 没有发生货物交接，不改货位状态（空顶、空放）</summary>
-        public static bool? CellLoadedAfter(bool pickUp, bool wasCarrying, LoadState? loadAfter) =>
-            pickUp ? loadAfter == LoadState.Loaded ? false : null
+        /// <summary>动作完成后该格是否有货；null = 没有发生货物交接，不改货位状态（空顶、空放）。empty = 顶升完没有检测到货</summary>
+        public static bool? CellLoadedAfter(bool pickUp, bool wasCarrying, bool empty) =>
+            pickUp ? empty ? null : false
             : wasCarrying ? true : null;
     }
 }

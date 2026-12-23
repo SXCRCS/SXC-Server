@@ -9,7 +9,8 @@ namespace Kean.Domain.Kernel.Runtime;
 /// <summary>
 /// yzc: 【章节8.1-Shk-资源类型】一次资源申请：资源（已归一化）、方向（仅巷道）、第几步需要它。段许可判据③④逐步试算产出，签发时一次 TryAcquire
 /// </summary>
-internal readonly record struct ResourceClaim(Resource Resource, DirectionMask Direction, int Step);
+// Follow = 双通道里的车正从另一头出去，可以跟着进（只对巷道有意义）
+internal readonly record struct ResourceClaim(Resource Resource, DirectionMask Direction, int Step, bool Follow = false);
 
 /// <summary>yzc: 【章节8.1-Shk-资源类型】试算 / 申请被挡：阻塞车（隔离为 null）+ 原因（ResourceBusy / LaneDirection / Quarantined）</summary>
 // yzc: 【章节9.1-Shk-死锁与活性】L1：增 All = 全部冲突持有者（第一个 = BlockedByRmsId），等待图据此连全部边
@@ -179,7 +180,9 @@ internal sealed class ResourceLedger {
                 return null;
             }
             case ResourceKind.Lane: {
-                // 同一通道一次只进一台车（用户 2026-12-20 确认；原来两头通的巷道同向可以多台）
+                // 同一通道一次只进一台车（用户 2026-12-20 确认）；双通道里的车正从另一头出去、又让开了要停的格的，可以跟着进（claim.Follow，LeaseService.Follows）。已经在里面的车不算进，照样让它走，
+                // 不然它等里面那台让出通道、里面那台等它走开，谁都动不了；会不会挨着由格的占用和保护格管
+                if (claim.Follow || ownerOcc != null && ownerOcc.Overlaps(_catalog.CellsOf(res))) return null;
                 // yzc: 【章节9.1-Shk-死锁与活性】L1：要等全部持有者离开，收集全部，去重保序（原来只取第一个，环经第二个持有者时漏判）
                 var conflict = HoldersOf(res).Where(h => h.OwnerRmsId != ownerRmsId).Select(h => h.OwnerRmsId).Distinct().ToList();
                 if (conflict.Count > 0) return new ResourceBlock(conflict[0], WaitReason.LaneDirection, conflict);

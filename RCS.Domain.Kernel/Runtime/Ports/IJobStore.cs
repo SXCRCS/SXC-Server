@@ -19,7 +19,6 @@ public interface IJobStore
     Task<bool> ReleaseToPoolAsync(string jobId, long claimVersion, int nowTick, string reason);
     Task<bool> CompleteAsync(string jobId, long claimVersion, int nowTick);
     IReadOnlyDictionary<string, int> PortRemaining();
-    Task<IReadOnlyList<OutboxEvent>> DrainOutboxAsync();
     Task AppendOutboxAsync(OutboxEvent e);
     /// <summary>记一次充电的开始（到桩）：起始时间与电量，供充电统计；不落库的实现不记</summary>
     Task ChargeStartedAsync(JobRecord job, double? soc) => Task.CompletedTask;

@@ -26,9 +26,8 @@ internal sealed class RouteLifecycle
     private readonly KernelJournal _journal;
     private readonly VehicleFlags _flags;
     private readonly LeaseService _leases;
-    private readonly RequestTracker _requests;
 
-    public RouteLifecycle(RuntimeContext ctx, VehicleFlags flags, LeaseService leases, RequestTracker requests)
+    public RouteLifecycle(RuntimeContext ctx, VehicleFlags flags, LeaseService leases)
     {
         _cfg = ctx.Cfg;
         _clock = ctx.Clock;
@@ -41,7 +40,6 @@ internal sealed class RouteLifecycle
         _journal = ctx.Journal;
         _flags = flags;
         _leases = leases;
-        _requests = requests;
     }
 
     /// <summary>yzc: 【章节10-Shk-指令与任务状态机】新路线的初始状态记录（已规划）：写进内存草稿，随路线提交写组的位置组原子落库</summary>
@@ -170,7 +168,7 @@ internal sealed class RouteLifecycle
         if (to == RouteStatus.Completed && r.Purpose != RoutePurpose.TemporaryEvasion && r.Job?.RequestId is string rid
             && v.Continuation == null && v.Pending?.Job.RequestId != rid
             && (v.ReqProgress == null || v.ReqProgress.RequestId != rid || v.ReqProgress.GoalCell == stopPose.CellIdx))
-            await _requests.FinishRequestAsync(v, rid, r.RouteId).ConfigureAwait(false);   // yzc: 【章节12-Shk-策略模块】E-13：声明完成（带路线号）
+            RequestTracker.FinishRequest(v, rid, r.RouteId);   // yzc: 【章节12-Shk-策略模块】E-13：声明完成（带路线号）
         // yzc: 【章节12-Shk-策略模块】E-13：按路线终态声明请求结局——只有请求因此离开全部执行槽（未重排、无续程）时才在操作收尾生效；
         // yzc: 完成已由 FinishRequest 先声明（优先）；路线完成却不在原目标 → 失败（不再留下只剩记账的死请求）
         RequestTracker.DeclareEnd(v, r.Job?.RequestId, to switch {

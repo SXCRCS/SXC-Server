@@ -171,5 +171,10 @@ namespace Kean.Domain.Device.Models
         public int CannelVehical { get; set;}
 
         public string RemarkGuid { get; set; }
+
+        /// <summary>
+        /// 对应的内核作业号，空 = 没交给内核
+        /// </summary>
+        public string job_id { get; set; }
     }
 }

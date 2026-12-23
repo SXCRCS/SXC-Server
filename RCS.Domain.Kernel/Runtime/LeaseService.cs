@@ -24,10 +24,14 @@ internal sealed class LeaseService
     private readonly KernelIo _io;
     private readonly KernelJournal _journal;
     private readonly RequestTracker _requests;
+    private readonly LiftZone _lifts;
+    private readonly SpotMap _spots;
 
     public LeaseService(RuntimeContext ctx, RequestTracker requests)
     {
         _requests = requests;
+        _lifts = ctx.Lifts;
+        _spots = ctx.Spots;
         _catalog = ctx.Catalog;
         _ledger = ctx.Ledger;
         _lanes = ctx.Lanes;
@@ -58,7 +62,7 @@ internal sealed class LeaseService
                 if (s + 1 <= r.LastStep && _lanes.TryGet(r.Poses[s + 1].CellIdx, out var nl, out int nidx) && nl.LaneId == lane.LaneId)
                     dir = nidx > idx ? DirectionMask.Positive : DirectionMask.Negative;
                 else dir = idx == 0 ? DirectionMask.Positive : DirectionMask.Negative;
-                var claim = new ResourceClaim(res, dir, s);
+                var claim = new ResourceClaim(res, dir, s, Follow: Follows(v, r, s, lane, idx));
                 if (_ledger.Check(v.RmsId, claim, myOcc) is { } b) return new PermitBlocker(b.BlockedByRmsId, s, b.Reason, b.All);   // yzc: 【章节9.1-Shk-死锁与活性】L1：带上全部阻塞车
                 pending.Add(claim);
             }
@@ -69,11 +73,34 @@ internal sealed class LeaseService
         if (r.Needs.Count > 0) needs = needs.Concat(r.Needs.Where(n => n.Step == s).Select(n => n.Resource.Normalize()));
         foreach (var res in needs.Distinct()) {
             if (_ledger.Holds(v.RmsId, res) || pending.Any(p => p.Resource == res)) continue;
+            // 占了这台提升机会和提升机口里的车互相等死的，先让里面的车用
+            if (res.Kind == ResourceKind.Lift && _lifts.Ring(v, lift: res) is int inside) return new PermitBlocker(inside, s, WaitReason.ResourceBusy);
             var claim = new ResourceClaim(res, DirectionMask.None, s);
             if (_ledger.Check(v.RmsId, claim, myOcc) is { } b) return new PermitBlocker(b.BlockedByRmsId, s, b.Reason, b.All);   // yzc: 【章节9.1-Shk-死锁与活性】L1：带上全部阻塞车
             pending.Add(claim);
         }
         return null;
+    }
+
+    /// <summary>
+    /// 双通道里还有车，能不能跟着进（用户 2026-12-22 定）：里面的车都在往另一头开、会从那头出去，而且离本车要停的格中间至少空一格。
+    /// 单通道、里面的车从本车进来的这头出去、还没走开的，都要等它整车离开通道
+    /// </summary>
+    private bool Follows(VehicleRuntime v, Route r, int s, Lane lane, int idx) {
+        int far = lane.Cells.Count - 1;
+        if (!_spots.IsThroughLane(lane.Cells[idx]) || idx != 0 && idx != far) return false;
+        int dir = idx == 0 ? 1 : -1, to = idx;
+        for (int i = s; i <= r.LastStep && IndexIn(r.Poses[i].CellIdx) is int at; i++) to = at;
+        return _ledger.HoldersOf(Resource.Lane(lane.LaneId)).All(h => h.OwnerRmsId == v.RmsId || _vehicles.TryGetValue(h.OwnerRmsId, out var u) && Leaving(u));
+
+        int? IndexIn(int cell) => _lanes.TryGet(cell, out var l, out int i) && l.LaneId == lane.LaneId ? i : null;
+        bool Leaving(VehicleRuntime u) {
+            if (u.IsFrozen || u.IsStalled || u.IsClosing || u.CancelRequested || u.Residual != null || u.Route is not { } ur) return false;
+            var path = ur.Poses.Skip(Math.Max(0, u.ConfirmedStep)).Select(p => IndexIn(p.CellIdx)).ToList();
+            var inside = path.TakeWhile(i => i is not null).Select(i => i!.Value).ToList();
+            return inside.Count < path.Count && path.Skip(inside.Count).All(i => i is null) && inside.Zip(inside.Skip(1)).All(x => (x.Second - x.First) * dir >= 0)
+                && (inside.Count == 0 || inside[^1] == (dir > 0 ? far : 0)) && u.OccupiedCells().Select(IndexIn).OfType<int>().All(i => (i - to) * dir >= 2);
+        }
     }
 
     /// <summary>
@@ -106,7 +133,7 @@ internal sealed class LeaseService
         var owned = _ledger.OwnedBy(v.RmsId);
         if (owned.Count == 0) return;
         var occ = v.OccupiedCells();
-        if (v.ServiceClaim is { } sc && _requests.IsFenced(sc.JobId, sc.ClaimVersion)) v.ServiceClaim = null;   // 作业做完、取消或解绑
+        if (!_requests.InService(v)) v.ServiceClaim = null;   // 作业做完、取消或解绑
         bool moving = v.Route != null || v.Residual != null || v.ServiceClaim != null;
         foreach (var l in owned.ToList()) {
             bool keep = l.Resource.Kind switch {

@@ -15,7 +15,8 @@ using System.Text.Json;
 namespace Kean.Domain.Kernel.Strategies.Dispatch;
 
 // yzc: 【章节12-Shk-策略模块】原 LaneRules（派车期巷道作业令牌 / LaneBusy 判据）已按规格 §3.2、§13.3 否决删除：
-//      派车不按巷道容量限制，巷内不重叠由执行期方向锁 + 判据①保证；派车只保留 LaneCongestionPenalty 软项（ST-25）。
+//      派车不按巷道容量限制，巷内不重叠由执行期方向锁 + 判据①保证；派车只保留 LaneCongestionPenalty 软项（ST-25），
+//      和“通道里已有车在忙的单往后放”（StrictOrderDispatchPolicy.OrderJobs，没别的单时照样派，不是限制）。
 
 /// <summary>yzc: 策略规格 §4.3 —— 可用能量估算（Wh）。遥测缺失/过期视为未知（仿真可显式 AssumeFullBattery）。</summary>
 public static class EnergyEstimator
@@ -29,8 +30,7 @@ public static class EnergyEstimator
             return cfg.AssumeFullBattery
                 ? new Available(cfg.EffectiveCapacityWh, 100, "假设满电(AssumeFullBattery)")
                 : new Available(null, null, "无电量遥测");
-        double age = (snap.NowUtc - v.Energy.SampleUtc).TotalSeconds;
-        if (age < 0) return new Available(null, null, "遥测时间回退");
+        double age = Math.Max(0, (snap.NowUtc - v.Energy.SampleUtc).TotalSeconds);   // 取数时刻之后才到的电量比快照新，照用
         if (age > cfg.MaxTelemetryAgeSec)
             return cfg.AssumeFullBattery
                 ? new Available(cfg.EffectiveCapacityWh, 100, "遥测过期，按假设满电")

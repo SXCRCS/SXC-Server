@@ -39,6 +39,8 @@ internal sealed class RouteDispatcher
     private readonly RouteLifecycle _routes;
     private readonly VehicleLifecycle _life;
     private readonly ExecutionTracker _exec;
+    private readonly LiftZone _lifts;
+    private readonly EvasionConfig _evasion;
 
     public RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, LeaseService leases, GoodsState goods, PermitService permits, RequestTracker requests, RouteLifecycle routes, VehicleLifecycle life, ExecutionTracker exec)
     {
@@ -64,6 +66,8 @@ internal sealed class RouteDispatcher
         _routes = routes;
         _life = life;
         _exec = exec;
+        _lifts = ctx.Lifts;
+        _evasion = ctx.EvasionCfg;
     }
 
     public static IReadOnlyCollection<int>? MergeObstacles(IReadOnlyCollection<int>? obs, IReadOnlyCollection<int>? extra) {
@@ -83,7 +87,17 @@ internal sealed class RouteDispatcher
     /// yzc: 能否覆盖当前 Route：没有残余占用，或者有残余但新 Route 还没许可过第 0 步之后的格。
     /// yzc: 后一种情况直接替换当前 Route、保留原残余，不会出现"残余套残余"（修复残余段车无法当牺牲车的问题）。
     /// </summary>
-    public static bool CanReplace(VehicleRuntime v) => v.Residual == null || v.GrantedStep == v.ConfirmedStep;
+    public bool CanReplace(VehicleRuntime v) => (v.Residual == null || v.GrantedStep == v.ConfirmedStep) && !InLift(v);
+
+    /// <summary>进了层间线或轿厢的不换路线。掉线、重启后预约没了的要重新算一次去原终点的路，不算换路</summary>
+    private bool InLift(VehicleRuntime v) => v.Route is { } r && _table.HasRoute(r.RouteId) && _lifts.Inside(v);
+
+    /// <summary>已放行进轿厢、还没放行开出来：下一步就要乘梯，或刚乘到、还在轿厢里</summary>
+    private static bool InCabin(VehicleRuntime v) => v.Route is { } r
+        && (r.Actions[v.GrantedStep]?.Kind == MoveKind.ChangeLayer || v.GrantedStep < r.LastStep && r.Actions[v.GrantedStep + 1]?.Kind == MoveKind.ChangeLayer);
+
+    /// <summary>新路线从轿厢里起步，第一次开动就是乘梯</summary>
+    private static bool RidesFirst(Route r) => r.Actions[Enumerable.Range(1, r.LastStep).FirstOrDefault(s => r.Poses[s].CellIdx != r.Poses[0].CellIdx)]?.Kind == MoveKind.ChangeLayer;
 
     /// <summary>yzc: 沿用当前路线用途、续程与排队不变的提交意图（重规划 / 晚点重排 / 死锁解除用）</summary>
     public static CommitIntent KeepIntent(VehicleRuntime v, string label) =>
@@ -110,6 +124,24 @@ internal sealed class RouteDispatcher
         // yzc: 编排层 #19 防抖②：作业车规划失败 / 提交被拒后立即重评估许可（规划期间冻结的是新增许可，不能让它等到下一拍）
         if (!res.Accepted && v.Route != null) await _permits.ReevaluateAsync().ConfigureAwait(false);
         return res;
+    }
+
+    /// <summary>
+    /// 换一条路线，返回有没有换成。closed = 不能走的格（堵车时对方挡住的格）；ignore = 不看谁的预约（它们正停着等，计划已失真）。
+    /// 给了 closed 就直接去原终点（正在让路的也不再回去让）；没给就保持现在这条路线的终点和用途（货物、载货变化，晚点重排）
+    /// </summary>
+    public async Task<bool> ReplanAsync(VehicleRuntime v, IReadOnlyCollection<int>? closed, string why, IReadOnlySet<int>? ignore = null) {
+        if (v.Route is not { } r || !CanReplace(v) || v.GrantedStep >= r.LastStep || CommitBlockedReason(v) != null) return false;
+        if (v.ActiveJob is not { } job) {   // yzc: 编排层 #8：缺作业键不能提交（不退化为车号序）
+            _journal.Raise(AlarmLevel.Critical, AlarmKind.ReplanFailed, v.RmsId, $"车{v.RmsId} {why}：当前路线缺少作业上下文，不能重规划，需人工处理");
+            return false;
+        }
+        bool home = closed is not null && v.Continuation is not null;
+        var res = await PlanAndDispatchAsync(v, home ? v.Continuation!.GoalCell : r.Poses[r.LastStep].CellIdx, job, false, closed, isReplan: true, ignore,
+                                             home ? new CommitIntent(RoutePurpose.BusinessMove, null, v.Pending, why) : KeepIntent(v, why)).ConfigureAwait(false);
+        if (res.Accepted) v.ReplanCount++;
+        _journal.Raise(AlarmLevel.Info, AlarmKind.ReplanFailed, v.RmsId, $"车{v.RmsId} {why}：{res.Message}");
+        return res.Accepted;
     }
 
     /// <summary>
@@ -147,20 +179,20 @@ internal sealed class RouteDispatcher
         else {
             var r = v.Route;
             start = r.Poses[v.GrantedStep];
-            // yzc: 预计走到 GrantedStep 的拍 = 当前拍 + 计划里从已确认步到已许可步的时长
-            startTick = now + Math.Max(0, VehicleRuntime.PlannedArrival(r, v.GrantedStep) - VehicleRuntime.PlannedArrival(r, v.ConfirmedStep));
+            // yzc: 预计走到 GrantedStep 的拍 = 当前拍 + 更早那条旧路线剩下的时长 + 计划里从已确认步到已许可步的时长
+            startTick = now + v.ResidualTicks + Math.Max(0, VehicleRuntime.PlannedArrival(r, v.GrantedStep) - VehicleRuntime.PlannedArrival(r, v.ConfirmedStep));
         }
         var obs = obstacles as IReadOnlyCollection<int> ?? obstacles?.ToList();
         var goodsBlocked = _goods.ComputeLoadedGoodsBlocked(start.CellIdx, goalCell, v.Load);
         var others = gone is { Count: > 0 } ? _vehicles.Where(x => !gone.Contains(x.Key)).ToDictionary(x => x.Key, x => x.Value) : _vehicles;
-        var view = new PlanningView(others, _table, _ledger, _cfg, _map.Layer, now, v.RmsId, MergeObstacles(obs, goodsBlocked), excludeSoft, start.CellIdx) { Against = Against };
+        var view = new PlanningView(others, _table, _ledger, _cfg, _map.Layer, now, v.RmsId, MergeObstacles(obs, goodsBlocked), excludeSoft, start.CellIdx) { Against = Against, SpreadSeconds = _evasion.SpreadRatio * EvasionService.CellSeconds(v) };
         return new PlanBasis(start, startTick, view, v.Generation, v.Route?.RouteId, v.Route != null ? v.GrantedStep : -1,
                              v.Height, v.Load, obs, excludeSoft, now, goalCell, _goods.Version, goodsBlocked);
     }
 
     public Route PlanRoute(VehicleRuntime v, PlanBasis basis, int goalCell, string routeId, TravelAxis? goalAxis = null) {
         // yzc: 段许可更新 §8.9 开发规格 Defer 条件 1：规划在途期间该车的许可请求一律 Defer。
-        // yzc: 【章节13-编排层】这里是循环线程内的同步规划（死锁解除 / 挂起超时 / 排队重试 / 避让等决策链需要当场拿结果），外部观察不到在途；
+        // yzc: 【章节13-编排层】这里是循环线程内的同步规划（换路 / 排队重试 / 避让等决策链需要当场拿结果），外部观察不到在途；
         // yzc: 业务提交的线程池规划在 SubmitBegin / SubmitFinish 之间真实置位（见 SubmitMoveAsync）
         v.PlanningInFlightCount++;   // shk：循环内同步规划同样计数【迁移方案§5-C-11】
         // yzc: 编排层 #28：本次搜索固定使用规划依据里的高度 / 载货（不再硬编码 Low / Empty）
@@ -180,6 +212,9 @@ internal sealed class RouteDispatcher
     /// yzc: 执行占用含车尾、收尾 / 冻结永久占用、残余、隔离都在里面。返回拒绝原因，null = 通过。只判不写，通过后才 Commit
     /// </summary>
     public string? CheckCommit(VehicleRuntime v, Route route, PlanBasis basis, int now) {
+        if (InLift(v)) return "车进了层间线或轿厢，开出来以前不换路线";
+        // 执行器只有乘梯前才等提升机允许，换成直接开出来的路线会从轿厢里闯出来
+        if (InCabin(v) && !RidesFirst(route)) return "车在轿厢里还没乘梯，重新算的路线不能从原来那层开出来";
         if (v.Generation != basis.Generation || v.Route?.RouteId != basis.OldRouteId
             || (v.Route != null && v.GrantedStep != basis.StartStep) || v.Height != basis.Height || v.Load != basis.Load)
             return "规划依据已过期（车辆状态 / 路线 / 已许可步 / 高度载货有变化），丢弃重算";
@@ -220,7 +255,7 @@ internal sealed class RouteDispatcher
         // yzc: 避让规格 §6.1 / §16.4：临时退让路线绑定续程链身份；续程记录的当前临时路线号随新路线原子更新（嵌套退让 / 普通重规划临时路线都一样）
         var cont = intent.Continuation;
         if (intent.Purpose == RoutePurpose.TemporaryEvasion && cont != null)
-            cont = cont with { TempRouteId = route.RouteId, ContinuationId = cont.ContinuationId ?? $"C-{route.RouteId}", EligibleSinceUtc = null };
+            cont = cont with { TempRouteId = route.RouteId, ContinuationId = cont.ContinuationId ?? $"C-{route.RouteId}" };
         // yzc: 段许可更新 §8.9 合法停点表：按内核同一套规则（禁停格 + 车尾 Entry）算好，随路线下发，适配层选段尾直接查表，与内核签发一致
         // yzc: 段许可更新（评审第 7 条）：放到试算返回之后，只试算不提交时不算
         route = route with {
@@ -240,7 +275,7 @@ internal sealed class RouteDispatcher
         // yzc: 编排层 #15：提交前的快照，只用于写组失败时恢复内存（此时还没下发）
         var snap = (Route: v.Route, C: v.ConfirmedStep, G: v.GrantedStep, Residual: v.Residual,
                     ResC: v.Residual?.Confirmed ?? 0, RState: v.RouteState, RTick: v.RouteStateSinceTick,   // yzc: 【章节10-Shk-指令与任务状态机】整条路线状态记录一并快照
-                    Hold: v.HoldBlocker, HoldSince: v.HoldSinceTick, GrantTick: v.LastGrantTick, Delay: v.DelayTicks,
+                    Hold: v.HoldBlocker, GrantTick: v.LastGrantTick, Delay: v.DelayTicks,
                     // yzc: 段许可更新 §8.9 开发规格：待重评估与下发确认状态一并快照，回滚时恢复
                     Pend: v.PendingReeval, PendSince: v.PendingSinceTick, PendCause: v.PendingCause, PendAlarm: v.PendingAlarmTick,
                     Unconfirmed: v.DispatchUnconfirmed,
@@ -271,7 +306,7 @@ internal sealed class RouteDispatcher
         // yzc: 编排层 #25：死锁环的牺牲车——豁免绑定这条新路线（失败则随快照恢复，不留豁免）
         v.YieldExempt = basis.ExcludeSoft is { Count: > 0 } exSoft ? (route.RouteId, exSoft) : null;
         _flags.SetHold(v, null);   // yzc: 段许可更新（评审第 8 条）：挂起记录只经 SetHold 写
-        v.HoldSinceTick = now; v.LastGrantTick = now; v.DelayTicks = 0;
+        v.LastGrantTick = now; v.DelayTicks = 0;
         VehicleFlags.ClearPendingReeval(v);   // yzc: 段许可更新 §8.9 开发规格：换了新路线，旧的待重评估记账作废
         v.Continuation = cont; v.Pending = intent.Pending; v.ReqProgress = progress; v.Command = command;
         // shk：线 B：写组改为携带整行快照（内存草稿已是提交后的完整新值；提交版本在写成后才记入内存，快照里显式带上本次版本）【迁移方案§2.3.8】
@@ -284,6 +319,7 @@ internal sealed class RouteDispatcher
         try { await _io.WaitStoreAsync(_store.CommitRouteGroupAsync(group), "CommitRouteGroupAsync").ConfigureAwait(false); }   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
         catch (Exception ex) { writeError = ex; }
         bool committed = writeError == null;
+        v.CommitVersion = version;   // yzc: 不管写没写成，这个号都用掉：没写成的可能迟到才写进库，复用同号会被库拒绝，或把那次迟到的写入当成下一次已写成
         if (!committed) {
             // yzc: 提交结果不明：按提交版本核对（§16.4 失败界限）——写成了就照常继续，确定没写成就回滚内存，核对不了也回滚内存并冻结对账
             try {
@@ -292,19 +328,16 @@ internal sealed class RouteDispatcher
                             || await _io.WaitStoreAsync(_store.GetCommitVersionAsync(v.RmsId), "GetCommitVersionAsync").ConfigureAwait(false) >= version;
             }   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
             catch (Exception ex2) {
-                RollbackCommit(v, route, snap.Route, snap.C, snap.G, snap.Residual, snap.ResC, snap.RState, snap.RTick, snap.Hold, snap.HoldSince,
+                RollbackCommit(v, route, snap.Route, snap.C, snap.G, snap.Residual, snap.ResC, snap.RState, snap.RTick, snap.Hold,
                                snap.GrantTick, snap.Delay, snap.Pend, snap.PendSince, snap.PendCause, snap.PendAlarm, snap.Unconfirmed,
                                snap.Cont, snap.Pending, snap.Progress, snap.Command, snap.Completed, snap.Exempt);
-                // yzc: 提交结果不明：库里可能已写成 version，烧掉这个号，下次从 version+1 起编；
-                // yzc: 否则复用同号时真实库会拒绝，或再次核对时把这次残留的写组当成下次已提交
-                v.CommitVersion = version;
                 _flags.EnterPersistFault(v, route.RouteId, ex2);
                 _journal.Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId,
                       $"车{v.RmsId} 新路线 {route.RouteId} 写组失败且核对不了提交版本（尚未下发），内存已恢复原状态，转对账：{writeError!.Message}");
                 return new MoveResult(false, null, RouteFailReason.None, $"落库失败，提交结果待对账：{writeError.Message}", Outcome: CommitOutcome.PersistFailed);
             }
             if (!committed) {
-                RollbackCommit(v, route, snap.Route, snap.C, snap.G, snap.Residual, snap.ResC, snap.RState, snap.RTick, snap.Hold, snap.HoldSince,
+                RollbackCommit(v, route, snap.Route, snap.C, snap.G, snap.Residual, snap.ResC, snap.RState, snap.RTick, snap.Hold,
                                snap.GrantTick, snap.Delay, snap.Pend, snap.PendSince, snap.PendCause, snap.PendAlarm, snap.Unconfirmed,
                                snap.Cont, snap.Pending, snap.Progress, snap.Command, snap.Completed, snap.Exempt);
                 _journal.Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId,
@@ -314,7 +347,6 @@ internal sealed class RouteDispatcher
             _journal.Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId,
                   $"车{v.RmsId} 新路线 {route.RouteId} 写组抛异常，但核对提交版本 {version} 已写成，按已提交继续：{writeError!.Message}");
         }
-        v.CommitVersion = version;
         KernelIo.OnOpPersisted(v, commitOp);   // shk：写组已写成（或核对已写成）：记下最近操作号【迁移方案§2.3.8】
         v.Generation++;
         _state.ChangeVersion++;   // yzc: 换了路线，排队的请求可能可以重试了（原 SaveState 的副作用）
@@ -358,7 +390,7 @@ internal sealed class RouteDispatcher
 
     /// <summary>yzc: 避让规格 §16.4：写组确定没写成（或核对不了）时恢复内存：删新路线软预约，恢复旧路线（含全部窗口）、水位、残余、状态与写组内其余字段</summary>
     public void RollbackCommit(VehicleRuntime v, Route route, Route? oldRoute, int c, int g, ResidualRoute? residual, int resC, RouteStateRecord? rstate, int rtick,
-                                PermitBlocker? hold, int holdSince, int grantTick, int delay,
+                                PermitBlocker? hold, int grantTick, int delay,
                                 bool pend, int pendSince, DeferCause pendCause, int pendAlarm, bool unconfirmed,
                                 ContinuationRecord? cont, PendingRecord? pending, RequestProgressRecord? progress, DispatchCommandRecord? command,
                                 bool completed, (string RouteId, IReadOnlySet<int> RmsIds)? exempt) {
@@ -366,8 +398,8 @@ internal sealed class RouteDispatcher
         v.Route = oldRoute; v.ConfirmedStep = c; v.GrantedStep = g; v.Residual = residual;
         if (v.Residual != null) v.Residual.Confirmed = resC;
         v.ApplyRouteState(rstate, rtick);   // yzc: 【章节10-Shk-指令与任务状态机】整条路线状态记录按快照恢复（不是迁移：新路线从未存在，不发审计）
-        _flags.SetHold(v, hold);   // yzc: 段许可更新（评审第 8 条）：挂起记录只经 SetHold 写；起始拍与待重评估状态紧接着按快照恢复
-        v.HoldSinceTick = holdSince; v.LastGrantTick = grantTick; v.DelayTicks = delay;
+        _flags.SetHold(v, hold);   // yzc: 段许可更新（评审第 8 条）：挂起记录只经 SetHold 写；待重评估状态紧接着按快照恢复
+        v.LastGrantTick = grantTick; v.DelayTicks = delay;
         v.PendingReeval = pend; v.PendingSinceTick = pendSince; v.PendingCause = pendCause; v.PendingAlarmTick = pendAlarm;
         v.DispatchUnconfirmed = unconfirmed;
         v.Continuation = cont; v.Pending = pending; v.ReqProgress = progress; v.Command = command;

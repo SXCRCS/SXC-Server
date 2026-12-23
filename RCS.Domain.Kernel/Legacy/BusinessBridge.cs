@@ -21,7 +21,7 @@ namespace Kean.Domain.Kernel.Legacy;
 /// shk：② 进度回写（按作业状态推出、不一致才写）：认领 → 1 + 车号；段 1 到起点 → 2；取货确认后 → 3；段 2 到终点 → 4；回池 → 0、清车号。
 /// shk：③ 取放：段完成后经网关原地服务顶升 / 放下（用户确认：网关加原地服务入口，内核不改）；做没做完只认本次认领那条指令的结果（任务号一致、taskResult = 0、托板到位），
 /// shk：   重启后先查指令台账，没有完成记录就转人工，不按车上有没有货推断；
-/// shk：   取货 → 起点货位回写 → status 3 → ConfirmPickup（提交段 2），顶升后车上没货（空顶）则放下托板、转待人工，不改货位；放货 → 终点货位 + 条码 + IO_CONTROL = 12 → 收尾（T_DEVICE_TASK 推进、UpdateVehicle、删行，E-Q7）→ ConfirmDropoff。
+/// shk：   取货 → 起点货位回写 → status 3 → ConfirmPickup（提交段 2），顶升后有货开关报无货则原地不动、在任务上提示（托板不放、不解绑），报有货后自动接着送；放货 → 终点货位 + 条码 + IO_CONTROL = 12 → 收尾（T_DEVICE_TASK 推进、UpdateVehicle、删行，E-Q7）→ ConfirmDropoff。
 /// shk：   先业务回写、后确认作业：崩在中间重启后作业仍在，按"放货指令已完成 + 行已删"补确认，不重复回写 WMS。
 /// 待人工的搬运作业停在当前步骤（rms_tasks.status：2 取货 / 3 载货去终点 / 4 放货），由人确认已完成、重做、解绑或重新绑车（ManualStepAsync）。
 /// shk：④ 取消 / 改车：900 → CancelJob（作废后删行，同旧 DealTaskWithStatus_Cancel）；600 → CancelJob(改车)，回池后写回 0；行被删 = 取消；载货中拒绝并转人工（用户确认）。
@@ -56,7 +56,6 @@ public sealed class BusinessBridge
     private readonly Dictionary<string, DateTime> _retryAt = new(StringComparer.Ordinal);                                        // shk：原地服务失败后的重试时刻（作业号#段）
     private readonly HashSet<string> _serviceDone = new(StringComparer.Ordinal);    // shk：本进程内已成功的原地服务（作业号#段），防止回写失败重试时重复顶升 / 放下
     private readonly HashSet<long> _started = new();                              // 【TCP车辆链路补齐方案 §6】已回告“任务开始”的业务任务号（本进程去重；跨重启由仓储 start_time 条件写入去重）
-    private readonly HashSet<string> _emptyLift = new(StringComparer.Ordinal);      // 顶升后没有货的作业：先放下托板再转待人工
     private readonly Dictionary<string, string> _failed = new(StringComparer.Ordinal);   // 已写给 WMS 的待人工原因（作业号 → 原因），变了才再写
     private readonly HashSet<string> _dropWritten = new(StringComparer.Ordinal);    // shk：放货回写（货位 / IO_CONTROL）已成功的作业，收尾失败重试时不再重复通知 WMS
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _cancelledBy = new(StringComparer.Ordinal);   // 人工取消的作业 → 取消人，结束业务单时写进控制单历史
@@ -85,6 +84,20 @@ public sealed class BusinessBridge
     {
         if (cancelledBy is null) _cancelledBy.TryRemove(jobId, out _);
         else _cancelledBy[jobId] = cancelledBy;
+    }
+
+    /// <summary>人工取消已接受：业务行写成 900，车还在收尾时重启也会接着取消，不会又派出去</summary>
+    public async Task MarkCancelledAsync(string jobId)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!_byJob.TryGetValue(jobId, out var r) || r.Status >= 600) return;   // 充电、移位作业，或业务行已处理
+            await _repo.UpdateProgressAsync(r.TaskNo, 900, r.RmsId).ConfigureAwait(false);
+            Remember(r with { Status = 900 });
+        }
+        catch (Exception ex) { Warn($"mark:{jobId}", $"作业 {jobId} 已取消，但业务行没有写成 900：{ex.GetBaseException().Message}"); }
+        finally { _gate.Release(); }
     }
 
     /// <summary>shk：作业号 ↔ Task_no</summary>
@@ -188,26 +201,24 @@ public sealed class BusinessBridge
     private async Task UpdatePlannedAsync()
     {
         var controls = await _repo.OpenControlsAsync().ConfigureAwait(false);
-        var orders = controls.GroupBy(c => c.ControlId).ToDictionary(g => g.Key, g => g.First().Order);
         var rows = _rows.Values.Where(r => !r.Ended).ToList();
         var picked = rows.Where(r => r.Status == 3 || r.Status == 4).Select(r => r.RelativeTaskNo).ToHashSet();   // 已取走：起点不再算待出库
         var incoming = new Dictionary<int, PlannedCargo>();
         var outgoing = new Dictionary<int, PlannedCargo>();
-        void Add(Dictionary<int, PlannedCargo> to, string? code, string? barcode, DateTime order)
+        void Add(Dictionary<int, PlannedCargo> to, string? code, string? barcode)
         {
             if (string.IsNullOrEmpty(code) || !_codes.TryGetCell(code, out int cell) || _map.Cells[cell].Type != CellType.Cell) return;
-            if (!to.TryGetValue(cell, out var old) || order < old.Order) to[cell] = new PlannedCargo(barcode, order);
+            to.TryAdd(cell, new PlannedCargo(barcode));
         }
         foreach (var c in controls)
         {
-            Add(incoming, c.EndCell, c.Barcode, c.Order);
-            if (!picked.Contains(c.ControlId)) Add(outgoing, c.StartCell, c.Barcode, c.Order);
+            Add(incoming, c.EndCell, c.Barcode);
+            if (!picked.Contains(c.ControlId)) Add(outgoing, c.StartCell, c.Barcode);
         }
         foreach (var r in rows)
         {
-            var order = orders.TryGetValue(r.RelativeTaskNo, out var at) ? at : r.CreateTime ?? DateTime.MaxValue;
-            Add(incoming, r.EndCell, r.Barcode, order);
-            if (r.Status is not (3 or 4)) Add(outgoing, r.StartCell, r.Barcode, order);
+            Add(incoming, r.EndCell, r.Barcode);
+            if (r.Status is not (3 or 4)) Add(outgoing, r.StartCell, r.Barcode);
         }
         _coordinator.SetPlanned(incoming, outgoing);
     }
@@ -306,7 +317,9 @@ public sealed class BusinessBridge
             Warn($"cell:{r.TaskNo}", $"rms_tasks {r.TaskNo} 起点 {r.StartCell} 或终点 {r.EndCell} 不在已发布地图上，不入内核");
             return null;
         }
-        if (_jobs.Get(jobId) is null) await _jobs.AddAsync(NewJob(jobId, r, from, to)).ConfigureAwait(false);
+        // 任务号会循环使用：同号的旧作业已结束，下单时间对不上就是新单，重建作业；对得上的是同一单（没绑上就结束了），补绑后按已结束处理
+        var job = NewJob(jobId, r, from, to);
+        if (_jobs.Get(jobId)?.OrderTimeUtc != job.OrderTimeUtc) await _jobs.AddAsync(job).ConfigureAwait(false);
         return jobId;
     }
 
@@ -341,7 +354,10 @@ public sealed class BusinessBridge
                 Event($"{(r.Status == 901 ? "人工完成" : "取消")} {r.JobId}：作业已作废，业务行已删除");
             }
             else if (res is { State: CancelJobState.Rejected })
+            {
                 Warn($"cancel:{r.TaskNo}", $"rms_tasks {r.TaskNo} 取消被拒：{res.Reason}");
+                await HoldLoadedAsync(j, "业务要求取消，但货已在车上").ConfigureAwait(false);
+            }
             return;
         }
         if (j is null)
@@ -362,7 +378,11 @@ public sealed class BusinessBridge
         if (r.Status == 600)
         {
             var res = await _coordinator.CancelJobAsync(r.JobId!, now, true, $"业务改车（rms_tasks {r.TaskNo} status = 600）").ConfigureAwait(false);
-            if (res.State == CancelJobState.Rejected) Warn($"reassign:{r.TaskNo}", $"rms_tasks {r.TaskNo} 改车被拒：{res.Reason}");
+            if (res.State == CancelJobState.Rejected)
+            {
+                Warn($"reassign:{r.TaskNo}", $"rms_tasks {r.TaskNo} 改车被拒：{res.Reason}");
+                await HoldLoadedAsync(j, "业务要求改车，但货已在车上").ConfigureAwait(false);
+            }
             if (_jobs.Get(r.JobId!)?.Status == JobStatus.New)
             {
                 await _repo.UpdateProgressAsync(r.TaskNo, 0, 0).ConfigureAwait(false);
@@ -371,6 +391,10 @@ public sealed class BusinessBridge
             }
         }
     }
+
+    /// <summary>业务行已写成取消 / 改车就不再往下跟进：货在车上的转人工，不能让车载着货停在那没人管</summary>
+    private Task HoldLoadedAsync(JobRecord j, string why) =>
+        j.Segment == 2 && j.Status != JobStatus.ManualRequired ? _coordinator.HoldForManualAsync(j.JobId, _nowTick(), why) : Task.CompletedTask;
 
     // ============================== 进度：回写 / 原地取放 / 确认 ==============================
 
@@ -460,9 +484,11 @@ public sealed class BusinessBridge
                     if (_scanned && !HasRow(j.JobId)) await OrphanAsync(j, VehicleAsync).ConfigureAwait(false);   // 行还在、job_id 没写上的等补绑后再跟进
                     continue;
                 }
-                if (r.Status >= 600) continue;
-                bool arrived = arrivedMap.TryGetValue(j.JobId, out var a) && a;
+                // 业务已要求取消 / 改车：不再往下做。取货指令已经发出去的要先收完，否则取消一直被拒、车一直卡在起点
+                if (r.Status >= 600 && !(j is { Status: JobStatus.Dispatched, Segment: 1 }
+                    && (await _coordinator.TasksOfJob(j.JobId).ConfigureAwait(false)).Any(t => t.IsServiceOf(DeviceTaskKind.PickUp, j.ClaimVersion)))) continue;
                 int rms = j.ClaimedBy ?? 0;
+                bool arrived = r.Status >= 600 || arrivedMap.TryGetValue(j.JobId, out var a) && a;   // 取货指令发出前车已到起点
                 if (j.Status == JobStatus.Dispatched && j.Segment == 1 && rms > 0 && !_started.Contains(r.TaskNo))
                 {
                     await _repo.StartedAsync(r).ConfigureAwait(false);
@@ -474,11 +500,15 @@ public sealed class BusinessBridge
                     await _repo.FailedAsync(r, fail).ConfigureAwait(false);
                     _failed[j.JobId] = fail;
                 }
-                if (j.Status == JobStatus.ManualRequired)
+                if (j is { Status: JobStatus.ManualRequired, Segment: 1 } && await VehicleAsync(rms).ConfigureAwait(false) is { IdleConfirmed: true, Carrying: true } pv
+                    && pv.LastConfirmed.CellIdx == j.Pickup.CellIdx
+                    && (await _coordinator.TasksOfJob(j.JobId).ConfigureAwait(false)).Any(t => t.IsServiceOf(DeviceTaskKind.PickUp, j.ClaimVersion) && t.Status == DeviceTaskStatus.Completed))
+                    await FinishPickupAsync(j, r, rms).ConfigureAwait(false);   // 取货指令做完了、只是当时开关报无货：现在报有货，接着送
+                else if (j.Status == JobStatus.ManualRequired)
                     Warn($"manual:{j.JobId}", $"作业 {j.JobId}（rms_tasks {r.TaskNo}）{ManualText(j, r)}");
                 else if (j.Status == JobStatus.Dispatched && j.Segment == 1 && arrived)
                     await PickupAsync(j, r, await VehicleAsync(rms).ConfigureAwait(false)).ConfigureAwait(false);
-                else if (j.Status == JobStatus.PickedUp && arrived)
+                else if (j.Status == JobStatus.PickedUp && arrived && !_coordinator.IsHolding(j.JobId))   // 刚改去空货位等的不放
                     await DropoffAsync(j, r, await VehicleAsync(rms).ConfigureAwait(false)).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -492,7 +522,7 @@ public sealed class BusinessBridge
     private static string ManualText(JobRecord j, BusinessTask r) => j switch
     {
         { ClaimedBy: int rms } => $"车 {rms} 停在第 {StepOf(j, r)} 步（{StepName(StepOf(j, r))}），请到现场核对后处理",
-        { Segment: 1 } => $"起点 {r.StartCell} 没有取到货（取货空），请核对后人工完成",
+        { Segment: 1 } => $"起点 {r.StartCell} 没有取到货，请核对后人工完成",
         _ => "已与车解绑，请核对货物位置后重新绑车，或人工完成 / 取消",
     };
 
@@ -502,17 +532,20 @@ public sealed class BusinessBridge
 
     private static string ServiceKey(JobRecord j) => $"{j.JobId}#{j.Segment}#{j.ClaimVersion}";   // 带认领版本：重做步骤后不沿用上一次的结果
 
-    /// <summary>shk：段 1 到起点：顶升（车已载货则跳过）→ 起点货位回写 → status 3 → ConfirmPickup 提交段 2【迁移方案§2.3.12 E-3】。空顶不算取货</summary>
+    /// <summary>shk：段 1 到起点：顶升（车已载货则跳过）→ 起点货位回写 → status 3 → ConfirmPickup 提交段 2【迁移方案§2.3.12 E-3】。车的有货开关报无货不算取到</summary>
     private async Task PickupAsync(JobRecord j, BusinessTask r, VehicleView? v)
     {
         int rms = j.ClaimedBy!.Value;
         string key = ServiceKey(j);
-        if (_emptyLift.Contains(EmptyKey(j))) { await EmptyPickupAsync(j, rms, r, v).ConfigureAwait(false); return; }
         if (!_serviceDone.Contains(key))
         {
             var res = await ServiceAsync(key, j, MoveKind.PickUp, v).ConfigureAwait(false);
             if (res is null || await ServiceFailedAsync(key, j, "取货（顶升）", res).ConfigureAwait(false)) return;
-            if (res.Empty) { _emptyLift.Add(EmptyKey(j)); return; }
+            if (res.Empty)   // 车和托板都不动，停在这一步；开关报有货后由 ProgressAsync 接着往下走
+            {
+                await _coordinator.HoldForManualAsync(j.JobId, _nowTick(), "取完货，车的有货开关报无货", alarm: false).ConfigureAwait(false);
+                return;
+            }
             _serviceDone.Add(key);
         }
         await FinishPickupAsync(j, r, rms).ConfigureAwait(false);
@@ -530,25 +563,6 @@ public sealed class BusinessBridge
         var o = await _coordinator.ConfirmPickupAsync(j.JobId, _nowTick()).ConfigureAwait(false);
         if (o.Status == SubmitStatus.Rejected) Warn($"seg2:{j.JobId}", $"作业 {j.JobId} 段 2 提交被拒：{o.Reason}");
         Event($"取货完成 {j.JobId}：车 {rms} 在 {r.StartCell}，段 2 {o.Status}");
-    }
-
-    // 带认领版本：作业换车重派后不会沿用上一台车的空顶
-    private static string EmptyKey(JobRecord j) => $"{j.JobId}#空{j.ClaimVersion}";
-
-    /// <summary>空顶：先把空托板放下（升着不能走），再让车解绑、作业转待人工。起点货位不动，账实不符由人核对</summary>
-    private async Task EmptyPickupAsync(JobRecord j, int rms, BusinessTask r, VehicleView? v)
-    {
-        string key = EmptyKey(j);
-        if (!_serviceDone.Contains(key))
-        {
-            var res = await ServiceAsync(key, j, MoveKind.DropOff, v).ConfigureAwait(false);
-            if (res is null || await ServiceFailedAsync(key, j, "空顶后放下托板", res).ConfigureAwait(false)) return;
-            _serviceDone.Add(key);
-        }
-        if (!await _coordinator.PickupEmptyAsync(j.JobId, _nowTick()).ConfigureAwait(false)) return;
-        _serviceDone.Remove(key);
-        _emptyLift.Remove(key);
-        Event($"空顶 {j.JobId}：车 {rms} 在 {r.StartCell} 没有取到货，托板已放下，作业转待人工");
     }
 
     /// <summary>shk：段 2 到终点：放下 → 终点货位 + IO_CONTROL = 12 → 收尾删行 → ConfirmDropoff【迁移方案§2.3.12 E-3】</summary>
@@ -578,7 +592,6 @@ public sealed class BusinessBridge
         }
         await _repo.FinishAsync(r, rms).ConfigureAwait(false);
         Forget(r);
-        _started.Remove(r.TaskNo);
         await _coordinator.ConfirmDropoffAsync(j.JobId, _nowTick()).ConfigureAwait(false);
         _dropWritten.Remove(j.JobId);
         Event($"放货完成 {j.JobId}：车 {rms} 在 {r.EndCell}，业务已回写（IO_CONTROL = 12、T_DEVICE_TASK 推进、删行）");
@@ -633,8 +646,8 @@ public sealed class BusinessBridge
         if (sent is not null && sent.Status != DeviceTaskStatus.Completed) return new VehicleServiceResult(false, "指令已下发，但没有完成记录", NeedManual: true);
         if (sent is not null)
             return v is not { IdleConfirmed: true } ? null   // 车还没报空闲：托板和货物状态不作数
-                : v.Carrying == (kind == MoveKind.PickUp) ? new VehicleServiceResult(true, "台账已记完成")
-                : new VehicleServiceResult(false, "指令已完成，但车报的托板或货物状态对不上", NeedManual: true);
+                : v.Carrying == false == (kind == MoveKind.DropOff) ? new VehicleServiceResult(true, "台账已记完成", Empty: kind == MoveKind.PickUp && v.Carrying is null)
+                : new VehicleServiceResult(false, $"指令已完成，但车的托板{(kind == MoveKind.DropOff ? "不在低位" : "在低位")}", NeedManual: true);
         _svc[key] = (kind, _service(rms, kind, j.ClaimVersion));
         Event($"原地{(kind == MoveKind.PickUp ? "取货（顶升）" : "放货（放下）")} {key}：车 {rms}");
         return null;
@@ -654,7 +667,7 @@ public sealed class BusinessBridge
     /// <summary>
     /// 待人工搬运作业的 3 个人工动作：ResendJob 重发、UnbindJob 确认解绑、RebindJob 重新绑定原来的车。
     /// 重发：系统知道停在第几步，loaded 是人到现场确认的货物位置（true = 在车上），两者决定接着做下一步还是重做这一步。
-    /// 车的位置、托板和有货信号要和人说的一致，对不上就拒绝并说明；没有强制执行
+    /// 车的位置、托板要和人说的一致（取货这一步还要看有货开关），对不上就拒绝并说明；没有强制执行
     /// </summary>
     public async Task<(bool Done, string Message)> ManualStepAsync(KernelManualAction action, string jobId, bool? loaded = null)
     {
@@ -670,7 +683,7 @@ public sealed class BusinessBridge
             var v = (await _vehicles().ConfigureAwait(false)).FirstOrDefault(x => x.RmsId == rms);
             if (action == KernelManualAction.UnbindJob)
             {
-                if (v is { IdleConfirmed: true, Carrying: true }) return (false, $"车 {rms} 上还有货，请先把货搬下来，或重发");
+                if (v is { IdleConfirmed: true, Carrying: not false }) return (false, $"车 {rms} 的托板还没放下，请先把货和托板放下，或重发");
                 return await _coordinator.UnbindAsync(jobId, _nowTick()).ConfigureAwait(false) is { } no ? (false, no) : (true, $"作业 {jobId} 已与车 {rms} 解绑，请核对货物后取消或完成作业");
             }
             if (!_byJob.TryGetValue(jobId, out var r)) return (false, "业务单已删除，只能确认解绑");
@@ -681,7 +694,10 @@ public sealed class BusinessBridge
             int step = StepOf(j, r);
             bool atStart = v.LastConfirmed.CellIdx == j.Pickup.CellIdx, atEnd = v.LastConfirmed.CellIdx == j.Dropoff.CellIdx;
             string head = $"第 {step} 步（{StepName(step)}）";
-            string? CargoBad(bool want) => v.Carrying == want ? null : want ? "车没有报托板在上位且有货" : "车的托板不在低位";
+            // 取货这一步要看有货开关；取完货以后只看托板
+            string? CargoBad(bool want) => !want ? v.Carrying == false ? null : "车的托板不在低位"
+                : v.Carrying == false ? "车的托板不在上位"
+                : step == 2 && v.Carrying is null ? "取完货后车的有货开关报无货，请先处理开关（报有货后会自动出发）" : null;
 
             if (rebind)
             {
@@ -722,6 +738,7 @@ public sealed class BusinessBridge
     private void Forget(BusinessTask r)
     {
         _rows.Remove(r.TaskNo);
+        _started.Remove(r.TaskNo);
         if (r.JobId != null) { _byJob.Remove(r.JobId); _failed.Remove(r.JobId); }
     }
 

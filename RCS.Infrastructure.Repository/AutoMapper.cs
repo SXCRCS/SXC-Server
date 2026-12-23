@@ -476,8 +476,11 @@ namespace Kean.Infrastructure.Repository
             CreateMap<device_task, device_task_his>();
             CreateMap<device_task_his, DeviceTaskModel>();
             CreateMap<KernelJobModel, kernel_job>().ReverseMap();
+            CreateMap<kernel_job, kernel_job_his>();
             CreateMap<OutboxMsgModel, outbox_msg>().ReverseMap();
+            CreateMap<outbox_msg, outbox_msg_his>();
             CreateMap<KernelAuditModel, kernel_audit>().ReverseMap();
+            CreateMap<kernel_audit, kernel_audit_his>();
             CreateMap<VehicleAlarmModel, vehicle_alarm>().ReverseMap();
             CreateMap<SysLogModel, T_SYS_LOG>().ReverseMap();
             CreateMap<VehicleOccupancyModel, vehicle_occupancy>().ReverseMap();
@@ -491,6 +494,7 @@ namespace Kean.Infrastructure.Repository
             CreateMap<LeaseModel, lease>().ReverseMap();
             // shk：【P0-A】移动请求账本 + 认领关闭 fence
             CreateMap<MoveRequestModel, move_request>().ReverseMap();
+            CreateMap<move_request, move_request_his>();
             CreateMap<ClaimFenceModel, claim_fence>().ReverseMap();
             CreateMap<WcsUserOpModel, wcs_user_op>().ReverseMap();
 

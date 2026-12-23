@@ -115,14 +115,11 @@ namespace Kean.Presentation.Rest
                 })
                 .AddHangfire(options =>
                 {
-                    //1.获取 IO_CONTROL  到  T_DEVICE_TASK 直接拆分成指令
-                    options.RecurringJobs.Add<Jobs.AutoGetManageTaskJob>();
-
-
-
-
-                    //ok 获取IOC 100%  LJ3 拆分任务
+                    //KingKUn-R:WMS- WCS 获取IO_CONTROL到T_DEVICE_TASK 版本：2026-12-22
                     options.RecurringJobs.Add<Jobs.InstructionGenerateJob>();
+
+                    // 从WMS—IOControl.获取 IO_CONTROL  到  T_DEVICE_TASK 直接拆分成指令
+                    options.RecurringJobs.Add<Jobs.AutoGetManageTaskJob>();
 
                     //////Send Conveyor ok  100% lJ3测试
                     options.RecurringJobs.Add<Jobs.InstructionSendJob>();

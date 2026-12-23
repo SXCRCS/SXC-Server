@@ -154,7 +154,7 @@ public sealed class KernelSessionFactory(
         var session = new KernelSession(mode, pub, runtime, gateway, link, clock, storeScope,
             log: s => logger.LogWarning(DomainParameter.LogEventId, "{Message}", s));
 
-        if (mode == KernelMode.Active) await BuildDispatchAsync(session, map, model, clock, gateway, stores.Jobs).ConfigureAwait(false);
+        if (mode == KernelMode.Active) await BuildDispatchAsync(session, map, model, clock, gateway, stores.Jobs, stores.Paused).ConfigureAwait(false);
         if (options.Projection.Enabled) AttachProjection(session);
         if (options.AutoRegisterVehicles) HookAutoRegister(session, model.ModelId, known);
 
@@ -162,7 +162,7 @@ public sealed class KernelSessionFactory(
         return session;
     }
 
-    private async Task BuildDispatchAsync(KernelSession session, SiteMap map, IVehicleAdapter model, IClock clock, TcpVehicleGateway gateway, IPersistentJobStore sessionJobs)
+    private async Task BuildDispatchAsync(KernelSession session, SiteMap map, IVehicleAdapter model, IClock clock, TcpVehicleGateway gateway, IPersistentJobStore sessionJobs, bool paused)
     {
         var runtime = session.Runtime;
         sessionJobs.BindClock(runtime.UtcOfTick, runtime.TickOfUtc);
@@ -180,7 +180,7 @@ public sealed class KernelSessionFactory(
         var dispatch = baseCfg.Dispatch with
         {
             K = o.K, KMax = Math.Max(o.K, o.KMax), RetryIncompleteTicks = o.RetryIncompleteTicks, RetryWaitingTicks = o.RetryWaitingTicks,
-            YieldIdleBlockers = o.YieldIdleBlockers, YieldHoldTicks = o.YieldHoldTicks, YieldCooldownTicks = o.YieldCooldownTicks, YieldGainSeconds = o.YieldGainSeconds,
+            YieldIdleBlockers = o.YieldIdleBlockers, YieldGainSeconds = o.YieldGainSeconds,
             InOutRatio = InOutTurn.Parse(o.InOutRatio), MaxOutboundPerPort = options.Port.MaxOutboundPerPort,
         };
         if (dispatch.InOutRatio is null && !string.IsNullOrWhiteSpace(o.InOutRatio))
@@ -206,6 +206,7 @@ public sealed class KernelSessionFactory(
             OnManualCheck = runtime.RaiseManualCheckAsync,
             CodeOf = session.Publication.Codes.CodeOf,
             CheckStations = true,
+            DispatchPaused = paused,
             OneWay = OneWayOf(options.Evasion.OneWay, session.Publication.Codes),
         };
 
@@ -216,6 +217,7 @@ public sealed class KernelSessionFactory(
             onGoodsChanged: (cell, hasGoods) => runtime.SetGoodsStateAsync(cell, hasGoods),
             stations: stations);
         session.AttachDispatch(coordinator, sessionJobs, moves, bridge, cfg, chargers);
+        if (paused) logger.LogWarning(DomainParameter.LogEventId, "停机前已暂停派车，启动后保持暂停，请在调度页点恢复派车。");
 
         logger.LogInformation(DomainParameter.LogEventId, "派车执行器已组装：加载未结束作业 {Jobs} 条（策略配置版本 {Version}，充电 {Charging}，触发 {Low}% / 结束 {Full}%，充电位 {Chargers} 个）。",
             loaded, cfg.Version, cfg.Charging.Enabled ? "开" : "关", cfg.Charging.ChargeThreshold, cfg.Charging.ResumeThreshold, chargers.Count);

@@ -21,6 +21,8 @@ namespace Kean.Domain.Kernel.Repositories
         Task<long> GetFencingTokenAsync(string siteId);
         Task<bool> AuditExistsForUpdateAsync(string siteId, Guid operationId, string kind);
         Task InsertAuditAsync(KernelAuditModel model);
+        /// <summary>把 beforeUtc 之前的内核审计迁入历史表，返回迁移条数</summary>
+        Task<int> ArchiveAuditAsync(string siteId, DateTime beforeUtc, int batch);
         /// <summary>插入告警；车辆告警同时记下该车正在执行的任务号与条码</summary>
         Task InsertAlarmAsync(VehicleAlarmModel model);
         /// <summary>给还没复位的告警写复位时间（rmsId 为空 = 场地告警，kind 为空 = 不限种类）</summary>

@@ -23,21 +23,11 @@ public sealed record RequestProgress(string RequestId, string? RouteId, long Com
     RouteStatus? EndStatus, RouteStateCause? EndCause, bool Requeued, bool CancelPending, RouteStatus? Intent, string Detail,
     RequestOutcome? Outcome = null);   // yzc: 【章节12-Shk-策略模块】E-13：内核 RequestEnded 给出的结局（非空 = 权威终态，吸收）
 
-/// <summary>yzc: 【章节12-Shk-策略模块】事件游标：最后已消费事件的序号 + 拍 + UTC（拍与 UTC 用来识别内核重启后序号从头计）</summary>
-public readonly record struct FeedCursor(long Seq, int Tick, DateTime Utc)
-{
-    public static FeedCursor Start => new(0, 0, default);
-    public static FeedCursor Of(KernelAuditEvent e) => new(e.Seq, e.Tick, e.Utc);
-}
-
-/// <summary>yzc: 【章节12-Shk-策略模块】事件流检查：Ok = 连续；Gap = 环形缓冲已覆盖游标之后的事件（丢了一段）；Reset = 内核重启，序号从头计</summary>
-public enum FeedCheck { Ok, Gap, Reset }
-
 /// <summary>
 /// yzc: 【章节12-Shk-策略模块】E-12 §12.5 请求进度规则（纯函数，单一真源）：进度"事件为主、快照为辅"。
 /// yzc: · 事件给"怎么结束的"：RouteStateChanged（§10.6）给出路线的收尾中 / 失败 / 拒绝 / 已取消与原因；RequestEnded（E-13，内核请求生命周期唯一出口）给出请求的权威结局（完成 / 失败 / 拒绝 / 已取消 / 不可达 / 被覆盖）；
 /// yzc: · 快照给"是否还活着"：车视图里该请求仍有路线 / 排队 / 续程 / 收尾，就仍在途——终态事件之后内核还可能续上（重排、续程），以活性为准；
-/// yzc: · 没有事件（缺口 / 重启 / 旧数据）时退回原快照推断（Ended / NotFound），由执行器按对账期限兜底。
+/// yzc: · 没有事件（缺口 / 重启 / 旧数据）时退回原快照推断（Ended / NotFound），执行器连着两次都查到这样才收尾。
 /// yzc: 策略不复刻内核 §10 状态机，只按 §10.6 映射表折叠内核发出的事实。
 /// </summary>
 public static class RequestProgressRules
@@ -142,48 +132,10 @@ public static class RequestProgressRules
                 RouteStatus.Cancelled => RequestState.Cancelled,
                 _ => RequestState.Failed,
             };
-        // yzc: 没有终态事件：内核仍记着该请求却不再推进 → 推断 Ended；查不到 → NotFound（都不是确定终态，执行器按对账期限兜底）
+        // yzc: 没有终态事件：内核仍记着该请求却不再推进 → 推断 Ended；查不到 → NotFound（都不是确定终态，执行器再确认一次兜底）
         return holds ? RequestState.Ended : RequestState.NotFound;
     }
 
-    /// <summary>yzc: 是否为事件确认的确定终态（执行器可当拍收尾，不等对账期限，§12.5 / T6）</summary>
+    /// <summary>yzc: 是否为事件确认的确定终态（执行器可当拍收尾，不用再确认，§12.5 / T6）</summary>
     public static bool IsConfirmedEnd(RequestState s) => s is RequestState.Failed or RequestState.Rejected or RequestState.Cancelled;
-}
-
-/// <summary>
-/// yzc: 【章节12-Shk-策略模块】E-12 §12.5 内核审计事件流的增量消费（纯函数）：网关（指令进度）与死锁监督（活性事件）共用。
-/// yzc: 内核审计是内存环形缓冲（最近 1000 条，序号进程内递增，重启从头计），消费方按游标读，必须能识别缺口与重启
-/// </summary>
-public static class AuditFeed
-{
-    /// <summary>
-    /// yzc: 事件流检查（审计按序号递增）：游标为起点或缓冲为空 → Ok；缓冲最大序号小于游标，或游标处事件的拍 / UTC 对不上 → Reset（内核重启序号从头计）；
-    /// yzc: 缓冲最小序号 > 游标 + 1 → Gap（环形缓冲已覆盖，丢了一段，降级为快照推断并告警）
-    /// </summary>
-    public static FeedCheck Check(FeedCursor cur, IReadOnlyList<KernelAuditEvent> audit)
-    {
-        if (cur.Seq == 0 || audit.Count == 0) return FeedCheck.Ok;
-        if (audit[^1].Seq < cur.Seq) return FeedCheck.Reset;
-        if (audit[0].Seq > cur.Seq + 1) return FeedCheck.Gap;
-        foreach (var e in audit)
-        {
-            if (e.Seq < cur.Seq) continue;
-            if (e.Seq == cur.Seq && (e.Tick != cur.Tick || e.Utc != cur.Utc)) return FeedCheck.Reset;
-            break;
-        }
-        return FeedCheck.Ok;
-    }
-
-    /// <summary>yzc: 本次应消费的事件：Reset 从头，其余取游标之后</summary>
-    public static IEnumerable<KernelAuditEvent> Pending(FeedCursor cur, IReadOnlyList<KernelAuditEvent> audit, FeedCheck check) =>
-        check == FeedCheck.Reset ? audit : audit.Where(e => e.Seq > cur.Seq);
-
-    /// <summary>yzc: 一次增量读取：检查 + 待消费事件 + 新游标（无新事件时游标不变）</summary>
-    public static (FeedCheck Check, IReadOnlyList<KernelAuditEvent> Events, FeedCursor Next) Read(FeedCursor cur, IReadOnlyList<KernelAuditEvent>? audit)
-    {
-        audit ??= Array.Empty<KernelAuditEvent>();
-        var check = Check(cur, audit);
-        var events = Pending(cur, audit, check).ToList();
-        return (check, events, events.Count > 0 ? FeedCursor.Of(events[^1]) : cur);
-    }
 }

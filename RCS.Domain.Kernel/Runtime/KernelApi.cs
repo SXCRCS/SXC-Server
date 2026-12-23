@@ -13,7 +13,8 @@ namespace Kean.Domain.Kernel.Runtime;
 // yzc: Queued=true 表示本次规划没成功，但请求已由内核排队，条件变化后按统一优先序自动重试（方案 §13）
 // yzc: 避让规格 §16.5 / §14.2：Outcome 区分"确定无副作用"与"有副作用 / 结果不明"，调用方据此决定能否换候选；RequestId = 本次请求的身份
 public record MoveResult(bool Accepted, string? RouteId, RouteFailReason FailReason, string Message, bool Queued = false,
-                         CommitOutcome Outcome = CommitOutcome.NotCommitted, string? RequestId = null);
+                         CommitOutcome Outcome = CommitOutcome.NotCommitted, string? RequestId = null,
+                         int? BlockedBy = null);   // 因为会和这台车在提升机口互相堵死而拒绝
 
 /// <summary>
 /// yzc: 避让规格 §16.5：一次提交的结果分型（不能只看 Accepted=false）：
@@ -32,7 +33,7 @@ public enum CommitOutcome { NotCommitted, ConflictNoSideEffect, PersistFailed, C
 /// </summary>
 public sealed record MoveAdmission(MoveAuthority Authority, string? PayloadHash = null, int Segment = 0,
                                    long? ExpectedBuildId = null, long? ExpectedConfigVersion = null, long? ExpectedVehicleBasis = null,
-                                   IReadOnlyList<int>? YieldTo = null, bool Service = false) {   // 为哪些车让路：规划与许可顺序不把它们的预约当冲突（同死锁避让的豁免口径），实际占用仍然避让
+                                   bool Service = false) {
     /// <summary>shk：人工移车：不要求认领、不校验依据</summary>
     public static MoveAdmission Manual { get; } = new(MoveAuthority.Manual);
 }
@@ -87,8 +88,7 @@ public record VehicleView(
     string? RequestId = null,           // yzc: 当前未结束的业务请求身份（活跃路线 / 排队 / 续程里的那一个；临时退让期间仍是原请求）
     string? LastCompletedRequestId = null,   // yzc: 最近一次"业务移动在原目标完成"的请求身份——业务判移动段完成看它，不看临时路线的 Completed
     RoutePurpose? RoutePurpose = null,  // yzc: 当前路线用途（临时退让 / 业务移动 / 授权移位）
-    bool ManualRequired = false,        // yzc: 排队 / 续程 / 临时退让全程期限已到，或无进展预算耗尽：停止自动处理，等人工（请求与占用都保留）
-    int NoProgressRecoveries = 0,       // yzc: 自上次真实进展以来的自动恢复次数
+    bool ManualRequired = false,        // yzc: 重启核对对不上：停止自动处理，等车报空闲或人工恢复（请求与占用都保留）
     HeightState Height = HeightState.Low,    // yzc: 本车当前顶升高度 / 载货（规划与避让候选的固定输入）
     LoadState Load = LoadState.Empty,
     // yzc: 【章节8.3-Shk-车辆状态机】§8.3 两维模型对外可查：在线性（故障 / 维护车也带）、最近一次生命周期迁移的原因与进入拍（§8.13 处置界面用）
@@ -114,7 +114,11 @@ public record VehicleView(
     bool IdleConfirmed = false,
     bool? Carrying = null,
     // 空闲、托板在低位、上方有货，但所在货位账上没货：货来历不明，等人核对前不派新任务
-    bool UnknownGoods = false);
+    bool UnknownGoods = false,
+    // 有路可走却没往前走（停滞）：任务上提示，接着走就没了
+    bool Stalled = false,
+    // 进了层间线或轿厢还没出来：不换路、不取消、不叫它让
+    bool InLift = false);
 
 /// <summary>yzc: 【章节8.3-Shk-车辆状态机】E-10：人工处置指令的结果（§8.13 处置界面据此提示操作员）</summary>
 public enum ManualOutcome {
@@ -143,6 +147,9 @@ public record RouteView(int RmsId, Route Route, RouteStatus Status, RouteStateCa
 /// <summary>yzc: 等待图的一条边（方案 §9.1）</summary>
 public record WaitEdgeView(int FromRmsId, int ToRmsId, int Step, WaitReason Reason);
 
+/// <summary>内核自己让不开的堵车，交给派车层放回一单。Cars = 堵着的车；Blockers = 挡它们的车（互相堵着时就是它们自己，没有车挡为空）；Swap = 两台都没取货，换过来做对方的单更快；Way = 各车还要走的格</summary>
+public sealed record JamReport(IReadOnlyList<int> Cars, IReadOnlyList<int> Blockers, bool Swap, IReadOnlyDictionary<int, IReadOnlySet<int>>? Way = null);
+
 /// <summary>yzc: 整个场地的只读快照，界面每次刷新取一次</summary>
 public record SiteSnapshot(
     int NowTick,
@@ -159,6 +166,10 @@ public record SiteSnapshot(
     long Version = 0,
     // 有货的货位（全局格号）；没变化时一直是同一个对象
     IReadOnlySet<int>? LoadedCells = null) {
+    /// <summary>这台车现在的路线从脚下起还要走的格；没有在走的路线为空</summary>
+    public IEnumerable<int> CellsAhead(VehicleView v) =>
+        v.RouteId is null || Routes.FirstOrDefault(r => r.Route.RouteId == v.RouteId) is not { } rv || !RouteStateRules.IsActive(rv.Status) ? [] : rv.Route.Poses.Skip(Math.Max(0, v.ConfirmedStep)).Select(p => p.CellIdx);
+
     /// <summary>该格的充电位是否已人工停用（充电位设施按格号编码，停用状态在资源账本里，随租约落库、重启保留）</summary>
     public bool IsChargerDisabled(int cellIdx) =>
         Leases.Any(l => l.Status == LeaseStatus.Quarantined && l.Resource.Kind == ResourceKind.ChargingPoint && l.Resource.Id == cellIdx);
@@ -178,14 +189,14 @@ public abstract record ManualCommand {
     // yzc: 【章节8.3-Shk-车辆状态机】E-10：状态类人工命令增可选操作人（进状态写组与审计，§8.13 追责）
     public sealed record RegisterPosition(int RmsId, int CellIdx, string? Operator = null) : ManualCommand;
     /// <summary>一键登记：需要登记的车按各自最近上报的格人工登记；人工维护、离线、没收到过上报、正常作业或有排队请求的车跳过</summary>
-    public sealed record RegisterAllPositions(string? Operator = null) : ManualCommand;
+    public sealed record RegisterAllPositions(string? Operator = null, IReadOnlyCollection<int>? Moving = null) : ManualCommand;   // Moving = 正在动或处于手动的车，跳过
     /// <summary>故障 / 维护车退出处置，车转"定位中"，等第一条 Confirmed</summary>
     public sealed record ExitMaintenance(int RmsId, string? Operator = null) : ManualCommand;
     /// <summary>人工把车转为维护（接管）</summary>
     public sealed record EnterMaintenance(int RmsId, string Reason, string? Operator = null) : ManualCommand;
     /// <summary>取消车当前 Route</summary>
     public sealed record CancelRoute(int RmsId, CancelMode Mode) : ManualCommand;
-    /// <summary>yzc: 避让规格 §16.3：人工明确授权恢复自动处理——清除该车请求的"待人工"标记，重置期限起点与重试 / 无进展计数（请求身份与原目标不变）</summary>
+    /// <summary>yzc: 避让规格 §16.3：人工明确授权恢复自动处理——清除该车请求的"待人工"标记，重试次数清零（请求身份与原目标不变）</summary>
     public sealed record ResumeRequest(int RmsId) : ManualCommand;
 }
 
@@ -224,7 +235,7 @@ public interface ISiteRuntime {
     /// <summary>yzc: 人工处置（异步）</summary>
     Task<ManualResult> ManualAsync(ManualCommand cmd);
 
-    /// <summary>定时拍（异步）：推进拍号、更新 Delay、扫停滞与挂起超时、判环、预放行。由宿主按 TickMs 周期调用</summary>
+    /// <summary>定时拍（异步）：推进拍号、更新 Delay、扫停滞、处理堵车、预放行。由宿主按 TickMs 周期调用</summary>
     Task PumpAsync();
 
     /// <summary>只读快照（异步）</summary>
@@ -233,8 +244,11 @@ public interface ISiteRuntime {
     /// <summary>派车层更新任务占用（选停点用）</summary>
     Task SetTrafficPlanAsync(TrafficPlan plan);
 
-    /// <summary>给停着的车选一个久停的点。goal = 之后要去的终点；yieldTo = 正等着它让开的车；avoid = 另外不能停的格。选不出返回 null</summary>
-    Task<int?> PickParkingAsync(int rmsId, int? goal, IReadOnlyList<int>? yieldTo, IReadOnlySet<int>? avoid);
+    /// <summary>取走内核让不开的堵车（场上已经变了的不给）</summary>
+    Task<IReadOnlyList<JamReport>> TakeJamsAsync();
+
+    /// <summary>给停着的车选一个久停的点。goal = 之后要去的终点；avoid = 另外不能停的格；clearWay = 都去不了时，按能让开的车都让开了再选。选不出返回 null</summary>
+    Task<int?> PickParkingAsync(int rmsId, int? goal, IReadOnlySet<int>? avoid, bool clearWay = false);
 
     /// <summary>取走攒下的避让统计（按路段）</summary>
     Task<IReadOnlyList<SegmentStat>> DrainEvasionStatsAsync();

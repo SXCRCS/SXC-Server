@@ -10,6 +10,14 @@ namespace Kean.Application.Command.Interfaces
     /// </summary>
     public interface IDeviceService
     {
+
+        /// <summary>
+        /// KingKUn-R：设备指令生成作业  版本：2026-12-22
+        /// </summary>
+        System.Threading.Tasks.Task GenerateInstruction();
+
+
+
         /// <summary>
         /// 字典配置 sys_dict_data 的接口
         /// 
@@ -48,10 +56,7 @@ namespace Kean.Application.Command.Interfaces
         /// <returns>终结器</returns>
         Task<Func<System.Threading.Tasks.Task>> CreateConnectionTcp(string type);
 
-        /// <summary>
-        /// 生成指令
-        /// </summary>
-        System.Threading.Tasks.Task GenerateInstruction();
+   
 
         /// <summary>
         /// 发送指令

@@ -39,20 +39,29 @@ namespace Kean.Application.Command.Implements
         }
 
         /*
-         * 实现 Kean.Application.Command.Interfaces.IKernelService.ArchiveDeviceTasks 方法
+         * 实现 Kean.Application.Command.Interfaces.IKernelService.ArchiveFinished 方法
          * 每批一个工作单元；积压时连续迁几批，单次最多 20 批，剩下的留给下一次定时作业
          */
-        public async Task<int> ArchiveDeviceTasks(CancellationToken cancellationToken = default)
+        public async Task ArchiveFinished(CancellationToken cancellationToken = default)
         {
-            int total = 0;
             for (int round = 0; round < 20; round++)
             {
                 var command = new ArchiveDeviceTaskCommand();
                 await commandBus.Execute(command, cancellationToken);
-                total += command.Archived;
                 if (command.Archived < Domain.Kernel.CommandHandlers.ArchiveDeviceTaskCommandHandler.Batch) break;
             }
-            return total;
+            for (int round = 0; round < 20; round++)
+            {
+                var command = new ArchiveKernelRecordCommand();
+                await commandBus.Execute(command, cancellationToken);
+                if (command.Archived < Domain.Kernel.CommandHandlers.ArchiveKernelRecordCommandHandler.Batch) break;
+            }
+            for (int round = 0; round < 20; round++)
+            {
+                var command = new DeleteKernelRecordCommand();
+                await commandBus.Execute(command, cancellationToken);
+                if (command.Deleted < Domain.Kernel.CommandHandlers.DeleteKernelRecordCommandHandler.Batch) break;
+            }
         }
 
         /*

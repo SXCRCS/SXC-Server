@@ -122,7 +122,7 @@ namespace Kean.Domain.Kernel
         }
 
         /// <summary>
-        /// shk：执行器拍（Active；由宿主的执行器循环按 Kernel:Bridge:TickMs 调用）：重启对账 → 常规对账 → 死锁监督 → 按节拍开派车轮（后台算，不在本拍等）。
+        /// shk：执行器拍（Active；由宿主的执行器循环按 Kernel:Bridge:TickMs 调用）：重启对账 → 常规对账 → 放回堵死的单 → 按节拍开派车轮（后台算，不在本拍等）。
         /// 业务桥接走自己的循环（PumpBridgeAsync）；两边改执行器状态都经执行器锁，写作业库都经作业库自己的写锁，每次写库各用各的数据库作用域【迁移方案§2.3.12 E-3】
         /// </summary>
         public async Task PumpExecutorAsync()

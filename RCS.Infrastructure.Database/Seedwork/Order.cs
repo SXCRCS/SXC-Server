@@ -1,7 +1,7 @@
 ﻿namespace Kean.Infrastructure.Database
 {
     /// <summary>
-    /// 排序类型
+    /// KingKUn-R：2026-12-22  排序类型
     /// </summary>
     public enum Order
     {

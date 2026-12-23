@@ -135,13 +135,16 @@ namespace Kean.Application.Query.Implements
         {
             var live = await database.From<route>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId).Select();
             var requested = await database.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId).Select();
-            return live.Select(x => x.route_id).Concat(requested.Select(x => x.current_route_id).Where(x => x != null)).Distinct().ToList();
+            var archived = await database.From<move_request_his>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId).Select();
+            return live.Select(x => x.route_id).Concat(requested.Concat(archived).Select(x => x.current_route_id).Where(x => x != null)).Distinct().ToList();
         }
 
         private async Task<Dictionary<(string Site, string RouteId), Owner>> OwnersOf(List<string> routeIds)
         {
             var owners = new Dictionary<(string, string), Owner>();
-            foreach (var r in await database.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => routeIds.Contains(x.current_route_id)).Select())
+            var requested = await database.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => routeIds.Contains(x.current_route_id)).Select();
+            var archived = await database.From<move_request_his>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => routeIds.Contains(x.current_route_id)).Select();
+            foreach (var r in requested.Concat(archived))
                 owners[(r.site_id, r.current_route_id)] = new Owner(r.job_id, r.expected_build_id);
             foreach (var r in await database.From<route>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => routeIds.Contains(x.route_id)).Select())
                 owners[(r.site_id, r.route_id)] = new Owner(r.job_id, r.build_id);

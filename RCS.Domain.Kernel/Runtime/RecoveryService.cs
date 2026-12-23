@@ -24,19 +24,18 @@ internal sealed class RecoveryService
     private readonly Dictionary<int, VehicleRuntime> _vehicles;
     private readonly ReservationTable _table;
     private readonly ResourceLedger _ledger;
-    private readonly CycleRegistry _cycleRegistry;
     private readonly SiteState _state;
     private readonly SiteTicks _ticks;
     private readonly KernelIo _io;
     private readonly KernelJournal _journal;
     private readonly LeaseService _leases;
     private readonly VehicleLifecycle _life;
-    private readonly LivenessMonitor _liveness;
+    private readonly JamResolver _jams;
     private readonly RequestTracker _requests;   // shk：【P0-A】重建时还原请求账本与认领 fence
     /// <summary>本次重建开始的拍（原 SiteRuntime._recoveryStartTick），ResetAll 清零</summary>
     public int RecoveryStartTick;
 
-    public RecoveryService(RuntimeContext ctx, LeaseService leases, VehicleLifecycle life, LivenessMonitor liveness, RequestTracker requests)
+    public RecoveryService(RuntimeContext ctx, LeaseService leases, VehicleLifecycle life, JamResolver jams, RequestTracker requests)
     {
         _cfg = ctx.Cfg;
         _clock = ctx.Clock;
@@ -46,21 +45,20 @@ internal sealed class RecoveryService
         _vehicles = ctx.Vehicles;
         _table = ctx.Table;
         _ledger = ctx.Ledger;
-        _cycleRegistry = ctx.CycleRegistry;
         _state = ctx.State;
         _ticks = ctx.Ticks;
         _io = ctx.Io;
         _journal = ctx.Journal;
         _leases = leases;
         _life = life;
-        _liveness = liveness;
+        _jams = jams;
         _requests = requests;
     }
 
     public async Task RecoverCoreAsync(string writerInstanceId) {
         await _io.AcquireWriterAsync(writerInstanceId).ConfigureAwait(false);   // shk：重建第一步取场地写权（令牌加一）：之后旧实例的迟到写一律被存储拒绝【v0.4 §10.4-1】
         var data = await _io.WaitStoreAsync(_store.LoadAsync(), "LoadAsync").ConfigureAwait(false);   // shk：限时落库，超时按写失败走既有出口【迁移方案§5-C-2】
-        _vehicles.Clear(); _table.Clear(); _ledger.Clear(); _liveness.LastEdges.Clear(); _cycleRegistry.Clear();   // yzc: 【章节9.2-Shk-死锁与活性】环登记簿随重建清空
+        _vehicles.Clear(); _table.Clear(); _ledger.Clear(); _jams.Clear();
         foreach (var lease in data.Leases) _ledger.Restore(lease);
         _requests.RestoreLedger(data);   // shk：【P0-A】先还原认领 fence 与请求账本：恢复是一条写消息，之后的提交天然排在它后面，fence 不会有空窗
 
@@ -71,7 +69,7 @@ internal sealed class RecoveryService
                 throw new InvalidOperationException($"重启重建失败：车{sv.RmsId} 的车型 {sv.ModelId} 未注册，不能在缺少其占用的情况下启动");
             var v = new VehicleRuntime {
                 RmsId = sv.RmsId, ModelId = sv.ModelId, Model = model, TimingMultiplier = sv.TimingMultiplier,
-                LastConfirmed = sv.LastConfirmed, ConfirmedAtTick = now, HoldSinceTick = now, LastGrantTick = now,
+                LastConfirmed = sv.LastConfirmed, ConfirmedAtTick = now, LastGrantTick = now,
                 SnapshotVersion = sv.Version,   // yzc: 编排层 #16：位置组版本接着库里的往上编，重启后的写入不会被当成旧写丢弃   // shk：线 B 改为整行快照版本【迁移方案§2.3.8】
                 // shk：线 B 补齐的整行快照字段随车还原：最近操作号、冻结前对外状态、最近写成的状态写组、规划代次、"Completed 已先到"（D-3）【迁移方案§2.3.8】
                 LastOperationId = sv.LastOperationId, StateBeforeFreeze = sv.StateBeforeFreeze, PersistedStateRecord = sv.StateRecord,

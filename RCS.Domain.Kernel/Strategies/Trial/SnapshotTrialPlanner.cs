@@ -49,6 +49,7 @@ public sealed class StaticReachTable(SiteMap map, PowerTable power, bool allowCh
     private sealed record Field(int[] Ticks, double[] Wh);
     private readonly Dictionary<(string ModelId, Pose From, MotionContext Ctx), Field> _fields = new();
     private readonly object _lock = new();
+    private readonly HashSet<int> _lifts = map.LiftCells();
 
     /// <summary>从 from 到 goal 的静态最短时长与能耗；不可达返回 Infeasible</summary>
     public TrialResult Query(IVehicleAdapter model, Pose from, PoseGoal goal, MotionContext ctx, int startTick, double tickMs)
@@ -130,6 +131,7 @@ public sealed class StaticReachTable(SiteMap map, PowerTable power, bool allowCh
             int i = Id(cur.Cell, cur.Axis, cur.Stopped);
             if (done[i]) continue;
             done[i] = true;
+            if (cur.Cell != from.CellIdx && _lifts.Contains(cur.Cell)) continue;   // 提升机格只能乘梯，不能穿过去
             var pose = new Pose(from.Layer, cur.Cell, cur.Axis);
             var ctx = baseCtx with { Axis = cur.Axis, FromStandstill = cur.Stopped };
             foreach (var opt in model.Expand(map, pose, ctx))
@@ -163,6 +165,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
     private readonly Dictionary<int, StrategyVehicle> _vehicles;
     // shk：【TCP车辆链路补齐方案 L5】换层开关（StrategyConfig.Layer.AllowChangeLayer）；构造时未传配置按 false（跨层仍判不可行，与改造前一致）
     private readonly bool _allowChangeLayer;
+    private readonly HashSet<int> _lifts;
     // yzc: (层,格) → 他车占用窗；格键带层号，不同层同号格互不干扰（§5.2 要求 2）
     private readonly Dictionary<long, List<OccupancyWindow>> _windows = new();
     private readonly HashSet<long> _blocked = new();
@@ -179,6 +182,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         _stop = stop;
         // shk：【TCP车辆链路补齐方案 L5】新增可选参数 cfg：仅用来读换层开关；调用方（DispatchCoordinator.PlannerFor）需传入 _cfg 才会启用跨层试算，不传即 false
         _allowChangeLayer = cfg?.Layer.AllowChangeLayer ?? false;
+        _lifts = map.LiftCells();
         if (map.BuildId != snap.BuildId)
             throw new ArgumentException($"yzc: 试算地图 BuildId={map.BuildId} 与快照 BuildId={snap.BuildId} 不一致，同一轮混用即整轮作废（§2）");
         _map = map;
@@ -461,6 +465,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
                 if (IsFree(selfRms, from.Layer, cur.Cell, cur.T, end, useProjection, out _))
                     return Finish(nodes, idx, startTick, pose, baseCtx.Load, expanded);
             }
+            if (cur.Cell != from.CellIdx && _lifts.Contains(cur.Cell)) continue;   // 提升机格只能乘梯，不能穿过去
             if (++expanded > maxNodes)
                 return new TrialResult(TrialStatus.Unknown, 0, startTick, from, 0, expanded - 1, "搜索节点预算截断");
             if (cur.T >= horizon) { horizonHit = true; continue; }

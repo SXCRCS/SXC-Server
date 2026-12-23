@@ -52,8 +52,8 @@ namespace Kean.Domain.Device.CommandHandlers
                     return;
                 }
 
-                // E-4：涉及内核以 Active 管理的车时，人工完成直接拒绝（用户 2026-12-09 确认）
-                if (kernelManual.IsActive && await TouchesKernelVehicleAsync(instruction, command.Id < 0))
+                // E-4：涉及内核管理的车时，人工完成直接拒绝（用户 2026-12-09 确认）
+                if (await TouchesKernelVehicleAsync(instruction, command.Id < 0))
                 {
                     await KernelManualRoute.Reject(commandBus, nameof(command.Id), command.Id, cancellationToken);
                     return;
@@ -198,7 +198,7 @@ namespace Kean.Domain.Device.CommandHandlers
             }
         }
 
-        /// <summary>E-4：该指令（或整组）的四向车虚拟指令所对应的 rms_tasks 是否落在内核管理的车上</summary>
+        /// <summary>E-4：该指令（或整组）的四向车任务是否已由内核派给车。内核停着也算：车可能驮着货，启动后会接着做</summary>
         private async Task<bool> TouchesKernelVehicleAsync(Instruction instruction, bool wholeGroup)
         {
             var items = wholeGroup && instruction.Task > 0
@@ -207,7 +207,7 @@ namespace Kean.Domain.Device.CommandHandlers
             foreach (var item in items.Where(i => i.Type == InstructionType.LanewayVirtual))
             {
                 var task = await rMSTaskRepository.GetRmsTaskByTaskNo(item.Number);
-                if (task != null && task.Rms_Id != 0 && kernelManual.Manages(task.Rms_Id)) return true;
+                if (task != null && task.Rms_Id != 0 && (!string.IsNullOrEmpty(task.job_id) || kernelManual.Manages(task.Rms_Id))) return true;
             }
             return false;
         }

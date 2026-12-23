@@ -34,7 +34,7 @@ namespace Kean.Domain.Interface.CommandHandlers
                 {
                     @event0.Data = JToken.FromObject(@event0.Data);
                 }
-                @event0.Respond = response => Output(nameof(command.Response), response);//我给你翻译一下 command.Response = response; 老咕噜棒子
+                @event0.Respond = response => Output(nameof(command.Response), response);//我给你翻译一下 command.Response = response; 
                 await commandBus.Trigger(@event0, cancellationToken);
                 var @event1 = mapper.Map<SyncOutputExecutedEvent>(command);
                 @event1.Data = event0.Data;

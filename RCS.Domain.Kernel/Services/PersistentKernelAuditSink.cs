@@ -56,7 +56,7 @@ namespace Kean.Domain.Kernel.Services
                 after_json = JsonSerializer.Serialize(e, e.GetType()),
                 at_utc = e.Utc,
             }).ConfigureAwait(false);
-        });
+        }, replayable: true);   // 可能与定时归档撞上死锁，自动重放
 
         /// <summary>审计操作号：SHA-256("audit|场地|写权令牌|审计序号") 的前 16 字节</summary>
         public static Guid AuditOperationId(string site, long token, long seq) =>

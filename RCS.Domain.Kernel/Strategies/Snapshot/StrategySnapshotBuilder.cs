@@ -67,9 +67,11 @@ public sealed class StrategySnapshotBuilder
         _profiles = profiles.ToDictionary(p => p.RmsId);
         _chargers = chargers.OrderBy(c => c.Code, StringComparer.Ordinal).ToList();
         _nowUtc = nowUtc; _epochUtc = epochUtc;
+        foreach (var lane in map.Lanes ?? []) foreach (int c in lane.Cells) _laneOf[c] = lane.LaneId;
     }
 
     public SiteMap Map => _map;
+    private readonly Dictionary<int, int> _laneOf = new();   // 格 → 通道
 
     /// <summary>正按路线在走：故障、掉线、收尾、取消中的车停在原地，后面没走的路线不作数（与内核规划视图同一口径）</summary>
     private static bool Driving(VehicleView v) => v.RouteId is not null && v.State == VehicleState.Working && !v.Closing && !v.CancelPending;
@@ -118,6 +120,7 @@ public sealed class StrategySnapshotBuilder
 
         var vehicles = new List<StrategyVehicle>();
         var occupancy = new List<OccupancyWindow>();
+        var workers = new Dictionary<int, int?>();   // 在做搬运的车 → 正要去的格
         foreach (var v in ks.Vehicles.OrderBy(v => v.RmsId))
         {
             var prof = _profiles.TryGetValue(v.RmsId, out var p) ? p : new VehicleProfile(v.RmsId);
@@ -127,7 +130,8 @@ public sealed class StrategySnapshotBuilder
 
             // yzc: 【章节12-Shk-策略模块】E-12：不可派标记唯一映射（DispatchUnknown 取独立标志、CancelPending 置取消位、待终点确认单独成位）
             var blocks = DispatchEligibility.Blocks(v, ks.RunState);
-            if (v is { IdleConfirmed: true, Carrying: true } or { UnknownGoods: true }) blocks |= VehicleBlock.ManualRequired;   // 车上有货：只能由送货段接着用，不派新任务
+            // 车上有货，或托板升着却没检测到货（派去取货车会报异常）：不派新任务。刚取到货、还没重新报空闲时按载货状态算
+            if (v is { IdleConfirmed: true, Carrying: not false } or { UnknownGoods: true } or { State: VehicleState.Idle, IdleConfirmed: false, Load: LoadState.Loaded }) blocks |= VehicleBlock.ManualRequired;
 
             activeByVehicle.TryGetValue(v.RmsId, out var claim);
             DispatchPurpose? purpose = claim is null ? null : claim.Kind switch
@@ -152,6 +156,8 @@ public sealed class StrategySnapshotBuilder
                 }
                 remainEnd = route.Poses[^1];
             }
+
+            if (claim is { Kind: IntentKind.Transport }) workers[v.RmsId] = v.ContinuationGoal ?? remainEnd?.CellIdx ?? v.PendingGoal;
 
             // 正在去哪些层（每层车数上限用）：路线终点、排队目标（人工移车没有认领，只能从这两项看出来）、认领的作业
             var heading = new List<int>();
@@ -202,7 +208,7 @@ public sealed class StrategySnapshotBuilder
 
         var strategyJobs = jobs.Where(j => j.Kind == IntentKind.Transport && j.Status != JobStatus.Completed && j.Status != JobStatus.Cancelled)
             .Select(j => new StrategyJob(j.JobId, j.Segment, j.Pickup, j.Dropoff, j.Priority, j.OrderTimeUtc, j.DeadlineTick, j.Version, j.Status,
-                j.Requirement, j.ServicePointKey, j.PortKey, j.Lane, j.PreconditionsMet, FlowOf(j)))
+                j.Requirement, j.ServicePointKey, j.PortKey, j.Lane, j.PreconditionsMet, FlowOf(j), _laneOf.TryGetValue(j.Pickup.CellIdx, out int at) ? at : null))
             .ToList();
 
         // ---- 充电位：物理占用者优先，其次按认领先后排队 ----
@@ -236,7 +242,9 @@ public sealed class StrategySnapshotBuilder
             var laneJobs = jobs.Where(j => j.Kind == IntentKind.Transport && JobRules.IsActive(j.Status) && j.Lane?.LaneId == lane.LaneId).ToList();
             int queued = laneJobs.Count(j => j.Status == JobStatus.Queued);
             int active = laneJobs.Where(j => j.Status != JobStatus.Queued && j.ClaimedBy is not null).Select(j => j.ClaimedBy!.Value).Distinct().Count();
-            lanes.Add(new LaneView(lane.LaneId, lane.Cells.Count, active, queued, occupants));
+            // 有车在忙：做搬运的车正要进来，或在里面还没走。双通道的车已经在往外开的不算，后车能从另一头进
+            bool busy = occupants.Any(x => workers.ContainsKey(x.RmsId) && (lane.DeadEnd || !x.DrivingOut)) || workers.Values.Any(c => c is int to && _laneOf.TryGetValue(to, out int id) && id == lane.LaneId);
+            lanes.Add(new LaneView(lane.LaneId, lane.Cells.Count, active, queued, occupants, busy));
         }
 
         var kc = _map.Config ?? new KernelConfig();

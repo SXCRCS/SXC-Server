@@ -12,7 +12,8 @@ using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Repository;
 
-// 每次最多四次批量查询，读指定场地和有限作业集；绝不使用 GetPendingOutbox/MarkPublished 等恢复接口。
+// 已结束的定时迁入 _his 表，两边都要查：先实时表后历史表，中间刚好被归档的会读到两次，去重即可。
+// 读指定场地和有限作业集；绝不使用 GetPendingOutbox/MarkPublished 等恢复接口。
 public sealed class FlowHistoryRepository(IDefaultDb db) : IFlowHistory
 {
     private static DateTime Utc(DateTime time) => DateTime.SpecifyKind(time, DateTimeKind.Utc);
@@ -41,7 +42,16 @@ public sealed class FlowHistoryRepository(IDefaultDb db) : IFlowHistory
             .OrderBy(j => j.updated_at_utc, Order.Descending)
             .OrderBy(j => j.job_id, Order.Ascending)
             .Take(limit)
-            .Select()).ToArray();
+            .Select())
+            .Concat(await db.From<kernel_job_his>().Lock(Infrastructure.Database.Lock.NoLock)
+                .Where(j => j.site_id == site)
+                .OrderBy(j => j.updated_at_utc, Order.Descending)
+                .OrderBy(j => j.job_id, Order.Ascending)
+                .Take(limit)
+                .Select())
+            .OrderByDescending(j => j.updated_at_utc).ThenBy(j => j.job_id, StringComparer.Ordinal)
+            .DistinctBy(j => j.job_id)   // 任务号重用时只看最近一次
+            .Take(limit).ToArray();
         if (jobs.Length == 0) return [];
         stop.ThrowIfCancellationRequested();
         var ids = jobs.Select(j => j.job_id).ToArray();
@@ -49,12 +59,20 @@ public sealed class FlowHistoryRepository(IDefaultDb db) : IFlowHistory
         var events = (await db.From<outbox_msg>().Lock(Infrastructure.Database.Lock.NoLock)
             .Where(o => o.site_id == site && o.aggregate_type == "Job" && ids.Contains(o.aggregate_id))
             .Select())
+            .Concat(await db.From<outbox_msg_his>().Lock(Infrastructure.Database.Lock.NoLock)
+                .Where(o => o.site_id == site && o.aggregate_type == "Job" && ids.Contains(o.aggregate_id))
+                .Select())
+            .DistinctBy(o => o.outbox_id)
             .GroupBy(o => o.aggregate_id)
             .SelectMany(g => g.OrderByDescending(o => o.seq).Take(24))
             .ToLookup(o => o.aggregate_id);
         var moves = (await db.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock)
             .Where(m => m.site_id == site && ids.Contains(m.job_id))
             .Select())
+            .Concat(await db.From<move_request_his>().Lock(Infrastructure.Database.Lock.NoLock)
+                .Where(m => m.site_id == site && ids.Contains(m.job_id))
+                .Select())
+            .DistinctBy(m => m.request_id)
             .GroupBy(m => m.job_id)
             .SelectMany(g => g.OrderByDescending(m => m.submitted_at_utc).ThenBy(m => m.request_id, StringComparer.Ordinal).Take(12))
             .ToArray();

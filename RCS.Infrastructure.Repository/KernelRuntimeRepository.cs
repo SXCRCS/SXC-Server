@@ -46,6 +46,14 @@ namespace Kean.Infrastructure.Repository
                 .ConfigureAwait(false);
         }
 
+        public async Task UpdatePausedAsync(string siteId, bool paused, string reason)
+        {
+            await database.From<site_runtime>()
+                .Where(s => s.site_id == siteId)
+                .Update(new { paused, pause_reason = reason })
+                .ConfigureAwait(false);
+        }
+
         public async Task UpdateActiveEpochAsync(string siteId, long epochId)
         {
             await database.From<site_runtime>()
@@ -259,6 +267,44 @@ namespace Kean.Infrastructure.Repository
                     nameof(lease.acquired_at_utc),
                     nameof(lease.release_op_id))
                 .ConfigureAwait(false);
+        }
+
+        /*
+         * 实现 Kean.Domain.Kernel.Repositories.IKernelRuntimeRepository.DeleteFinishedAsync 方法
+         * 结束后的行不会再变，先不加锁挑出一批；删之前先锁场地行，和内核写库（CheckFence）同一个顺序，只排队、不死锁。
+         */
+        public async Task<int> DeleteFinishedAsync(string siteId, DateTime beforeUtc, int batch)
+        {
+            var operations = (await database.From<kernel_operation>()
+                .Lock(Lock.NoLock)
+                .Where(o => o.site_id == siteId && o.at_utc < beforeUtc)
+                .Take(batch)
+                .Select()
+                .ConfigureAwait(false)).Select(o => o.operation_id).ToList();
+            var intents = (await database.From<vehicle_intent>()
+                .Lock(Lock.NoLock)
+                .Where(i => i.site_id == siteId && i.state != "Active" && i.updated_at_utc < beforeUtc)
+                .Take(batch)
+                .Select()
+                .ConfigureAwait(false)).Select(i => i.intent_id).ToList();
+            byte released = (byte)LeaseStatus.Released;
+            var leases = (await database.From<lease>()
+                .Lock(Lock.NoLock)
+                .Where(l => l.site_id == siteId && l.status == released && l.updated_at_utc < beforeUtc)
+                .Take(batch)
+                .Select()
+                .ConfigureAwait(false)).Select(l => l.lease_id).ToList();
+            int most = Math.Max(operations.Count, Math.Max(intents.Count, leases.Count));
+            if (most == 0) return 0;
+
+            await GetSiteRuntimeForUpdateAsync(siteId).ConfigureAwait(false);
+            if (operations.Count > 0)
+                await database.From<kernel_operation>().Where(o => o.site_id == siteId && operations.Contains(o.operation_id)).Delete().ConfigureAwait(false);
+            if (intents.Count > 0)
+                await database.From<vehicle_intent>().Where(i => intents.Contains(i.intent_id) && i.state != "Active").Delete().ConfigureAwait(false);
+            if (leases.Count > 0)
+                await database.From<lease>().Where(l => leases.Contains(l.lease_id) && l.status == released).Delete().ConfigureAwait(false);
+            return most;
         }
 
         // shk：【P0-A】移动请求账本 + 认领关闭 fence

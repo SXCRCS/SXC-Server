@@ -105,11 +105,11 @@ internal sealed class VehicleRuntime {
     public HeightState Height = HeightState.Low;
     public LoadState Load = LoadState.Empty;
 
+    /// <summary>送货途中（路线、排队或续程是送货的）：一律按载货，不看车报的有货信号</summary>
+    public bool Delivering => (Route?.Job ?? Pending?.Job ?? Continuation?.Job)?.Loaded == true;
+
     // yzc: 编排层 #4（PlanBasis 代次）：车辆状态、路线、已许可步、高度载货任一变化时加一；提交时与规划依据不符即丢弃重算
     public long Generation;
-
-    // yzc: 编排层 #19 防抖③：最近一次挂起绕行 / 晚点重排的拍
-    public int LastReplanTick = int.MinValue / 2;
 
     // yzc: 编排层 #25：牺牲车环内可见性豁免——只绑定这条新路线：规划 / 提交时已排除这些环内车的失真软窗，判据② 与计划等待点保护
     // yzc: 也暂不对它们让行；本车在这条路线上的有效确认水位从第 0 步前推后解除，换路线 / 结束时清除
@@ -125,9 +125,8 @@ internal sealed class VehicleRuntime {
     // yzc: 它是车辆记录上的字段，与路线无关；确认换格时替换，同格步保持不变，停稳/完成/人工登记清空。
     public readonly HashSet<int> TailCells = new();
 
-    // yzc: 当前挂起：被谁挡、从哪一拍开始（方案 §9.1 等待图由它派生）
+    // yzc: 当前挂起：被谁挡（方案 §9.1 等待图由它派生）
     public PermitBlocker? HoldBlocker;
-    public int HoldSinceTick;
 
     // yzc: 段许可更新 §8.9 开发规格 3.6：待重评估（Defer / 位置型截断）。与 HoldBlocker 互斥：没有"谁挡我"，不进等待图、不设挂起计时；
     // yzc: 每拍重算，停在许可末端超过 PendingReevalTimeoutTicks 拍告警一次。PendingAlarmTick 用于告警限流
@@ -152,8 +151,6 @@ internal sealed class VehicleRuntime {
     public readonly List<int> EvadedAtTicks = new();
     /// <summary>正在退让：堵在哪个路段、从哪一拍开始（避让统计用，只在内存）</summary>
     public (int Segment, int Tick)? EvadeSince;
-    public int ResequenceRetryTick;   // yzc: 晚点重排限流：本车下一次可被重排的拍（每次尝试后顺延一个挂起超时周期）
-
     // yzc: 避让规格 §16.2：当前业务请求的进展记账（按 RequestId 绑定，随临时退让 / 续程 / 重启不变；null = 没有未结束的请求）
     public RequestProgressRecord? ReqProgress;
     // yzc: 避让规格 §16.6：最近一次"业务移动在原目标完成"的请求身份，供业务判移动段完成
@@ -267,6 +264,9 @@ internal sealed class VehicleRuntime {
 
     public bool HasRoute => Route != null;
 
+    /// <summary>停在路上等：有挂起原因，走到了许可末端，手里没有还能走的步。跟着走的车不算；收尾中、已请求取消的不算</summary>
+    public bool IsHalted => State == VehicleState.Working && HoldBlocker != null && !IsClosing && !CancelRequested && !HasUnwalkedGrant && !HasUnwalkedResidual;
+
     // yzc: 冻结态：离线 / 定位中 / 故障 / 维护——占用不再变化，规划期投影为 [当前拍, Forever)
     // yzc: 【章节8.3-Shk-车辆状态机】§8.3.1 冻结 = 非（可调度且在线）
     public bool IsFrozen => !(Life == VehicleLife.Schedulable && Online);
@@ -356,6 +356,9 @@ internal sealed class VehicleRuntime {
 
     /// <summary>yzc: 【章节8.4-Shk-执行期占用】S1：残余路线还有未走完的许可（残余 g &gt; 残余 c*）</summary>
     public bool HasUnwalkedResidual => Residual is { } r && r.Granted > EffectiveResidualStep();
+
+    /// <summary>旧路线还没走完的那段（残余）预计还要走几拍；没有残余 = 0</summary>
+    public int ResidualTicks => Residual is { } rs ? PlannedArrival(rs.Route, rs.Granted) - PlannedArrival(rs.Route, rs.Confirmed) : 0;
 
     /// <summary>yzc: 计划到达第 i 步的拍：第 0 步取窗口起点，其余取上一步窗口的终点（上一步窗口到"到达本步"为止，方案 §7.3）</summary>
     public static int PlannedArrival(Route r, int i) => i <= 0 ? r.Reservations[0].FromTick : r.Reservations[i - 1].ToTick;

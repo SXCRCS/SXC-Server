@@ -103,7 +103,9 @@ public sealed record StrategyJob(
     string? PortKey = null,           // yzc: 容量口键：容量由 Ports 给出
     JobLaneRef? Lane = null,
     bool PreconditionsMet = true,     // yzc: 依赖/货物可用等业务前置条件
-    JobFlow Flow = JobFlow.Other);    // 入库 / 出库，按起终点是不是站台定
+    JobFlow Flow = JobFlow.Other,     // 入库 / 出库，按起终点是不是站台定
+    int? PickupLane = null,           // 起点在哪条通道里
+    IReadOnlySet<int>? Barred = null);   // 不能派的车：去取货的路刚被堵死，挡路的车还没动
 
 /// <summary>yzc: 充电位只读视图（§2 Resources；一桩一 ChargingPoint，不用 Zone 计容量 §4.4）。</summary>
 // yzc: ParkedBlocked = 物理占位车没有该桩的活动充电认领（只是停在桩上的空闲车），排队不会被它释放
@@ -114,9 +116,9 @@ public sealed record ChargerView(string Code, int Layer, int CellIdx, TravelAxis
 /// yzc: 【章节12-Shk-策略模块】巷道只读视图（§3.2 巷道准入不做派车期容量限制 / §3.3 巷道拥堵软项）。
 ///      ActiveJobVehicles = 目标巷道当前有活动作业认领（已认领/已下发/取货后）的车数；QueuedJobs = 本巷 Queued 作业数。
 ///      LaneLoad = 二者之和，只进 LaneCongestionPenalty 软代价，不做硬过滤、不产生 LaneBusy 拒绝（ST-25）。
-///      Occupants 只用于诊断/展示：巷内不重叠由执行期方向锁（方案 §8.14）+ 判据①保证。
+///      巷内不重叠由执行期方向锁（方案 §8.14）+ 判据①保证。Occupants 只用于诊断/展示；Busy = 有车在忙，派车排先后用，见 StrictOrderDispatchPolicy.OrderJobs。
 /// </summary>
-public sealed record LaneView(int LaneId, int CellCount, int ActiveJobVehicles, int QueuedJobs, IReadOnlyList<LaneOccupant> Occupants)
+public sealed record LaneView(int LaneId, int CellCount, int ActiveJobVehicles, int QueuedJobs, IReadOnlyList<LaneOccupant> Occupants, bool Busy = false)
 {
     public int Load => ActiveJobVehicles + QueuedJobs;
 }
@@ -207,6 +209,7 @@ public enum SkipReason
     EnergyInsufficient,
     EnergyUnknown,
     EndpointOccupied,      // 起点或终点被别的车占住（或被隔离），谁去都不可行：挂起等它离开，不试算
+    Jammed,                // 能派的车去取货的路都被堵死，等挡路的车走开
     Infeasible,            // yzc: 已试算的候选全部确定不可行
     TrialUnknown,          // yzc: 有试算被预算截断（Unknown），且无可行边
     TrialBudgetExhausted,  // yzc: 候选未试算完就耗尽 MaxTrialsPerRound
@@ -253,6 +256,5 @@ public sealed record AssignmentResult(
 public interface IDispatchPolicy { AssignmentResult Assign(StrategySnapshot snap, ITrialPlanner planner, DispatchBudget budget); }
 public interface IChargingPolicy { IReadOnlyList<ChargingAdvice> Advise(StrategySnapshot snap, ITrialPlanner planner, ChargingMemory memory); }
 public interface ILayerChangePolicy { LayerPreference Preference(StrategySnapshot snap); }
-public interface IDeadlockPolicy { DeadlockDecision Decide(CycleInfo cycle, StrategySnapshot snap); }
 
 #endregion

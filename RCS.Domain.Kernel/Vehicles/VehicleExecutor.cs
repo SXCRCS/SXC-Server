@@ -44,7 +44,8 @@ internal interface IExecutorHost {
 /// <summary>shk：单车执行器的只读视图（测试 / 界面用）</summary>
 public sealed record VehicleExecutorView(
     int RmsId, bool Online, int? Cell, string? RouteId, bool RouteDone, int ExecutedStep, int PermittedStep,
-    DeviceTask? CurrentTask, int LastTaskNo, string? Stopping, string? LastFaultKey, string? PendingRouteId, bool LiftRiding) {
+    DeviceTask? CurrentTask, int LastTaskNo, string? Stopping, string? LastFaultKey, string? PendingRouteId, bool LiftRiding,
+    bool Moving = false) {   // 车在动，或处于手动（人可能正用遥控开着）：不能按上报的格登记位置
     /// <summary>
     /// shk：车报故障码（前端监控 error）：LastFaultKey 形如 "Fault:12;15;Pallet;State"——取第一个协议故障码；只有顶升 / 状态异常没有数字码 = -1；
     /// shk：无故障或管制（Manual，不是故障）= 0
@@ -76,7 +77,7 @@ internal sealed class VehicleExecutor {
     private bool _forcePosition;              // shk：重新上线后补一条 Confirmed（v0.7 Online 语义）
     private long _seq;                        // shk：位置事件序号（每车单调）
     private TravelAxis _axis = TravelAxis.Main;
-    private LoadState _load = LoadState.Empty;
+    private LoadState? _load;                 // 车报的载货状态（托板上位却报无货时沿用上一次）；null = 还说不清，不往内核报
     private double _battery = 100;
     private LoadState? _sentLoad;
     private double _sentBattery = -1;
@@ -97,6 +98,7 @@ internal sealed class VehicleExecutor {
     private Route? _route;
     private bool _done = true;
     private Route? _pending;
+    private readonly Queue<(Route Route, int To)> _via = new();   // 还没切过去就又被换掉的路线：内核已放行到 To 步、新路线从那一步接着走，要先把它走到 To
     private int _exec;                        // shk：已执行到的步（任务边界或位置确认）
     private int _permitted;                   // shk：已许可到的步（含）
     private bool _cancelling;
@@ -151,6 +153,8 @@ internal sealed class VehicleExecutor {
     private DateTime Now => _h.Clock.UtcNow;
     private VehicleGatewayOptions Opt => _h.Options;
     private bool RouteActive => _route != null && !_done;
+    /// <summary>按载货行驶：送货路线一律是，不看有货开关；其余路线按车报的载货状态</summary>
+    private bool Loaded => RouteActive && _route!.Job?.Loaded == true || _load == LoadState.Loaded;
     // shk：T5：车型声明 InstantStop 才发急停帧；Galaxis 车不支持急停（用户确认 2026-12-10），取消 / 作废只能等车走完手上这段
     private bool CanEStop => (_h.Model.Devices & DeviceCapabilities.InstantStop) != 0;
 
@@ -159,7 +163,8 @@ internal sealed class VehicleExecutor {
     public VehicleExecutorView View => _snapshot;
     internal void PublishSnapshot() => _snapshot = BuildView();
     private VehicleExecutorView BuildView() => new(RmsId, _online, _cell, _route?.RouteId, _done, _exec, _permitted, _task, _lastTaskNo,
-                                                    _stopping, _lastFaultKey, _pending?.RouteId, _liftRiding);
+                                                    _stopping, _lastFaultKey, _pending?.RouteId, _liftRiding,
+                                                    _online && _last is { } s && (s.Moving || s.Run is VehicleRunState.Manual or VehicleRunState.ManualMoving));
 
     // =====================================================================
     // shk：内核命令
@@ -170,6 +175,8 @@ internal sealed class VehicleExecutor {
         Progress(new VehicleTaskProgress(RmsId, route.RouteId, KernelTaskStatus.Accepted));
         if (Opt.Shadow) { _h.Log(RmsId, $"Shadow：收到路线 {route.RouteId}，不下发"); return; }
         if (_route?.RouteId == route.RouteId && !_done || _pending?.RouteId == route.RouteId) return;
+        if (_pending is { } mid && mid.Poses.Count > 0 && route.Poses.Count > 0 && mid.Poses[0].CellIdx != route.Poses[0].CellIdx
+            && Enumerable.Range(1, mid.LastStep).FirstOrDefault(s => mid.Poses[s] == route.Poses[0]) is int to and > 0) _via.Enqueue((mid, to));
         _pending = route;
         _carFaulted = false;
         await AdvanceAsync().ConfigureAwait(false);
@@ -180,7 +187,7 @@ internal sealed class VehicleExecutor {
     /// shk：否则不发、等车走完手上这段（T5），停稳证据成立后报停稳步，之后按"故障 + 人工登记闭环"，不自动续跑（用户确认第四节）【迁移方案§2.3.11 第四节】
     /// </summary>
     public async Task OnCancelAsync(CancelMode mode) {
-        if (_pending != null) { Progress(new VehicleTaskProgress(RmsId, _pending.RouteId, KernelTaskStatus.Cancelled, 0)); _pending = null; }
+        if (_pending != null) { Progress(new VehicleTaskProgress(RmsId, _pending.RouteId, KernelTaskStatus.Cancelled, 0)); _pending = null; _via.Clear(); }
         if (!RouteActive) return;
         _cancelling = true;
         await DropWaitTaskAsync().ConfigureAwait(false);
@@ -198,6 +205,7 @@ internal sealed class VehicleExecutor {
         if ((_h.Model.Devices & DeviceCapabilities.AsyncInvalidateAck) == 0) { await OnCancelAsync(CancelMode.Immediate).ConfigureAwait(false); return; }
         _invalidateRequestId = requestId;
         _pending = null;
+        _via.Clear();
         _cancelling = false;
         _askRoute = null;
         await DropWaitTaskAsync().ConfigureAwait(false);
@@ -256,7 +264,7 @@ internal sealed class VehicleExecutor {
         int no = AllocateNextWireTaskNo();
         EncodedCommand enc;
         try {
-            enc = await _h.Codec.EncodeAsync(RmsId, new VehicleCommand(kind == MoveKind.PickUp ? VehicleCommandKind.PickUp : VehicleCommandKind.DropOff, no, cell, cell, _axis, _load == LoadState.Loaded)).ConfigureAwait(false);
+            enc = await _h.Codec.EncodeAsync(RmsId, new VehicleCommand(kind == MoveKind.PickUp ? VehicleCommandKind.PickUp : VehicleCommandKind.DropOff, no, cell, cell, _axis, Loaded)).ConfigureAwait(false);
         } catch (Exception ex) {
             tcs.TrySetResult(new VehicleServiceResult(false, $"原地{(kind == MoveKind.PickUp ? "取货" : "放货")}不能编码：{ex.Message}"));
             return;
@@ -276,7 +284,7 @@ internal sealed class VehicleExecutor {
     private void EndService(long taskId, bool ok, string reason) {
         if (_service is not { } sv || sv.Task.TaskId != taskId) return;
         _service = null;
-        sv.Tcs.TrySetResult(new VehicleServiceResult(ok, reason, ok && sv.Kind == MoveKind.PickUp && _load != LoadState.Loaded, NeedManual: !ok));
+        sv.Tcs.TrySetResult(new VehicleServiceResult(ok, reason, ok && sv.Kind == MoveKind.PickUp && _last?.Load != LoadState.Loaded, NeedManual: !ok));
     }
 
     /// <summary>shk：重启对账：从库里取回的活动任务，等该车第一帧再判定（§2.3.11 第五节）</summary>
@@ -323,6 +331,7 @@ internal sealed class VehicleExecutor {
             _online = true;
             _forcePosition = true;
             _resend = 0;   // shk：T2：离线期间不重发也不计次，重新上线后重发次数从 0 计
+            _progressAt = now;   // 断线期间车可能已经做完：无进展从连回来这一刻起算
             _h.RaiseOnline(new VehicleOnline(RmsId));
             SendTelemetry(force: true);
             var missed = _missed.ToList(); _missed.Clear();
@@ -424,6 +433,9 @@ internal sealed class VehicleExecutor {
             case VehicleTaskResult.Success:
                 if (t.Status is DeviceTaskStatus.Sent or DeviceTaskStatus.Unknown) { await SaveTaskAsync(t with { Status = DeviceTaskStatus.Accepted }).ConfigureAwait(false); _progressAt = Now; }
                 if (IsTaskDone(_task!, s)) await CompleteTaskAsync().ConfigureAwait(false);
+                break;
+            // 已报过故障、也等过停稳证据了：车读到码之前不再重走停车流程，否则每隔一个超时就重报一次同样的故障
+            case VehicleTaskResult.Error or VehicleTaskResult.Relocate when t.Status == DeviceTaskStatus.Unknown && !RouteActive && !Settled:
                 break;
             case VehicleTaskResult.Error:
                 await BeginStopAsync("Fail", $"车报任务异常（taskResult {s.RawTaskResult}）", sendEStop: false, faultCode: "TaskError").ConfigureAwait(false);
@@ -536,7 +548,7 @@ internal sealed class VehicleExecutor {
     private void TryAckInvalidate() {
         var req = _invalidateRequestId!;
         _invalidateRequestId = null;
-        _done = true; _cancelling = false; _pending = null; _askRoute = null;
+        _done = true; _cancelling = false; _pending = null; _via.Clear(); _askRoute = null;
         _h.RaiseInvalidated(new VehicleCommandsInvalidated(RmsId, req, true, Cell: _settleCell ?? _cell));
     }
 
@@ -549,16 +561,18 @@ internal sealed class VehicleExecutor {
         return true;
     }
 
-    // shk：切换到待执行的新路线：车停在任务边界、旧路线已许可步走完（或旧路线已结束）；新路线第 0 步必须是车所在格
+    // shk：切换到待执行的新路线：车停在任务边界、旧路线已许可步走完（或旧路线已结束）；新路线第 0 步必须是车所在格。中间有还没走的路线，先走它
     private bool TrySwitchPending() {
         if (_pending == null || _task != null) return false;
         bool oldActive = RouteActive;
         if (oldActive && _exec < _permitted) return false;
-        var next = _pending;
-        _pending = null;
+        bool mid = _via.TryDequeue(out var via);
+        var next = mid ? via.Route : _pending;
+        if (!mid) _pending = null;
         int? here = oldActive ? _route!.Poses[_exec].CellIdx : _cell;
         if (next.Poses.Count == 0 || here == null || next.Poses[0].CellIdx != here) {
             // shk：改路停稳证据：先报旧路线 Cancelled(停稳步)，再报新路线 Rejected（与 SimulatedFleet 一致）
+            if (mid) { next = _pending; _pending = null; _via.Clear(); }
             if (oldActive) { _done = true; Progress(new VehicleTaskProgress(RmsId, _route!.RouteId, KernelTaskStatus.Cancelled, _exec, "新路线起点不符，停在旧路线此步")); }
             Progress(new VehicleTaskProgress(RmsId, next.RouteId, KernelTaskStatus.Rejected, null, here == null ? "车位置未知（尚未收到条码位置）" : "起点不符"));
             return true;
@@ -566,7 +580,7 @@ internal sealed class VehicleExecutor {
         _route = next;
         _done = false;
         _exec = 0;
-        _permitted = 0;
+        _permitted = mid ? via.To : 0;
         _cancelling = false;
         _executingReported = false;
         _taskSeq = 0;
@@ -692,7 +706,7 @@ internal sealed class VehicleExecutor {
             : act?.Kind == MoveKind.PickUp ? VehicleCommandKind.PickUp
             : act?.Kind == MoveKind.DropOff ? VehicleCommandKind.DropOff
             : throw new InvalidOperationException($"第 {to} 步动作 {act?.Kind} 不能下发");
-        return await EncodeSaveSendAsync(task, new VehicleCommand(cmdKind, 0, from, toCell, task.Axis, _load == LoadState.Loaded)).ConfigureAwait(false);
+        return await EncodeSaveSendAsync(task, new VehicleCommand(cmdKind, 0, from, toCell, task.Axis, Loaded)).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1017,7 +1031,7 @@ internal sealed class VehicleExecutor {
             }
             _h.Log(RmsId, $"提升机 {lr.LiftId} 已到 {lr.ToLayer} 层、允许出车，发设置坐标");
             _task = null;   // shk：发"设置坐标"沿用同一条设备任务（编码后带任务号 / 整帧覆盖保存）
-            await EncodeSaveSendAsync(task, new VehicleCommand(VehicleCommandKind.SetPosition, 0, task.FromCell, task.ToCell, task.Axis, _load == LoadState.Loaded)).ConfigureAwait(false);
+            await EncodeSaveSendAsync(task, new VehicleCommand(VehicleCommandKind.SetPosition, 0, task.FromCell, task.ToCell, task.Axis, Loaded)).ConfigureAwait(false);
             await AdvanceAsync().ConfigureAwait(false);
         });
     }
@@ -1349,7 +1363,7 @@ internal sealed class VehicleExecutor {
             int no = AllocateNextWireTaskNo();
             int here = _cell ?? (_route != null ? _route.Poses[_exec].CellIdx : 0);
             try {
-                var enc = await _h.Codec.EncodeAsync(RmsId, new VehicleCommand(VehicleCommandKind.EmergencyStop, no, here, here, _axis, _load == LoadState.Loaded)).ConfigureAwait(false);
+                var enc = await _h.Codec.EncodeAsync(RmsId, new VehicleCommand(VehicleCommandKind.EmergencyStop, no, here, here, _axis, Loaded)).ConfigureAwait(false);
                 _lastTaskNo = no;
                 await SendFrameAsync(enc.Frame).ConfigureAwait(false);
             } catch (Exception ex) { _h.Warn(RmsId, $"急停帧编码失败：{ex.Message}"); }
@@ -1395,7 +1409,7 @@ internal sealed class VehicleExecutor {
             return;
         }
         if (!RouteActive) return;
-        _done = true; _cancelling = false; _pending = null;
+        _done = true; _cancelling = false; _pending = null; _via.Clear();
         Progress(new VehicleTaskProgress(RmsId, _route!.RouteId, kind == "Cancel" ? KernelTaskStatus.Cancelled : KernelTaskStatus.Failed, stopStep, reason));
     }
 
@@ -1447,9 +1461,12 @@ internal sealed class VehicleExecutor {
     public async Task SendSelfRecoverAsync(int backMm) {
         if (_fenced) throw new InvalidOperationException("写权已被新实例接管，不能下发自恢复");
         if (_h.IsDisposing) throw new ObjectDisposedException(nameof(TcpVehicleGateway), "网关正在关闭，不能下发自恢复");
+        // 原指令没结束就发自恢复，原指令回执超时会按旧号重发，车可能当成新指令执行
+        if (RouteActive || _pending != null || _stopping != null || _recovered != null || _task is { Status: DeviceTaskStatus.Sent or DeviceTaskStatus.Accepted })
+            throw new InvalidOperationException("车上还有没结束的指令，不能下发自恢复，等它结束后再试");
         int here = _cell ?? throw new InvalidOperationException("车位置未知，不能下发自恢复");
         int no = AllocateNextWireTaskNo();
-        var enc = await _h.Codec.EncodeAsync(RmsId, new VehicleCommand(VehicleCommandKind.SelfRecover, no, here, here, _axis, _load == LoadState.Loaded, backMm)).ConfigureAwait(false);
+        var enc = await _h.Codec.EncodeAsync(RmsId, new VehicleCommand(VehicleCommandKind.SelfRecover, no, here, here, _axis, Loaded, backMm)).ConfigureAwait(false);
         _lastTaskNo = no;
         _h.Log(RmsId, $"下发自恢复：回退 {backMm} mm，任务号 {no}");
         await SendFrameAsync(enc.Frame).ConfigureAwait(false);

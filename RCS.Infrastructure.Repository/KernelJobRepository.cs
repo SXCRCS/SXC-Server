@@ -32,11 +32,16 @@ namespace Kean.Infrastructure.Repository
 
         public async Task<List<KernelJobModel>> GetCompletedChargingJobsAsync(string siteId, DateTime sinceUtc)
         {
-            var rows = await database.From<kernel_job>()
+            // 先实时表后历史表：两次读之间刚好被归档的会读到两次，不会漏；去重即可
+            var live = await database.From<kernel_job>()
                 .Where(j => j.site_id == siteId && j.kind == "Charging" && j.status == "Completed" && j.updated_at_utc >= sinceUtc)
                 .Select()
                 .ConfigureAwait(false);
-            return mapper.Map<List<KernelJobModel>>(rows.AsUtc());
+            var archived = await database.From<kernel_job_his>()
+                .Where(j => j.site_id == siteId && j.kind == "Charging" && j.status == "Completed" && j.updated_at_utc >= sinceUtc)
+                .Select()
+                .ConfigureAwait(false);
+            return mapper.Map<List<KernelJobModel>>(live.Concat(archived).DistinctBy(j => (j.job_id, j.created_at_utc)).AsUtc());
         }
 
         public Task InsertChargeAsync(string siteId, string jobId, int rmsId, string chargerCode, DateTime startUtc, int? soc) =>
@@ -66,7 +71,7 @@ namespace Kean.Infrastructure.Repository
         {
             site_id = siteId, stat_date = x.Day, segment_cell = x.Stat.Segment, one_way = x.OneWay, from_code = x.From, to_code = x.To,
             evades = x.Stat.Evades, delay_seconds = x.Stat.DelaySeconds, head_on = x.Stat.HeadOn, no_spot = x.Stat.NoSpot,
-            forward_count = x.Stat.Forward, backward_count = x.Stat.Backward, advice = x.Advice
+            forward_count = x.Stat.Forward, backward_count = x.Stat.Backward, hold_seconds = x.Stat.HoldSeconds, queue_seconds = x.Stat.QueueSeconds, advice = x.Advice
         });
 
         public async Task AddEvasionStatsAsync(string siteId, DateTime day, IReadOnlyList<SegmentDay> rows)
@@ -84,7 +89,8 @@ namespace Kean.Infrastructure.Repository
                 await database.From<evasion_stat>().Where(e => e.stat_id == id).Update(new
                 {
                     evades = old.evades + s.Evades, delay_seconds = old.delay_seconds + s.DelaySeconds, head_on = old.head_on + s.HeadOn, no_spot = old.no_spot + s.NoSpot,
-                    forward_count = old.forward_count + s.Forward, backward_count = old.backward_count + s.Backward
+                    forward_count = old.forward_count + s.Forward, backward_count = old.backward_count + s.Backward,
+                    hold_seconds = old.hold_seconds + s.HoldSeconds, queue_seconds = old.queue_seconds + s.QueueSeconds
                 }).ConfigureAwait(false);
             }
         }
@@ -107,17 +113,7 @@ namespace Kean.Infrastructure.Repository
         public async Task<IReadOnlyList<SegmentDay>> GetEvasionStatsAsync(string siteId, DateTime since)
         {
             var rows = await database.From<evasion_stat>().Lock(Lock.NoLock).Where(e => e.site_id == siteId && e.stat_date >= since).Select().ConfigureAwait(false);
-            return rows.Select(e => new SegmentDay(e.stat_date, new SegmentStat(e.segment_cell, e.evades, e.delay_seconds, e.head_on, e.forward_count, e.backward_count, e.no_spot), e.one_way, e.from_code, e.to_code, e.advice)).ToList();
-        }
-
-        public async Task<List<OutboxMsgModel>> GetPendingOutboxAsync(string siteId)
-        {
-            var rows = await database.From<outbox_msg>()
-                .Where(o => o.site_id == siteId && o.aggregate_type == "Job" && o.published_at_utc == null)
-                .OrderBy(o => o.seq, Order.Ascending)
-                .Select()
-                .ConfigureAwait(false);
-            return mapper.Map<List<OutboxMsgModel>>(rows.AsUtc());
+            return rows.Select(e => new SegmentDay(e.stat_date, new SegmentStat(e.segment_cell, e.evades, e.delay_seconds, e.head_on, e.forward_count, e.backward_count, e.no_spot, e.hold_seconds, e.queue_seconds), e.one_way, e.from_code, e.to_code, e.advice)).ToList();
         }
 
         public async Task<long> GetMaxOutboxSeqAsync(string siteId)
@@ -127,7 +123,27 @@ namespace Kean.Infrastructure.Repository
                 .OrderBy(o => o.seq, Order.Descending)
                 .Single()
                 .ConfigureAwait(false);
-            return latest?.seq ?? 0L;
+            var archived = await database.From<outbox_msg_his>()
+                .Where(o => o.site_id == siteId)
+                .OrderBy(o => o.seq, Order.Descending)
+                .Single()
+                .ConfigureAwait(false);
+            return Math.Max(latest?.seq ?? 0L, archived?.seq ?? 0L);
+        }
+
+        public async Task<int> ArchiveOutboxAsync(string siteId, DateTime createdBeforeUtc, int batch)
+        {
+            var rows = (await database.From<outbox_msg>()
+                .Where(o => o.site_id == siteId && o.created_at_utc < createdBeforeUtc)
+                .Take(batch)
+                .Select()
+                .ConfigureAwait(false)).ToList();
+            if (rows.Count == 0) return 0;
+
+            var ids = rows.Select(o => o.outbox_id).ToList();
+            await database.From<outbox_msg_his>().AddRange(mapper.Map<List<outbox_msg_his>>(rows)).ConfigureAwait(false);
+            await database.From<outbox_msg>().Where(o => ids.Contains(o.outbox_id)).Delete().ConfigureAwait(false);
+            return rows.Count;
         }
 
         public async Task<KernelJobModel> GetJobForUpdateAsync(string siteId, string jobId)
@@ -148,6 +164,17 @@ namespace Kean.Infrastructure.Repository
                 .ConfigureAwait(false);
         }
 
+        public async Task<long> GetArchivedClaimVersionAsync(string siteId, string jobId)
+        {
+            var row = await database.From<kernel_job_his>()
+                .Lock(Lock.NoLock)
+                .Where(j => j.site_id == siteId && j.job_id == jobId)
+                .OrderBy(j => j.claim_version, Order.Descending)
+                .Single()
+                .ConfigureAwait(false);
+            return row?.claim_version ?? 0L;
+        }
+
         public async Task OverwriteFinishedJobAsync(KernelJobModel model)
         {
             var entity = mapper.Map<kernel_job>(model);
@@ -155,10 +182,66 @@ namespace Kean.Infrastructure.Repository
             string id = entity.job_id;
             var parameters = BuildJobUpdateParameters(entity, includeCreatedAt: true);
 
+            var old = await database.From<kernel_job>()
+                .Where(j => j.site_id == site && j.job_id == id)
+                .Single()
+                .ConfigureAwait(false);
+            await database.From<kernel_job_his>().Add(mapper.Map<kernel_job_his>(old)).ConfigureAwait(false);
             await database.From<kernel_job>()
                 .Where(j => j.site_id == site && j.job_id == id && FinishedStatuses.Contains(j.status))
                 .Update(parameters)
                 .ConfigureAwait(false);
+        }
+
+        /*
+         * 实现 Kean.Domain.Kernel.Repositories.IKernelJobRepository.ArchiveFinishedAsync 方法
+         * 作业、行走请求、认领关闭记录在同一个事务里处理，事务由命令总线的工作单元提供。
+         * 还有行走请求没结束、认领没关闭的作业这次不迁，判断口径与内核重启时加载未完请求的一致（GetOpenMoveRequestsAsync）。
+         */
+        public async Task<int> ArchiveFinishedAsync(string siteId, DateTime updatedBeforeUtc, int batch)
+        {
+            // 加更新锁：归档期间同号的新作业要等这次提交完才能写，不会被误删
+            var jobs = (await database.From<kernel_job>()
+                .Lock(Lock.Ulock)
+                .Where(j => j.site_id == siteId && FinishedStatuses.Contains(j.status) && j.updated_at_utc < updatedBeforeUtc)
+                .OrderBy(j => j.updated_at_utc, Order.Ascending)
+                .Take(batch)
+                .Select()
+                .ConfigureAwait(false)).ToList();
+            var ids = jobs.Select(j => j.job_id).ToList();
+            var open = (await database.From<move_request, claim_fence>()
+                .Join(Join.Left, (m, f) => m.site_id == f.site_id && m.job_id == f.job_id && m.claim_version == f.claim_version)
+                .Where((m, f) => m.site_id == siteId && ids.Contains(m.job_id) && (m.state == "Admitted" || f.job_id == null))
+                .Select((m, f) => new { m.job_id })
+                .ConfigureAwait(false)).Select(r => (string)r.job_id).ToHashSet();
+            jobs.RemoveAll(j => open.Contains(j.job_id));
+            ids = jobs.Select(j => j.job_id).ToList();
+
+            // 作业的行走请求，加上没有作业号的（人工移车、避让）
+            var moves = (await database.From<move_request>()
+                .Where(m => m.site_id == siteId && ids.Contains(m.job_id))
+                .Select()
+                .ConfigureAwait(false)).ToList();
+            var loose = (await database.From<move_request>()
+                .Where(m => m.site_id == siteId && m.job_id == null && m.state != "Admitted" && m.updated_at_utc < updatedBeforeUtc)
+                .Take(batch)
+                .Select()
+                .ConfigureAwait(false)).ToList();
+            foreach (var part in moves.Concat(loose).Chunk(1000))
+            {
+                var requests = part.Select(m => m.request_id).ToList();
+                await database.From<move_request_his>().Where(m => m.site_id == siteId && requests.Contains(m.request_id)).Delete().ConfigureAwait(false);
+                await database.From<move_request_his>().AddRange(mapper.Map<List<move_request_his>>(part)).ConfigureAwait(false);
+                await database.From<move_request>().Where(m => m.site_id == siteId && requests.Contains(m.request_id)).Delete().ConfigureAwait(false);
+            }
+            if (jobs.Count > 0)
+            {
+                await database.From<kernel_job_his>().AddRange(mapper.Map<List<kernel_job_his>>(jobs)).ConfigureAwait(false);
+                await database.From<claim_fence>().Where(f => f.site_id == siteId && ids.Contains(f.job_id)).Delete().ConfigureAwait(false);
+                await database.From<kernel_job>().Where(j => j.site_id == siteId && ids.Contains(j.job_id)).Delete().ConfigureAwait(false);
+            }
+            if (jobs.Count + loose.Count > 0) logger.LogDebug("内核作业归档 {Jobs} 个，行走请求 {Moves} 条", jobs.Count, moves.Count + loose.Count);
+            return jobs.Count + loose.Count;
         }
 
         public async Task<bool> TryUpdateJobVersionAsync(KernelJobModel model, long expectedVersion)
@@ -189,27 +272,6 @@ namespace Kean.Infrastructure.Repository
             await database.From<outbox_msg>()
                 .AddRange(mapper.Map<List<outbox_msg>>(models))
                 .ConfigureAwait(false);
-        }
-
-        public async Task MarkOutboxPublishedAsync(string siteId, IReadOnlyList<Guid> outboxIds, DateTime publishedAtUtc)
-        {
-            if (outboxIds.Count == 0) return;
-
-            List<Guid> ids = outboxIds.ToList();
-            DateTime now = publishedAtUtc;
-            var rows = (await database.From<outbox_msg>()
-                .Where(o => o.site_id == siteId && ids.Contains(o.outbox_id))
-                .Select()
-                .ConfigureAwait(false)).ToList();
-            foreach (var row in rows)
-            {
-                row.published_at_utc = now;
-                row.version += 1;
-                row.updated_at_utc = now;
-                await database.From<outbox_msg>()
-                    .Update(row)
-                    .ConfigureAwait(false);
-            }
         }
 
         private static Parameters BuildJobUpdateParameters(kernel_job entity, bool includeCreatedAt)

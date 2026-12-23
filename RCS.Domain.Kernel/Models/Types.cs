@@ -86,16 +86,13 @@ public record KernelConfig(
     int PreGrantCells = 2,           // 剩余已许可格数 ≤ 此值时预放行
                                      // yzc: 段许可更新（评审第 5 条）：设备任务不能延长，预放行省不掉任务末端的停车，只保证停稳时下一段许可已在手；
                                      // yzc: 段许可更新：同时是判据⑤"近处必放"的距离（保证不挂死）
-    double HoldTimeoutFactor = 2.0,  // 挂起超时 = 阻塞方当前段预计耗时 × 系数
-    int ReplanBudget = 3,            // 连续重规划未推进 ConfirmedStep 的上限
     int PlanHorizonTicks = 600,      // 规划时域（拍）
     int SearchNodeLimit = 50000,     // 搜索节点上限
     int DistanceCacheSize = 256,     // 距离启发缓存的终点个数（LRU）
-    int MaxSegmentCells = 8,         // yzc: 段许可更新 估算挂起超时；内核预放行直行视野 g+MaxSegmentCells（§5.1，用户定：直行保留 g+8）。适配层问许可不再按它封顶（评审第 2 条）
+    int MaxSegmentCells = 8,         // yzc: 段许可更新 内核预放行直行视野 g+MaxSegmentCells（§5.1，用户定：直行保留 g+8）。适配层问许可不再按它封顶（评审第 2 条）
     double StallBufferRatio = 0.3,   // 停滞阈值缓冲（方案 §6.3 影响二）
     double StallLoadedBonus = 0.2,
     int StallExtraTicks = 2,
-    int DeadlockScanEveryTicks = 1,  // 等待图判环周期（拍）；yzc: 【章节13-编排层】定时拍"每秒一次等待图判环"：默认 TickMs=1000，取 1 拍（原 2 拍）
     int RecoveryTimeoutTicks = 30,  // yzc: 重启重建等待首条 Confirmed 的上限（拍），超时仍未上报的车按离线冻结（方案 §8.9）
     TailCellMode TailCells = TailCellMode.AlwaysOn,  // yzc: UpdateKUn D-1 车尾格模式（#28；默认"否"=AlwaysOn，与 doc 一致）
     bool AutoZoneAtIntersections = true,  // yzc: 地图生成时自动给"路口/充电位/出入口"建区域限额（方案 §8.15）
@@ -112,28 +109,15 @@ public record KernelConfig(
     // yzc: 严格通过顺序（20261202）：判据② 的先后顺序不因原窗口过期而失效，晚点只造成等待、不会让后车插队造成对顶死锁；
     // yzc: false = 旧规则（原窗口过期即只看物理占用），仅用于仿真对照（KernelRunner --no-strict-order）
     bool StrictPassageOrder = true,
-    int ResequenceWaitTicks = 4,          // yzc: 严格顺序下，后车因判据② 等一台原窗口已过期的晚点车超过此拍数 → 让晚点车重新规划（重排先后）
     // yzc: 编排层 #3（13-编排层 §3.3）：下发抛异常 = 结果未知，不回滚，按同一路线号每隔 N 拍重发；超过超时拍数仍未成功 → 转收尾（占用保持，等停稳证据 / 人工）
     int DispatchRetryIntervalTicks = 2,
     int DispatchRetryTimeoutTicks = 30,
     // yzc: 编排层 #15：落库补偿失败后每隔 N 拍重写一次当前内存状态对账，成功才解冻
     int PersistRetryIntervalTicks = 2,
-    // yzc: 编排层 #19 防抖③：同一台车两次重规划（挂起超时绕行 / 晚点重排）至少间隔多少拍；死锁环解除不受此限
-    // yzc: 【章节13-编排层】§13 防抖③"同一车两次重规划间隔不小于固定超时（附录 A #30）"：默认与 HoldFixedTimeoutTicks 同为 30 拍（原 2 拍）
-    int MinReplanIntervalTicks = 30,
-    // yzc: 避让规格 §16.2：无进展时限——请求进入自动恢复（绕行 / 退让 / 晚点重排）后，原目标静态距离超过此拍数没有创新低 → 停止新的自动恢复并告警一次
-    // 要大于 ReplanBudget × MinReplanIntervalTicks，否则第一次没成功就没有第二次机会
-    int NoProgressTimeoutTicks = 120,
     // yzc: 避让规格 §16.3：排队 / 续程的定时重试节拍（场地没变化时也按此节拍重试）；MaxRetryAttempts 只限"场地没变化的定时重试"次数，
-    // yzc: 场地有变化的事件重试不计数（§18.2 #11：不能用 次数×节拍 误杀慢排队），最终出口是各自的期限
+    // yzc: 场地有变化的事件重试不计数（§18.2 #11：不能用 次数×节拍 误杀慢排队）
     int RetryEveryTicks = 2,
     int MaxRetryAttempts = 3,
-    // yzc: 避让规格 §15.4 / §16.3：三个独立期限（拍）。普通排队自请求被接受起算；续程自首次具备续程资格起算；
-    // yzc: 临时退让全程 = max(预计时长 × EvasionTripFactor, EvasionTripMinTicks)，自临时路线被接受起算。到期告警一次并置待人工，保留请求与占用
-    int PendingDeadlineTicks = 30,
-    int ContinuationDeadlineTicks = 30,
-    int EvasionTripMinTicks = 30,
-    double EvasionTripFactor = 2.0,
     // yzc: 【章节8.4-Shk-执行期占用】§9.4 收尾滞留：收尾中（无停稳证据）且不动超过 ClosingStallTicks 拍 → 告警并要求适配层补报停稳步；
     // yzc: 再超 ClosingFaultTicks 拍（附录 A #30 固定超时）→ 转故障、占用冻结、转人工。超时只告警 / 转状态，从不缩小占用（§8.4 推论一）
     int ClosingStallTicks = 10,
@@ -141,10 +125,6 @@ public record KernelConfig(
     // yzc: 【章节6.3-Shk-位置事件】附录 A #34：已证明更新（有序号，或设备时间晚于 T）的确认却只落在已走区（"倒退上报"）时是否按越界处理。
     // yzc: 默认否 = 按迟到丢弃并计数告警（§6.3.3 L3），占用不变
     bool BackwardReportIsOutOfRange = false,
-    // yzc: 【章节9.2-Shk-死锁与活性】附录 A #35：挂起超时下限（拍）；#30：无阻塞车（隔离格等）的挂起超时（拍）；#36：同一等待环两次处置尝试的最小间隔（拍）
-    int HoldTimeoutFloorTicks = 4,
-    int HoldFixedTimeoutTicks = 30,
-    int DeadlockRetryTicks = 10,
     // yzc: 【章节8.3-Shk-车辆状态机】E-10 附录 A #38：定位中且不在线超过此拍数 → 转维护（原因 OfflineTimeout，§8.13"超时可转维护"）；0 = 关闭
     int OfflineMaintenanceTicks = 300,
     // yzc: 【章节8.3-Shk-车辆状态机】E-10 附录 A #39：人工登记位置发出"作废全部命令"后等异步确认的上限（拍），超时拒绝登记、占用不变（§8.13 ②′）
@@ -311,7 +291,8 @@ public readonly record struct OrderKey(int Priority, DateTime OrderTimeUtc, int 
 // yzc: 避让规格 §14.2 / §16.2：RequestId = 一次业务移动请求的身份（业务传入，或内核在 SubmitMove 时生成）。它随路线、排队、续程、重启一直不变：
 // yzc: 临时退让、嵌套退让、续程、重规划都沿用同一个 RequestId；同号重复提交幂等，同号改目标拒绝；只有业务的新请求才换号
 // shk：线 B 补 ClaimVersion = 业务认领版本（v0.4 route / vehicle_intent / vehicle_runtime.claim_version）：SubmitMove 带入，随路线、排队、续程不变；内部 / 人工移动为 null【迁移方案§2.3.8】
-public record JobContext(string? JobId, OrderKey Key, long Version = 1, string? RequestId = null, long? ClaimVersion = null);
+// Loaded = 送货途中（货已取，载货去终点或去等待点）：算路、下发一律按载货，不看有货开关。不落库：重启后按车辆行里记的载货状态
+public record JobContext(string? JobId, OrderKey Key, long Version = 1, string? RequestId = null, long? ClaimVersion = null, bool Loaded = false);
 
 // ==================== 资源账本 ====================
 

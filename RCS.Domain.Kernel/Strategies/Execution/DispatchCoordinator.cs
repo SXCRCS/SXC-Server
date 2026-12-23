@@ -8,8 +8,9 @@ using Kean.Domain.Kernel.Strategies.Dispatch;
 using Kean.Domain.Kernel.Strategies.Rules;
 using Kean.Domain.Kernel.Strategies.Snapshot;
 using Kean.Domain.Kernel.Strategies.Trial;
+using Kean.Domain.Kernel.Vehicles;
 // shk：迁自 kernel-demo Scheduling.Strategies/Execution/DispatchCoordinator.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies.Execution，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
-// shk：原 using Scheduling.Strategies.Dispatch 已由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】（原注释：   // yzc: 【章节9.2】死锁级3 自动取消的决策号沿用 InputHasher（与 DefaultDeadlockPolicy 同一算法））
+// shk：原 using Scheduling.Strategies.Dispatch 已由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 
 namespace Kean.Domain.Kernel.Strategies.Execution;
 
@@ -27,7 +28,7 @@ public sealed record RoundReport(
     IReadOnlyList<string> Notes);
 
 /// <summary>shk：业务取消 / 改车的处理结果：Cancelled = 已作废（或改车已回池）；Closing = 正在撤销请求、关闭认领（下一拍继续，完成后作废 / 回池）；
-/// shk：Rejected = 不能取消（载货中已转人工 / 作业不存在 / 已完成），Reason 说明【迁移方案§2.3.12 E-3】</summary>
+/// shk：Rejected = 不能取消（载货中 / 作业不存在 / 已完成），Reason 说明【迁移方案§2.3.12 E-3】</summary>
 public enum CancelJobState { Cancelled, Closing, Rejected }
 
 /// <summary>shk：业务取消 / 改车结果【迁移方案§2.3.12 E-3】</summary>
@@ -62,8 +63,7 @@ public sealed class DispatchCoordinator
     // 自动作业（充电 / 离桩 / 让位 / 换层）编号里的时间：用真实秒数，不用拍号——拍号和流水号重启都从头编，会与没做完或已完成的旧作业撞号
     private long JobStamp => new DateTimeOffset(DateTime.SpecifyKind(_nowUtc(), DateTimeKind.Utc)).ToUnixTimeSeconds();
     private int _retryAtTick = int.MaxValue;                                  // 有单没派出时，下次兜底重算的拍
-    private readonly Dictionary<int, int> _parkedBlockSince = new();          // 空闲车 → 从哪一拍起挡着行驶中的车
-    private readonly Dictionary<int, int> _lastYield = new();                 // 车号 → 上次让位（或找不到停车点）的拍
+    private readonly Dictionary<(int RmsId, string Why), int?> _yielded = new();   // 空闲车为这个原因让过位：null = 让过了，不重复让；有值 = 当时没让成，场上变了再试
     private readonly Dictionary<int, int> _yieldAlarmedAt = new();            // 车号 → 已报过"无法自动让位"的停车格
     private bool _recovered;            // yzc: 【章节12-Shk-策略模块】重启对账完成前暂停新派车（§3.6 重启对账 / ST-23）
     private readonly HashSet<int> _orphans = new();                                            // yzc: 【章节12-Shk-策略模块】孤儿请求车：冻结新派车，人工处置
@@ -71,9 +71,7 @@ public sealed class DispatchCoordinator
     // yzc: 【章节12-Shk-策略模块】准入等待告警去重（§3.2 AdmissionWaitExceeded）
     private readonly HashSet<string> _admissionAlarmed = new(StringComparer.Ordinal);
 
-    // yzc: 【章节9.2】四级解除的级3 / 级4 由执行器的周期 Tick 驱动：死锁监督器（读内核等待边 + 活性审计）与已发起取消、待确认的环（指纹 → 被取消作业号）
-    private readonly DeadlockSupervisor _deadlock;
-    private readonly Dictionary<string, string> _deadlockCancels = new(StringComparer.Ordinal);
+    private readonly PutBackGuard _putBack = new();   // 被堵死放回的单：哪些车先不派、要不要停派
 
     // shk：【TCP车辆链路补齐方案 L6】层均衡：策略 + 防抖记忆（内存）+ 作业号序号 + 下次评估时刻（评估周期 EvalPeriodSeconds，按壁钟 UTC，与快照取数时钟同源）
     private readonly ILayerRebalancePolicy _layer;
@@ -94,8 +92,6 @@ public sealed class DispatchCoordinator
     public Func<int, string?> CodeOf { get; init; } = c => $"Cell{c}";
     /// <summary>接了站台检测：车进出站台口要按检测结果放行（SetStations）</summary>
     public bool CheckStations { get; init; }
-    /// <summary>yzc: 【章节9.2】死锁监督器（诊断 / 验收用：环阶段、内核已升级指纹、级4 告警）</summary>
-    public DeadlockSupervisor Deadlock => _deadlock;
     // yzc: 【章节12-Shk-策略模块】孤儿车 / 重启对账状态（ST-23）
     // shk：对外返回副本（原来直接返回内部 HashSet，调用方遍历时执行器线程在改，会抛"集合已修改"）【迁移方案§5-C-3】
     public IReadOnlySet<int> OrphanVehicles { get { lock (_diagLock) return new HashSet<int>(_orphans); } }
@@ -104,13 +100,11 @@ public sealed class DispatchCoordinator
 
     public DispatchCoordinator(string siteId, StrategyConfig cfg, SiteMap map, IReadOnlyDictionary<string, IVehicleAdapter> models,
         IJobStore store, IMoveGateway gateway, StrategySnapshotBuilder builder, IDispatchPolicy dispatch, IChargingPolicy charging, Func<DateTime> nowUtc,
-        IDeadlockPolicy? deadlockPolicy = null,   // yzc: 【章节9.2】可选死锁策略（默认 DefaultDeadlockPolicy），放在末尾不影响现有构造调用
         ILayerRebalancePolicy? layerRebalance = null,
         IReadOnlyDictionary<int, int>? chargeCounts = null)   // chargeCounts：启动时从作业表统计的充电次数；shk：【TCP车辆链路补齐方案 L6】可选层均衡策略（默认 DefaultLayerRebalancePolicy），放在末尾不影响现有构造调用
     {
         _siteId = siteId; _cfg = cfg.Validate(); _map = map; _models = models; _store = store; _gateway = gateway;
         _builder = builder; _dispatch = dispatch; _charging = charging; _nowUtc = nowUtc;
-        _deadlock = new DeadlockSupervisor(deadlockPolicy ?? new DefaultDeadlockPolicy(_cfg), map);   // yzc: 【章节9.2】级3 / 级4 监督器随执行器创建
         _reach = new StaticReachTable(map, _cfg.Charging.EffectivePower, _cfg.Layer.AllowChangeLayer);
         _chargeCounts = chargeCounts?.ToDictionary(x => x.Key, x => x.Value) ?? new Dictionary<int, int>();
         _laneOrder = new LaneOrder(map, _cfg.Layer.FreeParkingCells?.Values.SelectMany(x => x));
@@ -123,7 +117,7 @@ public sealed class DispatchCoordinator
 
     /// <summary>
     /// shk：暂停派新作业（旧"一键禁用"在 Active 下转到这里，用户 2026-12-09 确认）：暂停期间不跑派车轮（不认领新作业、不建议充电），
-    /// shk：对账、死锁监督、在途作业的取放确认照常；只在内存，重启后恢复为不暂停【迁移方案§2.3.12 E-4】
+    /// shk：对账、处理堵车、在途作业的取放确认照常；人工命令同时落库（site_runtime.paused），重启后保持【迁移方案§2.3.12 E-4】
     /// </summary>
     public bool DispatchPaused
     {
@@ -165,7 +159,7 @@ public sealed class DispatchCoordinator
     }
 
     // ==================== shk：执行器串行化（迁移方案 §5-C-3） ====================
-    // shk：执行器内部全是普通 Dictionary / HashSet / List（请求表、孤儿、准入计时、死锁取消、报告、告警），异步化后用 SemaphoreSlim 串行化公开异步入口；
+    // shk：执行器内部全是普通 Dictionary / HashSet / List（请求表、孤儿、准入计时、报告、告警），异步化后用 SemaphoreSlim 串行化公开异步入口；
     // shk：轻量只读快照（AlarmsSnapshot / ReportsSnapshot / OrphanVehicles / DispatchPaused / MarkDirty / ClearOrphan）走 _diagLock，不跨 await 持锁。
     private readonly SemaphoreSlim _sync = new(1, 1);
     private readonly object _diagLock = new();
@@ -220,14 +214,6 @@ public sealed class DispatchCoordinator
         finally { TrimDiagnostics(); _sync.Release(); }
     }
 
-    /// <summary>shk：死锁级 4 取消入口（串行化包装）【迁移方案§5-C-3】</summary>
-    public async Task<DeadlockCancelResult> ApplyDeadlockCancelAsync(string decisionId, string cycleFingerprint, ResequenceCandidate c, int now)
-    {
-        await _sync.WaitAsync().ConfigureAwait(false);
-        try { return await ApplyDeadlockCancelCoreAsync(decisionId, cycleFingerprint, c, now).ConfigureAwait(false); }
-        finally { TrimDiagnostics(); _sync.Release(); }
-    }
-
     /// <summary>shk：业务确认取货入口（控制器线程调用，串行化包装）【迁移方案§5-C-3】</summary>
     public async Task<SubmitOutcome> ConfirmPickupAsync(string jobId, int now)
     {
@@ -256,12 +242,18 @@ public sealed class DispatchCoordinator
     /// shk：业务取消 / 改车入口（业务桥接、人工命令调用，串行化包装）：reassign = false 取消（旧 900 / 删行），true 改车（旧 600，回池重新选车）。
     /// shk：作用逻辑：未认领 → 直接作废（改车无事可做）；已认领未取货（段 1，含排队 / 待人工 / 关闭中）→ 撤销本段请求 + 关闭认领，
     /// shk：认领 Closed 后取消的作废、改车的回池（Closed 可能要等停稳证据，期间返回 Closing，调用方可重复调用，幂等）；
-    /// shk：已取货载货中（段 2）→ 拒绝并转人工（载货车不能自动放弃作业）。用户 2026-12-08 确认【迁移方案§2.3.12 E-3】
+    /// 已取货载货中（段 2）→ 只拒绝，作业照常送货（用户 2026-12-22 定）；业务行已经写成取消 / 改车的，由业务桥接转人工
     /// </summary>
     public async Task<CancelJobResult> CancelJobAsync(string jobId, int now, bool reassign, string reason)
     {
         await _sync.WaitAsync().ConfigureAwait(false);
-        try { return await CancelJobCoreAsync(jobId, now, reassign, reason).ConfigureAwait(false); }
+        try
+        {
+            // 充电作业：电量低于低电量线时取消，车会停在半路。已经转人工的除外（车本来就停着，要能清掉）
+            if (_store.Get(jobId) is { Kind: IntentKind.Charging, ClaimedBy: int rms, Status: not JobStatus.ManualRequired } j && JobRules.IsActive(j.Status) && LowSoc(rms) is { } low)
+                return new CancelJobResult(CancelJobState.Rejected, $"{low}，不能取消充电");
+            return await CancelJobCoreAsync(jobId, now, reassign, reason).ConfigureAwait(false);
+        }
         finally { TrimDiagnostics(); _sync.Release(); }
     }
 
@@ -322,14 +314,17 @@ public sealed class DispatchCoordinator
             : $"车 {rms} 去充电位 {pick.Charger.Code} 充电，充到 100% 或人工结束{(submits[0].Status == SubmitStatus.Queued ? "；路线正在排队，条件满足后自动出发" : "")}");
     });
 
+    /// <summary>电量低于低电量线（或电量未知）时返回说明，够用返回 null</summary>
+    private string? LowSoc(int rms) => _builder.SocOf(rms) is var soc && soc >= _cfg.Charging.ChargeThreshold ? null
+        : $"车 {rms} 电量 {(soc is double v ? $"{v:F0}%" : "未知")}，低于低电量线 {_cfg.Charging.ChargeThreshold:F0}%";
+
     /// <summary>人工结束充电：在桩上的离桩到停车点，还在路上的取消。之后不再闲时充电，见 _noIdleCharge</summary>
     public Task<(bool Done, string Message)> EndChargeAsync(int rms, int now) => LockedAsync(async () =>
     {
         if (_store.All().FirstOrDefault(j => j.ClaimedBy == rms && j.Kind == IntentKind.Charging && JobRules.IsActive(j.Status)) is not { } job)
             return (false, $"车 {rms} 没有在充电，也没有去充电");
         double low = _cfg.Charging.ChargeThreshold;
-        if (!(_builder.SocOf(rms) >= low))
-            return (false, $"车 {rms} 电量 {(_builder.SocOf(rms) is double soc ? $"{soc:F0}%" : "未知")}，低于低电量线 {low:F0}%，结束后马上又会去充，请充到 {low:F0}% 以上再结束");
+        if (LowSoc(rms) is { } lowSoc) return (false, $"{lowSoc}，结束后马上又会去充，请充到 {low:F0}% 以上再结束");
         const string why = "人工结束充电";
         var snap = await BuildAsync().ConfigureAwait(false);
         string? failed;
@@ -378,12 +373,9 @@ public sealed class DispatchCoordinator
             AddAlarm($"[{now}] {jobId} 业务取消：作业已与车解绑，已作废（{reason}）");
             return new CancelJobResult(CancelJobState.Cancelled, "已与车解绑，已作废");
         }
-        // shk：载货中（已取货 / 段 2）不能自动放弃：转人工，保留认领与占用
+        // 载货中（已取货 / 段 2）不能放弃：只拒绝，不改作业状态
         if (j.Status == JobStatus.PickedUp || (j.Kind == IntentKind.Transport && j.Segment == 2))
-        {
-            await ToManualAsync(j, now, $"业务{what}被拒：车已取货载货中（{reason}）").ConfigureAwait(false);
-            return new CancelJobResult(CancelJobState.Rejected, "车已取货载货中，不能自动" + what + "，已转人工");
-        }
+            return new CancelJobResult(CancelJobState.Rejected, j.Status == JobStatus.ManualRequired ? $"货在车上，不能{what}，请先核对货物、确认解绑" : $"货在车上，不能{what}，作业继续送货");
         // 取货指令已经下发：货可能已在车上，不能撤销认领
         if (j.ClaimedBy is not null && await PickupSentAsync(j).ConfigureAwait(false))
             return new CancelJobResult(CancelJobState.Rejected, j.Status == JobStatus.ManualRequired ? "取货结果要人工核对，请先确认解绑再" + what : "正在取货，取完货再处理" + what);
@@ -413,7 +405,7 @@ public sealed class DispatchCoordinator
     // yzc: 【章节12-Shk-策略模块】E-12：空闲车集合取自传入的同一份内核快照，口径 = DispatchEligibility.IsIdle
     private string WorkSignature(SiteSnapshot ks)
     {
-        var jobs = _store.All().Where(j => j.Status == JobStatus.New && j.PreconditionsMet && !_gated.Contains(j.JobId)).Select(j => $"{j.JobId}:{j.Version}");
+        var jobs = _store.All().Where(j => j.Status == JobStatus.New && j.PreconditionsMet && !_gated.Contains(j.JobId)).Select(j => $"{j.JobId}:{j.Version}{(_putBack.Barred(j.JobId) is { } cars ? "!" + string.Join("+", cars) : "")}");
         // 空闲车带上"是否低于低电量线"，闲充可让出的车单列：电量跨线后可派车集合变了，要重新派车
         var idle = StrategySnapshotBuilder.IdleVehicleIds(ks).Select(r => _cfg.Charging.Enabled && _builder.SocOf(r) < _cfg.Charging.ChargeThreshold ? $"{r}L" : $"{r}");
         // 起终点被占而挂起的单：占位车变了（开走 / 换了一辆 / 解除隔离）就重新算
@@ -422,7 +414,7 @@ public sealed class DispatchCoordinator
         var waiting = WaitingJobs().Where(w => w.Skip.Blockers is not null).Select(w => $"{w.Job.JobId}@{Held(w.Job.Pickup.CellIdx)}/{Held(w.Job.Dropoff.CellIdx)}");
         // 设了上限的层：车数变了（有车离开）就重新算，等名额的单不用等兜底间隔
         var onLayer = (_cfg.Layer.MaxVehicles?.Keys ?? Enumerable.Empty<int>()).OrderBy(l => l).Select(l => ks.Vehicles.Count(v => v.LastConfirmed.Layer == l));
-        return string.Join(",", _urgent.Order(StringComparer.Ordinal)) + "|" + string.Join(",", onLayer) + "|" + string.Join(",", jobs) + "|" + string.Join(",", waiting) + "|" + string.Join(",", idle) + "|" + string.Join(",", InterruptibleCharging().Concat(InterruptibleMoves()).Select(j => j.ClaimedBy));
+        return string.Join(",", _lead.OrderBy(x => x.Key, StringComparer.Ordinal).Select(x => $"{x.Key}:{x.Value.Priority}:{x.Value.Order.Ticks}")) + "|" + string.Join(",", onLayer) + "|" + string.Join(",", jobs) + "|" + string.Join(",", waiting) + "|" + string.Join(",", idle) + "|" + string.Join(",", InterruptibleCharging().Concat(InterruptibleMoves()).Select(j => j.ClaimedBy));
     }
 
     /// <summary>shk 2026-12-18：该层是否配了自由避让点（人工按层移车用，与层均衡同一配置）</summary>
@@ -442,13 +434,14 @@ public sealed class DispatchCoordinator
         if (!_recovered) await RecoverCoreAsync(nowTick).ConfigureAwait(false);
         await ReconcileAsync(nowTick).ConfigureAwait(false);
         AlarmAdmissionWait(nowTick);
-        await SuperviseDeadlocksAsync(nowTick).ConfigureAwait(false);   // yzc: 【章节9.2】每拍驱动死锁级3 / 级4（对账之后：作业状态已是最新，取消确认能当拍看到）
+        await FinishIdleMovesAsync(nowTick).ConfigureAwait(false);   // 移位到位收尾：暂停派车时也要做，否则车一直被到位的作业占着
         // yzc: 评审修正：全仓没有调用方 MarkDirty，作业到达 / 车转空闲都不触发派车轮（本轮结果完整清脏后，新作业要等下一次释放才派）。
         // yzc: 这里自己比对“可派作业集合 + 空闲车集合”的签名，变化即置脏（仍受 DispatchEveryTicks 节拍合并）
         var ks = await _builder.CaptureAsync().ConfigureAwait(false);
         TrackIdle(ks);
         await ReleaseIdleVehiclesAsync(ks, nowTick).ConfigureAwait(false);
-        await SendTrafficPlanAsync().ConfigureAwait(false);
+        await ReleaseJamsAsync(ks, nowTick).ConfigureAwait(false);
+        await SendTrafficPlanAsync(ks).ConfigureAwait(false);
         await RefreshWaitsAsync(ks, nowTick).ConfigureAwait(false);
         string sig = WorkSignature(ks);   // yzc: 【章节12-Shk-策略模块】对账之后取一次数（对账可能已改变内核状态）
         if (sig != _lastWorkSig) { _lastWorkSig = sig; IsDirty = true; }
@@ -456,16 +449,15 @@ public sealed class DispatchCoordinator
         bool paused;
         lock (_diagLock) paused = _paused;
         if (paused) return;   // shk：暂停派新作业：不跑派车轮（脏标记保留，恢复后立即补一轮）【迁移方案§2.3.12 E-4】
-        if (_roundRunning) { await FinishIdleMovesAsync(nowTick).ConfigureAwait(false); return; }
+        if (_roundRunning) return;
         if (IsDirty && nowTick - _lastRoundTick >= _cfg.Dispatch.DispatchEveryTicks && await BeginRoundAsync(nowTick).ConfigureAwait(false))
             return;   // 充电 / 让位 / 层均衡由该轮提交完接着做
         await AfterRoundAsync(ks, nowTick, null).ConfigureAwait(false);
     }
 
-    /// <summary>派车轮之后（执行器锁内）：移位到位收尾 → 充电 → 让位 → 层均衡。round = 刚提交完的那轮所用的快照，本拍没开轮为 null</summary>
+    /// <summary>派车轮之后（执行器锁内）：充电 → 让位 → 层均衡。round = 刚提交完的那轮所用的快照，本拍没开轮为 null</summary>
     private async Task AfterRoundAsync(SiteSnapshot ks, int nowTick, StrategySnapshot? round)
     {
-        await FinishIdleMovesAsync(nowTick).ConfigureAwait(false);
         if (round is not null)
         {
             // 计算期间来的新单还没挑过车：下面三项让它一轮；连续都有新单时不再让，免得充电一直轮不到
@@ -474,7 +466,7 @@ public sealed class DispatchCoordinator
             if (_postponed) IsDirty = true;
         }
         if (_postponed) return;
-        await SendTrafficPlanAsync().ConfigureAwait(false);   // 刚派出的单也要算进去
+        await SendTrafficPlanAsync(ks).ConfigureAwait(false);   // 刚派出的单也要算进去
         await ChargingRoundAsync().ConfigureAwait(false);   // 充电独立周期，放在派车轮之后：真实作业先挑车
         await YieldIdleBlockersAsync(ks, nowTick, round).ConfigureAwait(false);
         StartEvasionStats();
@@ -602,9 +594,9 @@ public sealed class DispatchCoordinator
         var v = cur.Vehicles.FirstOrDefault(x => x.RmsId == a.RmsId);
         // yzc: 局部依据：只校验本行涉及的车（其他车确认不使本行作废，ST-7）
         // 正在让位、离桩途中的车一直在动，代次总在变：按现在的位置提交
-        if (v is null || v.Generation != a.Basis.VehicleGeneration && !InterruptibleMoves().Any(j => j.ClaimedBy == a.RmsId))
+        if (v is null || v.Blocks != VehicleBlock.None || v.Generation != a.Basis.VehicleGeneration && !InterruptibleMoves().Any(j => j.ClaimedBy == a.RmsId))
         {
-            notes.Add($"{a.JobId}→车{a.RmsId} 依据过期（本车代次变化），本行作废");
+            notes.Add($"{a.JobId}→车{a.RmsId} 依据过期（本车有变化，或现在不能派），本行作废");
             IsDirty = true;
             return true;
         }
@@ -638,8 +630,9 @@ public sealed class DispatchCoordinator
         var outcome = await SubmitAsync(req, cur.NowTick).ConfigureAwait(false);
         submits.Add((a.JobId, a.RmsId, outcome.Status, outcome.Reason));
         // yzc: 确定性拒绝：关闭整次认领，Closed 后条件释放回池（不刷新 OrderTimeUtc）；关闭未完成仍保留认领
-        if (outcome.Status == SubmitStatus.Rejected
-            && await CloseAndReleaseAsync(job.JobId, claim.ClaimVersion, cur.NowTick, "提交被拒：" + outcome.Reason).ConfigureAwait(false)) rejected.Add(a.JobId);
+        if (outcome.Status != SubmitStatus.Rejected) return true;
+        AddAlarm($"[{cur.NowTick}] {a.JobId} 派给车{a.RmsId} 被内核拒绝，重新派车：{outcome.Reason}");
+        if (await CloseAndReleaseAsync(job.JobId, claim.ClaimVersion, cur.NowTick, "提交被拒：" + outcome.Reason).ConfigureAwait(false)) rejected.Add(a.JobId);
         return true;
     }
 
@@ -648,7 +641,9 @@ public sealed class DispatchCoordinator
         _requests[req.RequestId] = req;
         var o = await _gateway.SubmitAsync(req).ConfigureAwait(false);
         var cv = req.ClaimVersion;
-        var from = _store.Get(req.JobId!)!.Status;
+        var claimed = _store.Get(req.JobId!)!;
+        var from = claimed.Status;
+        if (o.BlockedBy is int ring) _putBack.AddRing(BarKey(claimed), req.RmsId, ring, await _builder.CaptureAsync().ConfigureAwait(false), LaneCells);
         switch (o.Status)
         {
             case SubmitStatus.Accepted:
@@ -683,13 +678,13 @@ public sealed class DispatchCoordinator
     }
 
     /// <summary>yzc: 转人工（保留认领与占用），同时清掉未知 / 失联计时，避免下一拍再次进入对账分支重复迁移、重复告警</summary>
-    private async Task ToManualAsync(JobRecord j, int now, string why)
+    private async Task ToManualAsync(JobRecord j, int now, string why, bool alarm = true)
     {
         if (j.Status == JobStatus.ManualRequired) return;
         if (!await _store.TransitionAsync(j.JobId, j.ClaimVersion, j.Status, JobStatus.ManualRequired, now, x => { x.UnknownSinceTick = null; x.LostSinceTick = null; }).ConfigureAwait(false)) return;
         _holding.TryRemove(j.JobId, out _);
         AddAlarm($"[{now}] {j.JobId} {why}，转人工（保留认领与占用）");
-        await ManualCheckAsync(j.ClaimedBy, $"作业 {j.JobId}（车 {j.ClaimedBy}）停在当前步骤，等人工处理：{why}").ConfigureAwait(false);
+        if (alarm) await ManualCheckAsync(j.ClaimedBy, $"作业 {j.JobId}（车 {j.ClaimedBy}）停在当前步骤，等人工处理：{why}").ConfigureAwait(false);
     }
 
     /// <summary>写报警记录；写不进去不影响调度</summary>
@@ -717,19 +712,21 @@ public sealed class DispatchCoordinator
     }
 
     /// <summary>
-    /// yzc: 对账（§3.6 结果表 / 有限等待）：Queued 期限到先撤销本请求并关闭整次认领；未知按 RequestId 查询，NotFound 同 ID 重发；
-    ///      超过 RequestReconcileTimeout 转人工并保留认领与占用；Closing 继续关闭直到 Closed。
-    ///      评审修正：已下发（Dispatched / PickedUp）的请求在内核侧结束未完成或查不到，持续 RequestReconcileTimeout 后收尾；
+    /// yzc: 对账（§3.6 结果表 / 有限等待）：排队的一直等到有路走，路被堵死由 ReleaseJamsAsync 放回；未知按 RequestId 查询，NotFound 同 ID 重发，
+    ///      一直发到有回音，不转人工；Closing 继续关闭直到 Closed。
+    ///      评审修正：已下发（Dispatched / PickedUp）的请求在内核侧结束未完成或查不到，连着两次都这样就收尾；
     ///      ManualRequired / InService 等状态不再进入未知分支；对账重发得到的确定拒绝按拒绝收尾，不再误报“未知超时”。
     /// yzc: 【章节12-Shk-策略模块】E-12 §12.5：请求状态"事件为主、快照为辅"（一拍一次批量查询，网关一次取数一次拉事件）：
-    ///      · 事件确认的终态（Failed / Rejected / Cancelled）当拍收尾，结束原因写进作业记录，不再等对账期限（T6）；
+    ///      · 事件确认的终态（Failed / Rejected / Cancelled）当拍收尾，结束原因写进作业记录（T6）；
     ///      · Closing（收尾中 / 取消中）= 仍在途，等停稳证据，不计丢失；它说明内核已接收该请求，未知 / 排队分支按已接收处理；
-    ///      · 只有快照推断的 Ended / NotFound 仍按对账期限兜底（NotFound 不证明旧消息不会到）。
+    ///      · 只有快照推断的 Ended / NotFound 再确认一次。
+    /// 认领到提交都在一次持锁里做完，所以对账时还停在 Claimed 的，就是中途出错或状态没写进库的：按"结果未知"对账。
     /// </summary>
     private async Task ReconcileAsync(int now)
     {
         var active = _store.All().Where(j => JobRules.IsActive(j.Status) && j.RequestId is not null).ToList();
         var states = await _gateway.QueryRequestsAsync(active.Where(j => j.Status != JobStatus.Closing).Select(j => j.RequestId!)).ConfigureAwait(false);
+        foreach (var id in _requests.Keys.Except(active.Select(j => j.RequestId!)).ToList()) _requests.Remove(id);   // 作业不再用的请求不留，否则一直攒着
         string Why(string rid, RequestState st) => _gateway.DescribeRequest(rid) is { } d ? $"{st}：{d}" : st.ToString();
         foreach (var j in active)
         {
@@ -752,15 +749,11 @@ public sealed class DispatchCoordinator
                         await _store.TransitionAsync(j.JobId, j.ClaimVersion, JobStatus.Queued, JobStatus.Dispatched, now).ConfigureAwait(false);
                     else if (RequestProgressRules.IsConfirmedEnd(st) || st == RequestState.Ended)
                         await SettleDeadRequestAsync(j, now, $"排队请求在内核侧已终止（{Why(rid, st)}）").ConfigureAwait(false);
-                    // yzc: 排队期限只作用于段1 / 充电：载货段2 撤销等于把载货车开回池，不允许（内核期限到会置待人工，由人工处置）
-                    else if (j.Segment == 1 && now - (j.QueuedSinceTick ?? now) >= _cfg.Dispatch.QueuedClaimTimeoutTicks)
-                    {
-                        await _gateway.CancelRequestAsync(rid).ConfigureAwait(false);
-                        await CloseAndReleaseAsync(j.JobId, j.ClaimVersion, now, "排队期限到").ConfigureAwait(false);
-                        IsDirty = true;
-                    }
                     break;
                 }
+                case JobStatus.Claimed when j.UnknownSinceTick is null:
+                    await _store.TransitionAsync(j.JobId, j.ClaimVersion, JobStatus.Claimed, JobStatus.Claimed, now, x => x.UnknownSinceTick = now).ConfigureAwait(false);
+                    break;
                 case JobStatus.Claimed or JobStatus.Dispatched or JobStatus.PickedUp when j.UnknownSinceTick is int since:
                 {
                     var st = states[rid];
@@ -778,16 +771,15 @@ public sealed class DispatchCoordinator
                     }
                     else if (RequestProgressRules.IsConfirmedEnd(st) || st == RequestState.Ended)
                         await SettleDeadRequestAsync(j, now, $"对账得到确定结果 {Why(rid, st)}").ConfigureAwait(false);
-                    else if (now - since >= _cfg.Dispatch.RequestReconcileTimeoutTicks)
-                        await ToManualAsync(j, now, "下发结果未知超时").ConfigureAwait(false);
-                    else if (st == RequestState.NotFound && _requests.TryGetValue(rid, out var req))
-                        await _gateway.SubmitAsync(req).ConfigureAwait(false);   // yzc: 同 ID 重发（幂等）；若被确定拒绝，网关记终态，下一拍按 Rejected 分支收尾
+                    // 内核没收到：同号重发（幂等），直到有回音，多久都不转人工；重启后手里没有原请求的，按没提交收尾
+                    else if (_requests.TryGetValue(rid, out var req)) await _gateway.SubmitAsync(req).ConfigureAwait(false);
+                    else await SettleDeadRequestAsync(j, now, "认领后没有提交").ConfigureAwait(false);
                     break;
                 }
                 case JobStatus.Dispatched or JobStatus.PickedUp:
                 {
                     var st = states[rid];
-                    // yzc: 【章节12-Shk-策略模块】E-12：事件确认的终态当拍收尾（原因带路线终态与原因），不再等对账期限
+                    // yzc: 【章节12-Shk-策略模块】E-12：事件确认的终态当拍收尾（原因带路线终态与原因）
                     if (RequestProgressRules.IsConfirmedEnd(st))
                     {
                         await SettleDeadRequestAsync(j, now, $"已下发请求在内核侧已结束（{Why(rid, st)}）").ConfigureAwait(false);
@@ -804,9 +796,9 @@ public sealed class DispatchCoordinator
                         await _store.TransitionAsync(j.JobId, j.ClaimVersion, j.Status, j.Status, now, x => x.LostSinceTick = now).ConfigureAwait(false);
                         break;
                     }
-                    // yzc: 持续一个对账期限再收尾（只剩快照推断：NotFound 不证明旧消息不会到；Ended 没有事件给出结束方式，留余量给内核自身的恢复）
-                    if (now - lostSince >= _cfg.Dispatch.RequestReconcileTimeoutTicks)
-                        await SettleDeadRequestAsync(j, now, $"已下发请求在内核侧{(st == RequestState.Ended ? "已结束未完成" : $"状态 {st}")}超时").ConfigureAwait(false);
+                    // 连着两次都查不到就收尾：请求在内核里没有着落，不会自己再动
+                    if (now > lostSince)
+                        await SettleDeadRequestAsync(j, now, $"已下发请求在内核侧{(st == RequestState.Ended ? "已结束未完成" : $"状态 {st}")}").ConfigureAwait(false);
                     break;
                 }
             }
@@ -814,7 +806,7 @@ public sealed class DispatchCoordinator
     }
 
     /// <summary>
-    /// 送货途中请求没了（多半是重启、掉线后车被重新登记）：上一条指令有完成记录、车停在它的终点、托板在上位且有货 → 换新认领版本接着送；
+    /// 送货途中请求没了（多半是重启、掉线后车被重新登记）：上一条指令有完成记录、车停在它的终点、托板在上位 → 换新认领版本接着送（不看有货开关）；
     /// 有一样对不上就转人工，之后不再自动恢复。车还没报空闲（离线、指令还在走）时先等
     /// </summary>
     private async Task SettleLoadedAsync(JobRecord j, int now, string why)
@@ -827,21 +819,19 @@ public sealed class DispatchCoordinator
             return;
         }
         if (!v.IdleConfirmed || !DispatchEligibility.IsIdle(v, ks.RunState)) return;
-        if (_resumedAt.TryGetValue(j.JobId, out int at) && now - at < _cfg.Dispatch.RetryIncompleteTicks) return;   // 刚续送过：隔几拍再试
         if (await ReadyToMoveLoadedAsync(j, v, now, why).ConfigureAwait(false) != true) return;
-        if (await RestartSegmentAsync(j, now).ConfigureAwait(false) is not null) return;   // 认领还没关掉：下一拍再来
-        _resumedAt[j.JobId] = now;
-        AddAlarm($"[{now}] {j.JobId} {why}；指令记录、位置、载货都对得上，车{v.RmsId} 自动接着送货");
+        // 车能动了就马上再提交，不隔时间；认领还没关掉、又被拒的，下一拍再来
+        if (await RestartSegmentAsync(j, now).ConfigureAwait(false) is null && !_refused.ContainsKey(j.JobId)) AddAlarm($"[{now}] {j.JobId} {why}；指令记录、位置、托板都对得上，车{v.RmsId} 自动接着送货");
     }
 
-    /// <summary>载货停着的车能不能下发下一条：上一条指令有完成记录、车停在它的终点、托板在上位且有货。true = 能；false = 对不上，已转人工；null = 指令还在走，先等</summary>
+    /// <summary>载货停着的车能不能下发下一条：上一条指令有完成记录、车停在它的终点、托板在上位（不看有货开关）。true = 能；false = 对不上，已转人工；null = 指令还在走，先等</summary>
     private async Task<bool?> ReadyToMoveLoadedAsync(JobRecord j, VehicleView v, int now, string why)
     {
         var last = (await TasksOfJob(j.JobId).ConfigureAwait(false)).FirstOrDefault(t => t.Kind != DeviceTaskKind.Wait);
         if (last is { Status: DeviceTaskStatus.Sent or DeviceTaskStatus.Accepted }) return null;
         string? bad = last is not { Status: DeviceTaskStatus.Completed } ? "上一条指令没有完成记录"
             : last.ToCell != v.LastConfirmed.CellIdx ? "车不在上一条指令的终点"
-            : v.Carrying != true ? "车没有报托板在上位且有货"
+            : v.Carrying == false ? "车的托板不在上位"
             : null;
         if (bad is null) return true;
         await ToManualAsync(j, now, $"{why}；{bad}").ConfigureAwait(false);
@@ -850,14 +840,15 @@ public sealed class DispatchCoordinator
 
     #region 出入库先后、小黑屋
 
-    private const int WaitAlarmTicks = 600;   // 驮着货等、或要人处理的等待超过这么多拍（10 分钟）就报警
+    private const int HintTicks = 3;   // 车被挡住停了这么多拍，任务上提示
+    private readonly Dictionary<string, (int Cell, int Since)> _halted = new(StringComparer.Ordinal);   // 作业 → 车被挡住停在哪、从哪一拍起
     private readonly LaneOrder _laneOrder;
     private sealed record Planned(IReadOnlyDictionary<int, PlannedCargo> In, IReadOnlyDictionary<int, PlannedCargo> Out);
     private Planned? _planned;                                                        // 还没做完的出入库单（含 WMS 已下发、还在输送线上的）；桥接第一次扫描前为空，不管先后
     private readonly HashSet<string> _gated = new(StringComparer.Ordinal);            // 现在不能派车的作业
-    private readonly HashSet<string> _urgent = new(StringComparer.Ordinal);           // 有车驮着货在等它做完的作业：排到最前面派
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _holding = new(StringComparer.Ordinal);  // 已取货、终点还不能放的作业 → 下次找小黑屋的拍
-    private readonly Dictionary<string, (TaskWait Wait, int Since, bool Alarmed)> _waits = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (int Priority, DateTime Order)> _lead = new(StringComparer.Ordinal);   // 别的单在等它先做完的作业 → 派车时按什么排：接过等它的那一单的先后；有车驮着货在等的排到最前
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _holding = new(StringComparer.Ordinal);  // 已取货、终点还不能放的作业 → 上次找小黑屋时本层的样子（LayerScene），没变不再找；0 = 还没找过
+    private readonly Dictionary<string, TaskWait> _waits = new(StringComparer.Ordinal);
     private long _holdSeq;
 
     private string HoldRequestPrefix(JobRecord j) => $"{_siteId}:{j.JobId}:W";
@@ -866,16 +857,16 @@ public sealed class DispatchCoordinator
     public void SetPlanned(IReadOnlyDictionary<int, PlannedCargo> incoming, IReadOnlyDictionary<int, PlannedCargo> outgoing) => Volatile.Write(ref _planned, new Planned(incoming, outgoing));
 
     /// <summary>各作业现在不能执行的原因（写进 rms_tasks.remark 给界面看）</summary>
-    public IReadOnlyDictionary<string, TaskWait> WaitsSnapshot() { lock (_diagLock) return _waits.ToDictionary(x => x.Key, x => x.Value.Wait, StringComparer.Ordinal); }
+    public IReadOnlyDictionary<string, TaskWait> WaitsSnapshot() { lock (_diagLock) return new Dictionary<string, TaskWait>(_waits, StringComparer.Ordinal); }
 
     /// <summary>作业是不是驮着货在等终点能放</summary>
     public bool IsHolding(string jobId) => _holding.ContainsKey(jobId) && _store.Get(jobId) is { Status: JobStatus.PickedUp };
 
     private TaskWait? DropoffWait(JobRecord j, IReadOnlySet<int> goods) => Volatile.Read(ref _planned) is not { } p ? null
-        : _laneOrder.Dropoff(j.Dropoff.CellIdx, p.In.TryGetValue(j.Dropoff.CellIdx, out var me) ? me.Order : j.OrderTimeUtc.ToLocalTime(), goods, p.In, p.Out);
+        : _laneOrder.Dropoff(j.Dropoff.CellIdx, goods, p.In, p.Out);
 
     private TaskWait? PickupWait(JobRecord j, IReadOnlySet<int> goods) => Volatile.Read(ref _planned) is not { } p ? null
-        : _laneOrder.Pickup(j.Pickup.CellIdx, p.Out.TryGetValue(j.Pickup.CellIdx, out var me) ? me.Order : j.OrderTimeUtc.ToLocalTime(), goods, p.In, p.Out);
+        : _laneOrder.Pickup(j.Pickup.CellIdx, goods, p.In, p.Out);
 
     // ---------- 站台口：检测结果由桥接现读后报来，放行规则见 PortGate；谁在口里、谁在排队都按作业状态和车位置现算，不另外记 ----------
     private IReadOnlyDictionary<(string JobId, bool Drop), StationState> _stations = new Dictionary<(string, bool), StationState>();
@@ -915,16 +906,22 @@ public sealed class DispatchCoordinator
         var lane = LaneCells(j.Dropoff.CellIdx).Append(j.Dropoff.CellIdx).ToHashSet();
         // 已放行的车一直占着口，放完为止；其余看车在不在口里、剩下的路线过不过（换层车也走这条线）
         int? car = _store.All().FirstOrDefault(x => x.JobId != j.JobId && x.Status == JobStatus.PickedUp && !_holding.ContainsKey(x.JobId) && DropsAtPort(x) && PortOf(x.Dropoff) == PortOf(j.Dropoff))?.ClaimedBy
-            ?? ks.Vehicles.FirstOrDefault(v => v.RmsId != j.ClaimedBy && v.LastConfirmed is not null && (lane.Contains(v.LastConfirmed.CellIdx) || lane.Overlaps(v.OccupiedCells) || lane.Overlaps(CellsAhead(v, ks))))?.RmsId;
+            ?? ks.Vehicles.FirstOrDefault(v => v.RmsId != j.ClaimedBy && v.LastConfirmed is not null && (lane.Contains(v.LastConfirmed.CellIdx) || lane.Overlaps(v.OccupiedCells) || lane.Overlaps(ks.CellsAhead(v))))?.RmsId;
         return PortGate.Drop(j.Dropoff.CellIdx, StationOf(j, true), car);
     }
 
-    private static IEnumerable<int> CellsAhead(VehicleView v, SiteSnapshot ks) =>
-        v.RouteId is null || ks.Routes.FirstOrDefault(r => r.Route.RouteId == v.RouteId) is not { } rv || !RouteStateRules.IsActive(rv.Status) ? [] : rv.Route.Poses.Skip(Math.Max(0, v.ConfirmedStep)).Select(p => p.CellIdx);
-
-    /// <summary>现在能不能派车去站台取货：站台上要有这一单的货</summary>
-    private TaskWait? PortPickWait(JobRecord j, IReadOnlyList<JobRecord> jobs) => !CheckStations || !PortGate.IsPort(_map, j.Pickup.CellIdx) ? null
-        : PortGate.Pick(j.Pickup.CellIdx, StationOf(j, false), jobs.FirstOrDefault(x => x.Segment == 1 && x.Status != JobStatus.PickedUp && x.ClaimedBy is not null && JobRules.IsActive(x.Status) && x.Pickup.CellIdx == j.Pickup.CellIdx)?.ClaimedBy);
+    /// <summary>
+    /// 现在能不能派车去取货。同一起点（货位、站台一样）有 2 张以上待派的单，分不清货是哪一单的，都不派，取消到只剩一张自动恢复（不检测站台时，站台不查）；
+    /// 前一张已经派了车、还没取走：它照常做，后一张不派。站台上还会来下一托，等前面的车取走；货位上只有一托，提示重复
+    /// </summary>
+    private TaskWait? PickWait(JobRecord j, IReadOnlyList<JobRecord> jobs, IReadOnlySet<int> goods)
+    {
+        int cell = j.Pickup.CellIdx;
+        bool port = PortGate.IsPort(_map, cell);
+        var same = port && !CheckStations ? [] : jobs.Where(x => x.JobId != j.JobId && x.Pickup.CellIdx == cell && x.Segment == 1 && x.Status != JobStatus.PickedUp && !JobRules.IsFinished(x.Status)).ToList();
+        if (same.Any(x => !port || x.Status == JobStatus.New)) return new TaskWait(TaskWait.Duplicate, cell);
+        return PickupWait(j, goods) ?? StuckWait(cell, null, null) ?? (port && CheckStations ? PortGate.Pick(cell, StationOf(j, false), same.FirstOrDefault()?.ClaimedBy) : null);
+    }
 
     /// <summary>去同一个出口、已经派了车的单</summary>
     private IEnumerable<JobRecord> OnWayTo(JobRecord j, IEnumerable<JobRecord> jobs) =>
@@ -968,13 +965,23 @@ public sealed class DispatchCoordinator
     /// <summary>送到终点现在能不能放：先后顺序、挡路的货，再看通道里有没有走不了的车</summary>
     private TaskWait? DropWait(JobRecord j, IReadOnlySet<int> goods) => DropoffWait(j, goods) ?? (_planned is null ? null : StuckWait(j.Dropoff.CellIdx, j.ClaimedBy, goods));
 
+    // 送货请求被拒、或半路撤掉的作业 → 原因、当时的终点；Wait 非空 = 等这个原因没了再送，其余的下一拍就再提交
+    private readonly Dictionary<string, (string Reason, int Goal, TaskWait? Wait)> _refused = new(StringComparer.Ordinal);
+
+    /// <summary>上次送货被拒的原因还在不在：地图上没有路，等人改终点；会在提升机口互相堵死，等那台车离开</summary>
+    private TaskWait? RefusedWait(JobRecord j, SiteSnapshot ks)
+    {
+        if (!_refused.TryGetValue(j.JobId, out var r) || r.Wait is not { } w || r.Goal != j.Dropoff.CellIdx) return null;
+        return w.RmsId is not int by || ks.Vehicles.Any(v => v.RmsId == by && LaneCells(j.Dropoff.CellIdx).Contains(v.LastConfirmed.CellIdx)) ? w : null;
+    }
+
     private TrafficPlan _traffic = TrafficPlan.Empty;
 
     /// <summary>
     /// 把任务占用的格告诉内核（有变化才发），内核选停点时避开：已派车的单按还没做的起终点算，待派的和 WMS 已下发的只是尽量不停；
-    /// 起终点在通道里的，整条通道都算
+    /// 起终点在通道里的，整条通道都算。再告诉它哪些停着的车不能叫来让路（ks 为空沿用上一次的）、哪些车是驮着货在等
     /// </summary>
-    private async Task SendTrafficPlanAsync()
+    private async Task SendTrafficPlanAsync(SiteSnapshot? ks = null)
     {
         HashSet<int> Lanes(IEnumerable<int> cells) => cells.Distinct().SelectMany(c => LaneCells(c).Append(c)).ToHashSet();
         var jobs = _store.All().Where(j => j.Kind == IntentKind.Transport).ToList();
@@ -982,18 +989,31 @@ public sealed class DispatchCoordinator
         var planned = Volatile.Read(ref _planned);
         var pending = Lanes(jobs.Where(j => j.Status == JobStatus.New).SelectMany(j => new[] { j.Pickup.CellIdx, j.Dropoff.CellIdx }).Concat(planned?.In.Keys ?? []).Concat(planned?.Out.Keys ?? []));
         pending.ExceptWith(active);
-        if (_traffic != TrafficPlan.Empty && active.SetEquals(_traffic.Active) && pending.SetEquals(_traffic.Pending)) return;
-        _traffic = new TrafficPlan(active, pending, _cfg.Layer.FreeParkingCells?.Values.SelectMany(x => x).ToHashSet() ?? new HashSet<int>());
+        var pinned = ks is null ? _traffic.Pinned : PinnedCars(ks);
+        var holding = jobs.Where(j => IsHolding(j.JobId) && j.ClaimedBy is not null).ToDictionary(j => j.ClaimedBy!.Value, j => new HeldJob(j.JobId, j.ClaimVersion));
+        if (_traffic != TrafficPlan.Empty && active.SetEquals(_traffic.Active) && pending.SetEquals(_traffic.Pending) && pinned?.SetEquals(_traffic.Pinned ?? new HashSet<int>()) != false
+            && holding.ToHashSet().SetEquals(_traffic.Holding ?? new Dictionary<int, HeldJob>())) return;
+        _traffic = new TrafficPlan(active, pending, _cfg.Layer.FreeParkingCells?.Values.SelectMany(x => x).ToHashSet() ?? new HashSet<int>(), pinned, holding);
         await _gateway.SetTrafficPlanAsync(_traffic).ConfigureAwait(false);
+    }
+
+    /// <summary>停着、但不能叫它让路的车：等人处理的、正在人工取放货的、车上的货来历不明的、电量低于关机保护线的</summary>
+    private HashSet<int> PinnedCars(SiteSnapshot ks)
+    {
+        var cars = _store.All().Where(j => j.Status == JobStatus.ManualRequired && j.ClaimedBy is not null).Select(j => j.ClaimedBy!.Value).ToHashSet();
+        lock (_diagLock) { cars.UnionWith(_byHand.Keys); cars.UnionWith(_orphans); }
+        cars.UnionWith(ks.Vehicles.Where(v => v.UnknownGoods || TooLowToMove(v.RmsId)).Select(v => v.RmsId));
+        return cars;
     }
 
     /// <summary>
     /// 每拍重算哪些作业要等（同一通道的先后）：
-    /// ① 待派车：取不出来、站台上还没有它的货的不派；放不进去的，起点是货位的不派，起点是层间线（入库口）的照常派去取货，免得堵住入库口；
-    ///    出库单去的出口要排队时也照常派，但每个出口在途车数不超过 MaxOutboundPerPort。驮着货等的车（入库、出库合计）每层最多到车数上限减一，留一台干活；
+    /// ① 待派车：取不出来、起点上还没有它的货、同一起点有 2 张以上单的不派；放不进去的，起点是货位的不派，起点是层间线（入库口）的照常派去取货，免得堵住入库口；
+    ///    出库单去的出口要排队时也照常派，但每个出口在途车数不超过 MaxOutboundPerPort。驮着货等的车（入库、出库合计）每层最多到车数上限减一，留一台干活，已经取了货、又被货挡死去不了终点的除外；
     /// ② 已取货还不能放的（货位还不能放、出口在排队）：车驮着货去小黑屋（内核选的、离终点近的空货位）等，能放了就接着送；
-    /// ③ 移库单派了车还没取货、终点又变成放不了：放回待派，车去做别的；要等的那单在走不了的车手上：立即提示，那单还没取货就换车做；
-    /// ④ 驮着货等、或要人处理的原因，等太久就报警；走不了的车挡住任务立即报警
+    /// ③ 移库单派了车还没取货、终点又变成放不了：放回待派，车去做别的；已取货在送的路上、终点变得放不了（被放上了货，或又下了更里侧的单）：改去空货位等；别的单在等的那一单，接过等它的先后；要等的那单在走不了的车手上：立即提示，那单还没取货就换车做；
+    /// ④ 路上被挡住停下的、被堵死放回后还派不了的，任务上提示在等哪台车；
+    /// ⑤ 走不了的车挡住任务立即报警。其余的等待只在任务上提示，等多久都不报警（用户定）
     /// </summary>
     private async Task RefreshWaitsAsync(SiteSnapshot ks, int now)
     {
@@ -1004,15 +1024,19 @@ public sealed class DispatchCoordinator
         var jobs = _store.All().Where(j => j.Kind == IntentKind.Transport).ToList();
         var loadedWaiting = jobs.Where(j => _holding.ContainsKey(j.JobId) || j.Segment == 1 && j.ClaimedBy is not null && JobRules.IsActive(j.Status) && (DropWait(j, goods) is not null || MustQueue(j, jobs)))
             .GroupBy(j => j.Dropoff.Layer).ToDictionary(g => g.Key, g => g.Count());
+        // 本层还能不能再多一台车驮着货等：最多到车数上限减一，留一台干活
+        bool Room(int layer) => loadedWaiting.GetValueOrDefault(layer) < Math.Max(1, (_cfg.Layer.MaxVehicles?.GetValueOrDefault(layer) ?? 0) - 1);
+        (int Priority, DateTime Order) Rank(JobRecord j) => _holding.ContainsKey(j.JobId) ? (int.MaxValue, j.OrderTimeUtc) : _lead.TryGetValue(j.JobId, out var lead) ? lead : (j.Priority, j.OrderTimeUtc);
         var toPort = new Dictionary<int, int>();   // 出口 → 在途车数，含这一拍放行去派的
         _gated.Clear();
-        foreach (var j in jobs.Where(j => j.Status == JobStatus.New).OrderByDescending(j => j.Priority).ThenBy(j => j.OrderTimeUtc).ThenBy(j => j.JobId, StringComparer.Ordinal))
+        foreach (var j in jobs.Where(j => j.Status == JobStatus.New).OrderByDescending(j => Rank(j).Priority).ThenBy(j => Rank(j).Order).ThenBy(j => j.JobId, StringComparer.Ordinal))
         {
-            var pick = PickupWait(j, goods) ?? StuckWait(j.Pickup.CellIdx, null, null) ?? PortPickWait(j, jobs);
+            if (_putBack.Stopped(j.JobId)) { waits[j.JobId] = JamWait(_putBack.BlockedBy(j.JobId)); _gated.Add(j.JobId); continue; }
+            bool slot = _map.Cells[j.Pickup.CellIdx].Type == CellType.Cell;
+            var pick = PickWait(j, jobs, goods);
             var w = pick ?? DropWait(j, goods);
             int layer = j.Dropoff.Layer, held = loadedWaiting.GetValueOrDefault(layer);
-            int cap = _cfg.Layer.MaxVehicles is { } caps && caps.TryGetValue(layer, out int n) ? n : 0;
-            bool room = held < Math.Max(1, cap - 1);
+            bool room = Room(layer);
             if (w is null && DropsAtPort(j))
             {
                 int port = PortOf(j.Dropoff), onWay = toPort.TryGetValue(port, out int c) ? c : OnWayTo(j, jobs).Count(), max = _cfg.Dispatch.MaxOutboundPerPort;
@@ -1027,37 +1051,55 @@ public sealed class DispatchCoordinator
             if (w is null)
             {
                 if (_lastSkip.TryGetValue(j.JobId, out var sk) && sk is { Reason: SkipReason.EndpointOccupied, Blockers: { Count: > 0 } by }) waits[j.JobId] = new TaskWait(TaskWait.Endpoint, RmsId: by[0]);
+                else if (_putBack.Barred(j.JobId) is not null) waits[j.JobId] = JamWait(_putBack.BlockedBy(j.JobId));
                 continue;
             }
             waits[j.JobId] = w;
-            if (pick is null && !w.IsPort && _map.Cells[j.Pickup.CellIdx].Type != CellType.Cell && room) loadedWaiting[layer] = held + 1;
+            if (pick is null && !w.IsPort && !slot && room) loadedWaiting[layer] = held + 1;
             else _gated.Add(j.JobId);
         }
         foreach (var j in jobs.Where(j => j.ClaimedBy is not null && JobRules.IsActive(j.Status) && !_holding.ContainsKey(j.JobId)))
         {
             // 路上被走不了的车挡着，或目标通道里停着走不了的车
-            var held = ks.Vehicles.FirstOrDefault(v => v.RmsId == j.ClaimedBy)?.HoldBlocker?.Blockers.FirstOrDefault(_stuck.ContainsKey) is int by and > 0 ? new TaskWait(TaskWait.Vehicle, RmsId: by) : null;
+            var car = ks.Vehicles.FirstOrDefault(v => v.RmsId == j.ClaimedBy);
+            if (car?.Stalled == true) waits[j.JobId] = new TaskWait(TaskWait.Stalled, RmsId: j.ClaimedBy);
+            var held = car?.HoldBlocker?.Blockers.FirstOrDefault(_stuck.ContainsKey) is int by and > 0 ? new TaskWait(TaskWait.Vehicle, RmsId: by) : null;
             if ((held ?? (j.Segment == 1 ? StuckWait(j.Pickup.CellIdx, j.ClaimedBy, null) : StuckWait(j.Dropoff.CellIdx, j.ClaimedBy, goods))) is { } stuck) waits[j.JobId] = stuck;
-            if (j.Segment != 1 || j.Status is not (JobStatus.Dispatched or JobStatus.Queued) || _map.Cells[j.Pickup.CellIdx].Type != CellType.Cell || DropWait(j, goods) is not { } drop) continue;
-            waits[j.JobId] = drop;
-            await PutBackAsync(j, now, "终点现在放不了：" + Describe(drop)).ConfigureAwait(false);
+            if (j is { Segment: 2, Status: JobStatus.PickedUp } && car is { State: VehicleState.Idle or VehicleState.Working } and ({ InLift: false } or { RouteId: null }) && DropoffWait(j, goods) is { Code: TaskWait.Inner or TaskWait.Outbound or TaskWait.Blocked } drop
+                && (_laneOrder.BlockedBy(j.Dropoff.CellIdx, goods) is not null || Room(j.Dropoff.Layer))   // 被货挡死的停在哪都放不了，不占着路等，不受台数限制
+                && await HoldOffAsync(j, drop, now).ConfigureAwait(false)) loadedWaiting[j.Dropoff.Layer] = loadedWaiting.GetValueOrDefault(j.Dropoff.Layer) + 1;
+            if (j.Segment != 1 || j.Status is not (JobStatus.Dispatched or JobStatus.Queued) || _map.Cells[j.Pickup.CellIdx].Type != CellType.Cell || DropWait(j, goods) is not { } full) continue;
+            waits[j.JobId] = full;
+            if (car?.InLift == true) continue;   // 在层间线、轿厢里：等它开出来再放回
+            await PutBackAsync(j, now, "终点现在放不了：" + Describe(full)).ConfigureAwait(false);
         }
+        HintHalted(jobs, ks, waits, now);
+        foreach (var j in jobs.Where(j => j.Status == JobStatus.Closing && ks.Vehicles.Any(v => v.RmsId == j.ClaimedBy && v.InLift))) waits[j.JobId] = new TaskWait(TaskWait.LiftLeaving, RmsId: j.ClaimedBy);
+        // 停在取货这一步、托板升着，开关报无货：提示人处理
+        foreach (var j in jobs.Where(j => j is { Status: JobStatus.ManualRequired, Segment: 1, ClaimedBy: not null }))
+            if (ks.Vehicles.Any(v => v.RmsId == j.ClaimedBy && v is { IdleConfirmed: true, Carrying: null })) waits[j.JobId] = new TaskWait(TaskWait.PickupNoGoods, j.Pickup.CellIdx, RmsId: j.ClaimedBy);
         foreach (var id in _stayUntil.Keys.Where(k => !_holding.ContainsKey(k)).ToList()) _stayUntil.Remove(id);
         foreach (var id in _holding.Keys.OrderByDescending(k => _store.Get(k)?.Priority).ThenBy(k => _store.Get(k)?.OrderTimeUtc).ThenBy(k => k, StringComparer.Ordinal).ToList())   // 同一个出口先下单的先放行
         {
             if (_store.Get(id) is not { Status: JobStatus.PickedUp, Segment: 2, ClaimedBy: int rms } j) { _holding.TryRemove(id, out _); continue; }
-            var w = DropWait(j, goods) ?? PortWait(j, ks);
+            var w = DropWait(j, goods) ?? PortWait(j, ks) ?? RefusedWait(j, ks);
             if (w is not null) waits[id] = w;
             await DriveHoldingAsync(j, ks.Vehicles.FirstOrDefault(v => v.RmsId == rms), w, ks, now).ConfigureAwait(false);
         }
-        // 车驮着货等的那一单先派，它自己也在等别的单就接着往下找；不然它排在后面，等的车又占着本层名额，会一直等下去
-        _urgent.Clear();
-        var chain = new Queue<string>(_holding.Keys.Where(waits.ContainsKey));
-        while (chain.TryDequeue(out var id))
+        // 被等的单接过等它的那一单的先后，它自己也在等别的单就接着往下传；不然后来才下的里侧单排在后面，先下的外侧单跟着一直等，驮着货等的车还占着本层名额
+        _lead.Clear();
+        var waiting = jobs.Where(x => x.Status == JobStatus.New).ToList();
+        var (byPickup, byDropoff) = (waiting.ToLookup(x => x.Pickup.CellIdx), waiting.ToLookup(x => x.Dropoff.CellIdx));
+        var chain = new Queue<JobRecord>(jobs.Where(j => waits.ContainsKey(j.JobId)));
+        while (chain.TryDequeue(out var j))
         {
-            if (waits[id] is not { Cell: int cell, IsPort: false } w) continue;
-            var next = jobs.Where(x => x.JobId != id && x.Status == JobStatus.New && (w.Code == TaskWait.Outbound ? x.Pickup.CellIdx : x.Dropoff.CellIdx) == cell).MinBy(x => x.OrderTimeUtc);
-            if (next is not null && _urgent.Add(next.JobId) && waits.ContainsKey(next.JobId)) chain.Enqueue(next.JobId);
+            if (waits[j.JobId] is not { Cell: int cell, IsPort: false } w) continue;
+            if ((w.Code == TaskWait.Outbound ? byPickup : byDropoff)[cell].Where(x => x.JobId != j.JobId).MinBy(x => x.OrderTimeUtc) is not { } next) continue;
+            var (mine, its) = (Rank(j), Rank(next));
+            var best = (Math.Max(mine.Priority, its.Priority), mine.Order < its.Order ? mine.Order : its.Order);
+            if (best == its) continue;
+            _lead[next.JobId] = best;
+            if (waits.ContainsKey(next.JobId)) chain.Enqueue(next);
         }
         // 要等的那一单在走不了的车手上：立即提示；车故障、停用而且还没取货的，换一台车做
         var inStuck = jobs.Where(x => x.ClaimedBy is int r && _stuck.ContainsKey(r) && JobRules.IsActive(x.Status)).ToList();
@@ -1074,8 +1116,8 @@ public sealed class DispatchCoordinator
         {
             foreach (var id in _waits.Keys.Where(k => !waits.ContainsKey(k)).ToList()) _waits.Remove(id);
             foreach (var (id, w) in waits)
-                _waits[id] = _waits.TryGetValue(id, out var old) && (old.Wait.Code == w.Code || !old.Wait.IsPort && !w.IsPort) ? (w with { Since = old.Wait.Since }, old.Since, old.Alarmed)
-                    : (w with { Since = _nowUtc().ToLocalTime() }, now, false);   // 站台口的原因变了重新计时：出口有货等人取和设备异常不是一回事
+                _waits[id] = _waits.TryGetValue(id, out var old) && (old.Code == w.Code || !old.IsPort && !w.IsPort) ? w with { Since = old.Since }
+                    : w with { Since = _nowUtc().ToLocalTime() };   // 站台口的原因变了重新计时：出口有货等人取和设备异常不是一回事
         }
         var blocking = waits.Where(x => x.Value is { Code: TaskWait.Vehicle, RmsId: not null }).GroupBy(x => x.Value.RmsId!.Value).ToDictionary(g => g.Key, g => g.Select(x => x.Key).Order(StringComparer.Ordinal).ToList());
         _stuckAlarmed.RemoveWhere(r => !blocking.ContainsKey(r));
@@ -1086,15 +1128,64 @@ public sealed class DispatchCoordinator
             AddAlarm($"[{now}] {text}");
             await ManualCheckAsync(rms, text).ConfigureAwait(false);
         }
-        foreach (var (id, x) in _waits.Where(x => !x.Value.Alarmed && now - x.Value.Since >= WaitAlarmTicks && (x.Value.Wait.NeedsHuman || _holding.ContainsKey(x.Key) && !x.Value.Wait.IsPort)).ToList())
+    }
+
+    /// <summary>正在送货的路上，终点变得放不了：撤掉送货请求，车走完手上这一段就停，之后和别的驮货等待一样去空货位，能放了再送。已经到了、开始放货的不撤，返回 false</summary>
+    private async Task<bool> HoldOffAsync(JobRecord j, TaskWait w, int now)
+    {
+        await _gateway.CancelRequestAsync(j.RequestId!).ConfigureAwait(false);
+        if (await _gateway.QueryRequestAsync(j.RequestId!).ConfigureAwait(false) == RequestState.Completed) return false;
+        _refused[j.JobId] = (Describe(w), j.Dropoff.CellIdx, null);   // 这个请求号作废了，能放时换新的再送
+        _holding[j.JobId] = 0;
+        AddAlarm($"[{now}] {j.JobId} 送货途中终点变得放不了：{Describe(w)}，车{j.ClaimedBy} 先去空货位等");
+        return true;
+    }
+
+    private static TaskWait JamWait(int? by) => by is null ? new TaskWait(TaskWait.TrafficQueue) : new TaskWait(TaskWait.Traffic, RmsId: by);
+
+    /// <summary>路上被挡住停下、或没有路走在排队的车：停够 HintTicks 拍，任务上提示在等哪台车</summary>
+    private void HintHalted(IReadOnlyList<JobRecord> jobs, SiteSnapshot ks, Dictionary<string, TaskWait> waits, int now)
+    {
+        var cars = ks.Vehicles.ToDictionary(v => v.RmsId);
+        static bool Halted(VehicleView v) => v.RouteId is null ? (v.PendingGoal ?? v.ContinuationGoal) is not null : v.ConfirmedStep >= v.GrantedStep && v.HoldBlocker is { Blockers.Count: > 0 };
+        var halted = jobs.Where(j => j.ClaimedBy is int r && JobRules.IsActive(j.Status) && j.Status != JobStatus.ManualRequired && !_holding.ContainsKey(j.JobId) && cars.TryGetValue(r, out var v) && Halted(v)).ToList();
+        foreach (var id in _halted.Keys.Except(halted.Select(j => j.JobId)).ToList()) _halted.Remove(id);
+        foreach (var j in halted)
         {
-            bool told = x.Wait.IsPort && _waits.Values.Any(o => o.Alarmed && o.Wait.Code == x.Wait.Code && o.Wait.Cell == x.Wait.Cell);   // 同一个站台的同一个问题只报一次
-            lock (_diagLock) _waits[id] = x with { Alarmed = true };
-            if (told) continue;
-            int? rms = _store.Get(id)?.ClaimedBy;
-            string text = $"作业 {id}{(rms is int r ? $"（车 {r}）" : "")}已等待 {(now - x.Since) / 60} 分钟：{Describe(x.Wait)}";
-            AddAlarm($"[{now}] {text}");
-            await ManualCheckAsync(rms, text).ConfigureAwait(false);
+            var v = cars[j.ClaimedBy!.Value];
+            int cell = v.LastConfirmed.CellIdx;
+            if (!_halted.TryGetValue(j.JobId, out var h) || h.Cell != cell) _halted[j.JobId] = h = (cell, now);
+            if (now - h.Since >= HintTicks) waits.TryAdd(j.JobId, JamWait(v.RouteId is null ? null : v.HoldBlocker!.Blockers[0]));
+        }
+    }
+
+    // 去充电、离桩、调层的移动每次都是新建的，兜底按车记
+    private const string CarKeyPrefix = "车";
+    /// <summary>这台空闲车刚被堵死放回，挡路的车还挡着：先不去充电、离桩、调层</summary>
+    private bool JammedIdle(int rms) => _putBack.Barred(CarKeyPrefix + rms) is not null;
+    private static string BarKey(JobRecord j) => j.Kind == IntentKind.Transport ? j.JobId : CarKeyPrefix + j.ClaimedBy;
+
+    /// <summary>
+    /// 内核让不开的堵车：没取货的单当场放回待派，换一台车或换条路，兜底见 PutBackGuard。
+    /// 车在层间线、轿厢里的不放回，等堵它的车走完。两台都没取货、换过来更快的两张都放回重新配车（暂停派车时不换）；其余只放回堵着的车里优先级最低、下单最晚的一张
+    /// </summary>
+    private async Task ReleaseJamsAsync(SiteSnapshot ks, int now)
+    {
+        _putBack.Refresh(ks, id => !id.StartsWith(CarKeyPrefix, StringComparison.Ordinal) && _store.Get(id) is not { Segment: 1, Status: not (JobStatus.Completed or JobStatus.Cancelled or JobStatus.ManualRequired) });
+        var inLift = ks.Vehicles.Where(v => v.InLift).Select(v => v.RmsId).ToHashSet();
+        foreach (var jam in await _gateway.TakeJamsAsync().ConfigureAwait(false))
+        {
+            var jobs = new List<JobRecord>();
+            foreach (var j in _store.All().Where(j => j is { Segment: 1, Status: JobStatus.Dispatched or JobStatus.Queued, ClaimedBy: int r } && jam.Cars.Contains(r) && !inLift.Contains(r)))
+                if (!await PickupSentAsync(j).ConfigureAwait(false)) jobs.Add(j);
+            if (!jam.Swap) jobs = jobs.OrderBy(j => j.Priority).ThenByDescending(j => j.OrderTimeUtc).ThenByDescending(j => j.JobId, StringComparer.Ordinal).Take(1).ToList();
+            else if (DispatchPaused || jobs.Count < jam.Cars.Count) continue;
+            foreach (var j in jobs)
+            {
+                var by = jam.Blockers.Where(r => r != j.ClaimedBy).ToList();
+                _putBack.Add(BarKey(j), j.ClaimedBy!.Value, by, ks, jam.Way?.GetValueOrDefault(j.ClaimedBy.Value) ?? new HashSet<int>(), _laneOrder);
+                await PutBackAsync(j, now, jam.Swap ? $"和车 {by[0]} 都还没取货，换过来做更快，重新配车" : by.Count > 0 ? $"去取货的路被车 {string.Join("、", by)} 堵死，让不开" : "没有路能到起点").ConfigureAwait(false);
+            }
         }
     }
 
@@ -1118,7 +1209,15 @@ public sealed class DispatchCoordinator
             TaskWait.Blocked => $"路径不通，被货位 {cell} 的货挡住，请先移走，或改终点",
             TaskWait.Outbound => $"等待货位 {cell} 先出库（{w.Barcode}）",
             TaskWait.Inbound => $"等待货位 {cell} 先入库（{w.Barcode}）",
+            TaskWait.NoGoods => $"起点货位 {cell} 没有货，先不派车",
+            TaskWait.Duplicate => $"相同起点 {cell} 有 2 条以上任务，不能执行，请取消多余的",
             TaskWait.Vehicle => $"车 {w.RmsId} 挡住了任务，它自己走不了",
+            TaskWait.Traffic => $"路上被车 {w.RmsId} 挡住，等它让开",
+            TaskWait.TrafficQueue => "路上堵车，等路空出来",
+            TaskWait.Stalled => $"车 {w.RmsId} 有路可走却没往前走",
+            TaskWait.LiftLeaving => $"等车 {w.RmsId} 开出提升机后取消",
+            TaskWait.NoRoute => $"地图上没有路到 {cell}，请改终点",
+            TaskWait.PickupNoGoods => $"车 {w.RmsId} 在 {cell} 取完货，有货开关报无货",
             TaskWait.PortGoods => $"出口 {cell} 有货，等待取走",
             TaskWait.PortLogic => $"出口 {cell} 没货，但逻辑有货没清，请核对后清除逻辑有货",
             TaskWait.PortEmpty => $"入口 {cell} 还没有货",
@@ -1130,7 +1229,7 @@ public sealed class DispatchCoordinator
         };
     }
 
-    /// <summary>驮着货等的车：能放了 → 提交送货；还不能放 → 停在货位、又不挡正在做的任务就原地等，否则请内核选一个空货位去等（挡着但很快就能走的不撵，见 WorthLeavingAsync）。w = 还不能放的原因，null = 能放了。车没停稳、离线时不动，指令结果对不上转人工</summary>
+    /// <summary>驮着货等的车：能放了 → 提交送货；还不能放 → 停在货位、又不挡正在做的任务就原地等，否则请内核选一个空货位去等；都去不了就按别的车让开了选，交给内核排队，由堵车处理叫它们让（挡着但很快就能走的不撵，见 WorthLeavingAsync）。w = 还不能放的原因，null = 能放了。车没停稳、离线时不动，指令结果对不上转人工</summary>
     private async Task DriveHoldingAsync(JobRecord j, VehicleView? v, TaskWait? w, SiteSnapshot ks, int now)
     {
         bool ready = w is null;
@@ -1139,15 +1238,30 @@ public sealed class DispatchCoordinator
             await ToManualAsync(j, now, $"等待送货；车{j.ClaimedBy} 故障或停用").ConfigureAwait(false);
             return;
         }
-        // 去小黑屋的请求还在排队、终点却能放了：撤掉，直接去送
-        if (ready && v.PendingGoal is not null && v.RequestId is string rid && rid.StartsWith(HoldRequestPrefix(j), StringComparison.Ordinal)) { await _gateway.CancelRequestAsync(rid).ConfigureAwait(false); return; }
+        // 去小黑屋的请求还在排队，等别的车让
+        if (v.RouteId is null && v.PendingGoal is int queued && v.RequestId is string rid && rid.StartsWith(HoldRequestPrefix(j), StringComparison.Ordinal))
+        {
+            if (!ready)
+            {
+                int look = LayerScene(ks, v.RmsId);
+                if (look == _holding[j.JobId]) return;
+                _holding[j.JobId] = look;
+                // 场上变了：选好的那格还空着、又没有别的格马上能去，就接着等
+                if (ks.LoadedCells?.Contains(queued) != true && (await ParkingGoalAsync(v.RmsId, j.Dropoff.CellIdx, HoldAvoid(j, v, w!)).ConfigureAwait(false) is not { } better || better.CellIdx == queued)) return;
+                _holding[j.JobId] = 0;
+            }
+            await _gateway.CancelRequestAsync(rid).ConfigureAwait(false);   // 终点能放了就直接去送，不然下一拍重选
+            return;
+        }
         if (!v.IdleConfirmed || !DispatchEligibility.IsIdle(v, ks.RunState)) return;
         if (ready)
         {
             if (await ReadyToMoveLoadedAsync(j, v, now, "等待结束，准备送货").ConfigureAwait(false) != true) return;
             _holding.TryRemove(j.JobId, out _);
             AddAlarm($"[{now}] {j.JobId} 终点可以放货了，车{v.RmsId} 接着送");
-            await SubmitLoadedAsync(j, now).ConfigureAwait(false);
+            // 送货请求被拒过的，那个请求号已经作废，换新的再送
+            if (_refused.ContainsKey(j.JobId)) await RestartSegmentAsync(j, now).ConfigureAwait(false);
+            else await SubmitLoadedAsync(j, now).ConfigureAwait(false);
             return;
         }
         int at = v.LastConfirmed.CellIdx;
@@ -1158,9 +1272,10 @@ public sealed class DispatchCoordinator
         bool quiet = parked && !_traffic.Active.Contains(at) && blocked.Count == 0;
         if (quiet) _stayUntil.Remove(j.JobId);
         if (quiet && !w!.IsPort) return;
-        if (now < _holding[j.JobId] || parked && _stayUntil.TryGetValue(j.JobId, out int until) && now < until) return;
-        _holding[j.JobId] = now + _cfg.Dispatch.RetryIncompleteTicks;
-        if (await ParkingGoalAsync(v.RmsId, goal: j.Dropoff.CellIdx, avoid: w!.IsPort ? lane.Union(FacingLane(j.Dropoff.CellIdx)).ToHashSet() : lane).ConfigureAwait(false) is not { } goal) return;   // 没有能去的空货位：原地等，隔几拍再找
+        int scene = LayerScene(ks, v.RmsId);
+        if (scene == _holding[j.JobId] || parked && _stayUntil.TryGetValue(j.JobId, out int until) && now < until) return;
+        _holding[j.JobId] = scene;
+        if (await ParkingGoalAsync(v.RmsId, j.Dropoff.CellIdx, HoldAvoid(j, v, w!), clearWay: !quiet).ConfigureAwait(false) is not { } goal) return;   // 别的车都让开也没有能去的空货位：原地等，场上变了再找
         var snap = await BuildAsync().ConfigureAwait(false);
         var sv = snap.Vehicles.First(x => x.RmsId == v.RmsId);
         // 没挡着谁、只是在等出口：能近不少才挪过去等
@@ -1178,6 +1293,10 @@ public sealed class DispatchCoordinator
         AddAlarm($"[{now}] {j.JobId} 终点还不能放货，车{v.RmsId} 去 {CodeOf(goal.CellIdx)} 等待：{o.Status}");
     }
 
+    /// <summary>驮着货去等的时候不能停的格：现在这条通道；等出口的，还有出口正对着的通道</summary>
+    private IReadOnlySet<int> HoldAvoid(JobRecord j, VehicleView v, TaskWait w) =>
+        LaneCells(v.LastConfirmed.CellIdx).Append(v.LastConfirmed.CellIdx).Concat(w.IsPort ? FacingLane(j.Dropoff.CellIdx) : []).ToHashSet();
+
     /// <summary>静态估算一段路要多少秒；算不出为 null</summary>
     private double? TripSeconds(StrategySnapshot snap, StrategyVehicle car, Pose from, PoseGoal to, LoadState load) =>
         PlannerFor(snap).StaticDuration(car.ModelId, car.TimingMultiplier, from, to, car.Context with { Load = load }, new SearchLimit(snap.Budget.SearchNodeLimit)) is { Status: TrialStatus.Ok } t ? t.DurationTicks * _map.TickMs / 1000.0 : null;
@@ -1187,7 +1306,7 @@ public sealed class DispatchCoordinator
 
     /// <summary>
     /// 驮着货等的车挡住了别的任务的通道，要不要撵：来车要多等的秒数 − 撵走再回来多花的秒数 &gt; YieldGainSeconds 才撵。
-    /// blocked = 因为它停在这里派不出去的单，来车按马上能到算。返回 null = 撵；有值 = 不撵，它大约这么多秒后就能去送货。说不准要等多久、等的就是来车那一单、或者来车排队会超时的，都撵
+    /// blocked = 因为它停在这里派不出去的单，来车按马上能到算。返回 null = 撵；有值 = 不撵，它大约这么多秒后就能去送货。说不准要等多久、等的就是来车那一单的，都撵
     /// </summary>
     private double? StaySeconds(JobRecord j, StrategyVehicle v, TaskWait w, PoseGoal goal, StrategySnapshot snap, IReadOnlyList<string> blocked)
     {
@@ -1207,7 +1326,7 @@ public sealed class DispatchCoordinator
             : toPick + Trip(Car(awaited), awaited.Segment == 1 ? At(awaited.Pickup) : Car(awaited).Pose, awaited.Dropoff, LoadState.Loaded) + Service(MoveKind.DropOff);
         double? arrive = blocked.Count > 0 ? 0 : comers.Select(x => Trip(Car(x), Car(x).Pose, x.Segment == 2 ? x.Dropoff : x.Pickup, x.Segment == 2 ? LoadState.Loaded : LoadState.Empty)).Min();
         double? detour = Trip(v, v.Pose, goal, LoadState.Loaded) + Trip(v, At(goal), j.Dropoff, LoadState.Loaded) - Trip(v, v.Pose, j.Dropoff, LoadState.Loaded);
-        if (left is not double stay || arrive is null || detour is null || stay * 1000 / _map.TickMs >= (_map.Config ?? new KernelConfig()).PendingDeadlineTicks) return null;
+        if (left is not double stay || arrive is null || detour is null) return null;
         return stay - arrive - detour > _cfg.Dispatch.YieldGainSeconds ? null : stay;
     }
 
@@ -1257,7 +1376,7 @@ public sealed class DispatchCoordinator
         return "内核拒绝：" + o.Reason;
     }
 
-    #region 【章节12-Shk-策略模块】重启对账 / 孤儿 / 准入等待 / 死锁级3 执行（ST-23 / §3.2 / ST-22）
+    #region 【章节12-Shk-策略模块】重启对账 / 孤儿 / 准入等待（ST-23 / §3.2）
 
     private readonly Dictionary<int, InOutTurn> _turns = new();   // 各层出入库轮到谁；只在内存，重启从头轮
 
@@ -1265,12 +1384,31 @@ public sealed class DispatchCoordinator
     private async Task<StrategySnapshot> BuildAsync()
     {
         var s = await _builder.BuildAsync().ConfigureAwait(false) with { InOut = new SortedDictionary<int, InOutTurn>(_turns) };
-        if (_gated.Count > 0 || _urgent.Count > 0)
-            s = s with { Jobs = s.Jobs.Select(j => _gated.Contains(j.JobId) ? j with { PreconditionsMet = false } : _urgent.Contains(j.JobId) ? j with { Priority = int.MaxValue } : j).ToList() };
-        HashSet<int>? orphans = null;
-        lock (_diagLock) { if (_orphans.Count > 0) orphans = new HashSet<int>(_orphans); }
-        if (orphans is null) return s;
-        return s with { Vehicles = s.Vehicles.Select(v => orphans.Contains(v.RmsId) ? v with { Blocks = v.Blocks | VehicleBlock.ManualRequired } : v).ToList() };
+        s = s with { Jobs = s.Jobs.Select(j => _gated.Contains(j.JobId) ? j with { PreconditionsMet = false } : _lead.TryGetValue(j.JobId, out var lead) ? j with { Priority = lead.Priority, OrderTimeUtc = lead.Order } : j)
+            .Select(j => _putBack.Barred(j.JobId) is { } cars ? j with { Barred = cars } : j).ToList() };
+        HashSet<int> held;
+        lock (_diagLock) held = [.. _orphans, .. _byHand.Keys];
+        if (held.Count == 0) return s;
+        return s with { Vehicles = s.Vehicles.Select(v => held.Contains(v.RmsId) ? v with { Blocks = v.Blocks | VehicleBlock.ManualRequired } : v).ToList() };
+    }
+
+    // 正在做人工原地取放货的车 → 做完的拍（没做完为 int.MaxValue）。内核看它一直是空闲的，要等做完后重新报了空闲、带没带货说清楚了才派，见 ReleaseIdleVehiclesAsync
+    private readonly Dictionary<int, int> _byHand = new();
+
+    /// <summary>人工原地取货 / 放货：和派车互斥，有作业的车不做，做的期间不派它</summary>
+    public async Task<VehicleServiceResult> ServiceByHandAsync(int rms, Func<Task<VehicleServiceResult>> service)
+    {
+        string? busy = await LockedAsync(() =>
+        {
+            string? why = _store.All().FirstOrDefault(j => j.ClaimedBy == rms && JobRules.IsActive(j.Status)) is { } job ? $"车刚接了作业 {job.JobId}" : null;
+            lock (_diagLock)
+                if (_byHand.GetValueOrDefault(rms) == int.MaxValue) why = "车正在做上一次的原地取放货";
+                else if (why is null) _byHand[rms] = int.MaxValue;
+            return Task.FromResult(why);
+        }).ConfigureAwait(false);
+        if (busy is not null) return new VehicleServiceResult(false, busy);
+        try { return await service().ConfigureAwait(false); }
+        finally { lock (_diagLock) _byHand[rms] = _tick; }
     }
 
     /// <summary>
@@ -1336,7 +1474,7 @@ public sealed class DispatchCoordinator
     /// <summary>
     /// 车已证明空闲却还被作业侧锁着的，每拍放开：① 孤儿车身上已没有任何请求 → 解除孤儿冻结；
     /// ② 没下发过取货指令的待人工作业（段 1、充电 / 移位）→ 关闭认领回池（充电 / 移位作废）。取货以后的不自动解绑，等人工；
-    /// 顺带给车上有货却没有作业、货来历不明的车报警（这些车不派新任务，见 StrategySnapshotBuilder）
+    /// 顺带给车上有货却没有作业、托板没放下、货来历不明的车报警（这些车不派新任务，见 StrategySnapshotBuilder）
     /// </summary>
     private async Task ReleaseIdleVehiclesAsync(SiteSnapshot ks, int now)
     {
@@ -1346,9 +1484,11 @@ public sealed class DispatchCoordinator
         var manual = active.Where(j => j.Status == JobStatus.ManualRequired && j.Segment != 2).ToList();
         foreach (var v in ks.Vehicles.Where(v => v.IdleConfirmed && DispatchEligibility.IsIdle(v, ks.RunState)))
         {
+            lock (_diagLock) if (_byHand.TryGetValue(v.RmsId, out int end) && now > end && now - end > 3) { _byHand.Remove(v.RmsId); _dirty = true; }   // 空闲证据 3 拍内有效，过了 3 拍还有就是做完后报的
             if (orphans.Contains(v.RmsId)) { ClearOrphan(v.RmsId); AddAlarm($"[{now}] 车{v.RmsId} 已空闲且没有未结束的请求，解除孤儿冻结"); }
             string? stray = active.Any(j => j.ClaimedBy == v.RmsId) ? null
                 : v.Carrying == true ? "车上有货、没有对应作业"
+                : v.Carrying is null ? "托板在上位，没有检测到货"
                 : v.UnknownGoods ? "托板在低位、上方有货，但所在货位账上没有货" : null;
             if (stray is null) { if (_strayGoods.Remove(v.RmsId)) IsDirty = true; }   // 核对完了：车又能派
             else if (_strayGoods.Add(v.RmsId))
@@ -1365,10 +1505,10 @@ public sealed class DispatchCoordinator
         }
     }
 
-    /// <summary>当前步骤没法自动往下走（指令没做完、结果对不上）：转人工并报警，保留车和作业的绑定</summary>
-    public Task HoldForManualAsync(string jobId, int now, string why) => LockedAsync(async () =>
+    /// <summary>当前步骤没法自动往下走（指令没做完、结果对不上）：转人工并报警（alarm = false 只在任务上提示），保留车和作业的绑定</summary>
+    public Task HoldForManualAsync(string jobId, int now, string why, bool alarm = true) => LockedAsync(async () =>
     {
-        if (_store.Get(jobId) is { } j && JobRules.IsActive(j.Status)) await ToManualAsync(j, now, why).ConfigureAwait(false);
+        if (_store.Get(jobId) is { } j && JobRules.IsActive(j.Status)) await ToManualAsync(j, now, why, alarm).ConfigureAwait(false);
         return true;
     });
 
@@ -1383,7 +1523,7 @@ public sealed class DispatchCoordinator
         if (_stop.IsCancellationRequested || _store.Get(jobId) is not { Status: JobStatus.ManualRequired, ClaimedBy: int rms } j) return "作业不在待人工状态，或没有绑定车";
         if (await _gateway.CloseClaimAsync(_siteId, jobId, j.ClaimVersion).ConfigureAwait(false) != ClaimCloseState.Closed) return "车的上一条路线还没收尾，请等车停稳，或先登记车的位置";
         if (!await _store.TransitionAsync(jobId, j.ClaimVersion, JobStatus.ManualRequired, JobStatus.ManualRequired, now, x => { x.ClaimedBy = null; x.RequestId = null; }).ConfigureAwait(false)) return "作业状态刚变化，请重试";
-        _resumedAt.Remove(jobId);
+        _refused.Remove(jobId);
         IsDirty = true;
         AddAlarm($"[{now}] {jobId} 人工确认与车{rms} 解绑");
         return null;
@@ -1400,29 +1540,7 @@ public sealed class DispatchCoordinator
         return null;
     });
 
-    /// <summary>
-    /// 取货时起点没有货（空顶，托板已放下）：车解绑去接别的单，作业转待人工，货在哪要人核对。之后业务取消即作废，改车则回池重取。
-    /// 返回是否已处理（认领还没关掉时返回 false，下一拍再来）
-    /// </summary>
-    public async Task<bool> PickupEmptyAsync(string jobId, int now)
-    {
-        await _sync.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            if (_stop.IsCancellationRequested || _store.Get(jobId) is not { Status: JobStatus.Dispatched, Segment: 1, ClaimedBy: int rms } j) return false;
-            if (await _gateway.CloseClaimAsync(_siteId, jobId, j.ClaimVersion).ConfigureAwait(false) != ClaimCloseState.Closed) return false;
-            if (!await _store.TransitionAsync(jobId, j.ClaimVersion, JobStatus.Dispatched, JobStatus.ManualRequired, now, x => { x.ClaimedBy = null; x.RequestId = null; x.UnknownSinceTick = null; x.LostSinceTick = null; }).ConfigureAwait(false)) return false;
-            IsDirty = true;
-            AddAlarm($"[{now}] {jobId} 待人工：车{rms} 在起点没有取到货，已解绑（车可接新任务）；请核对后完成指令组");
-            return true;
-        }
-        finally { TrimDiagnostics(); _sync.Release(); }
-    }
-
     private readonly HashSet<int> _strayGoods = new();   // 车上有货却没有作业、已告警的车
-
-    // 自动续送过的作业 → 续送的拍：又断了要隔几拍才再试，避免每拍提交
-    private readonly Dictionary<string, int> _resumedAt = new(StringComparer.Ordinal);
 
     /// <summary>yzc: 【章节12-Shk-策略模块】人工处置孤儿车后解除冻结。</summary>
     public void ClearOrphan(int rmsId) { lock (_diagLock) { if (_orphans.Remove(rmsId)) _dirty = true; } }   // shk：人工清孤儿走轻量诊断锁【迁移方案§5-C-3】
@@ -1461,105 +1579,6 @@ public sealed class DispatchCoordinator
         }
     }
 
-    // yzc: 【章节12-Shk-策略模块】死锁级3 取消执行结果（ST-22）
-    public sealed record DeadlockCancelResult(bool Cancelled, string Reason);
-
-    /// <summary>
-    /// yzc: 【章节12-Shk-策略模块】死锁级3 取消执行（规格 §6.4 / ST-22）：业务 Accepted 后（或 AutoCancelRoute 模式）由执行器按候选执行，必须：
-    ///      ① 核验 Job/Request/ClaimVersion/车号与候选一致——不符说明原作业已变（迟到回执），不取消新作业；
-    ///      ② 业务声明 Abortable；载货（段2/已取货）/服务中不可中止 → 跳过（交人工）；
-    ///      ③ 只撤销本请求（停止签新许可、等设备停稳证据）并把作业条件迁移到 Closing、发 JobAbortedByDeadlock；
-    ///         不直接删库、不释放占用；认领级 Closed 后由对账条件回池（不刷新 OrderTimeUtc）。
-    /// </summary>
-    private async Task<DeadlockCancelResult> ApplyDeadlockCancelCoreAsync(string decisionId, string cycleFingerprint, ResequenceCandidate c, int now)
-    {
-        if (c.JobId is null) return new(false, "候选无 JobId");
-        var j = _store.Get(c.JobId);
-        if (j is null) return new(false, "作业不存在");
-        if (j.ClaimVersion != c.ClaimVersion || j.RequestId != c.RequestId || j.ClaimedBy != c.RmsId)
-            return new(false, $"依据不符（当前 车{j.ClaimedBy}/{j.RequestId}/CV{j.ClaimVersion}），不取消新作业");
-        if (!j.Abortable) return new(false, "业务未声明 Abortable，跳过");
-        if (j.Segment == 2 || j.Status is JobStatus.PickedUp or JobStatus.InService)
-            return new(false, $"载货/服务中（{j.Status} 段{j.Segment}）不可中止，跳过并交人工");
-        if (j.Status is not (JobStatus.Claimed or JobStatus.Dispatched or JobStatus.Queued))
-            return new(false, $"状态 {j.Status} 不可取消");
-        await _gateway.CancelRequestAsync(j.RequestId!).ConfigureAwait(false);
-        if (!await _store.TransitionAsync(j.JobId, j.ClaimVersion, j.Status, JobStatus.Closing, now).ConfigureAwait(false))
-            return new(false, "条件迁移失败（并发变化）");
-        await _store.AppendOutboxAsync(new OutboxEvent("JobAbortedByDeadlock", j.JobId, j.ClaimVersion, j.ClaimedBy, j.RequestId, $"{decisionId}|{cycleFingerprint}")).ConfigureAwait(false);
-        IsDirty = true;
-        return new(true, "已撤销请求，作业 Closing；认领级 Closed 后条件回池");
-    }
-
-    /// <summary>
-    /// yzc: 【章节9.2】四级解除的级3 / 级4 接线（原来 Scan / ApplyDeadlockCancel 只有测试调用，运行时没人驱动）。每拍由 Tick 调一次：
-    /// yzc: 【章节9.2】① 已发起取消的环：被取消作业离开 Closing（认领 Closed 已回池 / 已终态 / 已不存在）→ OnCancelConfirmed；
-    /// yzc: 【章节9.2】② Scan（判环用内核同一纯函数，级1 失败以内核 CycleEscalated 为主判据；已按指纹去重）；
-    /// yzc: 【章节9.2】③ RequestBusinessResequence：demo 没有业务重排端口，执行器代业务按候选顺序（最低优先序在前）执行 ApplyDeadlockCancel，
-    /// yzc: 【章节9.2】   第一台成功即回执 Accepted（等取消确认），全部不可取消回执 Rejected（下一拍监督器转级4）；
-    /// yzc: 【章节9.2】④ AutoCancelRoute：对决策给出的车按其成员身份执行 ApplyDeadlockCancel（失败则留在 Level3Accepted，取消确认超时后转级4）；
-    /// yzc: 【章节9.2】⑤ ManualRequired（级4）：只告警（监督器已按指纹去重，同一环只返回一次），不自动删作业 / 指令 / 占用
-    /// </summary>
-    private async Task SuperviseDeadlocksAsync(int now)
-    {
-        foreach (var (fp, jobId) in _deadlockCancels.ToList())
-        {
-            var cj = _store.Get(jobId);
-            if (cj is not null && cj.Status == JobStatus.Closing) continue;   // yzc: 【章节9.2】仍在等停稳证据 / 认领关闭
-            _deadlock.OnCancelConfirmed(fp, now);
-            _deadlockCancels.Remove(fp);
-        }
-        var ks = await _builder.CaptureAsync().ConfigureAwait(false);
-        var snap = _builder.Compose(ks, _builder.NowUtc());   // yzc: 【章节9.2】同一份内核快照组合策略快照（一次取数）
-        foreach (var (cycle, dec) in _deadlock.Scan(ks, snap, DeadlockMemberOf))
-        {
-            string fp = cycle.Fingerprint;
-            switch (dec.Action)
-            {
-                case DeadlockAction.RequestBusinessResequence:
-                {
-                    var req = dec.Request!;
-                    var fails = new List<string>();
-                    bool accepted = false;
-                    foreach (var c in req.Candidates)
-                    {
-                        var r = await ApplyDeadlockCancelCoreAsync(req.DecisionId, fp, c, now).ConfigureAwait(false);
-                        if (r.Cancelled) { accepted = true; _deadlockCancels[fp] = c.JobId!; AddAlarm($"[{now}] 死锁 {fp} 级3：取消车{c.RmsId} 作业 {c.JobId}（{dec.Reason}）：{r.Reason}"); break; }
-                        fails.Add($"车{c.RmsId}/{c.JobId}：{r.Reason}");
-                    }
-                    _deadlock.OnReceipt(fp, accepted ? ResequenceReceipt.Accepted : ResequenceReceipt.Rejected, now);
-                    if (!accepted) AddAlarm($"[{now}] 死锁 {fp} 级3 无候选可取消（{string.Join("；", fails)}），转人工");
-                    break;
-                }
-                case DeadlockAction.AutoCancelRoute:
-                {
-                    var m = cycle.Members.FirstOrDefault(x => x.RmsId == dec.CancelRmsId);
-                    if (m is null) { AddAlarm($"[{now}] 死锁 {fp} 级3 自动取消：车{dec.CancelRmsId} 不在成员中，等取消确认超时转人工"); break; }
-                    string decisionId = cycle.DecisionId ?? "DL-" + InputHasher.Sha(fp + "@" + cycle.FirstSeenTick);   // yzc: 【章节9.2】与 DefaultDeadlockPolicy 同一决策号口径
-                    var r = await ApplyDeadlockCancelCoreAsync(decisionId, fp, new ResequenceCandidate(m.JobId, m.RequestId, m.ClaimVersion, m.RmsId, m.Key, m.Abortable), now).ConfigureAwait(false);
-                    if (r.Cancelled) _deadlockCancels[fp] = m.JobId!;
-                    AddAlarm($"[{now}] 死锁 {fp} 级3 自动取消车{m.RmsId} 作业 {m.JobId}：{(r.Cancelled ? "" : "未执行，")}{r.Reason}");
-                    break;
-                }
-                case DeadlockAction.ManualRequired:
-                    AddAlarm($"[{now}] 死锁 {fp} 级4 转人工：{dec.Reason}（不自动删作业 / 指令 / 占用）");
-                    break;
-            }
-        }
-    }
-
-    /// <summary>
-    /// yzc: 【章节9.2】环成员的作业身份（供 DeadlockPolicy 选可安全中止的候选）：取该车的活动认领；
-    /// yzc: 【章节9.2】载货 = 段2 或已取货，不可中止动作 = 服务中（充电等）；无活动认领的车不可中止、排最低优先序
-    /// </summary>
-    private CycleMember DeadlockMemberOf(VehicleView v)
-    {
-        var j = _store.All().FirstOrDefault(x => x.ClaimedBy == v.RmsId && JobRules.IsActive(x.Status));
-        if (j is null) return new CycleMember(v.RmsId, new OrderKey(int.MinValue, DateTime.MaxValue, v.RmsId), null, v.RequestId, 0, false, false, false);
-        return new CycleMember(v.RmsId, new OrderKey(j.Priority, j.OrderTimeUtc, v.RmsId), j.JobId, j.RequestId, j.ClaimVersion, j.Abortable,
-            j.Segment == 2 || j.Status == JobStatus.PickedUp, j.Status == JobStatus.InService);
-    }
-
     #endregion
 
     #region 业务阶段推进（由业务层调用）
@@ -1581,9 +1600,9 @@ public sealed class DispatchCoordinator
     {
         string jobId = j.JobId, rid = j.RequestId!;
         var ks = await _builder.CaptureAsync().ConfigureAwait(false);
-        if ((DropWait(j, ks.LoadedCells ?? new HashSet<int>()) ?? PortWait(j, ks)) is { } wait)
+        if ((DropWait(j, ks.LoadedCells ?? new HashSet<int>()) ?? PortWait(j, ks) ?? RefusedWait(j, ks)) is { } wait)
         {
-            _holding[jobId] = now;   // 请求先不提交，下一拍起由 RefreshWaitsAsync 送去小黑屋、等能放了再送
+            _holding[jobId] = 0;   // 请求先不提交，下一拍起由 RefreshWaitsAsync 送去小黑屋、等能放了再送
             return new SubmitOutcome(SubmitStatus.Queued, Describe(wait));
         }
         await ClearLaneAsync(jobId, j.Dropoff.CellIdx, new HashSet<int> { j.ClaimedBy!.Value }, now).ConfigureAwait(false);
@@ -1596,11 +1615,15 @@ public sealed class DispatchCoordinator
         var o = await _gateway.SubmitAsync(req).ConfigureAwait(false);
         if (o.Status == SubmitStatus.Rejected)
         {
-            // yzc: 段1已取货的作业不因段2拒绝自动回 New。这里不转人工：下一拍对账按"请求已终止"处理，车况核对得上就隔几拍再提交，对不上才转人工
-            _resumedAt[jobId] = now;
-            AddAlarm($"[{now}] {jobId} 段2被拒（{o.Reason}），稍后核对车况再提交");
+            // yzc: 段1已取货的作业不因段2拒绝自动回 New，也不转人工。没有路、会互相堵死的，去空货位等原因没了再送；其余的（车故障、正在取消上一条路线、写库出错）
+            // 下一拍对账按“请求已终止”处理：车一空闲、车况核对得上就再提交，对不上才转人工
+            TaskWait? w = o.NoPath ? new TaskWait(TaskWait.NoRoute, j.Dropoff.CellIdx) : o.BlockedBy is int by ? new TaskWait(TaskWait.PortCar, j.Dropoff.CellIdx, RmsId: by) : null;
+            if (_refused.GetValueOrDefault(jobId).Reason != o.Reason) AddAlarm($"[{now}] {jobId} 段2被拒（{o.Reason}），{(w is null ? "车能动了就再提交" : Describe(w))}");   // 同一个原因只记一次
+            _refused[jobId] = (o.Reason, j.Dropoff.CellIdx, w);
+            if (w is not null) _holding[jobId] = 0;
         }
-        else if (o.Status == SubmitStatus.Unknown)
+        else _refused.Remove(jobId);
+        if (o.Status == SubmitStatus.Unknown)
             await _store.TransitionAsync(jobId, j.ClaimVersion, JobStatus.PickedUp, JobStatus.PickedUp, now, x => x.UnknownSinceTick = now).ConfigureAwait(false);
         return o;
     }
@@ -1609,7 +1632,7 @@ public sealed class DispatchCoordinator
     private async Task ConfirmDropoffCoreAsync(string jobId, int now)
     {
         var j = _store.Get(jobId) ?? throw new ArgumentException(jobId);
-        _resumedAt.Remove(jobId);
+        _refused.Remove(jobId);
         PortUsed(j.Dropoff);   // 先作废这个站台以前的检测结果，再结束作业，排在后面的车不会凭旧结果进去
         if (await _store.CompleteAsync(jobId, j.ClaimVersion, now).ConfigureAwait(false)) await _gateway.CloseClaimAsync(_siteId, jobId, j.ClaimVersion).ConfigureAwait(false);
         IsDirty = true;
@@ -1754,14 +1777,14 @@ public sealed class DispatchCoordinator
                     break;
             }
         }
-        var locked = snap.Vehicles.Where(v => v.ActiveClaimJobId is not null || v.RouteId is not null || v.Blocks != VehicleBlock.None)
+        var locked = snap.Vehicles.Where(v => v.ActiveClaimJobId is not null || v.RouteId is not null || v.Blocks != VehicleBlock.None || JammedIdle(v.RmsId))
             .Select(v => v.RmsId).ToHashSet();
         var go = advices.Where(a => a.Level is ChargingLevel.MustCharge or ChargingLevel.ShouldCharge && a.ChargerCode is not null).ToDictionary(a => a.RmsId);
         foreach (var m in IntentArbiter.Arbitrate(go.Values.Select(a => new IntentCandidate(a.RmsId,
                      a.Level == ChargingLevel.MustCharge ? IntentSource.MustCharge : IntentSource.ShouldCharge, a.ChargerCode!, $"CHG@{snap.NowTick}")), locked))
             await StartChargingAsync(snap, m.RmsId, m.Key, m.Source == IntentSource.MustCharge, go[m.RmsId].FullCharge, submits, notes).ConfigureAwait(false);
 
-        foreach (var a in advices.Where(a => a.Level == ChargingLevel.SwapOut || a.Level == ChargingLevel.LeaveCharger && !locked.Contains(a.RmsId)))
+        foreach (var a in advices.Where(a => a.Level == ChargingLevel.SwapOut && !JammedIdle(a.RmsId) || a.Level == ChargingLevel.LeaveCharger && !locked.Contains(a.RmsId)))
             await LeaveChargerAsync(snap, a.RmsId, a.Level == ChargingLevel.SwapOut ? "换桩让位" : "满电离桩", a.Reason, submits, notes).ConfigureAwait(false);
         if (submits.Count > 0 || notes.Count > 0)
             AddReport(new RoundReport(snap.NowTick, null, null, advices, submits, notes));
@@ -1793,11 +1816,10 @@ public sealed class DispatchCoordinator
     }
 
     /// <summary>
-    /// 空闲占位车让位（每拍，派车轮之后）：
-    /// ① 任务起终点被空闲车占住、占位车自己又没接这单；任务所有车都到不了，而起终点所在巷道里停着空闲车；
-    ///    已有任务的车在原地排队、目标被空闲车占住；
-    /// ② 行驶中的车被空闲车挡住超过 YieldHoldTicks（内核只报 BlockedByParked，移车由业务层做）；
-    /// ③ 主动离开：空闲车停在层间线、站台、轨道或禁停格上（放完货没有新单也不去充电），不等别人来撵。选不出点不告警，隔几拍重选。
+    /// 空闲占位车让位（每拍，派车轮之后）。挡住别的车时由内核当场叫它让（JamResolver），这里只管派车才知道的两种：
+    /// ① 待派任务的起终点被空闲车占住、占位车自己又没接这单；任务所有车都到不了，而起终点所在巷道里停着空闲车；
+    /// ② 主动离开：空闲车停在层间线、站台、轨道或禁停格上（放完货没有新单也不去充电），不等别人来撵。选不出点不告警。
+    /// 同一台车为同一单只让一次；没让成的，场上变了再试。
     /// 只移动确认空闲、无认领、不在充电桩上的车，停点由内核按代价选（EvasionService.RankSpots）；故障 / 收尾中 / 待人工的占位车只告警，不自动移动。
     /// </summary>
     private async Task YieldIdleBlockersAsync(SiteSnapshot ks, int now, StrategySnapshot? round)
@@ -1807,7 +1829,6 @@ public sealed class DispatchCoordinator
         var claimed = _store.All().Where(j => j.ClaimedBy is not null && JobRules.IsActive(j.Status)).Select(j => j.ClaimedBy!.Value).ToHashSet();
         var idle = StrategySnapshotBuilder.IdleVehicleIds(ks).Where(r => !claimed.Contains(r)).ToHashSet();
         var want = new Dictionary<int, string>();   // 车号 → 原因（先到先得）
-        var heldBy = new Dictionary<int, int>();    // 让位车 → 正被它挡住的行驶车
         var leaving = new HashSet<int>();           // 主动离开的车
 
         var waiting = WaitingJobs().OrderByDescending(w => w.Job.Priority).ThenBy(w => w.Job.OrderTimeUtc).ThenBy(w => w.Job.JobId, StringComparer.Ordinal).ToList();
@@ -1819,35 +1840,24 @@ public sealed class DispatchCoordinator
                 foreach (int cell in new[] { job.Pickup.CellIdx, job.Dropoff.CellIdx })
                     foreach (int r in StrategySnapshotBuilder.HoldersOf(ks, cell))
                     {
-                        if (idle.Contains(r) && had?.Contains(r) != false) want.TryAdd(r, $"占住 {job.JobId} 的{(cell == job.Pickup.CellIdx ? "起点" : "终点")}");
+                        if (idle.Contains(r) && had?.Contains(r) != false) want.TryAdd(r, $"{job.JobId} 的{(cell == job.Pickup.CellIdx ? "起点" : "终点")}被它占住");
                     }
                 if (skip.Reason is not (SkipReason.Infeasible or SkipReason.EndpointOccupied)) continue;
                 var lane = LaneCells(job.Pickup.CellIdx).Union(LaneCells(job.Dropoff.CellIdx)).ToHashSet();
                 foreach (var v in ks.Vehicles.Where(v => idle.Contains(v.RmsId) && had?.Contains(v.RmsId) != false && lane.Contains(v.LastConfirmed.CellIdx)))
-                    want.TryAdd(v.RmsId, $"停在 {job.JobId} 的巷道里");
+                    want.TryAdd(v.RmsId, $"{job.JobId} 的巷道里停着它");
             }
+        // 堵死过别的单的空闲车：当时让不开的，场上变了再叫它让
+        foreach (var job in _store.All().Where(j => j.Status == JobStatus.New))
+            if (_putBack.BlockedBy(job.JobId) is int r && idle.Contains(r)) want.TryAdd(r, $"{job.JobId} 去取货的路被它堵住");
         if (!IsDirty || had is not null)
             foreach (var v in ks.Vehicles.Where(v => idle.Contains(v.RmsId) && had?.Contains(v.RmsId) != false && !_traffic.Reserved.Contains(v.LastConfirmed.CellIdx)
                 && (_map.Cells[v.LastConfirmed.CellIdx].Type is not (CellType.Cell or CellType.Charger) || _map.Cells[v.LastConfirmed.CellIdx].NoStop)))
-                if (want.TryAdd(v.RmsId, "停在轨道 / 站台上")) leaving.Add(v.RmsId);
+                if (want.TryAdd(v.RmsId, OnTrack)) leaving.Add(v.RmsId);
 
-        // 已有任务、在原地等目标腾空的车（排队，或临时退让后等着续程）：空闲车占着它的目标、停在目标的通道里就让开
-        var pendingGoals = ks.Vehicles.Where(v => v.RouteId is null && (v.PendingGoal ?? v.ContinuationGoal) is not null).Select(v => (v.RmsId, Goal: (v.PendingGoal ?? v.ContinuationGoal)!.Value)).ToList();
-        foreach (var (rms, goal) in pendingGoals)
-            foreach (int r in StrategySnapshotBuilder.HoldersOf(ks, goal).Concat(LaneCells(goal).SelectMany(c => ks.Vehicles.Where(v => v.LastConfirmed.CellIdx == c).Select(v => v.RmsId))).Where(r => r != rms && idle.Contains(r)))
-                want.TryAdd(r, $"占住车{rms} 等待的目标");
-
-        var holding = ks.Vehicles.Where(v => v.RouteId is not null && v.HoldBlocker is not null)
-            .SelectMany(v => v.HoldBlocker!.Blockers.Where(idle.Contains).Select(b => (Blocker: b, v.RmsId))).GroupBy(x => x.Blocker).ToDictionary(g => g.Key, g => g.First().RmsId);
-        foreach (var r in _parkedBlockSince.Keys.Where(r => !holding.ContainsKey(r)).ToList()) _parkedBlockSince.Remove(r);
-        foreach (var (r, by) in holding)
-        {
-            _parkedBlockSince.TryAdd(r, now);
-            if (now - _parkedBlockSince[r] >= d.YieldHoldTicks) { want[r] = $"挡住行驶中的车{by}"; leaving.Remove(r); heldBy[r] = by; }
-        }
-
-        foreach (var r in _lastYield.Where(x => now - x.Value >= d.YieldCooldownTicks).Select(x => x.Key).ToList()) _lastYield.Remove(r);
-        foreach (var r in want.Keys.Where(_lastYield.ContainsKey).ToList()) want.Remove(r);
+        foreach (var k in _yielded.Keys.Where(k => k.Why != OnTrack && _store.Get(k.Why.Split(' ')[0]) is not { Status: JobStatus.New }).ToList()) _yielded.Remove(k);
+        foreach (var (r, why) in want.ToList())
+            if (_yielded.TryGetValue((r, why), out var at) && (at is null || at == LayerScene(ks, r))) want.Remove(r);
         if (want.Count == 0) return;
 
         var snap = await BuildAsync().ConfigureAwait(false);
@@ -1858,14 +1868,29 @@ public sealed class DispatchCoordinator
             if (!CanMoveAside(v)) { AlarmCannotYield(v, why, "电量太低不能动", now); continue; }
             // 低电量又挡路：先去充电；充电评估说现在没有桩，才短距离挪开
             if (_cfg.Charging.Enabled && _builder.SocOf(r) < _cfg.Charging.ProtectSoc && !(_lastUnreachable.TryGetValue(r, out int t) && now - t < _cfg.Charging.CooldownTicks)) continue;
-            // 被挡车排在前方的预约不算障碍（它正等着本车让开，动不了）；停在通道里的要让出整条通道
-            await MoveAsideAsync(snap, v, why, leaving.Contains(r) ? null : LaneCells(v.Pose.CellIdx).ToHashSet(), heldBy.TryGetValue(r, out int by) ? by : null, now).ConfigureAwait(false);
+            // 停在通道里的要让出整条通道
+            bool gone = await MoveAsideAsync(snap, v, why, leaving.Contains(r) ? null : LaneCells(v.Pose.CellIdx).ToHashSet(), now).ConfigureAwait(false);
+            _yielded[(r, why)] = gone && why != OnTrack ? null : LayerScene(ks, r);
         }
     }
 
+    private const string OnTrack = "停在轨道 / 站台上";
+
+    /// <summary>这台车所在层的样子：各车的位置和状态、货、任务占用。没变就不用再找一次停点</summary>
+    private int LayerScene(SiteSnapshot ks, int rms)
+    {
+        var h = new HashCode();
+        int layer = ks.Vehicles.First(v => v.RmsId == rms).LastConfirmed.Layer;
+        foreach (var v in ks.Vehicles.Where(v => v.LastConfirmed.Layer == layer)) h.Add((v.RmsId, v.LastConfirmed.CellIdx, v.State));
+        h.Add((ks.LoadedCells, _traffic));
+        return h.ToHashCode();
+    }
+
+    /// <summary>电量低于关机保护线，不能再叫它动</summary>
+    private bool TooLowToMove(int rms) => _cfg.Charging.Enabled && _builder.SocOf(rms) < _cfg.Charging.ShutdownSoc;
+
     /// <summary>能自己让开的空闲车：没有任务、不在桩上、电量够动</summary>
-    private bool CanMoveAside(StrategyVehicle v) => DispatchEligibility.IsCandidate(v) && _map.Cells[v.Pose.CellIdx].Type != CellType.Charger
-        && !(_cfg.Charging.Enabled && _builder.SocOf(v.RmsId) < _cfg.Charging.ShutdownSoc);
+    private bool CanMoveAside(StrategyVehicle v) => DispatchEligibility.IsCandidate(v) && _map.Cells[v.Pose.CellIdx].Type != CellType.Charger && !TooLowToMove(v.RmsId);
 
     /// <summary>提前清通道：来车提交路线之前，先让它要去的通道里没有任务的空闲车离开，两台车同时走。选不出点不拦派车，之后照常排队、让位、报警</summary>
     private async Task ClearLaneAsync(string jobId, int cell, IReadOnlySet<int> chosen, int now)
@@ -1876,29 +1901,29 @@ public sealed class DispatchCoordinator
         var cars = snap.Vehicles.Where(v => !chosen.Contains(v.RmsId) && lane.Contains(v.Pose.CellIdx) && CanMoveAside(v)).OrderBy(v => Math.Min(lane.IndexOf(v.Pose.CellIdx), lane.Count - 1 - lane.IndexOf(v.Pose.CellIdx))).ToList();
         if (cars.Count == 0) return;
         await SendTrafficPlanAsync().ConfigureAwait(false);   // 刚认领的单也算进去，停点不会又选到它的通道里
-        foreach (var v in cars) await MoveAsideAsync(snap, v, $"停在 {jobId} 的通道里", lane.ToHashSet(), null, now).ConfigureAwait(false);
+        foreach (var v in cars) await MoveAsideAsync(snap, v, $"停在 {jobId} 的通道里", lane.ToHashSet(), now).ConfigureAwait(false);
     }
 
-    /// <summary>让空闲车离开：请内核选停点并提交。avoid = 要让出来的格，null = 主动离开（选不出点不告警，隔几拍重选）；yieldTo = 正被它挡住的车</summary>
-    private async Task MoveAsideAsync(StrategySnapshot snap, StrategyVehicle v, string why, IReadOnlySet<int>? avoid, int? yieldTo, int now)
+    /// <summary>让空闲车离开：请内核选停点并提交，返回走没走成。avoid = 要让出来的格，null = 主动离开（选不出点不告警）</summary>
+    private async Task<bool> MoveAsideAsync(StrategySnapshot snap, StrategyVehicle v, string why, IReadOnlySet<int>? avoid, int now)
     {
-        _lastYield[v.RmsId] = now;
-        if (await ParkingGoalAsync(v.RmsId, yieldTo, avoid: avoid).ConfigureAwait(false) is not { } goal)
+        if (await ParkingGoalAsync(v.RmsId, avoid: avoid).ConfigureAwait(false) is not { } goal)
         {
             if (avoid is not null) AlarmCannotYield(v, why, "没有能停的点", now);
-            return;
+            return false;
         }
         string id = $"{YieldJobPrefix}{v.RmsId}-{JobStamp}-{++_parkSeq}";
-        if (await StartIdleMoveAsync(snap, v, id, goal, DispatchPurpose.Relocation, "让位", yieldTo).ConfigureAwait(false) is not { } o) return;
-        if (o.Status == SubmitStatus.Queued && yieldTo is not null && _store.Get(id) is { Status: JobStatus.Queued } q)
+        if (await StartIdleMoveAsync(snap, v, id, goal, DispatchPurpose.Relocation, "让位").ConfigureAwait(false) is not { } o) return false;
+        if (o.Status == SubmitStatus.Queued && _store.Get(id) is { Status: JobStatus.Queued } q)
         {
-            // 内核暂时规划不出来（还有别的车挡着）：立即撤回，不占着认领等排队超时
+            // 内核暂时规划不出来（还有别的车挡着）：立即撤回，不占着认领
             await _gateway.CancelRequestAsync(q.RequestId!).ConfigureAwait(false);
             await CloseAndReleaseAsync(q.JobId, q.ClaimVersion, now, "让位路线暂不可行，撤回").ConfigureAwait(false);
-            AlarmCannotYield(v, why, "当前规划不出让位路线", now);
-            return;
+            if (avoid is not null) AlarmCannotYield(v, why, "当前规划不出让位路线", now);
+            return false;
         }
         AddAlarm($"[{now}] 让位：车{v.RmsId} {why}，移到格 {goal.CellIdx}：{o.Status}{(o.Status == SubmitStatus.Rejected ? " " + o.Reason : "")}");
+        return o.Status != SubmitStatus.Rejected;
     }
 
     private const int StatsSeconds = 60, StatsDays = 14, JudgeHours = 1;
@@ -2031,8 +2056,8 @@ public sealed class DispatchCoordinator
     }
 
     /// <summary>请内核选停点（空闲让位、主动离开、驮货等待、满电离桩共用）；选不出返回 null</summary>
-    private async Task<PoseGoal?> ParkingGoalAsync(int rms, int? yieldTo = null, int? goal = null, IReadOnlySet<int>? avoid = null) =>
-        await _gateway.PickParkingAsync(rms, goal, yieldTo, avoid).ConfigureAwait(false) is int cell ? new PoseGoal(_map.LayerOf(cell), cell) : null;
+    private async Task<PoseGoal?> ParkingGoalAsync(int rms, int? goal = null, IReadOnlySet<int>? avoid = null, bool clearWay = false) =>
+        await _gateway.PickParkingAsync(rms, goal, avoid, clearWay).ConfigureAwait(false) is int cell ? new PoseGoal(_map.LayerOf(cell), cell) : null;
 
     private async Task StartChargingAsync(StrategySnapshot snap, int rms, string chargerCode, bool urgent, bool full, List<(string, int, SubmitStatus, string)> submits, List<string> notes)
     {
@@ -2122,7 +2147,7 @@ public sealed class DispatchCoordinator
         var res = _layer.Advise(snap, _layerMemory, inFlight);
         foreach (var w in res.Warnings) AddAlarm($"[{snap.NowTick}] 层均衡：{w}");
         if (res.Advices.Count == 0) return;
-        var locked = snap.Vehicles.Where(v => v.ActiveClaimJobId is not null || v.RouteId is not null || v.Blocks != VehicleBlock.None)
+        var locked = snap.Vehicles.Where(v => v.ActiveClaimJobId is not null || v.RouteId is not null || v.Blocks != VehicleBlock.None || JammedIdle(v.RmsId))
             .Select(v => v.RmsId).ToHashSet();
         var byVehicle = res.Advices.ToDictionary(a => a.RmsId);
         foreach (var w in IntentArbiter.Arbitrate(res.Advices.Select(a => new IntentCandidate(a.RmsId, IntentSource.LayerRebalance, $"{a.FromLayer}>{a.ToLayer}", $"LYR@{snap.NowTick}")), locked))
@@ -2140,7 +2165,7 @@ public sealed class DispatchCoordinator
     }
 
     /// <summary>空闲车移位（层均衡 / 满电离桩共用）：建意图作业 → 条件认领 → 提交移动；认领失败返回 null</summary>
-    private async Task<SubmitOutcome?> StartIdleMoveAsync(StrategySnapshot snap, StrategyVehicle v, string jobId, PoseGoal goal, DispatchPurpose purpose, string what, int? yieldTo = null)
+    private async Task<SubmitOutcome?> StartIdleMoveAsync(StrategySnapshot snap, StrategyVehicle v, string jobId, PoseGoal goal, DispatchPurpose purpose, string what)
     {
         await _store.AddAsync(new JobRecord
         {
@@ -2156,7 +2181,7 @@ public sealed class DispatchCoordinator
         }
         var job = _store.Get(jobId)!;
         var req = new MoveRequest(_siteId, claim.RequestId!, v.RmsId, jobId, 1, job.Pickup, job.Priority, job.OrderTimeUtc, purpose,
-            job.Abortable, claim.ClaimVersion, snap.BuildId, snap.ConfigVersion, v.Generation, new RemainingIntentSpec(null, null, what), yieldTo is int y ? new[] { y } : null);
+            job.Abortable, claim.ClaimVersion, snap.BuildId, snap.ConfigVersion, v.Generation, new RemainingIntentSpec(null, null, what));
         var o = await SubmitAsync(req, snap.NowTick).ConfigureAwait(false);
         if (o.Status == SubmitStatus.Rejected) await CloseAndReleaseAsync(jobId, claim.ClaimVersion, snap.NowTick, what + "提交被拒：" + o.Reason).ConfigureAwait(false);
         return o;

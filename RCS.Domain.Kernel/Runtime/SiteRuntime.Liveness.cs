@@ -6,16 +6,19 @@ using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 
-// yzc: 定时拍：晚点顺延、停滞检测、活性闭环（等待图判环 / 挂起超时重规划）、预放行、在线不变量（方案 §7.3、§9、§1.3.5）
+// yzc: 定时拍：晚点顺延、停滞检测、排队重试、预放行、堵车处理、在线不变量（方案 §7.3、§9、§1.3.5）
 public sealed partial class SiteRuntime {
 
     public Task SetTrafficPlanAsync(TrafficPlan plan) => RunAsync(() => { _evasion.Traffic = plan; return Task.CompletedTask; }, null, "SetTrafficPlan");
 
+    /// <summary>取走内核让不开的堵车</summary>
+    public Task<IReadOnlyList<JamReport>> TakeJamsAsync() => RunAsync(() => Task.FromResult(_jams.Take()), null, "TakeJams");
+
     public Task SetOneWayAsync(IReadOnlyDictionary<int, bool> segments) => RunAsync(() => { _evasion.SetOneWay(segments); return Task.CompletedTask; }, null, "SetOneWay");
     public Task<IReadOnlyList<SegmentStat>> DrainEvasionStatsAsync() => RunAsync(() => Task.FromResult(_evasion.DrainStats()), null, "DrainEvasionStats");
 
-    public Task<int?> PickParkingAsync(int rmsId, int? goal, IReadOnlyList<int>? yieldTo, IReadOnlySet<int>? avoid) =>
-        RunAsync(() => Task.FromResult(_evasion.PickParking(rmsId, new EvasionService.SpotQuery(goal, Avoid: avoid, ExcludeSoft: yieldTo?.ToHashSet(), NearGoal: goal is not null))), rmsId, "PickParking");
+    public Task<int?> PickParkingAsync(int rmsId, int? goal, IReadOnlySet<int>? avoid, bool clearWay = false) =>
+        RunAsync(() => Task.FromResult(_evasion.PickParking(rmsId, new EvasionService.SpotQuery(goal, Avoid: avoid, NearGoal: goal is not null), clearWay)), rmsId, "PickParking");
 
     public Task PumpAsync() => RunAsync(async () => {
         int now = Now;
@@ -36,18 +39,13 @@ public sealed partial class SiteRuntime {
         await _liveness.DetectStallsAsync(now).ConfigureAwait(false);
         await _exec.ScanClosingAsync(now).ConfigureAwait(false);   // yzc: 【章节8.4-Shk-执行期占用】§9.4 收尾滞留：告警要证据 → 再超时转故障转人工（占用不缩）
         await _liveness.ScanFinishingAsync(now).ConfigureAwait(false);   // yzc: 【章节9.4-Shk-死锁与活性】L5：§9.4 完成滞留：到了末步迟迟无终态 → 告警并要终态 → 再超时转故障（占用不缩）
-        // yzc: D-13 修复：long 运算，不会溢出
-        if ((long)now - _lastLivenessTick >= _cfg.DeadlockScanEveryTicks) { _lastLivenessTick = now; await _liveness.LivenessAsync(now).ConfigureAwait(false); }
+        await RunHeldCancelsAsync().ConfigureAwait(false);
         await _liveness.RetryPendingMovesAsync(now).ConfigureAwait(false);
-        await _requests.ScanRequestDeadlinesAsync(now).ConfigureAwait(false);   // yzc: 避让规格 §16.3 / §15.4：排队 / 续程 / 临时退让全程期限每拍独立扫描（场地没变化也扫）
         await _permits.ReevaluateAsync().ConfigureAwait(false);                // yzc: 段许可更新 兜底重算（含待重评估清单里的车，§8.9 开发规格 3.6-四）
+        await _jams.ResolveAsync().ConfigureAwait(false);                     // 堵车兜底：场上变了、上次没办法的再试
         _liveness.ScanPendingReeval(now);      // yzc: 段许可更新 重算后仍在清单里、停在许可末端超时的 → 告警"无阻塞方滞留"
         _liveness.CheckInvariants();
-        _evasion.TrackStats();
+        _evasion.Track();
     }, name: "Pump");
-
-    // ==================== 完成滞留（§9.4，L5）====================
-
-    // yzc: 【章节9.1-Shk-死锁与活性】L9：原 FindCycles（每车单出边的链跟踪）已删除，判环由 WaitGraph.Analyze（与 / 或图约简 + 死锁集合上的 SCC，LivenessPolicy.cs）取代
 
 }

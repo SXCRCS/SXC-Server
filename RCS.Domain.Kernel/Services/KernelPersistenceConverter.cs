@@ -137,8 +137,6 @@ namespace Kean.Domain.Kernel.Services
                 req_goal_layer = rp == null ? null : geo.Layer(rp.GoalCell),
                 req_goal_cell_idx = rp == null ? null : geo.Local(rp.GoalCell),
                 req_best_distance = rp?.BestDistance,
-                req_no_progress = rp?.NoProgressRecoveries,
-                req_recovery_since_utc = rp?.RecoverySinceUtc,
                 req_exhausted = rp?.Exhausted,
                 last_ended_request_id = s.LastEndedRequestId,
                 last_ended_outcome = s.LastEndedOutcome?.ToString(),
@@ -193,8 +191,6 @@ namespace Kean.Domain.Kernel.Services
                     r.req_request_id,
                     geo.Global(r.req_goal_layer ?? r.last_layer, r.req_goal_cell_idx ?? 0),
                     r.req_best_distance ?? 0,
-                    r.req_no_progress ?? 0,
-                    Utc(r.req_recovery_since_utc),
                     r.req_exhausted ?? false);
             ResidualRecord? residual = r.residual_route_id == null ? null
                 : new ResidualRecord(Ref(r.residual_route_id)!, r.residual_confirmed ?? 0, r.residual_granted ?? 0);
@@ -439,10 +435,8 @@ namespace Kean.Domain.Kernel.Services
             timer_retries = 0,
             manual_required = c.ManualRequired,
             continuation_id = c.ContinuationId,
-            eligible_since_utc = c.EligibleSinceUtc,
             accepted_at_utc = null,
             submitted_at_utc = c.Job.Key.OrderTimeUtc,
-            queue_deadline_utc = c.TripDeadlineUtc,
         };
 
         internal static bool SameIntent(VehicleIntentModel a, VehicleIntentModel b) =>
@@ -469,8 +463,6 @@ namespace Kean.Domain.Kernel.Services
             new JobContext(x.job_id, new OrderKey(x.priority, Utc(x.order_time_utc), x.rms_id), x.job_key_version, x.request_id, x.claim_version),
             x.temp_route_id!,
             x.continuation_id,
-            Utc(x.queue_deadline_utc),
-            Utc(x.eligible_since_utc),
             x.manual_required);
 
         // ==================== lease ====================

@@ -186,6 +186,7 @@ internal sealed class PathPlanner {
         public Node? Parent; public MoveAction? ActionIn; public int ActionTicks; public IReadOnlyList<Resource>? NeedsIn;
         public List<(Node Point, int Ticks)>? Consumed;   // yzc: 生成本节点时从递延段取用的等待（分配到哪个停稳点、几拍）
         public bool Dead;            // yzc: 被后来的标签支配，出队时跳过
+        public bool MustRide;        // 从本层开进提升机格：下一步只能乘梯换层，不能穿过去
         public bool AtStart;         // yzc: 【章节9.2】还没离开过起点格（根节点及其原地动作子节点）；起点豁免只对这一段生效（§7.3 "到首次离开该格为止"）
     }
 
@@ -249,8 +250,9 @@ internal sealed class PathPlanner {
             return Math.Max(hd, ht) * tickSec;
         }
 
+        var lifts = map.LiftCells();
         var open = new PriorityQueue<Node, (double F, int Moves)>();
-        var labels = new Dictionary<(int, TravelAxis, bool, int, int, bool), List<Node>>();   // yzc: 【章节9.2】键带 AtStart，豁免段与离开后再回来的标签互不支配
+        var labels = new Dictionary<(int, TravelAxis, bool, int, int, bool, bool), List<Node>>();   // yzc: 【章节9.2】键带 AtStart，豁免段与离开后再回来的标签互不支配
         bool limitHit = false, hitHorizon = false, blocked = false;
 
         var root = new Node {
@@ -283,6 +285,7 @@ internal sealed class PathPlanner {
                 if (noDetour && opt.Action.Kind == MoveKind.ChangeLayer && opt.Next.Layer != goalLayer) { blocked = true; continue; }
                 int next = opt.Next.CellIdx;
                 bool inPlace = next == cur.Cell;
+                if (cur.MustRide && !inPlace && opt.Action.Kind != MoveKind.ChangeLayer) continue;
                 // yzc: #27 Rolling 只能立即同向直行：不换向、不折返、不做原地动作
                 if (!cur.Stopped && (inPlace || opt.Action.Kind != MoveKind.MoveStraight || !SameDirection(map, cur.PrevCell, cur.Cell, next))) continue;
                 if (dist[next] >= DistanceCache.Unreachable) continue;
@@ -352,10 +355,11 @@ internal sealed class PathPlanner {
             var child = new Node {
                 Cell = next, Axis = opt.Next.Axis, Stopped = !rolling, T = A, IvEnd = iv,
                 PrevCell = rolling ? cur.Cell : -1,
-                G = cur.G + (waitTicksCost + n) * tickSec + Against(view, cur.Cell, next),
+                G = cur.G + (waitTicksCost + n) * tickSec + Extra(view, cur.Cell, next),
                 Moves = cur.Moves + 1,
                 Parent = cur, ActionIn = act, ActionTicks = n, NeedsIn = opt.Needs,
                 Consumed = consumed,
+                MustRide = lifts.Contains(next) && (next == cur.Cell ? cur.MustRide : opt.Action.Kind != MoveKind.ChangeLayer),
                 AtStart = atStart,   // yzc: 【章节9.2】原地动作仍在起点豁免段内
             };
             // yzc: 停稳到达的格成为新的递延等待点（单价 w(next)，容量先放到时域，下一条边再按本格区间端点截断）
@@ -375,7 +379,7 @@ internal sealed class PathPlanner {
         }
     }
 
-    private static (int, TravelAxis, bool, int, int, bool) Key(Node n) => (n.Cell, n.Axis, n.Stopped, n.IvEnd, n.Stopped ? -1 : n.PrevCell, n.AtStart);   // yzc: 【章节9.2】带 AtStart
+    private static (int, TravelAxis, bool, int, int, bool, bool) Key(Node n) => (n.Cell, n.Axis, n.Stopped, n.IvEnd, n.Stopped ? -1 : n.PrevCell, n.AtStart, n.MustRide);   // yzc: 【章节9.2】带 AtStart
 
     /// <summary>yzc: #27 prev→cur 与 cur→next 是否同向（坐标差符号相同）；prev 为 -1 时视为不同向</summary>
     // shk：多层：按本层格号比较方向（跨层的一对格不会同向）【迁移方案§2.3.10】
@@ -520,7 +524,7 @@ internal sealed class PathPlanner {
             if (!needs.Any(x => x.Step == 1 && x.Resource == res)) needs.Add(new ResourceNeed(1, res));
         }
         double duration = (arrive[k] - startTick) * tickSec;
-        double cost = duration + waitPenalty * tickSec + path.Skip(1).Sum(n => Against(view, n.Parent!.Cell, n.Cell));
+        double cost = duration + waitPenalty * tickSec + path.Skip(1).Sum(n => Extra(view, n.Parent!.Cell, n.Cell));
         if (!(Math.Abs(cost - goal.G) < 1e-6)) throw new PlannerInvariantException("顺推代价与搜索代价不一致");   // yzc: 编排层：规划器自检失败抛异常（不用 Debug.Assert 直接终止进程），由 SiteRuntime.PlanRoute 告警并按规划失败处理
         return new Route(routeId, poses, actions, windows, needs,
             TotalDuration: duration,
@@ -528,8 +532,9 @@ internal sealed class PathPlanner {
             Success: true);
     }
 
-    /// <summary>软单向：逆向走一步多算的秒数（只影响选哪条路，不影响时间）</summary>
-    private static double Against(PlanningView view, int from, int to) => view.Against?.GetValueOrDefault((from, to)) ?? 0;
+    /// <summary>走这一步多算的秒数，只影响选哪条路，不影响时间：软单向逆着走的；别的车正要走的格，差不多远时就分开走，不全挤在最短那条上</summary>
+    private static double Extra(PlanningView view, int from, int to) =>
+        (view.Against?.GetValueOrDefault((from, to)) ?? 0) + (from != to && view.IsShared(to) ? view.SpreadSeconds : 0);
 
     /// <summary>shk：全局格号所属的提升机编号（不属于任何提升机返回 null）</summary>
     private static int? LiftAt(SiteMap map, int cell) {

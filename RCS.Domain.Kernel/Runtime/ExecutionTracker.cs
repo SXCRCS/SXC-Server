@@ -438,7 +438,7 @@ internal sealed class ExecutionTracker
 
     /// <summary>
     /// yzc: 【章节8.4-Shk-执行期占用】§9.4 收尾滞留：收尾中（路线已失败 / 拒绝 / 取消，无有效停稳证据）、手里已没有未走完的许可且一直不动——
-    /// yzc: 超过 ClosingStallTicks → Warning 告警 + 向适配层发一次取消要停稳证据（做得到的设备据此回报停稳步，内核照常按收回规则②采信）；
+    /// yzc: 超过 ClosingStallTicks → 只写日志（用户定）+ 向适配层发一次取消要停稳证据（做得到的设备据此回报停稳步，内核照常按收回规则②采信）；
     /// yzc: 再超 ClosingFaultTicks（附录 A #30）→ 转故障、占用冻结（原范围一格不缩）、Critical 告警转人工（人工登记位置是唯一出口）。
     /// yzc: 仍有未走完的许可 / 残余的，由停滞检测（DetectStalls）负责。
     /// yzc: 【章节10-Shk-指令与任务状态机】E-11：扩为"等停稳证据滞留"——收尾中与**已请求取消**同一套计时与处置（原来取消发出后设备不回停稳步，
@@ -452,7 +452,7 @@ internal sealed class ExecutionTracker
             string what = v.IsClosing ? "收尾" : "取消";
             if (!v.ClosingEvidenceRequested && now - since > _cfg.ClosingStallTicks) {
                 v.ClosingEvidenceRequested = true;
-                _journal.Raise(AlarmLevel.Warning, AlarmKind.VehicleStalled, v.RmsId,
+                _journal.Raise(AlarmLevel.Info, AlarmKind.VehicleStalled, v.RmsId,
                       $"车{v.RmsId} {what}滞留：路线 {r.RouteId} {what}中已 {now - since} 拍没有停稳证据（阈值 {_cfg.ClosingStallTicks}），占用保持，要求适配层补报停稳步");
                 _journal.Audit((seq, tick, utc) => new ClosingStalled(seq, tick, utc, v.RmsId, r.RouteId, since, OccSnapshot(v), false, $"{what}中：要求适配层补报停稳步"));
                 await _io.TryDeviceAsync(ct => _cmd.CancelRouteAsync(v.RmsId, v.RouteState?.CancelMode ?? CancelMode.FinishCurrentSegment, ct), "取消路线", AlarmKind.ReplanFailed, v.RmsId, ex => $"车{v.RmsId} {what}要证据的取消调用失败：{ex.Message}").ConfigureAwait(false);   // shk：限时调用设备端口，超时按结果未知走既有出口【迁移方案§5-C-1】

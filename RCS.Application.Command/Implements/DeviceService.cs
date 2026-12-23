@@ -18,6 +18,24 @@ namespace Kean.Application.Command.Implements
         INotification notification  // 总线通知
     ) : IDeviceService
     {
+
+
+        /*
+         *实现部分：获取任务 - [T_DEVICE_TASK] 表的任务指令生成作业
+         */
+        public async System.Threading.Tasks.Task GenerateInstruction()
+        {
+            var command = new AutoGenerateCommand();
+            await commandBus.Execute(command);
+            while (command.Next != null)
+            {
+                command = command.Next;
+                await commandBus.Execute(command);
+                notification.Clear();
+            }
+        }
+
+
         //public System.Threading.Tasks.Task InitClass1()
         //{
         //    return commandBus.Execute(new InitClass1Command()); 
@@ -188,20 +206,7 @@ namespace Kean.Application.Command.Implements
             return command.DeviceConnection.Close;
         }
 
-        /*
-         * 实现 Kean.Application.Command.Interfaces.IDeviceService.GenerateInstruction 方法
-         */
-        public async System.Threading.Tasks.Task GenerateInstruction()
-        {
-            var command = new AutoGenerateCommand();
-            await commandBus.Execute(command);
-            while (command.Next != null)
-            {
-                command = command.Next;
-                await commandBus.Execute(command);
-                notification.Clear();
-            }
-        }
+  
 
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.SendInstruction 方法

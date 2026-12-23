@@ -34,8 +34,9 @@ namespace Kean.Domain.Device.CommandHandlers
         IInstructionRepository instructionRepository    // 指令仓库
     ) : CommandHandler<AutoSendCommand>
     {
-        private const int NUMBER_MIN = 1001;  // 最小指令号
-        private const int NUMBER_MAX = 30000; // 最大指令号
+        // 指令号 3000~29000 循环使用，到上限回到 3000；1~1000 归换层（LiftChangeRows），1001~2999 归 CommonOption.GetRmsTaskNo
+        private const int NUMBER_MIN = 3000;  // 最小指令号
+        private const int NUMBER_MAX = 29000; // 最大指令号
 
         private static Dictionary<int, int> _oppositeRoute; // 反向路径
 
@@ -75,7 +76,6 @@ namespace Kean.Domain.Device.CommandHandlers
                             while (numbers.Contains(i.Number))
                             {
                                 // 则自增编号，达到最大值回到 NUMBER_MIN
-                                // shk：原来回到 1，而查重集合只收 >= NUMBER_MIN 的号，回绕后 1、2… 不查重，可能两条指令同号
                                 i.Number = i.Number >= NUMBER_MAX ? NUMBER_MIN : i.Number + 1;
                             }
                             // 3. 将分配的唯一编号加入已使用集合，标记为已占用

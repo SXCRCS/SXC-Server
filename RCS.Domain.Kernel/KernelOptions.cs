@@ -147,14 +147,8 @@ namespace Kean.Domain.Kernel
         /// <summary>有单派不出、仍有空闲车时的兜底重试间隔（拍）</summary>
         public int RetryWaitingTicks { get; set; } = 60;
 
-        /// <summary>空闲车占住任务起终点 / 挡住行驶中的车时，自动移到自由避让点</summary>
+        /// <summary>空闲车占住任务起终点、停在轨道或站台上时，自动移走</summary>
         public bool YieldIdleBlockers { get; set; } = true;
-
-        /// <summary>行驶中的车被空闲车挡住多少拍后，让空闲车移开</summary>
-        public int YieldHoldTicks { get; set; } = 5;
-
-        /// <summary>同一辆车两次让位的最小间隔（拍）</summary>
-        public int YieldCooldownTicks { get; set; } = 30;
 
         /// <summary>驮着货等的车挡住别的任务时，来车少等的秒数比它来回多跑的秒数多出这么多，才让它走开</summary>
         public double YieldGainSeconds { get; set; } = 10;

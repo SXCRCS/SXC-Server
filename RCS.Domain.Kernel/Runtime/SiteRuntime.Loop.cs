@@ -137,7 +137,7 @@ public sealed partial class SiteRuntime {
             catch (Exception ex) { error = ex; }
             finally {
                 _depth--;
-                try { await FinishOperationAsync().ConfigureAwait(false); }   // yzc: 【章节12-Shk-策略模块】E-13：处理内部收件箱 + 请求清扫（唯一出口）
+                try { await FinishOperationAsync(kind == KernelMessageKind.Query).ConfigureAwait(false); }   // yzc: 【章节12-Shk-策略模块】E-13：处理内部收件箱 + 请求清扫（唯一出口）
                 catch (Exception ex) { error ??= ex; }
             }
             pushes = TakePushes();

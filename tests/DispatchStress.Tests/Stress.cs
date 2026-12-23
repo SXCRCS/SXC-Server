@@ -63,6 +63,10 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
     private Fleet _fleet = null!;
     private readonly double _stationSeconds = extra.TryGetValue("stations", out var sec) ? double.Parse(sec!) : 0;   // 出口的货平均多少秒被取走；0 = 不模拟站台
 
+    private readonly int _batch = extra.TryGetValue("batch", out var b) ? int.Parse(b!) : 0;   // 同一条通道连着下几单（最多）；0 = 同一条通道隔若干单才再用
+
+    private readonly bool _dup = extra.ContainsKey("dup");
+
     private readonly Queue<(DateTime At, int Rms, int Lift, string Text)> _trace = new();
     private readonly HashSet<string> _dumped = [];
 
@@ -206,7 +210,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             Dispatch = d.Dispatch with
             {
                 K = o.K, KMax = Math.Max(o.K, o.KMax), RetryIncompleteTicks = o.RetryIncompleteTicks, RetryWaitingTicks = o.RetryWaitingTicks,
-                YieldIdleBlockers = o.YieldIdleBlockers, YieldHoldTicks = o.YieldHoldTicks, YieldCooldownTicks = o.YieldCooldownTicks, YieldGainSeconds = o.YieldGainSeconds,
+                YieldIdleBlockers = o.YieldIdleBlockers, YieldGainSeconds = o.YieldGainSeconds,
                 InOutRatio = InOutTurn.Parse(o.InOutRatio), MaxOutboundPerPort = _stationSeconds > 0 ? options.Port.MaxOutboundPerPort : 0,
             },
         }).Validate();
@@ -241,8 +245,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         for (; s < steps && _table.Count + _future.Count > 0; s++)
         {
             _clock.Advance(500);
-            for (int i = _future.Count - 1; i >= 0; i--)
-                if (_future[i].At <= _clock.UtcNow) { _table.Add(_future[i].Row); _future.RemoveAt(i); }
+            AddDue();
             if (scenario == "fault") InjectFault(s, liftOf);
             _fleet.Step();
             stations?.Watch(_fleet.Cars.Values, t => { if (!_fleet.Violations.Contains(t)) _fleet.Bad(t); });
@@ -306,7 +309,8 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                     if (s - still[c.Id].Step == 360 && active.TryGetValue(c.Id, out var js) && js.Kind != IntentKind.Charging && !liftOf.ContainsKey(c.Cell))
                         await DumpLayer(rt, c.Id, store, "停了 3 分钟");
                     if (s - still[c.Id].Step == 1200 && active.TryGetValue(c.Id, out var j) && j.Kind != IntentKind.Charging && ++stops > 0)
-                        Console.WriteLine($"[{s / 120} 分] 车{c.Id} 带着 {j.JobId}（{j.Status} 段{j.Segment} {_codes.CodeOf(j.Pickup.CellIdx)}→{_codes.CodeOf(j.Dropoff.CellIdx)}）在 {_codes.CodeOf(c.Cell)} 停了 10 分钟：{await Why(rt, c.Id)}");
+                        Console.WriteLine($"[{s / 120} 分] 车{c.Id} 带着 {j.JobId}（{j.Status} 段{j.Segment} {_codes.CodeOf(j.Pickup.CellIdx)}→{_codes.CodeOf(j.Dropoff.CellIdx)}）在 {_codes.CodeOf(c.Cell)} 停了 10 分钟：{await Why(rt, c.Id)}；在等 {(co.WaitsSnapshot().TryGetValue(j.JobId, out var why) ? $"{why.Code} {(why.Cell is int wc ? _codes.CodeOf(wc) : "")} 车{why.RmsId}" : "-")}"
+                            + (why?.Cell is int at ? "；相关的单 " + string.Join("、", store.All().Where(x => x.Kind == IntentKind.Transport && (x.Pickup.CellIdx == at || x.Dropoff.CellIdx == at)).Select(x => $"{x.JobId} {x.Status} {_codes.CodeOf(x.Pickup.CellIdx)}→{_codes.CodeOf(x.Dropoff.CellIdx)}{(co.WaitsSnapshot().TryGetValue(x.JobId, out var w2) ? " 等 " + w2.Code + " " + (w2.Cell is int c2 ? _codes.CodeOf(c2) : "") : "")}")) : ""));
                     if (s - still[c.Id].Step == 1200 && active.TryGetValue(c.Id, out var jh) && jh.Kind != IntentKind.Charging)
                         Console.WriteLine($"    占着终点的车：{await Holders(rt, store, jh.Segment == 1 ? jh.Pickup.CellIdx : jh.Dropoff.CellIdx)}");
                     if (s - still[c.Id].Step == 600 && liftOf.ContainsKey(c.Cell)) Dump(c.Id, LiftNo(c.Cell), $"车{c.Id} 在轿厢里停了 5 分钟", 8);
@@ -392,13 +396,23 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             int want = scenario == "skew" ? (l is 3 or 4 or 5 ? perLayer * 2 : perLayer / 3) : perLayer;
             int gap = Math.Min(15, lanes.Count / 2), tries = 0;
             var recent = new Queue<int>();
-            int n = 0;
+            int n = 0, run = 0, k = 0;
+            bool inbound = false;
+            var use = new bool?[lanes.Count];   // 连着下单时一条通道只入库或只出库：WMS 不会把还没出空的货位分给新单
+            if (_batch > 0) gap = Math.Min(gap, 3);
             while (n < want && tries++ < want * 50)
             {
-                bool inbound = _rnd.Next(2) == 0;
-                var can = Enumerable.Range(0, lanes.Count).Where(i => !recent.Contains(i) && (inbound ? full[i] < lanes[i].Count : full[i] > 0)).ToList();
-                if (can.Count == 0) continue;
-                int k = can[_rnd.Next(can.Count)], line = _stationSeconds > 0 ? (inbound ? new[] { 2, 7 } : [4, 9])[_rnd.Next(2)] : new[] { 2, 4, 7, 9 }[_rnd.Next(4)];   // 模拟站台时同现场：X2、X7 入库，X4、X9 出库
+                if (run > 0 && (inbound ? full[k] < lanes[k].Count : full[k] > 0)) run--;
+                else
+                {
+                    run = _batch > 0 ? _rnd.Next(_batch) : 0;
+                    inbound = _rnd.Next(2) == 0;
+                    var can = Enumerable.Range(0, lanes.Count).Where(i => !recent.Contains(i) && (inbound ? full[i] < lanes[i].Count : full[i] > 0) && (_batch == 0 || use[i] is null || use[i] == inbound)).ToList();
+                    if (can.Count == 0) { run = 0; continue; }
+                    k = can[_rnd.Next(can.Count)];
+                    use[k] = inbound;
+                }
+                int line = _stationSeconds > 0 ? (inbound ? new[] { 2, 7 } : [4, 9])[_rnd.Next(2)] : new[] { 2, 4, 7, 9 }[_rnd.Next(4)];   // 模拟站台时同现场：X2、X7 入库，X4、X9 出库
                 recent.Enqueue(k);
                 if (recent.Count > gap) recent.Dequeue();
                 var at = scenario switch
@@ -413,12 +427,21 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             counts.Add(n);
         }
         long no = 0;
-        foreach (var (at, from, to) in rows.OrderBy(r => r.At))
-        {
-            var row = new BusinessTask(++no, no, 1, 0, from, to, null, 1, at, 0, null);
-            if (at > t0) _future.Add((at, row)); else _table.Add(row);
-        }
+        foreach (var (at, from, to) in rows.OrderBy(r => r.At)) _future.Add((at, new BusinessTask(++no, no, 1, 0, from, to, null, 1, at, 0, null)));
+        AddDue();
         Console.WriteLine($"场景 {scenario}，种子 {seed}：{rows.Count} 单（每层 {string.Join("/", counts)}），每层约 {laneCount} 条货位巷道，初始有货 {_fleet.Goods.Count} 格");
+    }
+
+    /// <summary>到时间的单放进业务表。同一货位前一张出库单还没做完，后一张先不下：WMS 不会给还没入库的货下出库单；dup=1 不管这条</summary>
+    private void AddDue()
+    {
+        var open = _table.All().Select(r => r.StartCell).ToHashSet();
+        for (int i = 0; i < _future.Count;)
+        {
+            var (at, row) = _future[i];
+            if (at <= _clock.UtcNow && (open.Add(row.StartCell) || _dup || _map.Cells[Cell(row.StartCell)].Type != CellType.Cell)) { _table.Add(row); _future.RemoveAt(i); }
+            else i++;
+        }
     }
 
     /// <summary>货位只能沿 Y 进出：同一列连续的货位为一条巷道，从挨着轨道的一头进出（两头都通时只用 Y 小的一头），离进出口远的在前</summary>
@@ -435,7 +458,8 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                 while (At(x, y + 1) == CellType.Cell) y++;
                 var cells = Enumerable.Range(top, y - top + 1).Select(i => _map.GlobalOf(layer, i * _map.Width + x)).ToList();
                 if (cells.Any(keep.Contains)) continue;
-                if (At(x, top - 1) == CellType.Road) { cells.Reverse(); lanes.Add(cells); }
+                if (_batch > 0 && cells.Count > 1 && At(x, top - 1) == CellType.Road && At(x, y + 1) == CellType.Road) { lanes.Add(cells.Take(cells.Count / 2).Reverse().ToList()); lanes.Add(cells.Skip(cells.Count / 2).ToList()); }
+                else if (At(x, top - 1) == CellType.Road) { cells.Reverse(); lanes.Add(cells); }
                 else if (At(x, y + 1) == CellType.Road) lanes.Add(cells);
             }
         return lanes;

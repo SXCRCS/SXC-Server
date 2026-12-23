@@ -14,9 +14,15 @@ namespace Kean.Domain.Kernel.Runtime;
 // yzc: · 同一次操作里先离开又回到槽里（失败后自动重排、续程接上）不算结束，声明随操作收尾丢弃。
 public sealed partial class SiteRuntime {
 
-    /// <summary>yzc: 【章节12-Shk-策略模块】门锁内每次操作（写入口 / 上行事件 / 许可问询）的收尾：先处理收件箱，再做请求清扫（已关闭实例不做）</summary>
-    private async Task FinishOperationAsync() {
+    /// <summary>yzc: 【章节12-Shk-策略模块】门锁内每次操作（写入口 / 上行事件 / 许可问询）的收尾：先处理收件箱；有车刚停下来等就当场处理堵车；再做请求清扫（已关闭实例不做）</summary>
+    private async Task FinishOperationAsync(bool query) {
         await DrainInboxAsync().ConfigureAwait(false);
+        if (!query && !_disposed && _jams.AnyNewlyWaiting()) {
+            _depth++;
+            try { await _jams.ResolveAsync().ConfigureAwait(false); }
+            finally { _depth--; }
+            await DrainInboxAsync().ConfigureAwait(false);
+        }
         if (!_disposed) await _requests.SweepRequestsAsync().ConfigureAwait(false);
     }
 
@@ -66,6 +72,8 @@ public sealed partial class SiteRuntime {
     /// shk：续程 / 排队里的请求当场声明"已取消"；路线上的请求经取消属性唯一入口发取消，等路线终态再由唯一出口结束
     /// </summary>
     private async Task CancelSlotsAsync(VehicleRuntime v, Func<JobContext?, bool> match, string detail) {
+        // 车在层间线、轿厢里：先不动。撤销已经记在账本里，开出来以后由 RunHeldCancelsAsync 执行
+        if (_lifts.CancelWaits(v) && match(v.Route?.Job ?? v.Pending?.Job ?? v.Continuation?.Job)) return;
         if (v.Continuation is { } c && match(c.Job)) {
             RequestTracker.DeclareEnd(v, c.Job.RequestId, RequestOutcome.Cancelled, null, detail);
             if (!await _requests.ClearContinuationAsync(v, detail).ConfigureAwait(false)) return;   // shk：落库失败（已告警）：不继续，关闭未收尾，调用方稍后重调
@@ -84,6 +92,13 @@ public sealed partial class SiteRuntime {
         // shk：进展记账只剩已离开全部槽位的请求 → 一并结束（同人工取消）
         if (v.ReqProgress is { } q && !RequestTracker.SlotRequestIds(v).Contains(q.RequestId))
             await _requests.SetReqProgressAsync(v, null).ConfigureAwait(false);
+    }
+
+    /// <summary>补做当时因为车在层间线、轿厢里没执行的取消：车开出来了，就取消它身上已经撤销的请求（重启后也接着做）</summary>
+    private async Task RunHeldCancelsAsync() {
+        foreach (var v in _vehicles.Values.Where(v => v.Route is not null && !v.CancelRequested && !v.AwaitsIdle && !_lifts.CancelWaits(v)).ToList())
+            if (v.Route!.Job is { RequestId: string rid } job && _requests.Revoked(rid, job) is string why)
+                await CancelSlotsAsync(v, j => j?.RequestId == rid, why).ConfigureAwait(false);
     }
 
     private IReadOnlyDictionary<string, KernelRequestStatus> BuildRequestStatus(IReadOnlyList<string> ids) {

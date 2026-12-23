@@ -197,8 +197,7 @@ namespace Kean.Infrastructure.Repository
                 .Where(c => c.CONTROL_STATUS < 12)
                 .Select()
                 .ConfigureAwait(false);
-            return rows.Select(c => new OpenControl(c.CONTROL_ID, c.STOCK_BARCODE, c.START_DEVICE_CODE?.Trim(), c.END_DEVICE_CODE?.Trim(),
-                c.CONTROL_BEGIN_TIME ?? DateTime.MaxValue)).ToList();
+            return rows.Select(c => new OpenControl(c.CONTROL_ID, c.STOCK_BARCODE, c.START_DEVICE_CODE?.Trim(), c.END_DEVICE_CODE?.Trim())).ToList();
         }
 
         public async Task UpdateRemarksAsync(IReadOnlyList<(long TaskNo, string Remark)> items)

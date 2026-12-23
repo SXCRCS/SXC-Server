@@ -5,9 +5,9 @@ using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
-/// 避让（docs/避让综合设计.md）：选停点 RankSpots 是唯一的选点方法，空闲让位、驮货等待、满电离桩（派车层经 PickParking 调）和顶死退让（TryEvadeAsync）共用；
-/// 顶死 / 挂起超时时提交临时退让路线并记续程，临时路线结束后续程回原终点 RetryContinuations。
-/// 只在循环线程上调用；只依赖规划提交、请求记账、货位状态、资源账本 / 目录、内核日志 / 拍号，不回调上层领域服务（由活性模块调用）。
+/// 避让（docs/避让综合设计.md）：能让到哪、谁让最划算、怎么让过去；什么时候让由堵车处理（JamResolver）定。
+/// 选停点 RankSpots 是唯一的选点方法，空闲让位、驮货等待、满电离桩（派车层经 PickParking 调）和堵车让路共用；
+/// 让路的车有要去的地方时记续程，让完再回原终点 RetryContinuations。只在循环线程上调用，不回调上层领域服务。
 /// </summary>
 internal sealed class EvasionService
 {
@@ -22,6 +22,7 @@ internal sealed class EvasionService
     private readonly IReadOnlySet<int> _keyCells;
     private readonly HashSet<int> _liftCells;
     private readonly SpotMap _spots;
+    private readonly LiftZone _lifts;
     private readonly RoadSegments _segments;
     private readonly EvasionStats _stats;
     private readonly SiteTicks _ticks;
@@ -45,7 +46,8 @@ internal sealed class EvasionService
         _evasionCfg = ctx.EvasionCfg;
         _keyCells = ctx.KeyCells;
         _liftCells = ctx.Map.LiftCells();
-        _spots = new SpotMap(ctx.Map);
+        _spots = ctx.Spots;
+        _lifts = ctx.Lifts;
         _segments = new RoadSegments(ctx.Map, _spots);
         _stats = new EvasionStats(_segments);
         _ticks = ctx.Ticks;
@@ -57,9 +59,9 @@ internal sealed class EvasionService
 
     // ==================== 选停点 ====================
 
-    /// <summary>选点条件。Obstacles = 当障碍的格；Avoid = 另外不能停的格；ExcludeSoft = 不看这些车的预约（它们正等着本车让开）；GoalCell = 之后要去的终点；NearGoal = 驮着货等，停得离终点近；ShortStop = 顶死短停，允许停轨道；Gone = 当作已经开走的车（向外扩散试算用）</summary>
+    /// <summary>选点条件。Obstacles = 当障碍的格；Avoid = 另外不能停的格；ExcludeSoft = 不看这些车的预约（它们正等着本车让开）；GoalCell = 之后要去的终点；NearGoal = 驮着货等，停得离终点近；ShortStop = 顶死短停，允许停轨道；Gone = 当作已经开走的车（向外扩散试算用）；Relaxed = 别的办法都不行时的兜底：只避开 ExcludeSoft 那几台车的路，任务要用的通道、路口都可以临时停（层间线、禁停格、有别的车的通道照样不停）</summary>
     public sealed record SpotQuery(int? GoalCell = null, int? ConflictCell = null, IReadOnlySet<int>? Obstacles = null, IReadOnlySet<int>? Avoid = null,
-        IReadOnlySet<int>? ExcludeSoft = null, bool ShortStop = false, IReadOnlySet<int>? Gone = null, bool NearGoal = false);
+        IReadOnlySet<int>? ExcludeSoft = null, bool ShortStop = false, IReadOnlySet<int>? Gone = null, bool NearGoal = false, bool Relaxed = false);
 
     public sealed record Spot(int CellIdx, Route Route, PlanBasis Basis, SpotCost Cost);
 
@@ -67,12 +69,21 @@ internal sealed class EvasionService
     private sealed record Field(Pose Start, HashSet<int> Occupied, HashSet<int> NoStop, HashSet<int> OtherCells, HashSet<(int From, int To)> OtherMoves, List<int> OtherAt);
 
     /// <summary>
-    /// 给这台车选停点，按代价从小到大返回算得出路线的候选（一个都没有返回空）。
-    /// 先按 步数 + 停放 + 回程 粗算排序，再一批一批精算路线，一批里有能去的就停
+    /// 给这台车选停点，按代价从小到大返回算得出路线的候选（一个都没有返回空）。used = 不再选的点。
+    /// 先找别的货位；一个都去不了，才把预留货位算进来（用户 2026-12-22 定）。临时短停只剩轨道可停时，也让预留货位一起比
     /// </summary>
-    public List<Spot> RankSpots(VehicleRuntime v, SpotQuery q)
+    public List<Spot> RankSpots(VehicleRuntime v, SpotQuery q, Func<int, bool>? used = null)
     {
         var f = FieldOf(v, q);
+        var spots = Rank(v, q, f, c => used?.Invoke(c) != true && !Traffic.Reserved.Contains(c));
+        return Traffic.Reserved.Count == 0 || spots.Count > 0 && _map.Cells[spots[0].CellIdx].Type == CellType.Cell ? spots : Rank(v, q, f, c => used?.Invoke(c) != true);
+    }
+
+    /// <summary>
+    /// 先按 步数 + 停放 + 回程 粗算排序，再一批一批精算路线，一批里有能去的就停
+    /// </summary>
+    private List<Spot> Rank(VehicleRuntime v, SpotQuery q, Field f, Func<int, bool> allowed)
+    {
         var blocked = v.Load == LoadState.Loaded ? f.Occupied.Union(_goods.Loaded()).ToHashSet() : f.Occupied;
         double perCell = CellSeconds(v);
         int[]? toGoal = q.GoalCell is int g && _map.LayerOf(g) == f.Start.Layer ? _dist.Get(_map, _map.Layer, v.Model, g) : null;
@@ -83,7 +94,7 @@ internal sealed class EvasionService
             : (travel, Math.Max(0, toGoal[c] - toGoal[f.Start.CellIdx]) * perCell);
         SpotCost Cost(int c, double travel, double overlap) => Way(c, travel) is var w ? new SpotCost(w.Travel, w.Return, overlap, StopSeconds(c, f)) : null!;
         var ranked = v.Model.GenerateEvasionCandidates(_map, new EvasionRequest(f.Start, v.Load, v.Height, blocked))
-            .Where(c => StopReject(v, c.CellIdx, q, f) is null)
+            .Where(c => allowed(c.CellIdx) && StopReject(v, c.CellIdx, q, f) is null)
             .Select(c => (c.CellIdx, Rough: Cost(c.CellIdx, c.Hops * perCell, 0)))
             .OrderBy(x => x.Rough.Total).ThenBy(x => x.CellIdx).Take(_evasionCfg.MaxPlans).ToList();
         PlanBasis? shared = null;
@@ -103,14 +114,14 @@ internal sealed class EvasionService
         return [];
     }
 
-    private static double CellSeconds(VehicleRuntime v) =>
+    internal static double CellSeconds(VehicleRuntime v) =>
         v.Model.GetDuration(new MoveAction(MoveKind.MoveStraight), new MotionContext(TravelAxis.Main, v.Height, v.Load, false, v.TimingMultiplier)).TotalSeconds;
 
-    /// <summary>停放代价：轨道、预留货位、两头通的通道、待派任务的通道、周围的车</summary>
+    /// <summary>停放代价：轨道、两头通的通道、待派任务的通道、周围的车</summary>
     private double StopSeconds(int cell, Field f)
     {
         var (c, x) = (_evasionCfg, _map.Cells[cell]);
-        return (Traffic.Reserved.Contains(cell) ? -c.ReservedBonusSeconds : x.Type == CellType.Road ? c.TrackSeconds : _spots.IsThroughLane(cell) ? c.ThroughLaneSeconds : 0)
+        return (Traffic.Reserved.Contains(cell) ? 0 : x.Type == CellType.Road ? c.TrackSeconds : _spots.IsThroughLane(cell) ? c.ThroughLaneSeconds : 0)
             + (Traffic.Pending.Contains(cell) ? c.PendingLaneSeconds : 0)
             + f.OtherAt.Count(o => Math.Abs(_map.Cells[o].X - x.X) + Math.Abs(_map.Cells[o].Y - x.Y) <= 2) * c.NeighborSeconds;
     }
@@ -127,12 +138,12 @@ internal sealed class EvasionService
         foreach (var u in _vehicles.Values.Where(u => u != v && q.Gone?.Contains(u.RmsId) != true && (u.LastConfirmed.Layer == start.Layer || u.Route is not null || RequestTracker.WaitingGoal(u) is not null)))
         {
             occupied.UnionWith(u.OccupiedCells());
-            cells.UnionWith(RemainingCells(u));
+            cells.UnionWith(!q.Relaxed || q.ExcludeSoft?.Contains(u.RmsId) == true ? RemainingCells(u) : u.OccupiedCells());
             if (u.LastConfirmed.Layer == start.Layer) at.Add(u.LastConfirmed.CellIdx);
             if (u.Route is { } r && !u.IsFrozen)
                 for (int s = Math.Max(1, u.ConfirmedStep + 1); s <= r.LastStep; s++) moves.Add((r.Poses[s - 1].CellIdx, r.Poses[s].CellIdx));
         }
-        var noStop = new HashSet<int>(Traffic.Active);
+        var noStop = q.Relaxed ? new HashSet<int>() : new HashSet<int>(Traffic.Active);
         if (q.Avoid is not null) noStop.UnionWith(q.Avoid);
         // 通道一次只进一台车：别的车在里面、或还要经过，整条都不能停
         foreach (int c in cells) if (_catalog.Lanes.TryGet(c, out var lane, out _)) noStop.UnionWith(lane.Cells); else noStop.Add(c);
@@ -144,70 +155,80 @@ internal sealed class EvasionService
     {
         var m = _map.Cells[cell];
         if (cell == f.Start.CellIdx || cell == q.ConflictCell || cell == q.GoalCell) return "是起点 / 冲突格 / 原终点";
-        bool typeOk = m.Type == CellType.Cell || m.Type == CellType.Road && q.ShortStop && !_spots.IsJunction(cell) && !_spots.IsLiftLine(cell);
+        bool typeOk = m.Type == CellType.Cell || m.Type == CellType.Road && q.ShortStop && (q.Relaxed || !_spots.IsJunction(cell)) && !_spots.IsLiftLine(cell);
         if (!typeOk && !(Traffic.Reserved.Contains(cell) && m.Type is not (CellType.Wall or CellType.Charger))) return $"类型 {m.Type} 不能停，或是路口 / 层间线";
         if (v.Load == LoadState.Loaded ? m.LoadedNoEntry || _goods.GetCell(cell) : m.EmptyNoEntry) return "本车不能进";
         return ParkedReject(v, cell, f);
     }
 
-    /// <summary>停稳后占着的每一格都要满足的条件（停点和车尾）</summary>
+    /// <summary>停稳后占着的格要满足的条件</summary>
     private string? ParkedReject(VehicleRuntime v, int cell, Field f) =>
         _map.Cells[cell].NoStop || v.Load == LoadState.Loaded && _map.Cells[cell].LoadedNoStop ? "是禁停格"
         : _keyCells.Contains(cell) ? "是关键格"
         : f.Occupied.Contains(cell) ? "被别的车占用 / 隔离"
         : f.NoStop.Contains(cell) ? "别的车要走，或任务要用" : null;
 
-    /// <summary>最终停靠检查：按路线实际末步姿态求停靠占格（车尾也算时含驶入占格）逐格判。返回拒绝原因，null = 通过</summary>
+    /// <summary>最终停靠检查：路线末步那一格能不能停。只看脚下一格——停稳报完成后车尾就清掉了（RouteLifecycle.FinishRouteAsync），停在通道口、紧挨轨道的一格深预留点都不挡轨道。返回拒绝原因，null = 通过</summary>
     private string? FinalStopReject(VehicleRuntime v, Route r, SpotQuery q, Field f)
     {
         if (r.Poses.Count < 2) return "路线没有换格";
         int stop = r.Poses[r.LastStep].CellIdx;
-        if (StopReject(v, stop, q, f) is string bad) return $"停点 Cell{stop} {bad}";
-        if (_cfg.TailCells != TailCellMode.AlwaysOn) return null;
-        // 新路线第 0 步 = 旧路线已许可步，起点 Entry 取旧路线进入该步的占格（与合法停点表同一口径）
-        var entry = v.Route != null && v.GrantedStep >= 0 ? PermitService.EntryCells(v, v.Route, v.GrantedStep).ToList() : null;
-        foreach (int c in PermitService.EntryCells(v, r, r.LastStep, entry).Where(c => c != stop))
-            if (ParkedReject(v, c, f) is string tail) return $"停靠占格 Cell{c} {tail}";
-        return null;
+        return StopReject(v, stop, q, f) is string bad ? $"停点 Cell{stop} {bad}" : null;
     }
 
     /// <summary>停着没有目标的车 u 是不是被 v 堵在里面：现在哪儿也去不了，v 让开就能走</summary>
     public bool ShutInBy(VehicleRuntime u, VehicleRuntime v)
     {
-        if (u.IsFrozen || u.Route is not null || RequestTracker.WaitingGoal(u) is not null) return false;
+        if (u.IsFrozen || u.Route is not null || RequestTracker.WaitingGoal(u) is not null || Traffic.Pinned?.Contains(u.RmsId) == true) return false;
         var q = new SpotQuery(Avoid: _catalog.Lanes.TryGet(u.LastConfirmed.CellIdx, out var lane, out _) ? lane.Cells.ToHashSet() : null);
         return RankSpots(u, q).Count == 0 && RankSpots(u, q with { Gone = new HashSet<int> { v.RmsId } }).Count > 0;
     }
 
-    /// <summary>派车层给停着的车选一个久停的点（不停轨道）；选不出返回 null</summary>
-    public int? PickParking(int rmsId, SpotQuery q)
+    /// <summary>派车层给停着的车选一个久停的点（不停轨道，只有驮着货停在层间线或路口、又没有空货位去的例外）；选不出返回 null。clearWay = 都去不了时，当能让开的车都让开了再选一次，去的路由堵车处理叫它们让出来</summary>
+    public int? PickParking(int rmsId, SpotQuery q, bool clearWay)
     {
         if (!_vehicles.TryGetValue(rmsId, out var v) || v.Route is not null || v.LastConfirmed is null) return null;
         var best = RankSpots(v, q).FirstOrDefault();
+        // 层间线要留给提升机和站台对接，路口要留给别的车过：没有空货位去的载货车先停到旁边不是路口的轨道，之后有空货位再挪过去
+        if (best is null && v.Load == LoadState.Loaded && (_spots.IsLiftLine(v.LastConfirmed.CellIdx) || _spots.IsJunction(v.LastConfirmed.CellIdx))) best = RankSpots(v, q with { ShortStop = true }).FirstOrDefault();
+        if (best is null && clearWay && _vehicles.Values.Where(u => u != v && u.LastConfirmed.Layer == v.LastConfirmed.Layer && CanStepAside(u)).Select(u => u.RmsId).ToHashSet() is { Count: > 0 } gone)
+            best = RankSpots(v, q with { Gone = gone }).FirstOrDefault();
         if (best is not null) EvasionLog(EvasionLogDetail.Summary, v, $"车{rmsId} 选停点 Cell{best.CellIdx}，代价 {best.Cost}");
         return best?.CellIdx;
     }
 
-    // ==================== 顶死 / 挂起超时：临时退让 ====================
+    // ==================== 堵车时让路 ====================
 
     /// <summary>这台车现在在做、或排着队的作业</summary>
     public static JobContext? JobOf(VehicleRuntime v) => v.ActiveJob ?? v.Pending?.Job ?? v.Continuation?.Job;
 
     /// <summary>退让结束后要去的终点；已经在临时退让中（续程未完成）就沿用最初的原终点，避免“退让的终点”被当成原终点</summary>
-    private static int GoalOf(VehicleRuntime v) =>
+    internal static int GoalOf(VehicleRuntime v) =>
         v.Route is not { } r ? RequestTracker.WaitingGoal(v)!.Value : v.Continuation?.GoalCell ?? v.ReqProgress?.GoalCell ?? r.Poses[r.LastStep].CellIdx;
 
     private bool HasGoal(VehicleRuntime v) => v.Route is not null || RequestTracker.WaitingGoal(v) is not null;
 
-    private static SpotQuery EvadeQuery(VehicleRuntime v, IEnumerable<int> obstacles, int? conflictCell, IReadOnlySet<int>? excludeSoft) =>
-        new(GoalOf(v), conflictCell, obstacles.ToHashSet(), ExcludeSoft: excludeSoft, ShortStop: true);
+    /// <summary>给 group 里别的车让路时的选点条件：它们都停着在等，占着的格当障碍，后面的预约不作数；有要去的地方的车只是短停，可以停轨道</summary>
+    private SpotQuery YieldQuery(VehicleRuntime v, IReadOnlyList<VehicleRuntime> group, bool relaxed) =>
+        new(HasGoal(v) ? GoalOf(v) : null, ConflictCellOf(v), HeldAgainst(v, group), ExcludeSoft: group.Where(u => u != v).Select(u => u.RmsId).ToHashSet(), ShortStop: relaxed || HasGoal(v), Relaxed: relaxed);
 
-    /// <summary>退让负担 R（秒，设计第 4 节）：几台车互相堵着时，R 最小的退；没有能退的点为无穷大</summary>
-    public double BurdenOf(VehicleRuntime v, IEnumerable<int> obstacles, int? conflictCell, IReadOnlySet<int>? excludeSoft)
+    /// <summary>一台车让到哪、它的退让负担</summary>
+    public sealed record Step(VehicleRuntime V, Spot Spot, double Burden);
+
+    /// <summary>v 自己能让到的点，负担小的在前；used = 这个场面下让过的点，不再选</summary>
+    public List<Step> OwnSpots(VehicleRuntime v, IReadOnlyList<VehicleRuntime> group, Func<VehicleRuntime, int, bool> used) =>
+        RankSpots(v, YieldQuery(v, group, false), c => used(v, c)).Select(s => new Step(v, s, BurdenOf(v, s))).ToList();
+
+    /// <summary>others 都停着不动时挡住 self 的格：占着的、通道里前后相邻的保护格（两台车在通道里不能挨着）、归它们的整条通道（一次只进一台）；self 自己压着的不算</summary>
+    public HashSet<int> HeldAgainst(VehicleRuntime self, IEnumerable<VehicleRuntime> others)
     {
-        return JobOf(v) is not null && RankSpots(v, EvadeQuery(v, obstacles, conflictCell, excludeSoft)).FirstOrDefault() is { } best ? BurdenOf(v, best) : double.PositiveInfinity;
+        var cells = others.Where(u => u != self).SelectMany(u => u.OccupiedCells().SelectMany(c => _catalog.Lanes.GuardOf(c).Append(c))
+            .Concat(_ledger.OwnedBy(u.RmsId).Where(l => l.Resource.Kind == ResourceKind.Lane).SelectMany(l => _catalog.CellsOf(l.Resource)))).ToHashSet();
+        cells.ExceptWith(self.OccupiedCells());
+        return cells;
     }
 
+    /// <summary>退让负担（秒，设计第 4 节）：几台车互相堵着时，负担最小的退</summary>
     private double BurdenOf(VehicleRuntime v, Spot best)
     {
         if (JobOf(v) is not { } job) return best.Cost.Total;   // 没有任务的空闲车
@@ -223,153 +244,122 @@ internal sealed class EvasionService
     }
 
     /// <summary>
-    /// 临时退让：绕行已失败后调用；预算由调用方计过一次（“重规划含临时退让”，不重复计）。起点始终是本车第 已许可步 步。
-    /// 只有“确定无副作用”的提交失败才换下一个候选；落库失败 / 结果不明停止本轮，下发结果未知按已提交处理。全程期限在接受时固定，写进续程记录。
-    /// 成功返回 true（临时路线已提交）
+    /// 让到选好的点。有要去的地方的车记续程，让完接着去原终点；没有任务的空闲车走到就算完。路线按现在的场上情况重算（选点时可能假设外面的车已走开）。
+    /// 返回路线有没有提交；下发结果未知按已提交处理
     /// </summary>
-    public async Task<bool> TryEvadeAsync(VehicleRuntime v, IEnumerable<int> obstacles, EvasionTrigger trig, string why, IReadOnlySet<int>? excludeSoft = null, Spot? only = null) {
-        int origGoal = GoalOf(v);
-        var q = EvadeQuery(v, obstacles, trig.ConflictCell, excludeSoft);
-        string head = $"车{v.RmsId} {why}（阻塞方 {(trig.BlockerRmsId is int b ? "车" + b : "无")}，冲突格 {(trig.ConflictCell is int cc ? "Cell" + cc : "无")}，原终点 Cell{origGoal}）";
-        var spots = only is null ? RankSpots(v, q) : [only];   // only = 向外扩散时已经选好的点：选的时候假设外面的车已走开，这里按现在的情况重算
-        foreach (var spot in spots) {
-            var (route, basis) = (spot.Route, spot.Basis);
-            // 选点期间可能跨拍，提交要求规划依据与提交同拍：按新依据重算本候选
-            if (only is not null || _ticks.Now != basis.BuiltAtTick) {
-                basis = _dispatch.MakePlanBasis(v, q.Obstacles, excludeSoft, spot.CellIdx);
-                route = _dispatch.PlanRoute(v, basis, spot.CellIdx, route.RouteId);
-                if (!route.Success) { EvasionLog(EvasionLogDetail.Full, v, $"{head}：候选 Cell{spot.CellIdx} 跨拍重算后不可行，放弃"); continue; }
-            }
-            if (await _dispatch.NewRouteIdAsync(v).ConfigureAwait(false) is not string newId) return false;
-            if (JobOf(v) is not { } job) return false;   // 缺作业键不提交
-            double tripTicks = Math.Max(route.TotalDuration * 1000.0 / _map.TickMs * _cfg.EvasionTripFactor, _cfg.EvasionTripMinTicks);
-            // 嵌套退让保留续程上已有的待人工标记（只有人工 ResumeRequest 才能清）
-            var cont = (v.Continuation ?? new ContinuationRecord(origGoal, job, newId)) with { TripDeadlineUtc = _clock.UtcNow + _requests.TicksToSpan(tripTicks), ManualRequired = v.Continuation?.ManualRequired ?? false };
-            // 没有路线的车：排队请求转成续程，退让结束后接着去原目标；最终停靠按提交时的场上情况再查一次
-            var intent = new CommitIntent(RoutePurpose.TemporaryEvasion, cont, v.Route == null ? null : v.Pending, "临时退让", FinalStop: rt => FinalStopReject(v, rt, q, FieldOf(v, q)));
-            var res = await _dispatch.CommitAndDispatchAsync(v, route with { RouteId = newId, Job = job }, basis, intent).ConfigureAwait(false);
-            switch (res.Outcome) {
-                case CommitOutcome.Committed:
-                case CommitOutcome.DispatchUnknown:
-                    v.EvadedAtTicks.RemoveAll(t => (_ticks.Now - t) * (long)_map.TickMs > 600_000);
-                    v.EvadedAtTicks.Add(_ticks.Now);
-                    _stats.Evaded(v, trig.ConflictCell ?? v.LastConfirmed.CellIdx, _map.Cells[spot.CellIdx].Type == CellType.Road || spot.Cost.Travel > _evasionCfg.ReserveNearSeconds, _ticks.Now);
-                    EvasionLog(EvasionLogDetail.Summary, v, $"{head}：临时退让已接受，到 Cell{spot.CellIdx}，代价 {spot.Cost}（{spots.Count} 个可行候选）"
-                        + $"{(res.Outcome == CommitOutcome.DispatchUnknown ? "；下发结果未知，按同一路线号重发对账" : "")}；退让完成后续程到 Cell{origGoal}");
-                    return true;
-                case CommitOutcome.PersistFailed:
-                    _journal.Raise(AlarmLevel.Warning, AlarmKind.EvasionFailed, v.RmsId, $"{head}：候选 Cell{spot.CellIdx} 落库失败，停止本轮避让：{res.Message}");
-                    return false;
-                default:
-                    EvasionLog(EvasionLogDetail.Full, v, $"{head}：候选 Cell{spot.CellIdx} 放弃——{res.Message}");
-                    break;
+    public async Task<bool> GoAsync(Step step, IReadOnlyList<VehicleRuntime> group, string why, bool relaxed = false)
+    {
+        var (v, spot, _) = step;
+        var q = YieldQuery(v, group, relaxed);
+        MoveResult res;
+        if (!HasGoal(v))
+        {
+            if (await _requests.NewRequestIdAsync(v).ConfigureAwait(false) is not string rid) return false;
+            // 驮着货等终点的车也会被叫来让路：照样按载货走，指令记在它那一单名下，之后核对“车停在上一条指令的终点”才对得上
+            var held = Traffic.Holding?.GetValueOrDefault(v.RmsId);
+            var job = new JobContext(held?.JobId, new OrderKey(-1, _clock.UtcNow, v.RmsId), RequestId: rid, ClaimVersion: held?.ClaimVersion, Loaded: v.Load == LoadState.Loaded);
+            res = await _dispatch.PlanAndDispatchAsync(v, spot.CellIdx, job, false, q.Obstacles, isReplan: false, q.ExcludeSoft, new CommitIntent(RoutePurpose.BusinessMove, null, null, "让路")).ConfigureAwait(false);
+        }
+        else
+        {
+            if (JobOf(v) is not { } job || await _dispatch.NewRouteIdAsync(v).ConfigureAwait(false) is not string routeId) return false;
+            var basis = _dispatch.MakePlanBasis(v, q.Obstacles, q.ExcludeSoft, spot.CellIdx);
+            var route = _dispatch.PlanRoute(v, basis, spot.CellIdx, routeId);
+            if (!route.Success) return false;
+            var cont = v.Continuation ?? new ContinuationRecord(GoalOf(v), job, routeId);
+            // 没有路线的车：排队请求转成续程；最终停靠按提交时的场上情况再查一次
+            var intent = new CommitIntent(RoutePurpose.TemporaryEvasion, cont, v.Route is null ? null : v.Pending, "临时退让", FinalStop: rt => FinalStopReject(v, rt, q, FieldOf(v, q)));
+            int at = ConflictCellOf(v) ?? v.LastConfirmed.CellIdx;
+            res = await _dispatch.CommitAndDispatchAsync(v, route with { Job = job }, basis, intent).ConfigureAwait(false);
+            if (res.Accepted)
+            {
+                v.EvadedAtTicks.RemoveAll(t => (_ticks.Now - t) * (long)_map.TickMs > 600_000);
+                v.EvadedAtTicks.Add(_ticks.Now);
+                _stats.Evaded(v, at, _map.Cells[spot.CellIdx].Type == CellType.Road || spot.Cost.Travel > _evasionCfg.ReserveNearSeconds, _ticks.Now);
             }
         }
-        _journal.Raise(AlarmLevel.Warning, AlarmKind.EvasionFailed, v.RmsId, $"{head}：找不到能退让的点，继续等待");
-        return false;
+        EvasionLog(res.Accepted ? EvasionLogDetail.Summary : EvasionLogDetail.Full, v, $"车{v.RmsId} {why}：让到 Cell{spot.CellIdx}，代价 {spot.Cost}：{res.Message}");
+        return res.Accepted;
     }
 
-    // ==================== 都退不了：向外一圈圈让（设计第 5 节）====================
-
-    /// <summary>一台车让到哪、它的退让负担</summary>
-    private sealed record Step(VehicleRuntime V, Spot Spot, double Burden);
+    // ==================== 叫别的车让（设计第 5 节）====================
 
     /// <summary>
-    /// 这几台车都没处退：找出挡住退路的车，让它们先走开。整组都有落脚点才执行，从最外面的车开始动；里面的车接着走，走不了就等下一轮（那时外面的已经让开）。
-    /// 返回有没有动起来；都不行就告警写明原因
+    /// 这组车自己让不开时，叫别的车先走：blockers 非空 = 挡住去路的就是它们，叫它们让；空 = 组里的车都没处退，让挡住退路的车从最外面开始依次让开，组里的车再退。
+    /// 整组都有落脚点才给步骤，先动的在前；没有办法时步骤为空，Reason 说明原因
     /// </summary>
-    public async Task<bool> EvadeOutwardAsync(IReadOnlyList<VehicleRuntime> stuck, string why)
+    public (IReadOnlyList<Step> Steps, string Reason) AskOthers(IReadOnlyList<VehicleRuntime> stuck, IReadOnlyList<VehicleRuntime> blockers, Func<VehicleRuntime, int, bool> used, bool relaxed)
     {
-        if (stuck.Count == 0) return false;
         var group = stuck.Select(v => v.RmsId).ToHashSet();
-        // 组里别的车都停着在等：占着的格当障碍，它们后面的预约不作数
-        HashSet<int> Cells(VehicleRuntime v) => stuck.Where(u => u != v).SelectMany(u => u.OccupiedCells()).ToHashSet();
-        HashSet<int> Others(VehicleRuntime v) => group.Where(id => id != v.RmsId).ToHashSet();
-        var blockedBy = new Dictionary<int, HashSet<int>>();
+        var blockedBy = stuck.ToDictionary(v => v.RmsId, _ => blockers.Select(u => u.RmsId).ToHashSet());
         int searches = 24;   // 一次最多选这么多次点，免得车多时算太久
-        var best = _evasionCfg.OutwardLayers <= 0 ? null : stuck.Where(v => JobOf(v) is not null && HasGoal(v)).Select(v => Outward(v, new HashSet<int>(), group, new HashSet<int>(), _evasionCfg.OutwardLayers, helping: false))
-            .Where(p => p is not null).OrderBy(p => p!.Sum(x => x.Burden)).FirstOrDefault();
-        if (best is null)
+        IEnumerable<List<Step>?> plans;
+        if (_evasionCfg.OutwardLayers <= 0) plans = [];
+        else if (blockers.Count > 0)
         {
-            foreach (var v in stuck) _stats.NoSpot(v, ConflictCellOf(v) ?? v.LastConfirmed.CellIdx);
-            _journal.Raise(AlarmLevel.Warning, AlarmKind.EvasionFailed, stuck[0].RmsId, $"车{string.Join("、", group.Order())} {why}：都退不了，向外 {_evasionCfg.OutwardLayers} 层也让不开，请人工处理："
-                + string.Join("；", stuck.Select(v => $"车{v.RmsId} 在 Cell{v.LastConfirmed.CellIdx}，" + (blockedBy.TryGetValue(v.RmsId, out var by) && by.Count > 0 ? $"退路被车{string.Join("、", by.Order())} 挡住{(by.Any(id => _vehicles[id].IsFrozen) ? "（有故障 / 离线的车）" : "")}" : "没有能停的格"))));
-            return false;
+            // 挡路的车让开整条去路；路上还有叫不动的车就不用折腾了
+            var way = stuck.SelectMany(RemainingCells).SelectMany(c => _catalog.Lanes.GuardOf(c).Append(c)).ToHashSet();
+            bool blocked = _vehicles.Values.Any(u => !group.Contains(u.RmsId) && u.IsFrozen && u.OccupiedCells().Overlaps(way));
+            plans = blocked || !blockers.All(CanStepAside) ? [] : blockers.Select(u => Outward(u, way, group, new HashSet<int>(), _evasionCfg.OutwardLayers, helping: true));
         }
-        EvasionLog(EvasionLogDetail.Summary, best[0].V, $"车{string.Join("、", group.Order())} {why}：都退不了，向外让：" + string.Join(" → ", best.Select(s => $"车{s.V.RmsId} 到 Cell{s.Spot.CellIdx}")));
-        for (int i = 0; i < best.Count; i++)
-        {
-            var (v, spot, _) = best[i];
-            if (!await _requests.RecoveryAllowedAsync(v, why).ConfigureAwait(false)) return i > 0;
-            v.LastReplanTick = _ticks.Now;
-            bool ok = HasGoal(v) ? await TryEvadeAsync(v, Cells(v), new EvasionTrigger(null, ConflictCellOf(v)), why, Others(v), spot).ConfigureAwait(false) : await StepAsideAsync(v, spot, Cells(v), Others(v), why).ConfigureAwait(false);
-            if (!ok) return i > 0;
-            if (HasGoal(v) && v.Continuation is not null) await _requests.CountRecoveryAsync(v).ConfigureAwait(false);
-        }
-        return true;
+        else plans = stuck.Where(v => JobOf(v) is not null && HasGoal(v) && !_lifts.Inside(v)).Select(v => Outward(v, new HashSet<int>(), group, new HashSet<int>(), _evasionCfg.OutwardLayers, helping: relaxed));
+        var best = plans.Where(p => p is not null).OrderBy(p => p!.Sum(x => x.Burden)).FirstOrDefault();
+        if (best is not null) return (best, "");
+        return ([], string.Join("；", stuck.Select(v => $"车{v.RmsId} 在 Cell{v.LastConfirmed.CellIdx}，" + (blockedBy[v.RmsId] is { Count: > 0 } by ? $"退路被车{string.Join("、", by.Order())} 挡住{(by.Any(id => _vehicles[id].IsFrozen) ? "（有故障 / 离线的车）" : "")}" : "没有能停的格"))));
 
         // v 让到哪、为它让路的车先让到哪（先动的在前）；taken = 前面的车要走、要停的格；fixedCars = 不能再叫它让的车；moved = 前面已经安排走开的车；helping = 是被叫来让路的，先看自己有没有地方去
         List<Step>? Outward(VehicleRuntime v, IReadOnlySet<int> taken, IReadOnlySet<int> fixedCars, IReadOnlySet<int> moved, int layers, bool helping)
         {
             if (searches-- <= 0) return null;
-            int layer = v.LastConfirmed.Layer;
-            SpotQuery Query(IReadOnlySet<int>? gone) => HasGoal(v) ? EvadeQuery(v, Cells(v), ConflictCellOf(v), Others(v)) with { Avoid = taken, Gone = gone } : new SpotQuery(Obstacles: Cells(v), Avoid: taken, ExcludeSoft: Others(v), Gone: gone);
-            if (helping && RankSpots(v, Query(moved)).FirstOrDefault() is { } direct) return [new Step(v, direct, BurdenOf(v, direct))];
+            List<Spot> Spots(IReadOnlySet<int> gone) => RankSpots(v, YieldQuery(v, stuck, relaxed) with { Avoid = taken, Gone = gone }, c => used(v, c));
+            if (helping && Spots(moved).FirstOrDefault() is { } direct) return [new Step(v, direct, BurdenOf(v, direct))];
             if (layers <= 0) return null;
-            var near = _vehicles.Values.Where(u => u != v && !fixedCars.Contains(u.RmsId) && !moved.Contains(u.RmsId) && u.LastConfirmed?.Layer == layer).ToList();
+            var near = _vehicles.Values.Where(u => u != v && !fixedCars.Contains(u.RmsId) && !moved.Contains(u.RmsId) && u.LastConfirmed.Layer == v.LastConfirmed.Layer).ToList();
             var gone = near.Where(CanStepAside).Select(u => u.RmsId).ToHashSet();
-            foreach (var spot in gone.Count == 0 ? [] : RankSpots(v, Query(gone.Union(moved).ToHashSet())).Take(3))
+            foreach (var spot in gone.Count == 0 ? [] : Spots(gone.Union(moved).ToHashSet()).Take(3))
             {
                 var way = spot.Route.Poses.SelectMany(p => _catalog.Lanes.GuardOf(p.CellIdx).Append(p.CellIdx)).ToHashSet();
                 var inWay = near.Where(u => gone.Contains(u.RmsId) && u.OccupiedCells().Overlaps(way)).OrderBy(u => u.RmsId).ToList();
-                if (!blockedBy.TryGetValue(v.RmsId, out var by)) blockedBy[v.RmsId] = by = new();
-                by.UnionWith(inWay.Select(u => u.RmsId));
+                BlockedBy(v).UnionWith(inWay.Select(u => u.RmsId));
                 var steps = new List<Step>();
-                var used = new HashSet<int>(taken); used.UnionWith(way);
+                var used2 = new HashSet<int>(taken); used2.UnionWith(way);
                 var held = new HashSet<int>(fixedCars) { v.RmsId };
                 var left = new HashSet<int>(moved);
                 foreach (var u in inWay)
                 {
                     if (left.Contains(u.RmsId)) continue;   // 给前面的车让路时已经安排走了
-                    if (Outward(u, used, held, left, layers - 1, helping: true) is not { } sub) { steps = null; break; }
+                    if (Outward(u, used2, held, left, layers - 1, helping: true) is not { } sub) { steps = null; break; }
                     steps!.AddRange(sub);
                     left.UnionWith(sub.Select(s => s.V.RmsId));
-                    used.UnionWith(sub.SelectMany(s => s.Spot.Route.Poses.Select(p => p.CellIdx)));
+                    used2.UnionWith(sub.SelectMany(s => s.Spot.Route.Poses.Select(p => p.CellIdx)));
                 }
                 if (steps is not null && inWay.Count > 0) { steps.Add(new Step(v, spot, BurdenOf(v, spot))); return steps; }
             }
-            // 故障、离线的车不参与，只写进告警
-            var frozen = near.Where(u => u.IsFrozen).Select(u => u.RmsId).ToHashSet();
-            if (frozen.Count > 0 && searches-- > 0 && RankSpots(v, Query(near.Select(u => u.RmsId).Union(moved).ToHashSet())).FirstOrDefault() is { } ideal)
+            // 故障、离线的车不参与，只写进日志
+            if (near.Any(u => u.IsFrozen) && searches-- > 0 && Spots(near.Select(u => u.RmsId).Union(moved).ToHashSet()).FirstOrDefault() is { } ideal)
             {
                 var way = ideal.Route.Poses.Select(p => p.CellIdx).ToHashSet();
-                if (!blockedBy.TryGetValue(v.RmsId, out var by)) blockedBy[v.RmsId] = by = new();
-                by.UnionWith(near.Where(u => u.OccupiedCells().Overlaps(way)).Select(u => u.RmsId));
+                BlockedBy(v).UnionWith(near.Where(u => u.OccupiedCells().Overlaps(way)).Select(u => u.RmsId));
             }
             return null;
         }
+        HashSet<int> BlockedBy(VehicleRuntime v) => blockedBy.TryGetValue(v.RmsId, out var by) ? by : blockedBy[v.RmsId] = new();
     }
 
-    /// <summary>能叫它让路：停着没事的车、排着队的车、停在许可末端等别人的车；在桩上、正在取放货、收尾、故障离线的不行</summary>
+    /// <summary>能叫它让路：停着没事的车、排着队的车、停在许可末端等别人的车；在桩上、进了层间线或轿厢还有地方要去、正在取放货、收尾、故障离线的，派车层说不能动的都不行</summary>
     private bool CanStepAside(VehicleRuntime v) =>
-        !v.IsFrozen && !v.CancelRequested && v.Residual is null && RouteDispatcher.CommitBlockedReason(v) is null && _map.Cells[v.LastConfirmed.CellIdx].Type != CellType.Charger
-        && (v.Route is { } r ? LivenessMonitor.IsWaiting(v) && v.GrantedStep < r.LastStep && v.ActiveJob is not null
-            : v.State == VehicleState.Idle && !(v.ServiceClaim is { } sc && !_requests.IsFenced(sc.JobId, sc.ClaimVersion)));
+        !v.IsFrozen && !v.CancelRequested && v.Residual is null && RouteDispatcher.CommitBlockedReason(v) is null && _dispatch.CanReplace(v) && !_lifts.Inside(v)
+        && _map.Cells[v.LastConfirmed.CellIdx].Type != CellType.Charger && !_liftCells.Contains(v.LastConfirmed.CellIdx)
+        && (v.Route is { } r ? v.IsHalted && v.GrantedStep < r.LastStep && v.ActiveJob is not null : v.State == VehicleState.Idle && !Busy(v) && Traffic.Pinned?.Contains(v.RmsId) != true);
 
-    /// <summary>没有任务的空闲车给别人让路：内核直接派它去停点，走到就算完，不用回来</summary>
-    private async Task<bool> StepAsideAsync(VehicleRuntime v, Spot spot, IEnumerable<int> obstacles, IReadOnlySet<int> others, string why)
-    {
-        if (await _requests.NewRequestIdAsync(v).ConfigureAwait(false) is not string rid) return false;
-        var job = new JobContext(null, new OrderKey(-1, _clock.UtcNow, v.RmsId), RequestId: rid);
-        var res = await _dispatch.PlanAndDispatchAsync(v, spot.CellIdx, job, false, obstacles, isReplan: false, others, new CommitIntent(RoutePurpose.BusinessMove, null, null, "让路")).ConfigureAwait(false);
-        EvasionLog(EvasionLogDetail.Summary, v, $"车{v.RmsId} {why}：给别的车让路，到 Cell{spot.CellIdx}：{res.Message}");
-        return res.Accepted;
-    }
+    /// <summary>停着，但正在取放货。取完货在等终点的不算</summary>
+    public bool Busy(VehicleRuntime v) => _requests.InService(v) && Traffic.Holding?.ContainsKey(v.RmsId) != true;
 
     // ==================== 避让统计、软单向（设计第 10 节）====================
 
     public void HeadOn(VehicleRuntime v) => _stats.HeadOn(ConflictCellOf(v) ?? v.LastConfirmed.CellIdx);
-    public void TrackStats() => _stats.Track(_vehicles.Values, _ticks.Now, _map.TickMs / 1000.0);
+    public void NoSpot(IEnumerable<VehicleRuntime> stuck) { foreach (var v in stuck) _stats.NoSpot(v, ConflictCellOf(v) ?? v.LastConfirmed.CellIdx); }
+    public void Track() => _stats.Track(_vehicles.Values, _ticks.Now, _map.TickMs / 1000.0, ConflictCellOf);
     public IReadOnlyList<SegmentStat> DrainStats() => _stats.Drain();
 
     /// <summary>启用这些单向路段（路段 → 是不是格号变大的方向），替换原来的</summary>
@@ -418,9 +408,8 @@ internal sealed class EvasionService
     /// yzc: 避让规格批次 A：
     /// yzc: · §16.4 内核接受续程 = 原子写组提交新的业务移动路线并同时清除续程槽（转移，不再先提交后单独清）；
     /// yzc: · §16.3 触发 = 场地有变化，或到了定时重试拍（场地没变也重试）；同一请求同一拍最多试一次；待人工的不再自动试；
-    /// yzc: · §16.2 续程成功提交计一次自动恢复（退一步→续回来→再退的循环会被预算截住）；
     /// yzc: · 已在原终点：空闲且无路线 / 残余（路线已凭停稳证据结束）= 业务段完成，清续程并记请求完成；
-    /// yzc: · 车型静态图确认不可达（NoPath）才终止并记原因；其余失败保留，由期限扫描兜底
+    /// yzc: · 车型静态图确认不可达（NoPath）才终止并记原因；其余失败保留，场上一变就重算
     /// </summary>
     public async Task RetryContinuationsAsync(int now, bool changed) {
         var list = _vehicles.Values.Where(v => v.Continuation != null)
@@ -429,19 +418,17 @@ internal sealed class EvasionService
             var c = v.Continuation!;
             if (c.ManualRequired || !RequestTracker.ContinuationEligible(v)) continue;
             if (v.LastConfirmed.CellIdx == c.GoalCell) {
-                if (await _requests.ClearContinuationAsync(v, null).ConfigureAwait(false) && c.Job.RequestId is string rid) await _requests.FinishRequestAsync(v, rid).ConfigureAwait(false);
+                if (await _requests.ClearContinuationAsync(v, null).ConfigureAwait(false) && c.Job.RequestId is string rid) RequestTracker.FinishRequest(v, rid);
                 continue;
             }
-            // 原终点上还停着别的车就先不回去：它可能在等提升机，按它的计划提前开回去只会又把出口堵上，来回几次就把恢复次数用完
+            // 原终点上还停着别的车就先不回去：它可能在等提升机，按它的计划提前开回去只会又把出口堵上
             if (_vehicles.Values.Any(u => u != v && u.OccupiedCells().Contains(c.GoalCell))) continue;
             if (!changed && now < v.NextRetryTick) continue;
             if (v.LastTrialTick == now) continue;
-            if (v.ReqProgress is { Exhausted: true }) continue;   // yzc: §16.2：自动恢复已停止（预算 / 时限），续程也是自动恢复，等人工
             v.LastTrialTick = now; v.NextRetryTick = now + _cfg.RetryEveryTicks;
             var res = await _dispatch.PlanAndDispatchAsync(v, c.GoalCell, c.Job, false, null, isReplan: false,
                                       intent: new CommitIntent(RoutePurpose.BusinessMove, null, v.Pending, "续程")).ConfigureAwait(false);
             if (res.Outcome is CommitOutcome.Committed or CommitOutcome.DispatchUnknown) {
-                await _requests.CountRecoveryAsync(v).ConfigureAwait(false);
                 _journal.Raise(AlarmLevel.Info, AlarmKind.EvasionContinuation, v.RmsId,
                       $"车{v.RmsId} 临时退让结束，续程到原终点 Cell{c.GoalCell}（请求 {c.Job.RequestId}）：{res.Message}");
             } else if (res.FailReason == RouteFailReason.NoPath) {
@@ -457,6 +444,3 @@ internal sealed class EvasionService
         _journal.Raise(detail == EvasionLogDetail.Full ? AlarmLevel.Debug : AlarmLevel.Info, AlarmKind.EvasionDecision, v.RmsId, msg);
     }
 }
-
-/// <summary>触发避让的上下文：谁挡住我、冲突格</summary>
-internal sealed record EvasionTrigger(int? BlockerRmsId, int? ConflictCell);

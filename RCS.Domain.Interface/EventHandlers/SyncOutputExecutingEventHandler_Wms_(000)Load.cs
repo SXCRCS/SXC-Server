@@ -8,7 +8,6 @@ namespace Kean.Domain.Interface.EventHandlers
 {
     /// <summary>
     /// 同步输出命令执行时，处理向 WMS 加载任务的接口
-    /// Update KUn 2.0 获取WMS任务 接口
     /// </summary>
     public sealed class SyncOutputExecutingEventHandler_Wms_Load(
         ICommandBus commandBus, // 命令总线

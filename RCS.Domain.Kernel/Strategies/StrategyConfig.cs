@@ -27,16 +27,12 @@ public sealed record DispatchConfig(
     // yzc: 【章节12-Shk-策略模块】§3.2/§3.3/ST-25：巷道只保留软约束（拍/每单位 LaneLoad，默认 0），只改排序、不改可行性；
     //      原 LaneAdmitPerRound / DualGapCells / LaneTokenTimeoutTicks（派车期巷道令牌）已按规格 §14 否决删除
     long LaneCongestionPenalty = 0,
-    int QueuedClaimTimeoutTicks = 60,
-    int RequestReconcileTimeoutTicks = 60,
     int AdmissionWaitLimitTicks = 1200,
     int Parallelism = 1,               // yzc: 试算并行度；配额先按行键/车号划定，结果与并行度无关（ST-5）
     DispatchBudget? Budget = null,
     int RetryIncompleteTicks = 10,     // 有单没试完（预算 / 搜索截断）时，隔多久再算一轮；车或任务有变化时立即算，不等它
     int RetryWaitingTicks = 60,        // 有单确定派不出且仍有空闲车时的兜底重试间隔
-    bool YieldIdleBlockers = true,     // 空闲车占住任务起终点 / 挡住行驶中的车时，自动移到自由避让点
-    int YieldHoldTicks = 5,            // 行驶中的车被空闲车挡住多久后让空闲车移开
-    int YieldCooldownTicks = 30,       // 同一辆车两次让位（含找不到停车点）的最小间隔
+    bool YieldIdleBlockers = true,     // 空闲车占住任务起终点、停在轨道或站台上时，自动移走（挡住别的车时由内核叫它让）
     double YieldGainSeconds = 10,      // 驮着货等的车挡住别的任务：来车少等的秒数比它来回多跑的秒数多出这么多，才让它走开；排队等出口时，能近这么多秒才换地方等
     (int In, int Out)? InOutRatio = null,   // 同层出入库都有活时按这个份额轮流派；null = 只按下单先后
     int MaxOutboundPerPort = 0)        // 每个出口同时最多几台车在途（派车起到放完为止）；0 = 不限
@@ -110,25 +106,13 @@ public sealed record LayerConfig(
     public IReadOnlyList<int> EffectiveReservedLayers => ReservedLayers is { Count: > 0 } r ? r : new[] { 1 };
 }
 
-public enum DeadlockLevel3Mode { RequestBusiness, AutoCancelRoute, Disabled }
-
-public sealed record DeadlockConfig(
-    bool Level2Enabled = false,        // yzc: 首版关闭，显式 Skipped → 级3/4
-    DeadlockLevel3Mode Level3Mode = DeadlockLevel3Mode.RequestBusiness,
-    int Level1GraceTicks = 20,         // yzc: 内核级1（逐台退让）尝试时间，超过仍成环视为级1失败
-    int BusinessReceiptTimeoutTicks = 60,
-    int CancelConfirmTimeoutTicks = 60,
-    int TotalWaitLimitTicks = 300,     // yzc: 独立总等待期限，不随环指纹/候选变化重置
-    int NoProgressBudgetTicks = 120);  // yzc: 原终点静态距离未创新低的最长时间
-
 public sealed record StrategyConfig(
     long Version,
     DispatchConfig Dispatch,
     ChargingConfig Charging,
-    LayerConfig Layer,
-    DeadlockConfig Deadlock)
+    LayerConfig Layer)
 {
-    public static StrategyConfig Default(long version = 1) => new(version, new DispatchConfig(), new ChargingConfig(), new LayerConfig(), new DeadlockConfig());
+    public static StrategyConfig Default(long version = 1) => new(version, new DispatchConfig(), new ChargingConfig(), new LayerConfig());
 
     /// <summary>yzc: 加载期硬校验（§9【新增】），不合法直接抛出，不运行期静默降级。</summary>
     public StrategyConfig Validate()
@@ -140,7 +124,7 @@ public sealed record StrategyConfig(
         Require(d.Wcross >= 0 && d.Wlate >= 0 && d.Wsoc >= 0 && d.LaneCongestionPenalty >= 0, "权重必须非负");
         Require(d.Parallelism >= 1, "并行度必须 ≥1");
         Require(d.DispatchEveryTicks >= 1, "DispatchEveryTicks 必须 ≥1");
-        Require(d.RetryIncompleteTicks >= 1 && d.RetryWaitingTicks >= 1 && d.YieldHoldTicks >= 0 && d.YieldCooldownTicks >= 1, "派车重试 / 让位间隔非法");
+        Require(d.RetryIncompleteTicks >= 1 && d.RetryWaitingTicks >= 1, "派车重试间隔非法");
         var c = Charging;
         // yzc: 电量软罚分按有效容量换算 SoC，与是否启用充电策略无关：Wsoc>0 就必须有正容量，否则 /0 → NaN/∞ → 负代价边，匹配器整轮抛异常
         Require(d.Wsoc == 0 || c.EffectiveCapacityWh > 0, "Wsoc>0 时 EffectiveCapacityWh 必须 >0");
@@ -166,7 +150,6 @@ public sealed record StrategyConfig(
             Require(l.MaxVehiclesPerLayer > 0 && l.MaxConcurrentMoves > 0, "自动调车的车数参数必须 >0");
             Require(l.EvalPeriodSeconds >= 1 && l.DebounceSeconds >= 0 && l.MinStaySeconds >= 0, "自动调车的周期 / 防抖 / 停留时间非法");
         }
-        Require(Deadlock.TotalWaitLimitTicks > 0 && Deadlock.BusinessReceiptTimeoutTicks > 0, "死锁期限必须 >0");
         return this;
     }
 

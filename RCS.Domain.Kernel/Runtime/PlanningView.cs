@@ -37,6 +37,11 @@ internal sealed class PlanningView {
     /// <summary>软单向：逆向的一步（从格、到格）→ 多算几秒；没有启用为 null</summary>
     public IReadOnlyDictionary<(int From, int To), double>? Against { get; init; }
 
+    /// <summary>别的车正要走的格</summary>
+    public bool IsShared(int cell) => _soft.ContainsKey(cell);
+    /// <summary>经过一个这样的格多算几秒；0 = 不分散</summary>
+    public double SpreadSeconds { get; init; }
+
     public PlanningView(IReadOnlyDictionary<int, VehicleRuntime> vehicles, ReservationTable table, ResourceLedger ledger,
                         KernelConfig cfg, int layer, int now, int selfRmsId, IEnumerable<int>? extraBlocked,
                         IReadOnlySet<int>? excludeSoftOf = null, int? footCell = null) {

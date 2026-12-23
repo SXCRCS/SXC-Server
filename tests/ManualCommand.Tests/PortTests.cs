@@ -30,8 +30,9 @@ static class PortTests
 
         // ---------- 放行 ----------
         check(PortGate.Drop(5, StationState.Ready, null) is null && PortGate.Drop(5, StationState.Ready, 7) is { Code: TaskWait.PortCar, RmsId: 7 }, "放行：站台能放、口里没有车才进");
-        check(PortGate.Drop(5, StationState.Goods, null) is { Code: TaskWait.PortGoods, NeedsHuman: false }, "放行：出口有货只提示，不算异常");
-        check(PortGate.Drop(5, StationState.Logic, null) is { NeedsHuman: true } && PortGate.Drop(5, StationState.Unreadable, null) is { NeedsHuman: true }, "放行：逻辑有货没清、站台读不到要人处理");
+        check(PortGate.Drop(5, StationState.Goods, null) is { Code: TaskWait.PortGoods }, "放行：出口有货，等取走");
+        check(PortGate.Drop(5, StationState.Logic, null) is { Code: TaskWait.PortLogic } && PortGate.Drop(5, StationState.Unreadable, null) is { Code: TaskWait.PortError }, "放行：逻辑有货没清、站台读不到分开提示");
+
 
         // ---------- 出入库轮流 ----------
         check(InOutTurn.Parse("2:1") == (2, 1) && InOutTurn.Parse(" 1 : 1 ") == (1, 1), "出入库比例：正确写法");

@@ -17,6 +17,15 @@ static void Check(bool ok, string what)
 }
 
 if (args is ["evasion"]) { await EvasionTests.RunAsync(Check); return; }   // 只跑避让这一组
+// 卡住测试：random 起始种子 结束种子 每层几台车 拍数 载货比例，数有几组卡住
+if (args is ["random", ..])
+{
+    int from = int.Parse(args[1]), to = int.Parse(args[2]), cars = int.Parse(args[3]), ticks = int.Parse(args[4]);
+    double share = double.Parse(args[5]);
+    var runs = await Task.WhenAll(Enumerable.Range(from, to - from + 1).Select(seed => Task.Run(() => EvasionTests.RandomRunAsync(seed, cars, ticks, share))));
+    Console.WriteLine($"{cars} 台车、载货比例 {share}：{runs.Length} 组，卡住 {runs.Count(r => r.Stuck > 0)} 组，到终点 {runs.Sum(r => r.Arrived)} 次，一趟最多让 {runs.Max(r => r.MostEvades)} 次，内核一拍最长 {runs.Max(r => r.MaxPumpMs):F0} 毫秒");
+    return;
+}
 
 var t0 = new DateTime(2026, 12, 18, 0, 0, 0, DateTimeKind.Utc);
 
@@ -220,6 +229,7 @@ string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => 
 }
 
 await ConfigTests.RunAsync(Check);
+DispatchTests.Run(Check);
 await KernelTests.RunAsync(Check);
 await StandoffTests.RunAsync(Check);
 await EvasionTests.RunAsync(Check);

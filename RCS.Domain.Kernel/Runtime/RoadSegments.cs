@@ -89,6 +89,7 @@ internal sealed class EvasionStats(RoadSegments segments)
     private readonly Dictionary<int, (int Segment, int First, int Last)> _on = new();   // 车 → 正在走的路段、进来的格、最近的格
 
     private readonly Dictionary<int, int> _noSpotAt = new();                           // 车 → 上次没处退时停的格
+    private int? _at;                                                                  // 上次看车的那一拍
 
     private void Add(int segment, Func<SegmentStat, SegmentStat> change) => _stats[segment] = change(_stats.GetValueOrDefault(segment) ?? new SegmentStat(segment));
 
@@ -109,14 +110,24 @@ internal sealed class EvasionStats(RoadSegments segments)
 
     public void HeadOn(int cell) => Add(segments.Of(cell), s => s with { HeadOn = s.HeadOn + 1 });
 
-    /// <summary>每拍看一眼车的位置：离开一个能设单向的路段时按进、出的格记方向；退让结束的记耽误秒数</summary>
-    public void Track(IEnumerable<VehicleRuntime> vehicles, int now, double tickSeconds)
+    /// <summary>
+    /// 每拍看一眼车：离开一个能设单向的路段时按进、出的格记方向；退让结束的记耽误秒数；停等记在它进不去的那一段，排队记在它停着的那一段。
+    /// 正在退让的已经算在耽误里，不再记。conflict = 被挡住的车要进、进不去的格
+    /// </summary>
+    public void Track(IEnumerable<VehicleRuntime> vehicles, int now, double tickSeconds, Func<VehicleRuntime, int?> conflict)
     {
+        double passed = (now - (_at ?? now)) * tickSeconds;
+        _at = now;
         foreach (var v in vehicles)
         {
             if (v.EvadeSince is var (at, since) && v.Continuation is null) { v.EvadeSince = null; Add(at, s => s with { DelaySeconds = s.DelaySeconds + (now - since) * tickSeconds }); }
             if (v.LastConfirmed is null) continue;
             int cell = v.LastConfirmed.CellIdx, segment = segments.Of(cell);
+            if (passed > 0 && v.EvadeSince is null)
+            {
+                if (v.IsHalted && v.HoldBlocker!.Blockers.Count > 0) Add(segments.Of(conflict(v) ?? cell), s => s with { HoldSeconds = s.HoldSeconds + passed });
+                else if (v.Route is null && RequestTracker.WaitingGoal(v) is not null) Add(segment, s => s with { QueueSeconds = s.QueueSeconds + passed });
+            }
             if (_on.TryGetValue(v.RmsId, out var on) && on.Segment == segment) { _on[v.RmsId] = on with { Last = cell }; continue; }
             if (on.First != on.Last && segments.CanBeOneWay(on.Segment)) Add(on.Segment, s => on.Last > on.First ? s with { Forward = s.Forward + 1 } : s with { Backward = s.Backward + 1 });
             _on[v.RmsId] = (segment, cell, cell);

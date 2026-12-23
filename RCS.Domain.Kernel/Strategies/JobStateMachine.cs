@@ -22,6 +22,9 @@ public static class JobRules
     /// <summary>活动认领 = 已认领且未完成 / 未回池（含 Closing / ManualRequired：关闭未确认前保留认领）</summary>
     public static bool IsActive(JobStatus s) => s is not (JobStatus.New or JobStatus.Completed or JobStatus.Cancelled);
 
+    /// <summary>已结束：完成或作废</summary>
+    public static bool IsFinished(JobStatus s) => s is JobStatus.Completed or JobStatus.Cancelled;
+
     // 充电作业号前缀：强制充满（充到 100% 才结束、期间不可被任务叫走）与普通充电按前缀区分，充电次数也据此从作业表统计
     public const string ChargePrefix = "CHG-";
     public const string FullChargePrefix = "CHG-F-";
@@ -44,6 +47,7 @@ public sealed class JobStateMachine
         IReadOnlyList<JobRecord> Sorted,
         IReadOnlyDictionary<string, int> PortRemaining);
 
+    private const int KeepFinishedTicks = 600;   // 已结束的作业在内存里留多少拍（1 拍 = 1 秒）：等业务行收完尾，过早清掉会把还没删的业务行当新单再派一次
     private readonly Dictionary<string, JobRecord> _jobs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _portCapacity;
     private readonly List<OutboxEvent> _outbox = new();
@@ -106,10 +110,14 @@ public sealed class JobStateMachine
         return new ReadSnapshot(byId, sorted, ports);
     }
 
+    /// <summary>加新作业。同号的旧作业已结束就替换（业务任务号会循环使用），认领版本接着旧的往上加，旧单的请求号和取放货指令不会被当成新单的</summary>
     public void Add(JobRecord job)
     {
-        if (!_jobs.TryAdd(job.JobId, job.Clone()))
-            throw new InvalidOperationException($"作业 {job.JobId} 已存在");
+        _jobs.TryGetValue(job.JobId, out var old);
+        if (old is not null && !JobRules.IsFinished(old.Status)) throw new InvalidOperationException($"作业 {job.JobId} 已存在");
+        var j = job.Clone();
+        j.ClaimVersion = old?.ClaimVersion ?? 0;
+        _jobs[job.JobId] = j;
     }
 
     public void Restore(JobRecord job) => _jobs[job.JobId] = job.Clone();
@@ -140,6 +148,8 @@ public sealed class JobStateMachine
         j.UnknownSinceTick = null;
         j.LostSinceTick = null;
         _outbox.Add(new OutboxEvent("JobClaimed", jobId, j.ClaimVersion, rmsId, j.RequestId, $"v{j.Version}"));
+        // 结束满 10 分钟的清出内存（库里还在），否则每次读写都要复制全部历史作业
+        foreach (var o in _jobs.Values.Where(o => JobRules.IsFinished(o.Status) && nowTick - o.StatusSinceTick > KeepFinishedTicks).ToList()) _jobs.Remove(o.JobId);
         return new ClaimResult(true, "ok", j.Version, j.ClaimVersion, j.RequestId);
     }
 

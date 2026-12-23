@@ -18,7 +18,12 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         public string from_code { get; set; }
         public string to_code { get; set; }
         public int evades { get; set; }
+        /// <summary>退让耽误的秒数：从开始退到接着去原终点</summary>
         public double delay_seconds { get; set; }
+        /// <summary>停等秒数：有路线，停下来等别的车</summary>
+        public double hold_seconds { get; set; }
+        /// <summary>排队秒数：没有路线，等路空出来</summary>
+        public double queue_seconds { get; set; }
         public int head_on { get; set; }
         /// <summary>附近没有空位可退的次数</summary>
         public int no_spot { get; set; }

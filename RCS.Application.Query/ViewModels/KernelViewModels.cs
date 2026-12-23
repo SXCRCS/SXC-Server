@@ -141,7 +141,10 @@ namespace Kean.Application.Query.ViewModels
         public string From { get; set; }
         public string To { get; set; }
         public int Evades { get; set; }
+        /// <summary>退让耽误、停等、排队的秒数，不重复算；总耽误 = 三项相加</summary>
         public double DelaySeconds { get; set; }
+        public double HoldSeconds { get; set; }
+        public double QueueSeconds { get; set; }
         public int HeadOn { get; set; }
         /// <summary>附近没有空位可退的次数</summary>
         public int NoSpot { get; set; }
@@ -152,11 +155,11 @@ namespace Kean.Application.Query.ViewModels
         public bool OneWay { get; set; }
         /// <summary>最近一天的建议："oneWay:起点>终点"、"stopped:起点>终点"、"reserve:格码"，分号隔开</summary>
         public string Advice { get; set; }
-        /// <summary>每天耽误的秒数，按日期先后</summary>
+        /// <summary>每天总耽误的秒数，按日期先后</summary>
         public IEnumerable<KernelEvasionDay> Days { get; set; }
     }
 
-    public sealed record KernelEvasionDay(DateTime Date, int Evades, double DelaySeconds);
+    public sealed record KernelEvasionDay(DateTime Date, double Seconds);
 
     /// <summary>调度内核人工操作记录查询视图</summary>
     public sealed class KernelUserOpView

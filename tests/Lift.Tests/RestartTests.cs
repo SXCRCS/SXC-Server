@@ -61,6 +61,37 @@ static class RestartTests
             check(await w.Until(() => w.Arrived), "等提升机时车故障：重新下单能换层做完" + w.Why());
         }
 
+        // 车停偏了报定位异常：内核停下这条路线、转故障；指令没结束时不能点自恢复；人用遥控开回码上复位后自动恢复
+        await using (var w = await World.NewAsync())
+        {
+            w.Car.Hold = true;
+            await w.SubmitAsync(World.G(1, 1));
+            check(await w.Until(() => w.Car.Pending != null), "定位异常：准备" + w.Why());
+            string? why = await w.SelfRecoverAsync();
+            check(why?.Contains("没结束的指令") == true && w.Car.Pending!.Kind == VehicleCommandKind.Move, "自恢复：原指令没结束时被拒，车没收到（" + why + "）" + w.Why());
+            w.Car.Lost = true;
+            await w.Steps(20);
+            check(await w.StateAsync() == VehicleState.Fault, "定位异常：车转故障，不再派车" + w.Why());
+            await w.Steps(200);
+            check(await w.StateAsync() == VehicleState.Fault && w.Car.Pending!.Kind == VehicleCommandKind.Move, "定位异常：内核不自己动车" + w.Why());
+            check(w.Logs.ToArray().Count(l => l.Contains("设备故障 Relocate")) == 1, "定位异常：车一直没动，同一个故障只报一次" + w.Why());
+            why = await w.SelfRecoverAsync();
+            check(why == null && w.Car.Pending!.Kind == VehicleCommandKind.SelfRecover, "自恢复：原指令结束后可以下发（接口保留）" + why + w.Why());
+        }
+        await using (var w = await World.NewAsync())
+        {
+            w.Car.Hold = true;
+            await w.SubmitAsync(World.G(1, 1));
+            await w.Until(() => w.Car.Pending != null);
+            w.Car.Lost = true;
+            await w.Steps(60);
+            w.Car.ResetAt(World.G(1, 3));
+            await w.Steps(30);
+            check(await w.StateAsync() == VehicleState.Idle, "定位异常：遥控开到码上复位后，内核自动登记位置并恢复空闲" + w.Why());
+            await w.SubmitAsync(World.G(1, 1), "REQ-2");
+            check(await w.Until(() => w.Car.Cell == World.G(1, 1)), "定位异常：恢复后能接新任务" + w.Why());
+        }
+
         // 不是换层的路线要开进提升机格（轿厢不在这一层，是空井道）：执行器拦下
         await using (var w = await World.NewAsync())
         {
@@ -277,6 +308,13 @@ static class RestartTests
             if (!r.Accepted && !r.Queued) throw new InvalidOperationException("移车没受理：" + r.Message);
         }
 
+        /// <summary>点自恢复；返回被拒原因，null = 已下发</summary>
+        public async Task<string?> SelfRecoverAsync()
+        {
+            try { await _gateway!.SendSelfRecoverAsync(1, 50); return null; }
+            catch (InvalidOperationException ex) { return ex.Message; }
+        }
+
         private async Task StepAsync()
         {
             _clock.Advance(500);
@@ -347,7 +385,7 @@ static class RestartTests
         private VehicleTaskResult _result = VehicleTaskResult.Success;
         public PlcSim Plc = null!;
         public volatile int Cell;
-        public volatile bool Hold, Drop, Faulty;
+        public volatile bool Hold, Drop, Faulty, Lost;   // Lost = 停偏了，读不到码，报定位异常
         public int Dropped;
         public string? Violation;
         public VehicleCommand? Pending { get; private set; }
@@ -366,6 +404,9 @@ static class RestartTests
             return Task.CompletedTask;
         }
 
+        /// <summary>人用遥控开到某格的码上，在车上复位</summary>
+        public void ResetAt(int cell) { lock (_lock) { Cell = cell; Pending = null; _taskNo = 0; _result = VehicleTaskResult.Success; Lost = Hold = false; } }
+
         public void Step()
         {
             lock (_lock)
@@ -383,7 +424,8 @@ static class RestartTests
         public VehicleStatus Status()
         {
             lock (_lock)
-                return new(++_seq, _taskNo, _result, Cell, Cell, Faulty ? VehicleRunState.Fault : Pending == null ? VehicleRunState.Ready : VehicleRunState.Busy, Pending != null,
+                return Lost ? new(++_seq, _taskNo, VehicleTaskResult.Relocate, null, Cell, VehicleRunState.Fault, false, LoadState.Empty, false, false, 80, [], 4, 5)
+                    : new(++_seq, _taskNo, _result, Cell, Cell, Faulty ? VehicleRunState.Fault : Pending == null ? VehicleRunState.Ready : VehicleRunState.Busy, Pending != null,
                     LoadState.Empty, false, false, 80, Faulty ? [7] : [], 0, 1);
         }
     }

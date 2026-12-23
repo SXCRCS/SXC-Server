@@ -21,10 +21,10 @@ VehicleView Car(LoadState load, bool idle, bool? carrying) =>
 Check(!ManualCargo.IsCarrying(Car(LoadState.Loaded, true, false)), "空车停在货物下方不算带货");
 Check(ManualCargo.IsCarrying(Car(LoadState.Loaded, false, null)) && ManualCargo.IsCarrying(Car(LoadState.Loaded, true, true)), "带货车识别为带货");
 Check(ManualCargo.RejectReason(true, true) != null && ManualCargo.RejectReason(true, false) == null && ManualCargo.RejectReason(false, true) == null, "已带货时拒绝再取货");
-Check(ManualCargo.CellLoadedAfter(true, false, LoadState.Loaded) == false, "取到货后该格改为无货");
-Check(ManualCargo.CellLoadedAfter(true, false, LoadState.Empty) == null, "空顶不改货位");
-Check(ManualCargo.CellLoadedAfter(false, true, LoadState.Empty) == true, "放货后该格改为有货");
-Check(ManualCargo.CellLoadedAfter(false, false, LoadState.Empty) == null, "空放不改货位");
+Check(ManualCargo.CellLoadedAfter(true, false, false) == false, "取到货后该格改为无货");
+Check(ManualCargo.CellLoadedAfter(true, false, true) == null, "空顶不改货位");
+Check(ManualCargo.CellLoadedAfter(false, true, false) == true, "放货后该格改为有货");
+Check(ManualCargo.CellLoadedAfter(false, false, false) == null, "空放不改货位");
 
 // ---------- 一键登记 ----------
 // 12 × 8 的通道图；1 正常空闲、2 人工停用、3 作业中、4 离线、5 位置不自洽被转维护、6 取消中
@@ -51,6 +51,8 @@ await rt.ManualAsync(new ManualCommand.CancelRoute(6, CancelMode.FinishCurrentSe
 Check((await View(5)).State == VehicleState.Maintenance, "5 号车位置不自洽，转维护");
 string route3 = (await View(3)).RouteId!;
 
+var busy = await rt.ManualAsync(new ManualCommand.RegisterAllPositions("测试", [1, 2, 3, 4, 5, 6]));
+Check(!busy.Accepted && busy.Message.Contains("车5：车正在动或处于手动") && busy.Message.Contains("车3：正在作业") && (await View(5)).State == VehicleState.Maintenance, "一键登记：正在动的车跳过，状态和占用不变");
 var result = await rt.ManualAsync(new ManualCommand.RegisterAllPositions("测试"));
 Console.WriteLine("  " + result.Message);
 Check(result.Accepted, "一键登记已执行");
@@ -103,9 +105,12 @@ Check((await View(6)) is { PendingRegisterCell: null } v6 && v6.State != Vehicle
     Check(Text(RouteFailReason.BlockedByFrozen) is var t && t.StartsWith("还没下发：车 1012") && t.Contains("04-08-03") && t.Contains("路被其他车占用或锁住") && !t.Contains("BlockedByFrozen"), "排队说明：写明还没下发和原因，不带英文代码");
     Check(Text(RouteFailReason.GoalOccupied).Contains("目标格被占用") && Text(RouteFailReason.None, "场地恢复中").Contains("场地恢复中"), "排队说明：目标被占用、其他原因照实写");
 }
+await JobRecordTests.RunAsync(Check);
+await PickupTests.CancelAsync(Check);
 await PickupTests.RunAsync(Check);
 await PickupTests.LaneAsync(Check);
 await PickupTests.PortsAsync(Check);
+await PickupTests.SwitchTwiceAsync(Check);
 PortTests.Run(Check);
 await LaneTests.RunAsync(Check);
 Console.WriteLine("人工命令检查通过。");

@@ -88,8 +88,6 @@ public record RequestProgressRecord(
     string RequestId,
     int GoalCell,
     int BestDistance,
-    int NoProgressRecoveries,
-    DateTime? RecoverySinceUtc,
     bool Exhausted);
 
 /// <summary>
@@ -141,8 +139,6 @@ public sealed record VehicleSnapshot(
 
 public record ContinuationRecord(int GoalCell, JobContext Job, string TempRouteId,
                                  string? ContinuationId = null,
-                                 DateTime? TripDeadlineUtc = null,
-                                 DateTime? EligibleSinceUtc = null,
                                  bool ManualRequired = false);
 
 public record PendingRecord(int GoalCell, JobContext Job, RouteFailReason LastReason,

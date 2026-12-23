@@ -25,14 +25,14 @@ public readonly record struct InOutTurn(double Owed, bool LastIn)
 
     /// <summary>
     /// jobs 已按优先级和时间排好：同优先级、同一层的出入库单在它们自己占的位置上交替，别的单不动。
-    /// 现在不能派的单（前置不满足）不参与，免得占着轮次
+    /// 现在不能派的单（前置不满足）不参与，免得占着轮次；last = 排在最后的单（通道里有车在忙），前面的轮完才轮到
     /// </summary>
-    public static List<StrategyJob> Order(IReadOnlyList<StrategyJob> jobs, (int In, int Out) ratio, IReadOnlyDictionary<int, InOutTurn>? turns)
+    public static List<StrategyJob> Order(IReadOnlyList<StrategyJob> jobs, (int In, int Out) ratio, IReadOnlyDictionary<int, InOutTurn>? turns, IReadOnlySet<string>? last = null)
     {
         var result = jobs.ToList();
         var now = turns is null ? new Dictionary<int, InOutTurn>() : new Dictionary<int, InOutTurn>(turns);
         foreach (var g in Enumerable.Range(0, jobs.Count).Where(i => jobs[i].PreconditionsMet && jobs[i].Flow != JobFlow.Other)
-                     .GroupBy(i => (jobs[i].Priority, jobs[i].Pickup.Layer)))
+                     .GroupBy(i => (jobs[i].Priority, jobs[i].Pickup.Layer, Last: last?.Contains(jobs[i].JobId) == true)))
         {
             var ins = new Queue<int>(g.Where(i => jobs[i].Flow == JobFlow.In));
             var outs = new Queue<int>(g.Where(i => jobs[i].Flow == JobFlow.Out));

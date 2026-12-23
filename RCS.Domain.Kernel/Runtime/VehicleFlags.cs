@@ -112,13 +112,11 @@ internal sealed class VehicleFlags
 
     /// <summary>
     /// yzc: 段许可更新 记录 / 清除挂起（唯一写 HoldBlocker 的地方）。b = null 表示清除；
-    /// yzc: 记挂起时同时退出待重评估（两套记账互斥）；阻塞位置与阻塞车不变时保留起始拍，挂起超时据此计算。
+    /// yzc: 记挂起时同时退出待重评估（两套记账互斥）。
     /// </summary>
     public void SetHold(VehicleRuntime v, PermitBlocker? b) {
         if (b == null) { v.HoldBlocker = null; return; }
         ClearPendingReeval(v);
-        if (v.HoldBlocker == null || v.HoldBlocker.Step != b.Step || v.HoldBlocker.BlockedByRmsId != b.BlockedByRmsId)
-            v.HoldSinceTick = _ticks.Now;
         v.HoldBlocker = b;
     }
 

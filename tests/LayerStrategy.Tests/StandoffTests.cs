@@ -56,12 +56,15 @@ static class StandoffTests
             await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, At(1, 2, 1), requestId: "IN");
             await s.AddAsync(1, At(1, 2, 2));
             await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(1, 9, 3), requestId: "OUT");
-            check(await s.UntilAsync(() => s.Cell(2) == At(1, 6, 1)), "退让后回去：外面的车已退开");
+            s.Hold.Add(1);   // 先不让里面的车走，免得外面的车当拍就回去
+            check(await s.UntilAsync(() => s.Cell(2) == At(1, 6, 2), 60), "退让后回去：外面的车已退开，停在紧挨轨道的格（停稳后不挡轨道）");
             s.Hold.Add(3);
             await s.AddAsync(3, At(1, 2, 1));
-            check((await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 3, At(2, 9, 3), requestId: "UP")).Accepted, "退让后回去：原终点上的车要乘提升机走，先等着");
-            await s.UntilAsync(() => false, 20);   // 不到续程期限（30 拍）；过了期限要靠车报空闲恢复，假车不报
-            check(s.Cell(2) == At(1, 6, 1), $"退让后回去：原终点上还停着车时不回去（车2 在 {s.Cell(2)}）{await s.WhyAsync()}");
+            var up = await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 3, At(2, 9, 3), requestId: "UP");
+            check(up.Accepted, $"退让后回去：原终点上的车要乘提升机走，先等着（{up.Message}）");
+            s.Hold.Remove(1);
+            await s.UntilAsync(() => false, 20);
+            check(s.Cell(2) == At(1, 6, 2), $"退让后回去：原终点上还停着车时不回去（车2 在 {s.Cell(2)}）{await s.WhyAsync()}");
             s.Hold.Clear();
             check(await s.UntilAsync(() => s.Cell(2) == At(1, 2, 1) && s.Cell(3) == At(2, 9, 3)), "退让后回去：它走了以后接着去原终点" + await s.WhyAsync());
         }
@@ -70,11 +73,68 @@ static class StandoffTests
         {
             await s.AddAsync(1, At(1, 2, 2));
             await s.AddAsync(2, At(1, 3, 3));
-            var a = await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(1, 9, 3), requestId: "OUT");
-            var b = await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, At(1, 2, 1), requestId: "IN");
-            check(a.Queued && b.Queued, "互相堵路：两台都在排队");
+            check((await s.SubmitAsync((1, At(1, 9, 3), "OUT"), (2, At(1, 2, 1), "IN"))).All(r => r.Queued), "互相堵路：两台都在排队");
             bool done = await s.UntilAsync(() => s.Cell(1) == At(1, 9, 3) && s.Cell(2) == At(1, 2, 1));
             check(done, $"互相堵路：一台先退开，两台都走到终点（车1 在 {s.Cell(1)}，车2 在 {s.Cell(2)}）{await s.WhyAsync()}");
+        }
+        // 前车占着提升机：后面的车等多久都不动，不换路、不让路
+        await using (var s = await Site.CreateAsync())
+        {
+            await s.AddAsync(1, At(1, 2, 2));
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(2, 9, 3), requestId: "UP1");
+            check(await s.UntilAsync(() => s.Cell(1) == At(1, 2, 0), 30), "等提升机：前车进了轿厢");
+            s.Hold.Add(1);
+            await s.AddAsync(2, At(1, 9, 3));
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, At(1, 2, 1), requestId: "IN");
+            await s.UntilAsync(() => false, 30);
+            var (at, logs) = (s.Cell(2), (await s.Runtime.QueryAsync()).Alarms.Count);
+            await s.UntilAsync(() => false, 60);
+            check(s.Cell(2) == at && at != At(1, 9, 3) && (await s.Runtime.QueryAsync()).Alarms.Count == logs, $"等提升机：前车占着提升机，后面的车等 60 拍也不动（车2 在 {s.Cell(2)}）" + await s.WhyAsync());
+            s.Hold.Clear();
+            check(await s.UntilAsync(() => s.Cell(2) == At(1, 2, 1)), "等提升机：前车一走就接着进");
+        }
+        // 进了轿厢才发现乘不过去（目标层的梯口还有车）：在轿厢里等，不换路开回来；那台车弄走了接着乘
+        await using (var s = await Site.CreateAsync())
+        {
+            await s.AddAsync(1, At(1, 2, 2));
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(2, 9, 3), requestId: "UP");
+            await s.AddAsync(3, At(2, 2, 0));
+            bool inside = await s.UntilAsync(() => s.Cell(1) == At(1, 2, 0), 30);
+            await s.UntilAsync(() => false, 60);
+            check(inside && s.Cell(1) == At(1, 2, 0) && (await s.Runtime.TakeJamsAsync()).Count == 0, $"轿厢里：乘不过去就在轿厢里等，不从原来那层开出来，任务也不放回（车1 在 {s.Cell(1)}）" + await s.WhyAsync());
+            await s.PlaceAsync(3, At(2, 6, 1));   // 人把车弄走
+            check(await s.UntilAsync(() => s.Cell(1) == At(2, 9, 3)) && s.Visited.SkipWhile(x => x.Cell != At(1, 2, 0)).Where(x => x.RmsId == 1).All(x => x.Cell == At(1, 2, 0) || x.Cell >= At(2, 0, 0)), $"轿厢里：堵路的车一走就接着乘，走到终点（车1 在 {s.Cell(1)}）" + await s.WhyAsync());
+        }
+        // 两层各有一台车停在同一台提升机的层间线里，要互换：后到的那单不接。没有单的那台开出来，先到的乘过去
+        await using (var s = await Site.CreateAsync())
+        {
+            await s.AddAsync(1, At(1, 2, 2));
+            await s.AddAsync(2, At(2, 2, 2));
+            await s.Runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.Lift(2), "测试：只留一台"));
+            int Goal(int id) => id == 1 ? At(2, 9, 3) : At(1, 9, 3);
+            var res = await s.SubmitAsync((1, Goal(1), "UP"), (2, Goal(2), "DOWN"));
+            int no = res[1].BlockedBy is null ? 1 : 2, yes = 3 - no;
+            check(res[no - 1].BlockedBy == yes && res[yes - 1].BlockedBy is null, $"两层互换：后到的不接（{res[no - 1].Message}）");
+            check(await s.UntilAsync(() => s.Cell(yes) == Goal(yes), 120), $"两层互换：先到的乘过去走到终点（车1 在 {s.Cell(1)}，车2 在 {s.Cell(2)}）" + await s.WhyAsync());
+            s.LiftDone(yes, 1);
+            check((await s.SubmitAsync((no, Goal(no), "AGAIN")))[0] is { BlockedBy: null } && await s.UntilAsync(() => s.Cell(no) == Goal(no), 120), $"两层互换：另一台再下单，也走到终点（车1 在 {s.Cell(1)}，车2 在 {s.Cell(2)}）" + await s.WhyAsync());
+        }
+        // 提升机已经给了要上来的车，出口的层间线里停着的车不能接要坐这台提升机的单
+        await using (var s = await Site.CreateAsync())
+        {
+            await s.AddAsync(1, At(1, 9, 3));
+            await s.AddAsync(2, At(2, 4, 2));
+            s.Hold.Add(1);
+            s.Hold.Add(2);
+            await s.AddAsync(3, At(2, 2, 2));
+            await s.Runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.Lift(1), "测试：只留一台"));
+            await s.PlaceAsync(2, At(2, 6, 1));
+            check((await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(2, 9, 3), requestId: "UP")).Accepted, "提升机给了下面的车");
+            await s.PlaceAsync(2, At(2, 4, 2));
+            var down = await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, At(1, 9, 3), requestId: "DOWN");
+            check(down is { Accepted: false, Queued: false, BlockedBy: 1 }, $"停在它出口层间线里的车，要坐同一台提升机的单先不接（{down.Message}）");
+            s.Hold.Clear();
+            check(await s.UntilAsync(() => s.Cell(1) == At(2, 9, 3), 120), $"里面没有单的车开出来，下面的车上来走到终点（车1 在 {s.Cell(1)}，车2 在 {s.Cell(2)}）" + await s.WhyAsync());
         }
         // 出口被一台不动的车堵住：同层移动只能排队，不能坐提升机从别的层绕过去
         await using (var s = await Site.CreateAsync())
@@ -94,6 +154,7 @@ static class StandoffTests
         public required HashSet<int> Lifts;
         public readonly List<(int RmsId, int Cell)> Visited = [];
         public readonly HashSet<int> Hold = [];   // 有许可也先不走的车
+        private readonly Dictionary<int, (Route Route, int At, int Granted)> _walking = [];   // 半路换了路线：先把旧路线已放行的格走完
         private readonly FakeVehicles _cars = new();
         private readonly FakeClock _clock = new();
         private SiteSnapshot _snap = null!;
@@ -114,6 +175,32 @@ static class StandoffTests
 
         public int Cell(int id) => _snap.Vehicles.Single(v => v.RmsId == id).LastConfirmed.CellIdx;
 
+        /// <summary>车离开层间线、换层结束，提升机放开（平时由执行器报）</summary>
+        public void LiftDone(int id, int lift) => _cars.LiftDone(id, lift);
+
+        /// <summary>人把车弄到别处，登记位置后重新上线</summary>
+        public async Task PlaceAsync(int id, int cell)
+        {
+            await Runtime.ManualAsync(new ManualCommand.RegisterPosition(id, cell));
+            _cars.Report(id, null, new Pose(cell / (W * H) + 1, cell, TravelAxis.Main));
+            _snap = await Runtime.QueryAsync();
+        }
+
+        /// <summary>几单同时下：都进了排队再处理堵车，不会前一单刚排上队就先叫后一台空闲的车让开</summary>
+        public async Task<MoveResult[]> SubmitAsync(params (int Id, int Goal, string Request)[] moves)
+        {
+            var res = await Task.WhenAll(moves.Select(m => Runtime.SubmitMoveAsync(MoveAdmission.Manual, m.Id, m.Goal, requestId: m.Request)));
+            _snap = await Runtime.QueryAsync();
+            Remember();
+            return res;
+        }
+
+        private void Remember()
+        {
+            foreach (var v in _snap.Vehicles.Where(v => v.RouteId is not null && !(_walking.TryGetValue(v.RmsId, out var w) && w.Route.RouteId != v.RouteId && w.At < w.Granted)))
+                _walking[v.RmsId] = (_snap.Routes.First(r => r.Route.RouteId == v.RouteId).Route, v.ConfirmedStep, v.GrantedStep);
+        }
+
         public async Task AddAsync(int id, int cell)
         {
             var pose = new Pose(cell / (W * H) + 1, cell, TravelAxis.Main);
@@ -128,9 +215,19 @@ static class StandoffTests
             for (int i = 0; i < ticks && !done(); i++)
             {
                 _clock.Advance(1000);
-                foreach (var v in (await Runtime.QueryAsync()).Vehicles.Where(v => v.RouteId is not null && !Hold.Contains(v.RmsId)).ToList())
+                foreach (int id in _snap.Vehicles.Select(v => v.RmsId).ToList())
                 {
-                    var route = (await Runtime.QueryAsync()).Routes.First(r => r.Route.RouteId == v.RouteId).Route;
+                    _snap = await Runtime.QueryAsync();
+                    var v = _snap.Vehicles.Single(v => v.RmsId == id);
+                    if (v.RouteId is null || Hold.Contains(id)) continue;
+                    var route = _snap.Routes.First(r => r.Route.RouteId == v.RouteId).Route;
+                    if (_walking.TryGetValue(v.RmsId, out var old) && old.Route.RouteId != v.RouteId && old.At < old.Granted)
+                    {
+                        _cars.Report(v.RmsId, old.Route.RouteId, old.Route.Poses[old.At + 1]);
+                        Visited.Add((v.RmsId, old.Route.Poses[old.At + 1].CellIdx));
+                        _walking[v.RmsId] = old with { At = old.At + 1 };
+                        continue;
+                    }
                     if (v.ConfirmedStep < v.GrantedStep)
                     {
                         var to = route.Poses[v.ConfirmedStep + 1];
@@ -138,9 +235,12 @@ static class StandoffTests
                         Visited.Add((v.RmsId, to.CellIdx));
                     }
                     else if (v.ConfirmedStep == route.LastStep) _cars.Finish(v.RmsId, route.RouteId, route.LastStep);
+                    _snap = await Runtime.QueryAsync();
+                    Remember();
                 }
                 await Runtime.PumpAsync();
                 _snap = await Runtime.QueryAsync();
+                Remember();
             }
             return done();
         }
@@ -162,6 +262,8 @@ static class StandoffTests
         public Task InvalidateCommandsAsync(int rmsId, string requestId, CancellationToken ct = default) => Task.CompletedTask;
         public void Report(int id, string? route, Pose pose) => PositionChanged?.Invoke(new(id, route, ++_seq, null, PositionSource.CellArrival, pose));
         public void Finish(int id, string route, int step) => TaskProgress?.Invoke(new(id, route, KernelTaskStatus.Completed, step));
+        public void LiftDone(int id, int lift) => LiftReleased?.Invoke(new(id, lift));
+        public event Action<VehicleLiftReleased>? LiftReleased;
         public event Action<VehiclePositionEvent>? PositionChanged;
         public event Action<VehicleTaskProgress>? TaskProgress;
 #pragma warning disable CS0067

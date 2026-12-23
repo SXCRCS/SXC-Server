@@ -23,6 +23,8 @@ namespace Kean.Domain.Kernel.Repositories
         Task<SiteRuntimeModel?> GetSiteRuntimeForUpdateAsync(string siteId, bool holdLock = false);
         Task InsertSiteRuntimeAsync(SiteRuntimeModel model);
         Task UpdateSiteRuntimeAsync(SiteRuntimeModel model);
+        /// <summary>记下人工暂停派车，重启后据此保持</summary>
+        Task UpdatePausedAsync(string siteId, bool paused, string? reason);
         Task UpdateActiveEpochAsync(string siteId, long epochId);
         Task CloseOpenEpochsAsync(string siteId, DateTime endedAtUtc);
         Task<long> InsertTickEpochAsync(TickEpochModel model);
@@ -48,6 +50,8 @@ namespace Kean.Domain.Kernel.Repositories
         Task<LeaseModel?> GetLeaseForUpdateAsync(Guid leaseId);
         Task InsertLeaseAsync(LeaseModel model);
         Task UpdateLeaseAsync(LeaseModel model);
+        /// <summary>永久删除 beforeUtc 之前的写库回执、已结束的行走意图、已释放的资源占用（每张表一次最多 batch 条），返回删得最多的那张表的条数</summary>
+        Task<int> DeleteFinishedAsync(string siteId, DateTime beforeUtc, int batch);
 
         // shk：【P0-A】移动请求账本 + 认领关闭 fence
         /// <summary>按版本单调写账本行：库里没有则插入；库里 version 小于入参才覆盖；返回是否写入</summary>

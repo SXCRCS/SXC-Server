@@ -44,7 +44,7 @@ public sealed record VehicleStatus(
 public enum VehicleCommandKind { Move, PickUp, DropOff, SetPosition, EmergencyStop, SelfRecover }
 
 /// <summary>
-/// shk：一条规范化下发命令（格号都是内核全局格号）。Loaded = 车当前是否载货（Galaxis 行驶帧的 hasRack）；BackMm = 自恢复回退距离（毫米）【迁移方案§2.3.11 第四节】
+/// shk：一条规范化下发命令（格号都是内核全局格号）。Loaded = 是否按载货行驶（送货路线一律是；Galaxis 行驶帧的 hasRack）；BackMm = 自恢复回退距离（毫米）【迁移方案§2.3.11 第四节】
 /// </summary>
 public sealed record VehicleCommand(VehicleCommandKind Kind, int TaskNo, int FromCell, int ToCell, TravelAxis Axis, bool Loaded, int BackMm = 0);
 
@@ -138,7 +138,7 @@ public interface ILiftTaskLog {
 /// </summary>
 public sealed class VehicleGatewayOptions {
     /// <summary>shk：发出任务后多久没收到"收到 / 重复"回执就用同一任务号重发（毫秒）</summary>
-    public int AckTimeoutMs { get; set; } = 3000;
+    public int AckTimeoutMs { get; set; } = 4000;
     /// <summary>shk：最多重发次数；用尽仍无回执 → 任务标 Unknown、报故障，不自动换号再发</summary>
     public int MaxResend { get; set; } = 3;
     /// <summary>shk：连续多少毫秒收不到有效帧判离线</summary>
@@ -166,5 +166,5 @@ public sealed class VehicleGatewayOptions {
     /// <summary>shk：重启后认领了没做完的换层组、车停在轿厢外，等内核重新算路的最长时间（毫秒）：到时还没有路线就写 6 解锁、结束这组；车在轿厢里不自动结束，只告警</summary>
     public int LiftResumeWaitMs { get; set; } = 60000;
     /// <summary>shk：T6 无进展超时（毫秒）：任务已回执（Accepted）后车不动、不在任务中、也不报完成，超过这么久报故障、任务标结果不明交人工；0 = 不检查</summary>
-    public int NoProgressMs { get; set; } = 60000;
+    public int NoProgressMs { get; set; } = 20000;
 }

@@ -58,8 +58,9 @@ public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions opti
         var bits = GalaxisCodec.FaultBits(s.Warnings, options.FaultMasks);
         return new VehicleStatus(
             s.SeqNo, s.TaskNo, result, cell, logical, run, s.DriveDirection != 0,
-            // hasRack 是"车上方有没有货"，不是车上载货：空车停在货位下方也报有货。托板在上位才算载货，在下位一定是空车，托板异常时说不清（沿用上一次）
-            s.PalletStatus switch { 0 => LoadState.Empty, 1 => s.HasRack == options.HasRackLoadedValue ? LoadState.Loaded : LoadState.Empty, _ => null },
+            // hasRack 是"车上方有没有货"，不是车上载货：空车停在货位下方也报有货。托板在下位一定是空车；在上位且有货才算载货；
+            // 在上位却报无货（开关可能误报）、托板异常时都说不清，沿用上一次，不当成空车
+            s.PalletStatus switch { 0 => LoadState.Empty, 1 when s.HasRack == options.HasRackLoadedValue => LoadState.Loaded, _ => null },
             s.PalletStatus switch { 0 => false, 1 => true, _ => null }, s.PalletStatus == 2,
             s.Electric == 0 ? null : s.Electric,   // shk：电量 0 = 读取失败，不更新（§2.3.11 第三节）
             bits.Where(b => !options.IsWarningOnly(b)).ToList(), s.TaskResult, s.CarStatus,
@@ -84,7 +85,7 @@ public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions opti
         int dev = options.DeviceNoOf(rmsId);
         var (sx, sy, sz) = wire.ToCar(c.FromCell);
         var (ex, ey, ez) = wire.ToCar(c.ToCell);
-        byte rack = (byte)(c.Loaded ? 1 : 0);   // shk：行驶帧 hasRack：载货去终点发 1、空车发 0（真实报文载货行驶填 1）
+        byte rack = (byte)(c.Loaded ? 1 : 0);   // shk：行驶帧 hasRack 按步骤填（协议第 29 行）：取货发 0、载货去终点发 1，和车上的有货开关无关
         GalaxisCodec.Command cmd = c.Kind switch {
             VehicleCommandKind.Move => new(dev, c.TaskNo, Direction(sx, sy, sz, ex, ey, ez),
                 (uint)wire.DistanceMm(c.FromCell, c.ToCell, c.Axis, warnings), sx, sy, sz, ex, ey, ez, rack, wire.EndNodeType(c.ToCell)),

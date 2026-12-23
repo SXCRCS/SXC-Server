@@ -77,6 +77,4 @@ public sealed class InMemoryJobStore(string siteId, IReadOnlyDictionary<string, 
     public Task AppendOutboxAsync(OutboxEvent e) { lock (_tx) _machine.AppendOutbox(e); return Task.CompletedTask; }
 
     public IReadOnlyList<OutboxEvent> PeekOutbox() { lock (_tx) return _machine.PeekOutbox(); }
-
-    public Task<IReadOnlyList<OutboxEvent>> DrainOutboxAsync() { lock (_tx) return Task.FromResult(_machine.DrainOutbox()); }
 }

@@ -46,6 +46,8 @@ namespace Kean.Domain.Kernel.Services
         public SiteMap? Map { get; private set; }
         public long BuildId { get; private set; }
         public long ConfigVersion { get; private set; }
+        /// <summary>停机前人工暂停了派车（取得写权时读出）</summary>
+        public bool Paused { get; private set; }
 
         /// <summary>
         /// shk：绑定本会话的地图与版本，只能绑一次。作用逻辑：每次启动内核是一个新作用域、一个新实例，
@@ -112,6 +114,7 @@ namespace Kean.Domain.Kernel.Services
             {
                 var cur = await repo.GetSiteRuntimeForUpdateAsync(_site, holdLock: true).ConfigureAwait(false);
                 long t = (cur?.fencing_token ?? 0) + 1;
+                Paused = cur?.paused ?? false;
                 if (cur == null)
                 {
                     await repo.InsertSiteRuntimeAsync(new SiteRuntimeModel
@@ -461,6 +464,8 @@ namespace Kean.Domain.Kernel.Services
         public IDeviceTaskStore DeviceTasks => deviceTasks;
 
         public IPersistentJobStore Jobs => jobs;
+
+        public bool Paused => store.Paused;
 
         /// <summary>绑定本会话的地图与版本（内核恢复读库前必须调用）</summary>
         public void Bind(SiteMap map, long buildId, long configVersion)

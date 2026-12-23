@@ -28,14 +28,19 @@ namespace Kean.Domain.Kernel.Repositories
         Task<IReadOnlyList<SegmentDay>> GetEvasionStatsAsync(string siteId, DateTime since);
         Task InsertChargeAsync(string siteId, string jobId, int rmsId, string? chargerCode, DateTime startUtc, int? soc);
         Task EndChargeAsync(string siteId, string jobId, DateTime endUtc, int? soc);
-        Task<List<OutboxMsgModel>> GetPendingOutboxAsync(string siteId);
         Task<long> GetMaxOutboxSeqAsync(string siteId);
         Task<KernelJobModel?> GetJobForUpdateAsync(string siteId, string jobId);
         Task InsertJobAsync(KernelJobModel model);
+        /// <summary>这个作业号在历史表里用到的最大认领版本，没有为 0</summary>
+        Task<long> GetArchivedClaimVersionAsync(string siteId, string jobId);
+        /// <summary>任务号重用：旧作业还没归档，先存进历史表再覆盖</summary>
         Task OverwriteFinishedJobAsync(KernelJobModel model);
+        /// <summary>把已结束且最后更新早于 updatedBeforeUtc 的作业连同行走请求迁入历史表（一次最多 batch 个作业），返回迁移条数</summary>
+        Task<int> ArchiveFinishedAsync(string siteId, DateTime updatedBeforeUtc, int batch);
+        /// <summary>把 createdBeforeUtc 之前写的作业状态消息迁入历史表（只作记录，没有程序接收），返回迁移条数</summary>
+        Task<int> ArchiveOutboxAsync(string siteId, DateTime createdBeforeUtc, int batch);
         Task<bool> TryUpdateJobVersionAsync(KernelJobModel model, long expectedVersion);
         Task InsertOutboxAsync(OutboxMsgModel model);
         Task InsertOutboxBatchAsync(IReadOnlyList<OutboxMsgModel> models);
-        Task MarkOutboxPublishedAsync(string siteId, IReadOnlyList<Guid> outboxIds, DateTime publishedAtUtc);
     }
 }

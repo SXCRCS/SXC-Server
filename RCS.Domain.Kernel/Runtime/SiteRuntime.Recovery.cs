@@ -46,7 +46,7 @@ public sealed partial class SiteRuntime {
             _recoveryFailed = false;
         } catch (Exception ex) {
             _recoveryFailed = true;
-            _vehicles.Clear(); _table.Clear(); _ledger.Clear(); _liveness.LastEdges.Clear(); _cycleRegistry.Clear();
+            _vehicles.Clear(); _table.Clear(); _ledger.Clear(); _jams.Clear();
             Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, null, $"重启重建失败，内核已 fail-closed（拒绝写入与许可，需修正后重新 Recover）：{ex.Message}");
             throw;
         }

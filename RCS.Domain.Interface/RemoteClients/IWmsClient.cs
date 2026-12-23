@@ -11,9 +11,9 @@ namespace Kean.Domain.Interface.RemoteClients
     public interface IWmsClient
     {
         /// <summary>
-        /// 获取任务列表
+        ///KIngKUn: 2026-12-22 获取IO_CONTROL表中所有信息
         /// </summary>
-        /// <returns>待执行任务列表</returns>
+        /// <returns>待执行任务列表c.CONTROL_STATUS == 0 && c.PRE_CONTROL_STATUS == 0 ,排序过</returns>
         Task<IEnumerable<JObject>> GetTasks();
 
         Task<IEnumerable<JObject>> GetTasksHis(string id);

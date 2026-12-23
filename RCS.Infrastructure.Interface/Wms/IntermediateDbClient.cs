@@ -13,6 +13,7 @@ namespace Kean.Infrastructure.Interface.Wms
 {
     /// <summary>
     /// WCS 远程客户端实现
+    /// 
     /// </summary>
     public partial class IntermediateDbClient(
         IWmsDb database // 数据库连接
@@ -23,8 +24,37 @@ namespace Kean.Infrastructure.Interface.Wms
          */
         public async Task<IEnumerable<JObject>> GetTasks()
         {
+            //KingKUn: 2026-12-22 说明 数据库小彩蛋
+            //业务代码 IntermediateDbClient.GetTasks()
+            //        |
+            //        v
+            //IWmsDb database WMS 库连接
+            //        |
+            //        v
+            //IDatabase.From<IO_CONTROL>() 指定表
+            //        |
+            //        v
+            //ISchema<IO_CONTROL>              单表操作草稿
+            //        |
+            //        +--> Where(...)          翻译成 WHERE，先不执行
+            //        +--> OrderBy(...)        翻译成 ORDER BY，先不执行
+            //        |
+            //        v
+            //Select() / Update() / Delete()   这时才生成 SQL 并执行
+            //        |
+            //        v
+            //MssqlDapperContext + Dapper 在当前连接和事务上跑 SQL
+            //        |
+            //        v
+            //IO_CONTROL 实体 / 影响行数
+            //        |
+            //        v
+            //Initialize()  清空本次条件，方便下次复用
+
             return (await database.From<IO_CONTROL>()
-                .Where(c => c.CONTROL_STATUS == 0 && c.PRE_CONTROL_STATUS == 0)
+                .Where(c => c.CONTROL_STATUS == 0 && c.PRE_CONTROL_STATUS == 0 && c.START_WAREHOUSE_CODE =="1"&& c.END_WAREHOUSE_CODE =="1")
+                .OrderBy(c => c.CONTROL_TASK_LEVEL, Order.Descending)
+                .OrderBy(c => c.CONTROL_ID, Order.Ascending)
                 .Select())
                 .Select(c => new JObject
                 {
@@ -40,7 +70,9 @@ namespace Kean.Infrastructure.Interface.Wms
                     ["Destination"] = c.END_DEVICE_CODE,
                     ["Status"] = c.CONTROL_STATUS,
                     ["Time"] = c.CONTROL_BEGIN_TIME,
-                    ["Remark"] = c.CONTROL_REMARK
+                    ["Remark"] = c.CONTROL_REMARK,
+                    ["Status"] = c.CONTROL_STATUS,
+                    ["Error"] = c.ERROR_TEXT
                 });
         }
 

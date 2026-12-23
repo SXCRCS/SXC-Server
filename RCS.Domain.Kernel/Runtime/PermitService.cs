@@ -185,7 +185,7 @@ internal sealed class PermitService
         // yzc: 段许可更新 ① 物理：人工隔离格；他车占用（含离线 / 故障 / 维护车的冻结占用、残余占用、越界格）
         if (_ledger.IsQuarantined(cell)) return new PermitBlocker(null, s, WaitReason.Quarantined);
         // yzc: 载货补全（评审修正）：路线按旧载货规划、执行中载货变了且没能重规划时，不把车放进载货禁入格；
-        // yzc: 按无阻塞方的隔离格口径挂起（Liveness 挂起超时会把该格当障碍绕行，新规划按当前载货不会再经过它）
+        // yzc: 按无阻塞方的隔离格口径挂起（停下后 JamResolver 把该格当障碍换路，新规划按当前载货不会再经过它）
         if (_goods.LoadBlocksCell(v, cell)) return new PermitBlocker(null, s, WaitReason.Quarantined);
         foreach (var o in others)
             if (o.Occ.Contains(cell)) return new PermitBlocker(o.U.RmsId, s, WaitReason.Occupied);
@@ -199,7 +199,7 @@ internal sealed class PermitService
         // yzc: ② 顺序让行：他车在该格的原计划窗口更早、还没走到该格 → 让行（数据源 = 预约表原窗口）。
         // yzc:    20261202 严格顺序：原窗口过期也照样让行。所有等待边都从计划时间晚的指向计划时间早的，等待图无环，晚点只造成等待；
         // yzc:    旧规则"窗口一过期就只看物理"会让后车插到晚点车前面，单行段（口区死胡同、子轨）里对向时即对顶死锁。
-        // yzc:    后车不会被晚点车一直挡着：等超过 ResequenceWaitTicks 由 Liveness 让晚点车重新规划（ResequenceLateBlockers）。
+        // yzc:    后车不会被晚点车一直挡着：停到它前面还没等到，就让晚点车重新排时间（JamResolver）。
         if (YieldBlocker(v, r, s) is { } yb) return yb;
 
         // yzc: 段许可更新 ③ 巷道：进入巷道的那一步申请方向；同向不互斥，对向拒绝，尽头巷道独占（§8.12）。只试算，签发时才 Acquire
@@ -271,10 +271,7 @@ internal sealed class PermitService
     /// </summary>
     public double HoldCostTicks(VehicleRuntime v, Route r, int entry, int exit) {
         int now = _ticks.Now;
-        int resTicks = v.Residual != null
-            ? VehicleRuntime.PlannedArrival(v.Residual.Route, v.Residual.Granted) - VehicleRuntime.PlannedArrival(v.Residual.Route, v.Residual.Confirmed)
-            : 0;
-        int clear = now + resTicks + VehicleRuntime.PlannedArrival(r, exit + 1) - VehicleRuntime.PlannedArrival(r, v.ConfirmedStep);
+        int clear = now + v.ResidualTicks + VehicleRuntime.PlannedArrival(r, exit + 1) - VehicleRuntime.PlannedArrival(r, v.ConfirmedStep);
 
         var arrive = new Dictionary<int, int>();   // yzc: 段许可更新 竞争车 → 最早到达块的预计拍
         for (int k = entry; k <= exit; k++) {
@@ -457,24 +454,6 @@ internal sealed class PermitService
     /// </summary>
     public static OrderKey KeyOf(VehicleRuntime v) => v.ActiveJob?.Key ?? new OrderKey(int.MinValue, DateTime.MaxValue, v.RmsId);
 
-    /// <summary>yzc: 挂起超时阈值 = max(阻塞方剩余已许可步预计耗时 × HoldTimeoutFactor, #35 下限)；blocker == null（无阻塞车）= #30 固定超时（方案 §9.2，只看阻塞方）</summary>
-    public int HoldTimeoutTicks(VehicleRuntime? blocker) {
-        // yzc: 【章节9.2-Shk-死锁与活性】L7：阈值计算改调纯函数 LivenessRules.HoldTimeoutTicks；下限 = HoldTimeoutFloorTicks（#35），
-        // yzc: 无阻塞车（隔离格等）= HoldFixedTimeoutTicks（#30，默认 30 拍）。剩余耗时 est 的估法不变
-        // yzc: 【章节9.2】有阻塞车时阈值一律由阻塞方剩余耗时推导：阻塞方不在作业中（冻结 / 空闲停驻 / Route == null）没有剩余已许可步要走，
-        // yzc: 【章节9.2】剩余耗时记为 0 → 阈值落到 #35 下限（不再落到 #30，否则阻塞方异常时的绕行被统一推迟到 30 拍）；只有 blocker == null（无阻塞车）才用 #30
-        int? est = null;
-        if (blocker != null) {
-            est = 0;   // yzc: 【章节9.2】阻塞方存在但不在作业中：剩余耗时 0
-            if (blocker.Route != null && blocker.State == VehicleState.Working) {
-                var r = blocker.Route;
-                int to = Math.Max(blocker.GrantedStep, Math.Min(blocker.ConfirmedStep + 1, r.LastStep));
-                est = VehicleRuntime.PlannedArrival(r, to) - VehicleRuntime.PlannedArrival(r, blocker.ConfirmedStep);
-            }
-        }
-        return LivenessRules.HoldTimeoutTicks(est, _cfg.HoldTimeoutFactor, _cfg.HoldTimeoutFloorTicks, _cfg.HoldFixedTimeoutTicks);
-    }
-
     /// <summary>
     /// yzc: 段许可更新 预放行终点（§8.9 开发规格 §5.1，按用户 20261202 定稿）：
     /// yzc: 视野 = min(g + MaxSegmentCells, 末步)；视野内没有拐点 → 直行保留 g+8（与原来一致）；
@@ -500,21 +479,24 @@ internal sealed class PermitService
     /// yzc: 按统一优先序评估到 PreGrantTo，已许可步前进才通过 PermitAvailable 推给适配层（唯一发推送的地方；绝对步序，重复推送无副作用）。
     /// </summary>
     public async Task ReevaluateAsync() {
-        if (_state.RunState != SiteRunState.Running) return;
-        foreach (var v in _vehicles.Values.Where(v => v.State == VehicleState.Working && v.Route != null).OrderBy(KeyOf).ToList()) {
-            var r = v.Route!;
-            if (v.GrantedStep >= r.LastStep || !RouteStateRules.AcceptsGrants(v.RouteStatus, v.RouteState?.CancelMode) || v.CancelRequested) continue;   // yzc: 【章节10-Shk-指令与任务状态机】E-11
-            // yzc: 剩余已许可格数要算上旧路线残余段（§8.7A）：车还在走残余段时，新路线不提前许可，避免多占格挡别人
-            // yzc: 【章节6.3-Shk-位置事件】E-9 §6.3.5：剩余许可步数按 c* / rc*（原地步推不动 c，按 c 算会让预放行触发偏晚）
-            int remaining = v.GrantedStep - v.EffectiveConfirmedStep() + (v.Residual != null ? v.Residual.Granted - v.EffectiveResidualStep() : 0);
-            bool want = v.HoldBlocker != null || v.PendingReeval || remaining <= _cfg.PreGrantCells;
-            if (!want) continue;
-            int before = v.GrantedStep;
-            await EvaluatePermitAsync(v.RmsId, r.RouteId, before + 1, PreGrantTo(v, r)).ConfigureAwait(false);
-            // yzc: 段许可更新 §5.2 关闭推送时照常预放行（按统一优先序先批好、落库），只是不推；适配层下次问询走幂等分支直接拿到 Grant(g)。
-            // yzc: 这样问询多半不用逐格判和落库，锁内很短，并发问询才有意义；也避免并发时谁先进锁谁先批打乱优先序
-            // yzc: 编排层 #18：推送先记下，等本次操作（含收件箱）全部处理完、释放门锁后再发布，订阅者不会在写者半途被回调
-            if (v.GrantedStep > before && _cfg.PushPermitAvailable) _pushes.Add(new PermitPush(v.RmsId, r.RouteId, v.GrantedStep));
-        }
+        foreach (var v in _vehicles.Values.Where(v => v.State == VehicleState.Working && v.Route != null).OrderBy(KeyOf).ToList())
+            await ReevaluateAsync(v).ConfigureAwait(false);
+    }
+
+    /// <summary>只重评估这一台车。返回有没有拿到新许可</summary>
+    public async Task<bool> ReevaluateAsync(VehicleRuntime v) {
+        if (_state.RunState != SiteRunState.Running || v.State != VehicleState.Working || v.Route is not { } r) return false;
+        if (v.GrantedStep >= r.LastStep || !RouteStateRules.AcceptsGrants(v.RouteStatus, v.RouteState?.CancelMode) || v.CancelRequested) return false;   // yzc: 【章节10-Shk-指令与任务状态机】E-11
+        // yzc: 剩余已许可格数要算上旧路线残余段（§8.7A）：车还在走残余段时，新路线不提前许可，避免多占格挡别人
+        // yzc: 【章节6.3-Shk-位置事件】E-9 §6.3.5：剩余许可步数按 c* / rc*（原地步推不动 c，按 c 算会让预放行触发偏晚）
+        int remaining = v.GrantedStep - v.EffectiveConfirmedStep() + (v.Residual != null ? v.Residual.Granted - v.EffectiveResidualStep() : 0);
+        if (v.HoldBlocker == null && !v.PendingReeval && remaining > _cfg.PreGrantCells) return false;
+        int before = v.GrantedStep;
+        await EvaluatePermitAsync(v.RmsId, r.RouteId, before + 1, PreGrantTo(v, r)).ConfigureAwait(false);
+        if (v.GrantedStep <= before) return false;
+        // yzc: 段许可更新 §5.2 关闭推送时照常预放行（按统一优先序先批好、落库），只是不推；适配层下次问询走幂等分支直接拿到 Grant(g)。
+        // yzc: 编排层 #18：推送先记下，等本次操作（含收件箱）全部处理完再发布，订阅者不会在写者半途被回调
+        if (_cfg.PushPermitAvailable) _pushes.Add(new PermitPush(v.RmsId, r.RouteId, v.GrantedStep));
+        return true;
     }
 }

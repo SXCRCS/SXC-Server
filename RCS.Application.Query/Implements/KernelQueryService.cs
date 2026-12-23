@@ -130,6 +130,15 @@ namespace Kean.Application.Query.Implements
             // 按状态判断未结束，与内核加载作业的口径一致；不能用 active，待派车（New）的 active 是 false
             if (activeOnly) schema = schema.Where(x => x.status != "Completed" && x.status != "Cancelled");
             var rows = (await schema.OrderBy(x => x.updated_at_utc, Order.Descending).Take(Window(limit, 200)).Select()).ToList();
+            if (!activeOnly)
+            {
+                // 已结束的定时迁入历史表；两次读之间刚好被归档的会读到两次，去重即可
+                var archived = database.From<kernel_job_his>().Lock(Infrastructure.Database.Lock.NoLock);
+                if (!string.IsNullOrWhiteSpace(siteId)) archived = archived.Where(x => x.site_id == siteId);
+                rows = rows.Concat(await archived.OrderBy(x => x.updated_at_utc, Order.Descending).Take(Window(limit, 200)).Select())
+                    .DistinctBy(x => (x.site_id, x.job_id, x.created_at_utc))
+                    .OrderByDescending(x => x.updated_at_utc).Take(Window(limit, 200)).ToList();
+            }
             var codes = await CellCodesBySite(rows.SelectMany(r => new[]
             {
                 (r.site_id, r.pickup_layer, r.pickup_cell_idx), (r.site_id, r.dropoff_layer, r.dropoff_cell_idx)
@@ -237,16 +246,18 @@ namespace Kean.Application.Query.Implements
                     To = last[0].to_code,
                     Evades = g.Sum(x => x.evades),
                     DelaySeconds = g.Sum(x => x.delay_seconds),
+                    HoldSeconds = g.Sum(x => x.hold_seconds),
+                    QueueSeconds = g.Sum(x => x.queue_seconds),
                     HeadOn = g.Sum(x => x.head_on),
                     NoSpot = g.Sum(x => x.no_spot),
                     Forward = g.Sum(x => x.forward_count),
                     Backward = g.Sum(x => x.backward_count),
                     OneWay = last.OrderByDescending(x => x.stat_id).First().one_way,
                     Advice = last.Select(x => x.advice).FirstOrDefault(x => !string.IsNullOrEmpty(x)),
-                    Days = g.GroupBy(x => x.stat_date).OrderBy(d => d.Key).Select(d => new KernelEvasionDay(d.Key, d.Sum(x => x.evades), d.Sum(x => x.delay_seconds))).ToList(),
+                    Days = g.GroupBy(x => x.stat_date).OrderBy(d => d.Key).Select(d => new KernelEvasionDay(d.Key, d.Sum(x => x.delay_seconds + x.hold_seconds + x.queue_seconds))).ToList(),
                 };
-            }).Where(x => x.Evades > 0 || x.NoSpot > 0 || x.OneWay || x.Advice != null)
-              .OrderByDescending(x => x.DelaySeconds).ThenByDescending(x => x.NoSpot).ThenBy(x => x.Segment).ToList();
+            }).Where(x => x.Evades > 0 || x.NoSpot > 0 || x.HoldSeconds + x.QueueSeconds > 0 || x.OneWay || x.Advice != null)
+              .OrderByDescending(x => x.DelaySeconds + x.HoldSeconds + x.QueueSeconds).ThenByDescending(x => x.NoSpot).ThenBy(x => x.Segment).ToList();
         }
 
         private static KernelUserOpView UserOpView(wcs_user_op r)

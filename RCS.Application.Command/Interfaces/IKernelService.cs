@@ -21,9 +21,9 @@ namespace Kean.Application.Command.Interfaces
         Task<(bool Stopped, Failure Failure)> Stop(CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// 把已结束的设备任务从 device_task 迁入 device_task_his（定时作业调用），返回迁移条数
+        /// 把已结束的设备任务、作业、行走请求、作业状态消息、内核审计迁入各自的历史表，写库回执等不留历史的到期删除（定时作业调用）
         /// </summary>
-        Task<int> ArchiveDeviceTasks(CancellationToken cancellationToken = default);
+        Task ArchiveFinished(CancellationToken cancellationToken = default);
 
         /// <summary>
         /// shk：内核人工命令（action 取 Disable / Enable / Reset / CancelRoute / SelfRecover / QuarantineCell / ReleaseCell / RegisterPosition / RegisterAllPositions / Move / CancelJob / ClearOrphan / PauseDispatch / ResumeDispatch / ResendJob / UnbindJob / RebindJob / ChangeEnd / GoCharge / EndCharge）；

@@ -23,14 +23,15 @@ public sealed record RemainingIntentSpec(PoseGoal? NextGoal, MoveKind? NextServi
 public sealed record MoveRequest(string SiteId, string RequestId, int RmsId, string? JobId, int Segment, PoseGoal Goal,
     int Priority, DateTime OrderTimeUtc, DispatchPurpose Purpose, bool Abortable,
     long ClaimVersion, long ExpectedBuildId, long ExpectedConfigVersion, long ExpectedVehicleGeneration,
-    RemainingIntentSpec RemainingIntent, IReadOnlyList<int>? YieldTo = null);
+    RemainingIntentSpec RemainingIntent);
 
 public enum SubmitStatus { Accepted, Queued, Rejected, Unknown }
-public sealed record SubmitOutcome(SubmitStatus Status, string Reason);
+/// <summary>NoPath = 地图上没有路；BlockedBy = 会和这台车在提升机口互相堵死</summary>
+public sealed record SubmitOutcome(SubmitStatus Status, string Reason, bool NoPath = false, int? BlockedBy = null);
 
 // yzc: Ended = 内核仍记着该请求，但路线已结束（失败 / 停稳步 / 取消）且没有排队、续程，也没有完成证据——不会再自己推进
 // yzc: 【章节12-Shk-策略模块】E-12 §12.5：增 Failed（事件确认：路线失败且未重排）、Closing（收尾中 / 取消中，等停稳证据）。
-// yzc: Failed / Rejected / Cancelled 为确定终态（可当拍收尾）；Ended / NotFound 只是快照推断（没有事件时的兜底，按对账期限处理）
+// yzc: Failed / Rejected / Cancelled 为确定终态（可当拍收尾）；Ended / NotFound 只是快照推断（再确认一次才收尾）
 public enum RequestState { Accepted, Queued, Completed, Rejected, Cancelled, NotFound, Ended, Failed, Closing }
 public enum ClaimCloseState { Closing, Closed }
 
@@ -54,12 +55,14 @@ public interface IMoveGateway
     Task<ClaimCloseState> CloseClaimAsync(string siteId, string jobId, long claimVersion);
     /// <summary>告诉内核任务占用了哪些格（选停点用）</summary>
     Task SetTrafficPlanAsync(TrafficPlan plan);
+    /// <summary>取走内核让不开的堵车</summary>
+    Task<IReadOnlyList<JamReport>> TakeJamsAsync();
     /// <summary>取走内核攒下的避让统计（按路段）</summary>
     Task<IReadOnlyList<SegmentStat>> DrainEvasionStatsAsync();
     /// <summary>启用的软单向路段：路段编号 → 是不是格号变大的方向</summary>
     Task SetOneWayAsync(IReadOnlyDictionary<int, bool> segments);
-    /// <summary>请内核给停着的车选一个久停的点；选不出返回 null</summary>
-    Task<int?> PickParkingAsync(int rmsId, int? goal = null, int? yieldTo = null, IReadOnlySet<int>? avoid = null);
+    /// <summary>请内核给停着的车选一个久停的点；clearWay = 都去不了时，按能让开的车都让开了再选。选不出返回 null</summary>
+    Task<int?> PickParkingAsync(int rmsId, int? goal = null, IReadOnlySet<int>? avoid = null, bool clearWay = false);
 }
 
 /// <summary>
@@ -81,7 +84,7 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
         // shk：【P0-A】段2（取货后送货）不带车辆依据：车与目标在认领时已定，不是按快照选车的决策，有效性由认领 fence 保证；
         // shk：取货刚完成时车的载货 / 高度 / 位姿还在变，按实时状态比对会误判"依据过期"，而段2 被拒会让载货作业直接转人工
         var admission = new MoveAdmission(AuthorityOf(r.Purpose), PayloadHash(r), r.Segment,
-                                          r.ExpectedBuildId, r.ExpectedConfigVersion, r.Segment >= 2 ? null : r.ExpectedVehicleGeneration, r.YieldTo,
+                                          r.ExpectedBuildId, r.ExpectedConfigVersion, r.Segment >= 2 ? null : r.ExpectedVehicleGeneration,
                                           Service: r.Purpose is DispatchPurpose.JobEmpty or DispatchPurpose.JobLoaded);
         try
         {
@@ -116,9 +119,10 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
     }
 
     public Task SetTrafficPlanAsync(TrafficPlan plan) => kernel.SetTrafficPlanAsync(plan);
+    public Task<IReadOnlyList<JamReport>> TakeJamsAsync() => kernel.TakeJamsAsync();
     public Task<IReadOnlyList<SegmentStat>> DrainEvasionStatsAsync() => kernel.DrainEvasionStatsAsync();
     public Task SetOneWayAsync(IReadOnlyDictionary<int, bool> segments) => kernel.SetOneWayAsync(segments);
-    public Task<int?> PickParkingAsync(int rmsId, int? goal, int? yieldTo, IReadOnlySet<int>? avoid) => kernel.PickParkingAsync(rmsId, goal, yieldTo is int y ? [y] : null, avoid);
+    public Task<int?> PickParkingAsync(int rmsId, int? goal, IReadOnlySet<int>? avoid, bool clearWay) => kernel.PickParkingAsync(rmsId, goal, avoid, clearWay);
 
     public Task<bool> CancelRequestAsync(string requestId) => kernel.CancelRequestAsync(requestId);
 
@@ -147,7 +151,7 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
         string msg = res.FailReason == RouteFailReason.None ? res.Message : $"{res.FailReason} {res.Message}";
         if (res.Accepted && !res.Queued) return new SubmitOutcome(SubmitStatus.Accepted, res.Message);
         if (res.Queued) return new SubmitOutcome(SubmitStatus.Queued, msg);
-        return new SubmitOutcome(SubmitStatus.Rejected, msg);
+        return new SubmitOutcome(SubmitStatus.Rejected, msg, res.FailReason == RouteFailReason.NoPath, res.BlockedBy);
     }
 
     /// <summary>

@@ -28,10 +28,13 @@ static class PickupTests
         {
             GalaxisCodec.Status Beat(int pallet, int rack) => s.Car.Status() with { PalletStatus = pallet, HasRack = rack };
             check(s.Codec.Normalize(Beat(0, 0)).Load == LoadState.Empty, "心跳：托板在低位、上方有货 = 空车停在货下");
-            check(s.Codec.Normalize(Beat(1, 0)).Load == LoadState.Loaded && s.Codec.Normalize(Beat(1, 1)).Load == LoadState.Empty, "心跳：托板在上位才按上方有没有货判载货");
+            check(s.Codec.Normalize(Beat(1, 0)).Load == LoadState.Loaded && s.Codec.Normalize(Beat(1, 1)).Load is null, "心跳：托板在上位且上方有货才报载货；上位没检测到货时说不清，不当空车");
             check(s.Codec.Normalize(Beat(2, 0)).Load is null, "心跳：托板异常时载货说不清");
 
             await s.StartAsync();
+            bool still = await s.MovingAsync(s.Car.Status()), manual = await s.MovingAsync(s.Car.Status() with { CarStatus = 6 }), driving = await s.MovingAsync(s.Car.Status() with { CarStatus = 2, DriveDirection = 1 });
+            check(!still && manual && driving, "遥控开着、正在走的车算在动，停着的不算");
+            await s.MovingAsync(s.Car.Status());
             s.Car.Goods.Add(Start);
             s.Table.Add(1, Start, End);
             await s.RunUntilAsync(() => s.Table.Done.Contains(1));
@@ -41,22 +44,26 @@ static class PickupTests
         await using (var s = new Site())
         {
             await s.StartAsync();
-            s.Table.Add(2, Empty, End);
-            await s.RunUntilAsync(() => s.Store.Get("RMS-2") is { Status: JobStatus.ManualRequired });
-            var j = s.Store.Get("RMS-2")!;
-            check(j.ClaimedBy is null && !s.Car.Raised && s.Car.Rejected == 0, "起点没货：空顶后放下托板，车解绑，没有带货行驶");
+            s.Table.Add(1, Empty, End);
+            await s.RunUntilAsync(() => s.Table.Remark(1)?.Contains("pickup.no_goods") == true);
+            await s.RunAsync(60);
+            check(s.Job is { Status: JobStatus.ManualRequired, ClaimedBy: 1 } && s.Car.Raised && s.Car.Cell == Empty && !s.Car.Done.Contains(Types.Lower) && s.Car.Rejected == 0, "起点没货：车和托板保持原样，不放下、不解绑、不出发");
             check(s.Table.Picked.Count == 0 && s.GoodsChanged.Count == 0, "起点没货：不清起点货位");
-            await s.RunUntilAsync(() => s.Table.Failed.TryGetValue(2, out var why) && why.Contains("没有取到货"));
-            check(true, "起点没货：原因写给 WMS");
-            await s.RunUntilAsync(() => s.Table.Rms(2) == 0);
-            check(true, "起点没货：业务行清掉车号，人工可以完成指令组");
+            check(!s.Runtime.QueryAsync().Result.Alarms.Any(a => a.Kind == AlarmKind.ManualCheckRequired), "起点没货：只在任务上提示，不报警");
+            check(await s.ResendAsync(true) is { Done: false } r && r.Message.Contains("报无货"), "起点没货：开关报无货，不能重发");
+            check(await s.StepAsync(KernelManualAction.UnbindJob) is { Done: false }, "起点没货：托板没放下，不能解绑");
+            s.Car.SetCargo(false);   // 人用遥控放下托板
+            await s.RunAsync(5);
+            check((await s.StepAsync(KernelManualAction.UnbindJob)).Done, "起点没货：人放下托板后可以解绑");
+            await s.RunUntilAsync(() => s.Table.Rms(1) == 0);
+            check(true, "起点没货：解绑后业务行清掉车号，人工可以完成指令组");
 
             s.Car.Goods.Add(Start);
             s.Table.Add(3, Start, End);
             await s.RunUntilAsync(() => s.Table.Done.Contains(3));
             check(s.Car.Rejected == 0, "起点没货：同一台车接着做下一单");
-            s.Table.Set(2, r => r with { Status = 901 });   // 人工完成
-            await s.RunUntilAsync(() => s.Store.Get("RMS-2")!.Status == JobStatus.Cancelled && !s.Table.Has(2));
+            s.Table.Set(1, r => r with { Status = 901 });   // 人工完成
+            await s.RunUntilAsync(() => s.Job!.Status == JobStatus.Cancelled && !s.Table.Has(1));
             check(true, "起点没货：业务取消后作业作废、业务行删除");
         }
         await using (var s = new Site())
@@ -75,8 +82,183 @@ static class PickupTests
             await s.RunUntilAsync(() => !s.Table.Has(5));
             check(s.Store.Get("RMS-5") is null, "还没入池就取消：不建作业，直接删行");
         }
+        await using (var s = new Site())
+        {
+            await s.StartAsync();
+            await s.IdleAsync();
+            await s.RunAsync(10);   // 先从轨道上让开
+            await s.IdleAsync();
+            int at = s.Car.Cell;
+            check((await s.ServiceByHandAsync(MoveKind.PickUp, true)).Empty, "人工原地空顶");
+            s.Table.Add(9, Start, End);
+            await s.RunAsync(20);
+            check(s.Store.Get("RMS-9") is { Status: JobStatus.New } && s.Car.Rejected == 0 && s.Coordinator.AlarmsSnapshot().Any(a => a.Contains("托板在上位")), "托板升着没放下：不派新单，报警提示人");
+            s.Table.Set(9, r => r with { Status = 900 });
+            check((await s.ServiceByHandAsync(MoveKind.DropOff, true)).Ok, "人工放下托板");
+            await s.RunUntilAsync(() => !s.Table.Has(9));
+            s.Car.Goods.UnionWith([at, Start]);
+            s.Car.Hold = t => t == Types.Lift;
+            var lift = s.ServiceByHandAsync(MoveKind.PickUp);
+            await s.RunUntilAsync(() => s.Car.Holding);
+            s.Table.Add(1, Start, End);
+            check(!(await s.ServiceByHandAsync(MoveKind.PickUp)).Ok, "人工原地取货还没做完：再点一次被拒");
+            await s.RunAsync(20);
+            check(s.Job is { Status: JobStatus.New, ClaimedBy: null }, "人工原地取货还没做完：不给这台车派新单");
+            s.Car.Hold = null;
+            await s.RunUntilAsync(() => lift.IsCompleted);
+            await s.RunAsync(20);
+            check((await lift).Ok && s.Job is { Status: JobStatus.New, ClaimedBy: null } && s.Car.Cell == at, "人工原地取到货以后：车上有货，仍不派新单");
+            check((await s.ServiceByHandAsync(MoveKind.DropOff, true)).Ok, "人工原地放货");
+            await s.Runtime.SetGoodsStateAsync(at, true);   // 人工命令放完货会登记该格有货
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1));
+            check(s.Car.Goods.SetEquals([at, End]) && s.Car.Rejected == 0, "人工放下以后：车照常接单");
+        }
         await StepTestsAsync(check);
     }
+
+    /// <summary>任务号复用；取货途中、收尾途中要求取消</summary>
+    public static Task CancelAsync(Action<bool, string> check) => RunCasesAsync(
+    [
+        // 车回了执行中但不动：看车报的状态，报“任务中”的多久都不算（取放货、转向慢）
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, End);
+            s.Car.Hold = t => t == Types.Lift;
+            await s.RunUntilAsync(() => s.Car.Holding);
+            await s.RunAsync(80);
+            check(!s.NoProgress, "车回了执行中、一直报任务中：40 秒也不算没进展");
+            s.Car.Lazy = true;
+            await s.RunAsync(30);
+            check(!s.NoProgress, "车回了执行中却报空闲、不动：15 秒内先等");
+            await s.RunAsync(20);
+            check(s.NoProgress, "车回了执行中却报空闲、不动：过 20 秒报故障等人");
+        },
+        // 断线时车把活干完了，连回来那一刻不能按“很久没动”报故障
+        async () =>
+        {
+            await using var s = new Site(offlineMs: 3000);
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, End);
+            s.Car.Hold = t => t == Types.Lift;
+            await s.RunUntilAsync(() => s.Car.Holding);
+            await s.RunAsync(6);   // 车已回"收到"
+            s.Silent = true;
+            await s.RunAsync(130);
+            s.Car.FinishHeld();
+            s.Silent = false;
+            await s.RunAsync(1);
+            await Task.Delay(60);   // 刚连上、还没停稳两帧时，网关定时器先跑到
+            await s.RunAsync(6);
+            check(!s.NoProgress, "断线 65 秒、车已把活干完：连回来不误报没进展");
+        },
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Table.Done.Count == 1);
+            s.Table.Add(1, End, Start);
+            await s.RunUntilAsync(() => s.Table.Done.Count == 2);
+            check(s.Car.Goods.SetEquals([Start]) && s.Job!.ClaimVersion == 2 && s.Car.Rejected == 0, "任务号复用，旧单已完成：新单照常派车送到");
+        },
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Coordinator.DispatchPaused = true;
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Table.Job(1) is not null);
+            s.Table.Set(1, r => r with { Status = 900 });
+            await s.RunUntilAsync(() => !s.Table.Has(1));
+            s.Coordinator.DispatchPaused = false;
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => !s.Table.Has(1));
+            check(s.Table.Done.SequenceEqual([1L]) && s.Car.Goods.SetEquals([End]), "任务号复用，旧单已取消：新单照常送到，不会跟着被取消");
+        },
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Car.Hold = t => t == Types.Lift;
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Car.Holding);
+            s.Table.Set(1, r => r with { Status = 900 });
+            await s.RunAsync(10);
+            s.Car.Hold = null;
+            await s.RunUntilAsync(() => s.Job is { Status: JobStatus.ManualRequired });
+            check(s.Table.Picked.SequenceEqual([1L]) && s.Table.Dropped.Count == 0 && s.Table.Status(1) == 900, "取货途中要求取消、取到了货：起点货位改为无货，作业转待人工");
+            await s.IdleAsync();
+            s.Car.SetCargo(false);
+            await s.RunAsync(5);
+            check((await s.StepAsync(KernelManualAction.UnbindJob)).Done, "货搬走后：可以确认解绑");
+            await s.RunUntilAsync(() => !s.Table.Has(1));
+            check(s.Job!.Status == JobStatus.Cancelled, "解绑后：取消自动办完，业务行删除");
+        },
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Hold = t => t == Types.Lift;
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Car.Holding);
+            s.Table.Set(1, r => r with { Status = 900 });
+            s.Car.Hold = null;
+            await s.RunUntilAsync(() => s.Table.Remark(1)?.Contains("pickup.no_goods") == true);
+            await s.RunAsync(20);
+            check(s.Car.Raised && s.Job is { Status: JobStatus.ManualRequired, ClaimedBy: 1 }, "取货途中要求取消、开关报无货：托板不动，等人处理");
+            s.Car.SetCargo(false);
+            await s.RunAsync(5);
+            check((await s.StepAsync(KernelManualAction.UnbindJob)).Done, "人放下托板后：可以解绑");
+            await s.RunUntilAsync(() => !s.Table.Has(1));
+            check(s.Job!.Status == JobStatus.Cancelled, "解绑后：取消自动办完");
+        },
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Car.Hold = _ => true;
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Car.Holding);
+            check(await s.CancelByHandAsync() == CancelJobState.Closing, "去取货路上人工取消：车没停稳，先收尾");
+            await s.RestartAsync();
+            s.Car.Hold = null;
+            await s.RunUntilAsync(() => s.Job is { Status: JobStatus.Cancelled } && !s.Table.Has(1));
+            check(s.Car.Goods.SetEquals([Start]) && !s.Car.Done.Contains(Types.Lift), "收尾途中重启后端：取消不丢，不会又派车去取");
+        },
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Table.Picked.Count == 1);
+            s.Car.Hold = _ => true;
+            await s.RunUntilAsync(() => s.Car.Holding && s.Job is { Status: JobStatus.PickedUp });
+            check(await s.CancelByHandAsync() == CancelJobState.Rejected && s.Job is { Status: JobStatus.PickedUp }, "载货途中人工取消：只拒绝，作业状态不变");
+            s.Car.Hold = null;
+            await s.RunUntilAsync(() => s.Table.Done.Count == 1);
+            check(s.Car.Goods.SetEquals([End]), "载货途中人工取消被拒后：照常送到，不用人点重发");
+        },
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Table.Picked.Count == 1);
+            s.Table.Set(1, r => r with { Status = 900 });
+            await s.RunUntilAsync(() => s.Job is { Status: JobStatus.ManualRequired });
+            check(s.Table.Dropped.Count == 0 && s.Job!.ClaimedBy is not null, "载货途中 WMS 取消：不放货，转待人工，车和作业不解绑");
+        },
+    ]);
 
     /// <summary>每一步只认指令结果：车断电、传感器不准、后端重启时，已取货的作业停在当前步骤等人，不自动解绑</summary>
     private static async Task StepTestsAsync(Action<bool, string> check)
@@ -96,18 +278,43 @@ static class PickupTests
         {
             await using var s = await BeginAsync(Far);
             s.Car.BreakSensor = cell => cell != Far;
-            await s.RunUntilAsync(() => Held(s, 3));
-            check(!s.Table.Done.Contains(1) && s.Car.Raised, "送货途中误报无货：车报任务异常，停在第 3 步等人工，不解绑");
-            check(s.Runtime.QueryAsync().Result.Alarms.Any(a => a.Kind == AlarmKind.ManualCheckRequired && a.Message.Contains("RMS-1")), "停在当前步骤：写报警记录");
-            await s.IdleAsync();
-            check(await s.ResendAsync(true) is { Done: false } r0 && r0.Message.Contains("有货"), "传感器没修好：重发被拒绝");
-            s.Car.BreakSensor = null; s.Car.SensorBroken = false;
-            await s.RunAsync(60);
-            check(Held(s, 3), "传感器恢复后：不自动继续，仍等人工");
-            check(await s.ResendAsync(null) is { Done: false } r1 && r1.Message.Contains("确认货"), "没说货在哪：不能重发");
-            check((await s.ResendAsync(true)).Done, "修好后：可以重发第 3 步");
+            bool manual = false, empty = false;
+            await s.RunUntilAsync(() =>
+            {
+                manual |= s.Job?.Status == JobStatus.ManualRequired;
+                empty |= s.Car.SensorBroken && s.Job is { Status: JobStatus.PickedUp } && s.Runtime.QueryAsync().Result.Vehicles[0] is { RouteId: not null, Load: LoadState.Empty };
+                return manual || s.Table.Done.Contains(1);
+            });
+            check(!manual && s.Car.Rejected == 0 && s.Car.Goods.SetEquals([Far]) && s.Table.Dropped.SequenceEqual([1L]), "送货途中误报无货：不停车，照样送到终点放下");
+            check(!empty, "送货途中误报无货：内核一直按载货算路");
+        });
+        cases.Add(async () =>
+        {
+            await using var s = await BeginAsync(Far);
+            s.Car.BreakSensor = _ => true;
+            s.Car.Hold = t => t is not (Types.Lift or Types.Lower) && s.Car.Raised;
+            await s.RunUntilAsync(() => s.Car.Holding);
+            s.Car.SensorBroken = true;
+            await s.RunAsync(5);
+            await s.RestartAsync();
+            s.Car.Hold = null;
+            bool manual = false;
+            await s.RunUntilAsync(() => { manual |= s.Job?.Status == JobStatus.ManualRequired; return manual || s.Table.Done.Contains(1); });
+            check(!manual && s.Car.Goods.SetEquals([Far]) && s.Car.Rejected == 0, "送货途中误报无货、又重启后端：自动接着送到，不用人工");
+        });
+        cases.Add(async () =>
+        {
+            await using var s = await BeginAsync();
+            s.Car.SensorBroken = true;
+            await s.RunUntilAsync(() => s.Table.Remark(1)?.Contains("pickup.no_goods") == true);
+            await s.RunAsync(30);
+            check(Held(s, 2) && s.Car.Raised && s.Car.Cell == Start && s.Table.Picked.Count == 0, "取完货开关报无货：保持原样，停在第 2 步，任务上提示");
+            await s.RestartAsync();
+            await s.RunAsync(30);
+            check(Held(s, 2) && s.Car.Raised && s.Table.Remark(1)!.Contains("pickup.no_goods"), "取完货开关报无货、又重启后端：仍保持原样，提示还在");
+            s.Car.SensorBroken = false;
             await s.RunUntilAsync(() => s.Table.Done.Contains(1));
-            check(s.Car.Goods.SetEquals([Far]) && s.Table.Dropped.SequenceEqual([1L]), "重做第 3 步：货送到终点，只回写一次");
+            check(s.Car.Goods.SetEquals([End]) && s.Table.Picked.SequenceEqual([1L]) && s.Car.Rejected == 0 && s.Car.Done.Count(t => t == Types.Lift) == 1, "人处理好开关、报有货：自动出发送到终点，不用重发，不重复顶升");
         });
         cases.Add(async () =>
         {
@@ -118,14 +325,17 @@ static class PickupTests
             s.Car.PowerCycle();
             await s.RunUntilAsync(() => Held(s, 3));
             check(true, "载货行驶中车断电重启：没有完成记录，停在第 3 步，不解绑");
+            check(s.Runtime.QueryAsync().Result.Alarms.Any(a => a.Kind == AlarmKind.ManualCheckRequired && a.Message.Contains("RMS-1")), "停在当前步骤：写报警记录");
             await s.RunAsync(60);
             check(Held(s, 3), "载货行驶中车断电重启：车况正常也不自动走");
+            check(await s.ResendAsync(null) is { Done: false } r1 && r1.Message.Contains("确认货"), "没说货在哪：不能重发");
             check(await s.ResendAsync(false) is { Done: false }, "货明明在车上却说已放下：重发被拒绝");
             s.Car.SetCargo(false); await s.IdleAsync(); await s.RunAsync(5);
             check(await s.ResendAsync(false) is { Done: false } r && r.Message.Contains("不在终点"), "货不在车上、车也不在终点：不能重发");
-            s.Car.SetCargo(true); await s.RunAsync(5);
+            s.Car.SetCargo(true); s.Car.SensorBroken = true; await s.RunAsync(5);
+            check(await s.StepAsync(KernelManualAction.UnbindJob) is { Done: false }, "送货途中托板没放下：开关误报无货也不能确认解绑");
             s.Car.Hold = null;
-            check((await s.ResendAsync(true)).Done, "重发第 3 步：从当前位置重新算路");
+            check((await s.ResendAsync(true)).Done, "重发第 3 步：开关误报无货也能重发，从当前位置重新算路");
             await s.RunUntilAsync(() => s.Table.Done.Contains(1));
             check(s.Car.Goods.SetEquals([End]), "重做第 3 步：货送到终点");
         });
@@ -267,7 +477,7 @@ static class PickupTests
         {
             await using var s = await BeginAsync();
             s.Car.Goods.Add(Dock);
-            s.Table.Controls.Add(new OpenControl(900, "里侧", "站台", s.Table.Code(Deep), DateTime.Now));   // 里侧的货还在输送线上，没有四向车任务
+            s.Table.Controls.Add(new OpenControl(900, "里侧", "站台", s.Table.Code(Deep)));   // 里侧的货还在输送线上，没有四向车任务
             s.Table.Add(1, Dock, Mid);
             await s.RunUntilAsync(() => s.Car.Cell == Park && s.Car.Raised);
             check(Code(s) == "lane.wait_inner" && s.Table.Remark(1)!.Contains(s.Table.Code(Deep)), "里侧的货还在输送线上：先取货再去小黑屋等，原因写进备注");
@@ -281,15 +491,32 @@ static class PickupTests
         cases.Add(async () =>
         {
             await using var s = await BeginAsync();
+            s.Car.Goods.UnionWith([Dock, Deep]);
+            await s.Runtime.SetGoodsStateAsync(Deep, true);
+            s.Table.Add(1, Dock, Mid);
+            await s.RunUntilAsync(() => s.Car.Raised && s.Car.Cell != Dock);
+            int at = s.Car.Cell;
+            s.Car.Goods.Remove(Deep);
+            await s.Runtime.SetGoodsStateAsync(Deep, false);
+            s.Table.Controls.Add(new OpenControl(900, "里侧", "站台", s.Table.Code(Deep)));   // 车已经在送的路上，WMS 又下了更里侧的单
+            await s.RunUntilAsync(() => s.Car.Cell == Park);
+            await s.RunAsync(60);
+            check(s.Car.Cell == Park && s.Job is { Status: JobStatus.PickedUp, ClaimedBy: 1 } && s.Table.Dropped.Count == 0 && Code(s) == "lane.wait_inner", $"送货途中 WMS 又下了更里侧的单：车从 {at} 改去小黑屋等，不放货、不转人工");
+            s.Table.Controls.Clear(); s.Car.Goods.Add(Deep);
+            await s.Runtime.SetGoodsStateAsync(Deep, true);
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1));
+            check(s.Car.Goods.SetEquals([Mid, Deep]) && s.Table.Dropped.Count == 1, "里侧放好后：车自动接着送完，只放一次货");
+        });
+        cases.Add(async () =>
+        {
+            await using var s = await BeginAsync();
             s.Car.Goods.Add(Dock);
             s.Table.Add(1, Dock, Outer);
             await s.RunUntilAsync(() => s.Car.Cell == Park && s.Car.Raised && Code(s) == "lane.inner_empty");
             check(true, "里侧空着、没有任务：不放货，去小黑屋等，提示里侧空着");
             bool Alarmed() => s.Runtime.QueryAsync().Result.Alarms.Any(a => a.Kind == AlarmKind.ManualCheckRequired && a.Message.Contains("RMS-1") && a.Message.Contains("已等待"));
-            await s.RunAsync(200);
-            check(!Alarmed(), "没到 10 分钟：不报警");
-            for (int i = 0; i < 3 && !Alarmed(); i++) await s.RunAsync(500);
-            check(Alarmed(), "等了 10 分钟：报警");
+            for (int i = 0; i < 3; i++) await s.RunAsync(500);
+            check(!Alarmed() && Code(s) == "lane.inner_empty", "等了 10 分钟以上：只在任务上提示，不报警");
             check(await s.ChangeEndAsync(Park) is { Done: false } && await s.ChangeEndAsync(Outer) is { Done: false }, "改终点：避让点、原终点都被拒绝");
             check((await s.ChangeEndAsync(Deep)).Done && s.Table.End(1) == s.Table.Code(Deep), "改终点：改到最里侧，业务表一起改");
             await s.RunUntilAsync(() => s.Table.Done.Contains(1));
@@ -314,7 +541,7 @@ static class PickupTests
         {
             await using var s = await BeginAsync();
             s.Car.Goods.Add(Dock);
-            s.Table.Controls.Add(new OpenControl(900, "里侧", "站台", s.Table.Code(Deep), DateTime.Now));
+            s.Table.Controls.Add(new OpenControl(900, "里侧", "站台", s.Table.Code(Deep)));
             s.Table.Add(1, Dock, Mid);
             await s.RunUntilAsync(() => s.Car.Cell == Park && s.Car.Raised);
             await s.RestartAsync();
@@ -423,7 +650,71 @@ static class PickupTests
             await s.RunAsync(40);
             check(s.Table.Dropped.Count == 0, "出口读不到：不放行");
         });
+        cases.Add(async () =>
+        {
+            await using var s = new Site(stations: new Station());
+            await s.StartAsync();
+            s.Car.Goods.Add(In);
+            s.Table.Add(1, In, End);
+            s.Table.Add(2, In, Far);
+            await s.RunUntilAsync(() => s.Table.Remark(2)?.Contains("start.duplicate") == true);
+            await s.RunAsync(30);
+            check(new[] { "RMS-1", "RMS-2" }.All(id => s.Store.Get(id) is { Status: JobStatus.New, ClaimedBy: null }), "同一入口有两张待取的单：两张都不派");
+            check(s.Table.Remark(1)?.Contains("start.duplicate") == true && s.Table.Remark(2)?.Contains("start.duplicate") == true, "同一入口有两张待取的单：两张任务上都有提示");
+            await s.CancelByHandAsync();
+            await s.RunUntilAsync(() => s.Table.Done.Contains(2));
+            check(s.Car.Goods.SetEquals([Far]) && s.Car.Rejected == 0, "取消一张后：另一张自动派车送到");
+        });
         await RunCasesAsync(cases);
+    }
+
+    /// <summary>
+    /// 车还在做上一条路线的最后一条指令，内核连着换了两次路线：中间那条已放行 2 格，最后一条从那一格接着走。
+    /// 车要先走完中间那 2 格再换，不能直接丢掉中间那条
+    /// </summary>
+    public static async Task SwitchTwiceAsync(Action<bool, string> check)
+    {
+        static int P(int x, int y) => y * W + x;
+        var map = new SiteMap(W, H, Enumerable.Range(0, W * H).Select(i => new CellMeta(i, i % W, i / W, CellType.Road)).ToArray(), Layers: [1]);
+        var options = new GalaxisOptions { SwapXY = true, DefaultSpacingMm = 1000 };
+        var wire = new GalaxisWireMap(map, options);
+        var driver = new FourWayVehicleGalaxisDriver(null, null);
+        var codec = new GalaxisVehicleCodec(wire, options, _ => driver);
+        var car = new CarSim(wire, P(2, 3));
+        var clock = new Clock();
+        await using var gateway = new TcpVehicleGateway(map, new FourWayModelAdapter("m"), codec, car, new TaskStore(_ => null), clock, new VehicleGatewayOptions { TimerMs = 2, MailboxWarnDepth = 0, AckTimeoutMs = 3000, OfflineMs = 60000 });
+        gateway.AttachPermitPort(new GrantAll("B"));   // B 已经被换掉，内核不再给它放行
+        var seen = new List<string>();
+        gateway.TaskProgress += e => { lock (seen) seen.Add($"{e.RouteId} {e.Status}"); };
+        gateway.AddVehicle(1);
+        await gateway.RecoverAsync();
+        async Task UntilAsync(Func<bool> done)
+        {
+            for (int i = 0; i < 200 && !done(); i++)
+            {
+                clock.Advance(500);
+                car.Step();
+                gateway.PostStatus(1, codec.Decode(GalaxisCodec.EncodeStatus(car.Status()))!);
+                await Task.Delay(8);
+            }
+        }
+        static Route Way(string id, params int[] cells) => new(id, [.. cells.Select(c => new Pose(1, c, TravelAxis.Main))], [null, .. cells.Skip(1).Select(_ => new MoveAction(MoveKind.MoveStraight))], [], [], 0, 0, true);
+        car.Hold = _ => true;
+        await UntilAsync(() => gateway.View(1)?.Cell == P(2, 3));
+        await gateway.DispatchRouteAsync(1, Way("A", P(2, 3), P(3, 3), P(4, 3)));
+        await UntilAsync(() => car.Holding);
+        await gateway.DispatchRouteAsync(1, Way("B", P(4, 3), P(5, 3), P(6, 3), P(7, 3), P(8, 3)));
+        await gateway.DispatchRouteAsync(1, Way("C", P(6, 3), P(7, 3)));
+        car.Hold = null;
+        await UntilAsync(() => { lock (seen) return seen.Contains("C Completed") || seen.Any(x => x.EndsWith("Rejected")); });
+        lock (seen) check(car.Cell == P(7, 3) && seen.Contains("C Completed") && !seen.Any(x => x.EndsWith("Rejected") || x.EndsWith("Cancelled")), $"连着换两次路线：先走完中间那条已放行的格，再走最后一条（车在 {car.Cell % W},{car.Cell / W}，{string.Join("、", seen)}）");
+    }
+
+    private sealed class GrantAll(string except) : ISegmentPermitPort
+    {
+        public Task<SegmentPermitResult> RequestPermitAsync(int rmsId, string routeId, int fromStep, int toStep, CancellationToken ct = default) =>
+            Task.FromResult<SegmentPermitResult>(routeId == except ? new SegmentPermitResult.Hold(new PermitBlocker(null, fromStep, WaitReason.RouteExpired)) : new SegmentPermitResult.Grant(toStep));
+        public event Action<PermitPush>? PermitAvailable { add { } remove { } }
     }
 
     private sealed class Station : IStationCheckPort
@@ -457,15 +748,41 @@ static class PickupTests
         private readonly bool _lane;
         public Task<(bool Done, string Message)> ChangeEndAsync(int cell) => _bridge.ChangeEndAsync("RMS-1", _codes.CodeOf(cell));
         public SiteRuntime Runtime => _rt;
+        /// <summary>收到这一帧以后，车算不算在动</summary>
+        public async Task<bool> MovingAsync(GalaxisCodec.Status st)
+        {
+            _gateway.PostStatus(1, Codec.Decode(GalaxisCodec.EncodeStatus(st))!);
+            await Task.Delay(50);
+            return _gateway.View(1)!.Moving;
+        }
         public JobRecord? Job => Store.Get("RMS-1");
         public Task<(bool Done, string Message)> StepAsync(KernelManualAction action) => _bridge.ManualStepAsync(action, "RMS-1");
+        /// <summary>界面上点取消作业</summary>
+        public async Task<CancelJobState> CancelByHandAsync()
+        {
+            var r = await Coordinator.CancelJobAsync("RMS-1", _now, false, "测试");
+            if (r.State != CancelJobState.Rejected) await _bridge.MarkCancelledAsync("RMS-1");
+            return r.State;
+        }
+        /// <summary>界面上点原地取货 / 放货；run = 顺带把时间往前走到做完</summary>
+        public async Task<VehicleServiceResult> ServiceByHandAsync(MoveKind kind, bool run = false)
+        {
+            var t = Coordinator.ServiceByHandAsync(1, () => _gateway.ServiceAsync(1, kind));
+            if (run) await RunUntilAsync(() => t.IsCompleted);
+            return await t;
+        }
         /// <summary>重发：loaded = 人确认货在车上</summary>
         public Task<(bool Done, string Message)> ResendAsync(bool? loaded) => _bridge.ManualStepAsync(KernelManualAction.ResendJob, "RMS-1", loaded);
 
         private readonly IStationCheckPort? _stations;
 
-        public Site(bool lane = false, bool shelf = false, IStationCheckPort? stations = null)
+        private readonly int _offlineMs;
+        public bool Silent;   // 断线：车的状态送不上来
+        public bool NoProgress => _rt.QueryAsync().Result.Alarms.Any(a => a.Message.Contains("无进展"));
+
+        public Site(bool lane = false, bool shelf = false, IStationCheckPort? stations = null, int offlineMs = 60000)
         {
+            _offlineMs = offlineMs;
             _lane = lane;
             _stations = stations;
             CellMeta Meta(int i)
@@ -495,7 +812,7 @@ static class PickupTests
         {
             var (map, codes) = (_map, _codes);
             var model = new FourWayModelAdapter("m");
-            _gateway = new TcpVehicleGateway(map, model, Codec, Car, _tasks, _clock, new VehicleGatewayOptions { TimerMs = 2, MailboxWarnDepth = 0, AckTimeoutMs = 3000, OfflineMs = 60000 });
+            _gateway = new TcpVehicleGateway(map, model, Codec, Car, _tasks, _clock, new VehicleGatewayOptions { TimerMs = 2, MailboxWarnDepth = 0, AckTimeoutMs = 3000, OfflineMs = _offlineMs });
             _rt = new SiteRuntime(map, [model], _gateway, _gateway, _clock, _kernel);
             _gateway.AttachPermitPort(_rt.PermitPort);
             var d = StrategyConfig.Default(map.ConfigVersion);
@@ -540,7 +857,7 @@ static class PickupTests
             {
                 _clock.Advance(500);
                 Car.Step();
-                _gateway.PostStatus(1, Codec.Decode(GalaxisCodec.EncodeStatus(Car.Status()))!);
+                if (!Silent) _gateway.PostStatus(1, Codec.Decode(GalaxisCodec.EncodeStatus(Car.Status()))!);
                 await Task.Delay(8);
                 await _rt.PumpAsync();
                 _now = (await _rt.QueryAsync()).NowTick;
@@ -562,7 +879,7 @@ static class PickupTests
         private GalaxisCodec.Command? _task;
         private int _seq, _no, _result, _cell = cell;
         private bool _cargo;
-        public bool Raised, SensorBroken; public int Rejected;
+        public bool Raised, SensorBroken, Lazy; public int Rejected;   // Lazy = 手上有指令却报空闲
         public Func<int, bool>? BreakSensor;   // 载货走到这些格时，有货开关开始误报无货
         /// <summary>收到这类指令后先不做（已回"收到"），用来在执行中途断电或重启后端</summary>
         public Func<byte, bool>? Hold;
@@ -624,7 +941,7 @@ static class PickupTests
             {
                 var (x, y, z) = wire.ToCar(_cell);
                 _seq = _seq % 255 + 1;
-                return new(_seq, 1, 1, _no, _result, x, y, z, 0, GalaxisCodec.Barcode(0, x, y, z), _task == null ? 1 : 2, Raised ? 1 : 0, 0x24, 0,
+                return new(_seq, 1, 1, _no, _result, x, y, z, 0, GalaxisCodec.Barcode(0, x, y, z), _task == null || Lazy ? 1 : 2, Raised ? 1 : 0, 0x24, 0,
                     !SensorBroken && (_cargo || (!Raised && Goods.Contains(_cell))) ? 0 : 1, 90, new byte[15], 0, 0);
             }
         }
@@ -651,7 +968,7 @@ static class PickupTests
         public int Rms(long no) => _rows[no].RmsId;
         public Task<IReadOnlyList<BusinessTask>> ScanAsync() => Task.FromResult<IReadOnlyList<BusinessTask>>(_rows.Values.ToList());
         public Task<bool> BindJobAsync(long no, string jobId) { Set(no, r => r with { JobId = jobId }); return Task.FromResult(true); }
-        public Task UpdateProgressAsync(long no, int status, int rms) { Set(no, r => r with { Status = status, RmsId = rms }); return Task.CompletedTask; }
+        public Task UpdateProgressAsync(long no, int status, int rms) { Set(no, r => r.Status < 600 || status == 0 && r.Status == 600 ? r with { Status = status, RmsId = rms } : r); return Task.CompletedTask; }
         public Task StartedAsync(BusinessTask t) => Task.CompletedTask;
         public Task PickedUpAsync(BusinessTask t) { Picked.Add(t.TaskNo); return Task.CompletedTask; }
         public Task DroppedAsync(BusinessTask t) { Dropped.Add(t.TaskNo); return Task.CompletedTask; }

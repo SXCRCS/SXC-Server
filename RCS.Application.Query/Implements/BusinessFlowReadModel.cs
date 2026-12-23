@@ -117,10 +117,18 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
                 .Select(s => (Row: s, Same: same[s.Number], JobId: JobId(s, same[s.Number] == 1))).ToList();
         });
 
-        var jobs = (await QueryHelper.SelectIn(byOrder.Values.SelectMany(g => g).Select(s => s.JobId), part => database.From<kernel_job>().Lock(Infrastructure.Database.Lock.NoLock)
-            .Where(j => j.site_id == site && part.Contains(j.job_id)).Select()).ConfigureAwait(false)).ToDictionary(j => j.job_id);
-        var moves = (await QueryHelper.SelectIn(jobs.Keys, part => database.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock)
-            .Where(m => m.site_id == site && part.Contains(m.job_id)).Select()).ConfigureAwait(false))
+        // 作业和行走请求结束后定时迁入 _his 表，两边都查；任务号重用时取最近一次
+        var jobIds = byOrder.Values.SelectMany(g => g).Select(s => s.JobId).ToList();
+        var liveJobs = await QueryHelper.SelectIn(jobIds, part => database.From<kernel_job>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(j => j.site_id == site && part.Contains(j.job_id)).Select()).ConfigureAwait(false);
+        var archivedJobs = await QueryHelper.SelectIn(jobIds, part => database.From<kernel_job_his>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(j => j.site_id == site && part.Contains(j.job_id)).Select()).ConfigureAwait(false);
+        var jobs = liveJobs.Concat(archivedJobs).GroupBy(j => j.job_id).ToDictionary(g => g.Key, g => g.MaxBy(j => j.updated_at_utc)!);
+        var liveMoves = await QueryHelper.SelectIn(jobs.Keys, part => database.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(m => m.site_id == site && part.Contains(m.job_id)).Select()).ConfigureAwait(false);
+        var archivedMoves = await QueryHelper.SelectIn(jobs.Keys, part => database.From<move_request_his>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(m => m.site_id == site && part.Contains(m.job_id)).Select()).ConfigureAwait(false);
+        var moves = liveMoves.Concat(archivedMoves).DistinctBy(m => m.request_id)
             .Where(m => jobs[m.job_id].claim_version is > 0 and var claim && m.claim_version == claim)
             .GroupBy(m => m.job_id)
             .ToDictionary(g => g.Key, g => g.OrderBy(m => m.segment).ThenBy(m => m.submitted_at_utc).ThenBy(m => m.request_id, StringComparer.Ordinal).Take(MoveLimit + 1).ToList());

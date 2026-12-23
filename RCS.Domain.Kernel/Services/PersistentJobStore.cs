@@ -30,7 +30,6 @@ namespace Kean.Domain.Kernel.Services
         private readonly string _site = options.SiteId;
         private readonly SemaphoreSlim _tx = new(1, 1);
         private JobStateMachine _mem = new(options.SiteId);
-        private readonly List<(Guid Id, OutboxEvent Event)> _pending = new();
         private long _outboxSeq;
         private Func<int, DateTime>? _utcOfTick;
         private Func<DateTime, int>? _tickOfUtc;
@@ -63,20 +62,16 @@ namespace Kean.Domain.Kernel.Services
             try
             {
                 List<KernelJobModel> rows = null!;
-                List<OutboxMsgModel> outbox = null!;
                 long maxSeq = 0;
                 await uow.Execute(async repo =>
                 {
                     rows = await repo.GetActiveJobsAsync(_site).ConfigureAwait(false);
-                    outbox = await repo.GetPendingOutboxAsync(_site).ConfigureAwait(false);
                     maxSeq = await repo.GetMaxOutboxSeqAsync(_site).ConfigureAwait(false);
                 }).ConfigureAwait(false);
                 var mem = new JobStateMachine(_site);
                 foreach (var r in rows) mem.Restore(FromRow(r));
                 mem.PublishSnapshot();
                 _mem = mem;
-                _pending.Clear();
-                foreach (var o in outbox) _pending.Add((o.outbox_id, FromOutbox(o)));
                 _outboxSeq = maxSeq;
                 return rows.Count;
             }
@@ -110,33 +105,42 @@ namespace Kean.Domain.Kernel.Services
             await _tx.WaitAsync().ConfigureAwait(false);
             try
             {
+                var before = _mem.GetWorking(job.JobId);
                 _mem.Add(job);
                 var after = _mem.GetWorking(job.JobId)!;
                 try
                 {
                     var now = DateTime.UtcNow;
-                    var row = ToRow(after, now);
                     await uow.Execute(async repo =>
                     {
-                        var status = (await repo.GetJobForUpdateAsync(_site, after.JobId).ConfigureAwait(false))?.status;
-                        if (status == null)
+                        var old = await repo.GetJobForUpdateAsync(_site, after.JobId).ConfigureAwait(false);
+                        if (old == null)
                         {
-                            await repo.InsertJobAsync(row).ConfigureAwait(false);
+                            // 旧作业已转历史：认领版本接着往上加，不会撞上旧认领的关闭记录
+                            after.ClaimVersion = Math.Max(after.ClaimVersion, await repo.GetArchivedClaimVersionAsync(_site, after.JobId).ConfigureAwait(false));
+                            await repo.InsertJobAsync(ToRow(after, now)).ConfigureAwait(false);
                         }
-                        else if (status is "Completed" or "Cancelled")
+                        else if (old.status is "Completed" or "Cancelled")
                         {
-                            await repo.OverwriteFinishedJobAsync(row).ConfigureAwait(false);
+                            // 重启后内存里没有旧作业，认领版本以库里的为准接着往上加
+                            after.ClaimVersion = old.claim_version;
+                            await repo.OverwriteFinishedJobAsync(ToRow(after, now)).ConfigureAwait(false);
+                        }
+                        else if (old.status == "New")
+                        {
+                            after = FromRow(old);   // 上次建作业其实写成了，只是回复丢了：接着用库里那条
                         }
                         else
                         {
-                            throw new InvalidOperationException($"作业 {after.JobId} 在库里已存在且未结束（{status}）");
+                            throw new InvalidOperationException($"作业 {after.JobId} 在库里已存在且未结束（{old.status}）");
                         }
-                    }).ConfigureAwait(false);
+                    }, replayable: true).ConfigureAwait(false);   // 可能与定时归档撞上死锁，自动重放
+                    _mem.Restore(after);
                     _mem.PublishSnapshot();
                 }
                 catch
                 {
-                    _mem.Remove(job.JobId);
+                    if (before == null) _mem.Remove(job.JobId); else _mem.Restore(before);
                     throw;
                 }
             }
@@ -234,33 +238,6 @@ namespace Kean.Domain.Kernel.Services
                 var row = ToOutboxRow(id, seq, e, now);
                 await uow.Execute(repo => repo.InsertOutboxAsync(row)).ConfigureAwait(false);
                 _outboxSeq = seq;
-                _pending.Add((id, e));
-            }
-            finally
-            {
-                _tx.Release();
-            }
-        }
-
-        public async Task<IReadOnlyList<OutboxEvent>> DrainOutboxAsync()
-        {
-            await _tx.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                if (_pending.Count == 0) return Array.Empty<OutboxEvent>();
-                var ids = _pending.Select(p => p.Id).ToList();
-                try
-                {
-                    var now = DateTime.UtcNow;
-                    await uow.Execute(repo => repo.MarkOutboxPublishedAsync(_site, ids, now)).ConfigureAwait(false);
-                }
-                catch
-                {
-                    return Array.Empty<OutboxEvent>();
-                }
-                var r = _pending.Select(p => p.Event).ToList();
-                _pending.Clear();
-                return r;
             }
             finally
             {
@@ -274,7 +251,6 @@ namespace Kean.Domain.Kernel.Services
         {
             var events = _mem.DrainOutbox();
             var after = _mem.GetWorking(before.JobId)!;
-            var ids = events.Select(_ => Guid.NewGuid()).ToList();
             long seq = _outboxSeq;
             try
             {
@@ -282,25 +258,40 @@ namespace Kean.Domain.Kernel.Services
                 var row = ToRow(after, now);
                 var outboxes = new List<OutboxMsgModel>(events.Count);
                 for (int i = 0; i < events.Count; i++)
-                    outboxes.Add(ToOutboxRow(ids[i], seq + i + 1, events[i], now));
+                    outboxes.Add(ToOutboxRow(Guid.NewGuid(), seq + i + 1, events[i], now));
                 await uow.Execute(async repo =>
                 {
                     bool ok = await repo.TryUpdateJobVersionAsync(row, before.Version).ConfigureAwait(false);
                     if (!ok) throw new InvalidOperationException($"作业 {before.JobId} 库里版本已不是 {before.Version}（并发写或库被改动）");
                     if (outboxes.Count > 0)
                         await repo.InsertOutboxBatchAsync(outboxes).ConfigureAwait(false);
-                }).ConfigureAwait(false);
+                }, replayable: true).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                _mem.Restore(before);
-                return ex.GetBaseException().Message;
+                // 可能其实写成了、只是回复丢了（断网、超时）：重读这一行，和内存对不上就以库为准，否则以后每次写都会版本不符
+                var saved = await ReadBackAsync(before.JobId).ConfigureAwait(false);
+                bool changed = saved is not null && saved.Version != before.Version;
+                _mem.Restore(changed ? saved! : before);
+                if (changed) _mem.PublishSnapshot();
+                if (!changed || !KeyOf(saved!).Equals(KeyOf(after))) return ex.GetBaseException().Message;
             }
             _outboxSeq = seq + events.Count;
-            for (int i = 0; i < events.Count; i++) _pending.Add((ids[i], events[i]));
             _mem.PublishSnapshot();
             return null;
         }
+
+        /// <summary>重读库里的作业；读不到（库还没恢复）返回 null，下一次写时再对</summary>
+        private async Task<JobRecord?> ReadBackAsync(string jobId)
+        {
+            KernelJobModel? row = null;
+            try { await uow.Execute(async repo => row = await repo.GetJobForUpdateAsync(_site, jobId).ConfigureAwait(false)).ConfigureAwait(false); }
+            catch { return null; }
+            return row == null ? null : FromRow(row);
+        }
+
+        /// <summary>两条作业记录是不是同一次写的结果</summary>
+        private static object KeyOf(JobRecord j) => (j.Version, j.Status, j.ClaimVersion, j.Segment, j.ClaimedBy, j.RequestId, j.Priority, j.Dropoff.CellIdx);
 
         // ==================== 行映射 ====================
 
@@ -395,17 +386,6 @@ namespace Kean.Domain.Kernel.Services
                 Tick(r.queued_since_utc),
                 Tick(r.unknown_since_utc),
                 Tick(r.lost_since_utc));
-        }
-
-        private static OutboxEvent FromOutbox(OutboxMsgModel o)
-        {
-            using var doc = JsonDocument.Parse(o.payload_json);
-            var p = doc.RootElement;
-            long cv = p.TryGetProperty("ClaimVersion", out var a) ? a.GetInt64() : 0;
-            int? rms = p.TryGetProperty("RmsId", out var b) && b.ValueKind == JsonValueKind.Number ? b.GetInt32() : null;
-            string? req = p.TryGetProperty("RequestId", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
-            string detail = p.TryGetProperty("Detail", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() ?? "" : "";
-            return new OutboxEvent(o.event_type, o.aggregate_id, cv, rms, req, detail);
         }
     }
 }

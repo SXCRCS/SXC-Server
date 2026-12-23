@@ -32,6 +32,7 @@ internal sealed class VehicleLifecycle
     private readonly LeaseService _leases;
     private readonly PermitService _permits;
     private readonly RequestTracker _requests;
+    private readonly LiftZone _lifts;
     private readonly RouteLifecycle _routes;
 
     public VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, LeaseService leases, PermitService permits, RequestTracker requests, RouteLifecycle routes)
@@ -51,6 +52,7 @@ internal sealed class VehicleLifecycle
         _leases = leases;
         _permits = permits;
         _requests = requests;
+        _lifts = ctx.Lifts;
         _routes = routes;
     }
 
@@ -360,7 +362,7 @@ internal sealed class VehicleLifecycle
             : r.Purpose == RoutePurpose.TemporaryEvasion || v.Continuation != null ? "原路线是临时退让"
             : RequestTracker.IsManualRequired(v) ? "原请求已待人工"
             : v.Pending != null && v.Pending.Job.RequestId != r.Job.RequestId ? "车上另有排队请求"
-            : _requests.Revoked(r.Job.RequestId, r.Job) ?? ValidateRegisterCell(v, e.Cell);
+            : (_lifts.InCabin(e.Cell) ? null : _requests.Revoked(r.Job.RequestId, r.Job)) ?? ValidateRegisterCell(v, e.Cell);   // 在轿厢里的先开出来再取消
         if (bad != null) {
             if (v.ViolationAlarmed.Add($"lift-resume:{bad}"))
                 _journal.Raise(AlarmLevel.Warning, AlarmKind.KernelRecovery, v.RmsId, $"车{v.RmsId} 重启前换层没做完，但不能自动重新算路：{bad}");

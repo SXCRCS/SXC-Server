@@ -85,10 +85,10 @@ namespace Kean.Presentation.Rest.Controllers
             var site = await kernelQueryService.GetSiteRuntime(siteId);
             if (site != null)
             {
-                // 库里的 run_state / paused 只在内核启动取写权时写一次，运行状态和暂停派车以内核内存里的为准
+                // 库里的 run_state 只在内核启动取写权时写一次，运行状态以内核内存里的为准；内核停着时，暂停派车看库里的（启动后会保持）
                 var kernel = await kernelCommandService.Status();
                 site.RunState = kernel.Running ? kernel.RunState : "Stopped";
-                site.Paused = kernel.DispatchPaused;
+                if (kernel.Running) site.Paused = kernel.DispatchPaused;
             }
             return Ok(site);
         }

@@ -3266,37 +3266,13 @@ namespace Kean.Domain.Device.States
             {
                 IDictDataRepRepository dictDataRepRepository = serviceProvider.GetService<IDictDataRepRepository>();
                 var dictData = await dictDataRepRepository.GetDictionaryValue("RMS任务号");
-                int newValue = -1;
                 //var dictData = _dictDataRep.AsQueryable().Where(a => a.code == "RMS任务号").First();
-                if (dictData != null)
+                int.TryParse(dictData, out int newValue);
+                // 1001~2999 循环取，跳过 rms_tasks 里还在用的号。任务号不超过 30000，分三段：换层 1~1000、这里 1001~2999、设备指令 3000~29000
+                do
                 {
-                    var re = int.TryParse(dictData, out newValue);
-                    if (re == true)
-                    {
-                        newValue++;
-                        if (newValue >= 59000)
-                        {
-                            newValue = 30000;
-                        }
-                    }
-                    else
-                    {
-                        newValue = 30000;
-                    }
-                }
-                else
-                {
-                    //插入一条字典
-                    newValue = 30000;
-                }
-
-                //判断WCSTASK表是否有重复值
-                if (await IFExitRmsTaskNo(newValue, serviceProvider) == true)
-                {
-                    await UpdateRmsTaskNo(newValue, serviceProvider);
-                    newValue = await GetRmsTaskNo(serviceProvider);
-
-                }
+                    newValue = newValue is >= 1001 and < 2999 ? newValue + 1 : 1001;
+                } while (await IFExitRmsTaskNo(newValue, serviceProvider));
 
                 await UpdateRmsTaskNo(newValue, serviceProvider);
 

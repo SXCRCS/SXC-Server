@@ -7,7 +7,8 @@ internal sealed class SpotMap
 {
     private static readonly (int Dx, int Dy, EdgeMask Edge)[] Sides = [(1, 0, EdgeMask.R), (-1, 0, EdgeMask.L), (0, -1, EdgeMask.U), (0, 1, EdgeMask.D)];
     private readonly SiteMap _map;
-    private readonly HashSet<int> _junctions = new(), _liftLines = new(), _through = new();
+    private readonly HashSet<int> _junctions = new(), _through = new();
+    private readonly Dictionary<int, int> _liftLines = new();   // 层间线的格 → 它连着的轿厢格
 
     public SpotMap(SiteMap map)
     {
@@ -19,14 +20,16 @@ internal sealed class SpotMap
         {
             var queue = new Queue<int>(Around(lift));
             while (queue.TryDequeue(out int c))
-                if (IsRoad(c) && !_junctions.Contains(c) && _liftLines.Add(c)) foreach (int n in Around(c)) queue.Enqueue(n);
+                if (IsRoad(c) && !_junctions.Contains(c) && _liftLines.TryAdd(c, lift)) foreach (int n in Around(c)) queue.Enqueue(n);
         }
         foreach (var lane in map.Lanes ?? Array.Empty<Lane>())
             if (Around(lane.Cells[0]).Concat(Around(lane.Cells[^1])).Where(IsRoad).Except(lane.Cells).Distinct().Count() > 1) _through.UnionWith(lane.Cells);
     }
 
     public bool IsJunction(int cell) => _junctions.Contains(cell);
-    public bool IsLiftLine(int cell) => _liftLines.Contains(cell);
+    public bool IsLiftLine(int cell) => _liftLines.ContainsKey(cell);
+    /// <summary>这一格是哪个轿厢格外面的层间线；不是层间线为 null</summary>
+    public int? LiftOfLine(int cell) => _liftLines.TryGetValue(cell, out int lift) ? lift : null;
     public bool IsThroughLane(int cell) => _through.Contains(cell);
 
     private bool IsRoad(int c) => _map.Cells[c].Type == CellType.Road;
