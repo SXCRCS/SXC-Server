@@ -510,12 +510,12 @@ namespace Kean.Infrastructure.Interface.Wms
 
 
         /*
-         * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.AcceptTask 方法
+         * KIingKUn 2026-12-22 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.AcceptTask 方法 更新 c.CONTROL_STATUS == 0
          */
         public async Task AcceptTask(int id)
         {
             await database.From<IO_CONTROL>()
-                .Where(c => c.CONTROL_ID == id)
+                .Where(c => c.CONTROL_ID == id && c.CONTROL_STATUS == 0)
                 .Update(new { CONTROL_STATUS = 7, ERROR_TEXT = "" });
         }
 
