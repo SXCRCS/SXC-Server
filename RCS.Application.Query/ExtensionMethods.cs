@@ -1,5 +1,6 @@
 ﻿using AutoMapper;
 using Kean.Infrastructure.Database;
+using System;
 
 namespace Kean.Application.Query
 {
@@ -14,15 +15,15 @@ namespace Kean.Application.Query
         /// <typeparam name="TEntity">实体类型</typeparam>
         /// <typeparam name="TViewModel">视图类型</typeparam>
         /// <param name="schema">数据库对象</param>
-        /// <param name="sort">排序信息</param>
+        /// <param name="sort">排序信息：视图字段名，前面加 ~ 为倒序；多个字段用逗号隔开，按先后生效</param>
         /// <param name="mapper">映射器</param>
         /// <returns>数据库对象</returns>
         internal static ISchema<TEntity> Sort<TEntity, TViewModel>(this ISchema<TEntity> schema, string sort, IMapper mapper) where TEntity : IEntity
         {
-            if (!string.IsNullOrEmpty(sort))
+            foreach (var item in (sort ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
-                var order = sort[0] == '~' ? Order.Descending : Order.Ascending;
-                var column = order == Order.Descending ? sort[1..] : sort;
+                var order = item[0] == '~' ? Order.Descending : Order.Ascending;
+                var column = order == Order.Descending ? item[1..] : item;
                 var expression = mapper.GetPropertyMapExpression<TEntity, TViewModel>(column);
                 if (expression != null)
                 {
