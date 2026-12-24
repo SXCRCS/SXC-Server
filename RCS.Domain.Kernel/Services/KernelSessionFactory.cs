@@ -24,7 +24,7 @@ namespace Kean.Domain.Kernel.Services;
 /// </summary>
 public interface IKernelSessionFactory
 {
-    //shk : 创建地图的接口
+    // 创建地图的接口
     Task<KernelSession> BuildAsync(KernelMode mode, string operatorId, CancellationToken ct);
 }
 
@@ -48,7 +48,7 @@ public sealed class KernelSessionFactory(
 ) : IKernelSessionFactory
 {
     /// <summary>
-    /// shk ; 尝试构建一次内核运行会话；构建成功就返回，构建失败就逆序回收已经创建的资源，最后把原来的异常继续抛给调用方
+    /// 尝试构建一次内核运行会话；构建成功就返回，构建失败就逆序回收已经创建的资源，最后把原来的异常继续抛给调用方
     /// </summary>
     /// <param name="mode"></param>
     /// <param name="operatorId"></param>
@@ -84,7 +84,7 @@ public sealed class KernelSessionFactory(
 
     private async Task<KernelSession> BuildCoreAsync(KernelMode mode, string op, Stack<Func<ValueTask>> cleanup, CancellationToken ct)
     {
-        // shk：地图字典名与提升机清单由 Legacy 适配器填（提升机取 T_DEVICE_MAIN），发布地图与建提升机端口用同一份
+        // 地图字典名与提升机清单由 Legacy 适配器填（提升机取 T_DEVICE_MAIN），发布地图与建提升机端口用同一份
         var mapOptions = await legacyDictConfig.BuildSiteMapOptionsAsync(options.Map).ConfigureAwait(false);
         var pub = await maps.PublishAsync(mapOptions, op).ConfigureAwait(false);
         foreach (var w in pub.Warnings) logger.LogWarning(DomainParameter.LogEventId, "地图发布告警：{Warning}", w);
@@ -94,7 +94,7 @@ public sealed class KernelSessionFactory(
                                      RecoveryTimeoutTicks = Math.Max(0, options.RecoveryTimeoutTicks),
                                      OfflineMaintenanceTicks = options.AutoRecoverOnReconnect ? 0 : Math.Max(0, options.OfflineMaintenanceTicks),
                                  },
-                                 ConfigVersion = Math.Max(1, pub.ConfigVersion) };   // shk：【P0-A】配置版本随地图进内核（提交准入核对），策略配置版本取同一个值
+                                 ConfigVersion = Math.Max(1, pub.ConfigVersion) };   // 配置版本随地图进内核（提交准入核对），策略配置版本取同一个值
 
         var storeScope = storeScopes.Create();
         cleanup.Push(() => { storeScope.Dispose(); return ValueTask.CompletedTask; });
@@ -171,7 +171,7 @@ public sealed class KernelSessionFactory(
         long seq = 0;
         gateway.Telemetry += e => telemetry.Report(e.RmsId, e.BatteryPercent, clock.UtcNow, Interlocked.Increment(ref seq));
 
-        var baseCfg = StrategyConfig.Default(map.ConfigVersion);   // shk：【P0-A】与内核准入核对用的配置版本同源
+        var baseCfg = StrategyConfig.Default(map.ConfigVersion);   // 与内核准入核对用的配置版本同源
         var charging = await legacyDictConfig.BuildChargingConfigAsync(baseCfg.Charging).ConfigureAwait(false);
         var layer = await legacyDictConfig.BuildLayerConfigAsync(
             baseCfg.Layer with { AllowChangeLayer = gateway.Lift != null, LayerRebalanceEnabled = gateway.Lift != null },
@@ -194,8 +194,8 @@ public sealed class KernelSessionFactory(
             logger.LogWarning(DomainParameter.LogEventId, "内核充电已启用，但地图上没有充电格（Kernel:Map:ChargerDicts 未配或字典为空），车不会被派去充电。");
 
         var builder = new StrategySnapshotBuilder(options.SiteId, runtime, map, () => cfg, sessionJobs, telemetry,
-            session.Link.DeviceNos.Keys.Select(r => new VehicleProfile(r)), chargers, () => clock.UtcNow, runtime.UtcOfTick(0));
-        var moves = new KernelMoveGateway(runtime);   // shk：【P0-A】准入依据由内核按地图 / 配置版本 / 车辆依据指纹自行核对，网关只做翻译
+            session.Link.DeviceNos.Keys.Select(r => new VehicleProfile(r)), chargers, () => clock.UtcNow);
+        var moves = new KernelMoveGateway(runtime);   // 准入依据由内核按地图 / 配置版本 / 车辆依据指纹自行核对，网关只做翻译
         var models = new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model };
         var coordinator = new DispatchCoordinator(options.SiteId, cfg, map, models, sessionJobs, moves, builder,
             policies.CreateDispatchPolicy(cfg), policies.CreateChargingPolicy(cfg), () => clock.UtcNow,

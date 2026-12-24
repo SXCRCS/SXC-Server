@@ -56,7 +56,7 @@ static class RestartTests
             bool freed = await w.Until(() => w.Rows.Count == 0 && !w.LiftHeld);
             await w.Steps(20);
             check(freed && w.Plc.Text == "取车1,写6" && await w.StateAsync() == VehicleState.Idle, "等提升机时车故障：好了以后写 6 放开提升机，车恢复空闲" + w.Why());
-            w.Plc.HoldPickup = false;
+            w.Plc.ReleasePickup();   // 提升机把取消的那次取车跑完
             await w.SubmitAsync(requestId: "REQ-2");
             check(await w.Until(() => w.Arrived), "等提升机时车故障：重新下单能换层做完" + w.Why());
         }
@@ -92,6 +92,66 @@ static class RestartTests
             check(await w.Until(() => w.Car.Cell == World.G(1, 1)), "定位异常：恢复后能接新任务" + w.Why());
         }
 
+        // 通信断一下，取车没写出去：恢复后自动再写，不用人重发
+        await using (var w = await World.NewAsync())
+        {
+            w.Plc.Io.FailReads = w.Plc.Io.FailWrites = true;
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Rows.Count == 4 && w.Rows[0].Error.Contains("自动重试")) && w.Rows[0].State == InstructionState.Created, "取车没写出去：任务上写明在重试，仍算没下发" + w.Why());
+            await w.Steps(20);
+            check(w.Car.Cell == World.G(1, 1), "取车没写出去：车停在层间线等" + w.Why());
+            w.Plc.Io.FailReads = w.Plc.Io.FailWrites = false;
+            check(await w.Until(() => w.Arrived) && w.Plc.Text == "取车1,写5,送车2,写6", "取车没写出去：恢复后自动下发，换层做完" + w.Why());
+        }
+
+        // 车进了轿厢、还没写 5 和送车时提升机报故障：复位后自动接着写
+        await using (var w = await World.NewAsync())
+        {
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Car.Cell == World.G(1, 0), () => w.Plc.Fault = w.Car.Pending?.ToCell == World.G(1, 0)), "送车前提升机故障：车进了轿厢" + w.Why());
+            w.Plc.Fault = true;
+            await w.Steps(10);
+            check(w.Plc.Text == "取车1" && w.Rows[2].Error.Contains("故障"), "送车前提升机故障：先不写，任务上写明故障" + w.Why());
+            w.Plc.Fault = false;
+            check(await w.Until(() => w.Arrived) && w.Plc.Text == "取车1,写5,送车2,写6", "送车前提升机故障：复位后自动写 5、送车，换层做完" + w.Why());
+        }
+
+        // 写 6 时通信断一下：恢复后自动补写，提升机不会一直锁着
+        await using (var w = await World.NewAsync())
+        {
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Car.Cell == World.Goal, () => w.Plc.Io.FailWrites = World.LayerOf(w.Car.Cell) == 2 && w.Car.Cell != World.G(2, 0)), "写 6 失败：准备" + w.Why());
+            await w.Steps(10);
+            check(w.LiftHeld && w.Rows.Count == 4 && w.Plc.Text == "取车1,写5,送车2", "写 6 失败：提升机先不放给别的车" + w.Why());
+            w.Plc.Io.FailWrites = false;
+            check(await w.Until(() => w.Arrived) && w.Plc.Text == "取车1,写5,送车2,写6", "写 6 失败：恢复后自动补写，放开提升机" + w.Why());
+        }
+
+        // 重启后任务号从 1 重新取：避开提升机现在报的号，不然会把上一单的"完成"当成这一单的
+        await using (var w = await World.NewAsync())
+        {
+            await w.SubmitAsync(World.G(3, 5));
+            check(await w.Until(() => w.Car.Cell == World.G(1, 1) && w.Plc.Text == "取车1"), "任务号：准备" + w.Why());
+            await w.StopAsync();
+            w.ForgetKernel();
+            w.Repo.Rows.Clear();
+            await w.StartAsync();
+            await w.Steps(8);
+            await w.SubmitAsync(requestId: "REQ-2");
+            check(await w.Until(() => w.Arrived) && w.Plc.Text == "取车1,取车2,写5,送车3,写6", $"任务号：重启后不和提升机现在报的 1 重复（{w.Plc.Text}）" + w.Why());
+        }
+
+        // 人删残留的换层组：提升机正给别的车用，不能写 6 解锁；也不能连累这台车正在走的别的路线
+        await using (var w = await World.NewAsync())
+        {
+            w.Plc.HoldSend = true;
+            await w.SubmitAsync();
+            check(await w.Until(() => w.Plc.Text == "取车1,写5,送车2"), "删残留组：准备，车 1 在轿厢里" + w.Why());
+            var (done, message) = await w.EndLiftOfOtherAsync(2, World.G(2, 6));
+            check(done && w.Plc.Text == "取车1,写5,送车2", $"删残留组：提升机里有别的车，只删记录、不写 6（{message}）" + w.Why());
+            w.Plc.ReleaseSend();
+            check(await w.Until(() => w.Arrived), "删残留组：车 1 换层照常做完" + w.Why());
+        }
         // 不是换层的路线要开进提升机格（轿厢不在这一层，是空井道）：执行器拦下
         await using (var w = await World.NewAsync())
         {
@@ -302,6 +362,14 @@ static class RestartTests
         public async Task<VehicleState> StateAsync() => (await _runtime!.QueryAsync()).Vehicles.Single().State;
         public async Task<IReadOnlyList<Alarm>> AlarmsAsync() => (await _runtime!.QueryAsync()).Alarms;
 
+        /// <summary>另一台停在 cell 的车，人对它的换层组点删除</summary>
+        public async Task<(bool Done, string Message)> EndLiftOfOtherAsync(int id, int cell)
+        {
+            _gateway!.AddVehicle(id);
+            for (int i = 1; i <= 8; i++) { _gateway.PostStatus(id, new(i, 0, VehicleTaskResult.Success, cell, cell, VehicleRunState.Ready, false, LoadState.Empty, false, false, 80, [], 0, 1)); await StepAsync(); }
+            return await _gateway.EndLiftAsync(id, 1);
+        }
+
         public async Task SubmitAsync(int? goal = null, string requestId = "REQ-1")
         {
             var r = await _runtime!.SubmitMoveAsync(MoveAdmission.Manual, 1, goal ?? Goal, requestId: requestId);
@@ -440,7 +508,7 @@ static class RestartTests
         private int _no, _layer = 3, _target, _cmd;
         private bool _enter, _exit;
         public readonly FakePlc Io = new(226);
-        public volatile bool HoldPickup, HoldSend;
+        public volatile bool HoldPickup, HoldSend, Fault;
 
         public PlcSim(CarSim car)
         {
@@ -478,7 +546,7 @@ static class RestartTests
         public void Publish()
         {
             lock (_lock)
-                Io.SetDb2(_state, _no, _layer, (byte)((_car.Cell % World.W == 0 ? 1 : 0) | (_state != 1 ? 2 : 0) | (_enter ? 4 : 0) | (_exit ? 8 : 0)));
+                Io.SetDb2(Fault ? (byte)150 : _state, _no, _layer, (byte)((_car.Cell % World.W == 0 ? 1 : 0) | (_state != 1 ? 2 : 0) | (_enter ? 4 : 0) | (_exit ? 8 : 0)));
         }
     }
 

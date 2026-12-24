@@ -215,7 +215,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             },
         }).Validate();
         var builder = new StrategySnapshotBuilder("S", rt, _map, () => cfg, store, telemetry, _fleet.Cars.Keys.Select(r => new VehicleProfile(r)),
-            KernelSessionFactory.ChargersOf(_map, _codes), () => _clock.UtcNow, rt.UtcOfTick(0));
+            KernelSessionFactory.ChargersOf(_map, _codes), () => _clock.UtcNow);
         var moves = new KernelMoveGateway(rt);
         var co = new DispatchCoordinator("S", cfg, _map, new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model }, store, moves, builder,
             new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = tasks.LoadByJobAsync, CheckStations = _stationSeconds > 0, CodeOf = _codes.CodeOf };

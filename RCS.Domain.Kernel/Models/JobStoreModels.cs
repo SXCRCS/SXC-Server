@@ -4,7 +4,7 @@ using Kean.Domain.Kernel.Adapters;
 using Kean.Domain.Kernel.Strategies;
 namespace Kean.Domain.Kernel.Models;
 
-/// <summary>yzc: 作业记录（可变状态只在存储锁内修改；对外只给不可变拷贝）。</summary>
+/// <summary>作业记录（可变状态只在存储锁内修改；对外只给不可变拷贝）。</summary>
 public sealed class JobRecord
 {
     public required string JobId { get; init; }
@@ -13,11 +13,6 @@ public sealed class JobRecord
     public required PoseGoal Dropoff { get; set; }   // 人工可以改终点
     public int Priority { get; set; }   // 未认领时业务可以改
     public DateTime OrderTimeUtc { get; init; }
-    public int? DeadlineTick { get; init; }
-    public JobRequirement Requirement { get; init; } = new();
-    public string? ServicePointKey { get; init; }
-    public string? PortKey { get; init; }
-    public JobLaneRef? Lane { get; init; }
     public string? ChargerCode { get; init; }
     public bool Abortable { get; init; }
     public bool PreconditionsMet { get; set; } = true;

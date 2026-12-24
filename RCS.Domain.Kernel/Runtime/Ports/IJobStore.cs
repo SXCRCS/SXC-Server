@@ -1,10 +1,5 @@
-using Kean.Domain.Kernel.Adapters;
-using Kean.Domain.Kernel.Connections;
-using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Strategies;
-using System;
-using System.Collections.Generic;
 
 namespace Kean.Domain.Kernel.Runtime;
 
@@ -18,7 +13,6 @@ public interface IJobStore
     Task<bool> TransitionAsync(string jobId, long claimVersion, JobStatus from, JobStatus to, int nowTick, Action<JobRecord>? mutate = null);
     Task<bool> ReleaseToPoolAsync(string jobId, long claimVersion, int nowTick, string reason);
     Task<bool> CompleteAsync(string jobId, long claimVersion, int nowTick);
-    IReadOnlyDictionary<string, int> PortRemaining();
     Task AppendOutboxAsync(OutboxEvent e);
     /// <summary>记一次充电的开始（到桩）：起始时间与电量，供充电统计；不落库的实现不记</summary>
     Task ChargeStartedAsync(JobRecord job, double? soc) => Task.CompletedTask;

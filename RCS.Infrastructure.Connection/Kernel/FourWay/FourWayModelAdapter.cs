@@ -62,7 +62,7 @@ public sealed class FourWayModelAdapter : IVehicleAdapter {
         _decelExtraSec = decelExtraSec;
         // yzc: 位置上报：只在到达格时上报，不带运动状态，序号单调（方案 §5.3）
         PositionReporting = new PositionReportingCapability(PositionReportingKind.CellArrivalOnly, reportPeriodMs,
-                                                            ReportsMovingState: false, HasMonotonicSequence: true);
+                                                            HasMonotonicSequence: true);
     }
 
 

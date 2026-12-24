@@ -47,7 +47,7 @@ for (int step = 0; step <= 6; step++)
     };
     var data = await Decode(status);
     var pushed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-    monitor.BroadcastHandler = json => pushed.TrySetResult(json.ToString());
+    monitor.BroadcastHandler = json => { pushed.TrySetResult(json.ToString()); return Task.CompletedTask; };
     await monitor.Broadcast("1", data);
     var msg = JObject.Parse(await pushed.Task.WaitAsync(TimeSpan.FromSeconds(3)))["1"];
     var raw = msg["raw"];
@@ -85,4 +85,22 @@ Check((int)lowered.Raw["HighStatus"] == 1 && (int)lowered.Raw["ChargeStatus"] ==
 var abnormal = await Decode(next with { PalletStatus = 2, ReserveStatus = 0 });
 Check(abnormal.Raw["HighStatus"] == null && abnormal.Raw["TowardX"] == null, "异常值不触发错误动画");
 Check(await driver.DecodeInput(new WCSDEVICE(), new byte[50]) == null, "拒绝错误长度");
+// 网页收得慢、一直没收完：车的报文照常处理，不能等推送；收完以后补发每台车最新的状态
+{
+    var slow = new MonitorSocketConnection();
+    var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var sent = new List<JObject>();
+    slow.BroadcastHandler = json => { lock (sent) sent.Add((JObject)json.DeepClone()); return gate.Task; };
+    await slow.Broadcast("1001", new JObject { ["n"] = -1 });
+    for (int i = 0; i < 40 && sent.Count == 0; i++) await Task.Delay(50);
+    Check(sent.Count == 1, "第一条马上推送");
+    var frames = Enumerable.Range(1001, 13).Select(car => Task.Run(async () => { for (int n = 0; n < 20; n++) await slow.Broadcast(car.ToString(), new JObject { ["n"] = n, ["bytes"] = new JArray(n) }); })).ToArray();
+    await Task.WhenAny(Task.WhenAll(frames), Task.Delay(3000));
+    Check(frames.All(t => t.IsCompleted), "推送卡住时，13 台车的报文处理不能跟着卡住");
+    lock (sent) Check(sent.Count == 1, "上一次没发完，不重复发");
+    gate.SetResult();
+    for (int i = 0; i < 60 && sent.Count < 2; i++) await Task.Delay(50);
+    lock (sent) Check(sent.Count == 2 && sent[1].Count == 13 && sent[1].Properties().All(p => (int)p.Value["n"] == 19 && p.Value["bytes"] is JArray { Count: 1 }), "恢复后一次补发，每台车只留最新状态");
+    Console.WriteLine("网页收得慢时不拖住车的通信，检查通过。");
+}
 Console.WriteLine("Galaxis 监控推送检查通过。");

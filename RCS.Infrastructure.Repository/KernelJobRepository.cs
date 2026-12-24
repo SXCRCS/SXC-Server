@@ -193,11 +193,10 @@ namespace Kean.Infrastructure.Repository
                 .ConfigureAwait(false);
         }
 
-        /*
-         * 实现 Kean.Domain.Kernel.Repositories.IKernelJobRepository.ArchiveFinishedAsync 方法
-         * 作业、行走请求、认领关闭记录在同一个事务里处理，事务由命令总线的工作单元提供。
-         * 还有行走请求没结束、认领没关闭的作业这次不迁，判断口径与内核重启时加载未完请求的一致（GetOpenMoveRequestsAsync）。
-         */
+        /// <summary>
+        /// 作业、行走请求、认领关闭记录在同一个事务里处理，事务由命令总线的工作单元提供。
+        /// 还有行走请求没结束、认领没关闭的作业这次不迁，判断口径与内核重启时加载未完请求的一致（GetOpenMoveRequestsAsync）。
+        /// </summary>
         public async Task<int> ArchiveFinishedAsync(string siteId, DateTime updatedBeforeUtc, int batch)
         {
             // 加更新锁：归档期间同号的新作业要等这次提交完才能写，不会被误删

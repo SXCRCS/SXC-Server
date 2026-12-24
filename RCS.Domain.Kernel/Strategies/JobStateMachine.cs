@@ -38,26 +38,22 @@ public static class JobRules
 /// <summary>
 /// 作业状态机核心（纯内存校验、CAS 迁移与无锁只读快照）：
 /// 供 PersistentJobStore（生产写穿镜像）与 InMemoryJobStore（仿真/测试）共用，消除生产对测试实现的耦合。
-/// 写路径由调用方串行化（如 lock）；读路径 All / Get / PortRemaining 读取已发布的不可变快照，完全无锁且不被 DB I/O 阻塞。
+/// 写路径由调用方串行化（如 lock）；读路径 All / Get 读取已发布的不可变快照，完全无锁且不被 DB I/O 阻塞。
 /// </summary>
 public sealed class JobStateMachine
 {
     private sealed record ReadSnapshot(
         Dictionary<string, JobRecord> ById,
-        IReadOnlyList<JobRecord> Sorted,
-        IReadOnlyDictionary<string, int> PortRemaining);
+        IReadOnlyList<JobRecord> Sorted);
 
     private const int KeepFinishedTicks = 600;   // 已结束的作业在内存里留多少拍（1 拍 = 1 秒）：等业务行收完尾，过早清掉会把还没删的业务行当新单再派一次
     private readonly Dictionary<string, JobRecord> _jobs = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, int> _portCapacity;
     private readonly List<OutboxEvent> _outbox = new();
     private ReadSnapshot _snapshot;
 
-    public JobStateMachine(string siteId, IReadOnlyDictionary<string, int>? portCapacity = null)
+    public JobStateMachine(string siteId)
     {
         SiteId = siteId;
-        _portCapacity = portCapacity?.ToDictionary(k => k.Key, k => k.Value, StringComparer.Ordinal)
-            ?? new Dictionary<string, int>(StringComparer.Ordinal);
         _snapshot = BuildSnapshot();
     }
 
@@ -79,9 +75,6 @@ public sealed class JobStateMachine
         return snap.ById.TryGetValue(jobId, out var j) ? j.Clone() : null;
     }
 
-    /// <summary>无锁读取各口剩余票据</summary>
-    public IReadOnlyDictionary<string, int> PortRemainingSnapshot() => Volatile.Read(ref _snapshot).PortRemaining;
-
     /// <summary>在写锁内直接读取当前工作态副本（用于落库前读取最新结果或保存回滚前状态）</summary>
     public JobRecord? GetWorking(string jobId) => _jobs.TryGetValue(jobId, out var j) ? j.Clone() : null;
 
@@ -99,15 +92,7 @@ public sealed class JobStateMachine
             sorted.Add(copy);
         }
         sorted.Sort((a, b) => string.CompareOrdinal(a.JobId, b.JobId));
-        var ports = new Dictionary<string, int>(_portCapacity.Count, StringComparer.Ordinal);
-        foreach (var (k, cap) in _portCapacity)
-        {
-            int used = 0;
-            foreach (var j in _jobs.Values)
-                if (j.PortKey == k && JobRules.IsActive(j.Status)) used++;
-            ports[k] = cap - used;
-        }
-        return new ReadSnapshot(byId, sorted, ports);
+        return new ReadSnapshot(byId, sorted);
     }
 
     /// <summary>加新作业。同号的旧作业已结束就替换（业务任务号会循环使用），认领版本接着旧的往上加，旧单的请求号和取放货指令不会被当成新单的</summary>
@@ -131,11 +116,6 @@ public sealed class JobStateMachine
             return new ClaimResult(false, $"CAS 失败：Status={j.Status} Version={j.Version}≠{expectedVersion}");
         if (_jobs.Values.Any(o => o.ClaimedBy == rmsId && JobRules.IsActive(o.Status)))
             return new ClaimResult(false, $"车{rmsId} 已有活动认领（每车唯一活动意图）");
-        if (j.ServicePointKey is not null && _jobs.Values.Any(o => o.JobId != jobId && o.ServicePointKey == j.ServicePointKey && JobRules.IsActive(o.Status)))
-            return new ClaimResult(false, $"服务点 {j.ServicePointKey} 已被占用");
-        if (j.PortKey is not null && _portCapacity.TryGetValue(j.PortKey, out var cap)
-            && _jobs.Values.Count(o => o.PortKey == j.PortKey && JobRules.IsActive(o.Status)) >= cap)
-            return new ClaimResult(false, $"口 {j.PortKey} 票据已满");
 
         j.Version++;
         j.ClaimVersion++;

@@ -1,20 +1,15 @@
-using Kean.Domain.Kernel.Adapters;
-using Kean.Domain.Kernel.Connections;
-using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Strategies;
-using System;
-using System.Collections.Generic;
 
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
-/// 仿真与测试用内存作业库（纯内存包装 JobStateMachine，生产代码改用 PersistentJobStore + JobRules）。
+/// 仿真与测试用内存作业库（纯内存包装 JobStateMachine，生产用 PersistentJobStore + JobRules）。
 /// </summary>
-public sealed class InMemoryJobStore(string siteId, IReadOnlyDictionary<string, int>? portCapacity = null) : IJobStore
+public sealed class InMemoryJobStore(string siteId) : IJobStore
 {
     private readonly object _tx = new();
-    private readonly JobStateMachine _machine = new(siteId, portCapacity);
+    private readonly JobStateMachine _machine = new(siteId);
 
     public string SiteId => _machine.SiteId;
 
@@ -71,8 +66,6 @@ public sealed class InMemoryJobStore(string siteId, IReadOnlyDictionary<string, 
         return Task.CompletedTask;
     }
     public Task<IReadOnlyList<SegmentDay>> LoadEvasionStatsAsync(DateTime since) { lock (_tx) return Task.FromResult<IReadOnlyList<SegmentDay>>(_evasions.Where(x => x.Day >= since).ToList()); }
-
-    public IReadOnlyDictionary<string, int> PortRemaining() => _machine.PortRemainingSnapshot();
 
     public Task AppendOutboxAsync(OutboxEvent e) { lock (_tx) _machine.AppendOutbox(e); return Task.CompletedTask; }
 

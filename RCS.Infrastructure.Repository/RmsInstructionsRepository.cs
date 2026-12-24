@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Repository
@@ -18,9 +19,14 @@ namespace Kean.Infrastructure.Repository
         IMapper mapper,     // 模型映射
         IDefaultDb database, // 默认数据库
           ILogger<RmsInstructionsRepository> _logger
-
     ) : Domain.Device.Repositories.IRmsInstructionsRepository
     {
+        private async Task<List<Rms_instructions>> FindAsync(Expression<Func<rms_instructions, bool?>> where) =>
+            mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(where).Select());
+
+        /// <summary>改符合条件的行，返回改了几行</summary>
+        private Task<int> UpdateAsync(Expression<Func<rms_instructions, bool?>> where, object values) => database.From<rms_instructions>().Where(where).Update(values);
+
         /*
          * KUn WCS
          * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetDevices 方法
@@ -30,191 +36,87 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Select());
         }
         /// <summary>
-        /// Update  KUn 2.0 通过大任务号查出当前车对应的小任务
+        /// 通过大任务号查出当前车对应的小任务
         /// </summary>
-        /// <param name="longTaskNo"></param>
-        /// <returns></returns>
-        public async Task<IEnumerable<Rms_instructions>> GetRMSInstructionsByTaskNo(long longTaskNo)
-        {
-            return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.task_no == longTaskNo).Select());
-        }
-
+        public async Task<IEnumerable<Rms_instructions>> GetRMSInstructionsByTaskNo(long longTaskNo) =>
+            await FindAsync(a => a.task_no == longTaskNo);
 
         /// <summary>
-        /// Update KUn 2.0  查出小任务数量
+        /// 查出小任务数量
         /// </summary>
-        /// <param name="longTaskNo"></param>
-        /// <returns></returns>
         public async Task<int> GetRMSInstructionsCountByTaskNo(long longTaskNo)
         {
-            //var a = (await database.From<rms_instructions>().Where(a => a.task_no == longTaskNo)
-            //    .Single(a => new { Count = Function.Count(a.task_no) })).Count;
             return (await database.From<rms_instructions>().Where(a => a.task_no == longTaskNo)
                 .Single(a => new { Count = Function.Count(a.task_no) })).Count; ;
         }
 
-
         /// <summary>
         /// 返回当前车对应的小任务
         /// </summary>
-        /// <param name="intVehicalNo"></param>
-        /// <returns></returns>
-        public async Task<IEnumerable<Rms_instructions>> GetRMSInstructionsByVehicalNo(int intVehicalNo)
-        {
-
-            return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.rms_no == intVehicalNo).Select());
-
-        }
-
-
+        public async Task<IEnumerable<Rms_instructions>> GetRMSInstructionsByVehicalNo(int intVehicalNo) =>
+            await FindAsync(a => a.rms_no == intVehicalNo);
 
         /// <summary>
-        /// Update KUn 2.0 
         /// 通过车号取出当前小任务的数量
         /// </summary>
-        /// <param name="intVehicalNo"></param>
-        /// <returns></returns>
         public async Task<int> GetRMSInstructionTaskCounto(int intVehicalNo)
         {
             return (await database.From<rms_instructions>().Where(a => a.rms_no == intVehicalNo).Single(i => new { Count = Function.Count(i.task_no) })).Count;
-
         }
 
-
-
-        /*
-         * KUnWcs
-         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetDevicesList 方法
-         * Update KUn 2.0
-         */
         public async Task<List<Rms_instructions>> GetRMSInstructionsList()
         {
-            //return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Select()).ToList();
             return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Select());
         }
 
-
-        public async Task<List<Rms_instructions>> GetInstructionsByBarcode(string barcode)
-        {
-            //return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a=>a.pallet_barcode == barcode).Select()).ToList();
-            return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.pallet_barcode == barcode).Select());
-
-        }
-
-
-
-
+        public Task<List<Rms_instructions>> GetInstructionsByBarcode(string barcode) =>
+            FindAsync(a => a.pallet_barcode == barcode);
 
         /// <summary>
         /// 任务完成
-        /// Update KUn 2.0
         /// </summary>
-        /// <returns></returns>
-        public async Task<List<Rms_instructions>> GetRMSInstructionscOMPLETEList()
-        {
-
-            //return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a=>a.status ==999).Select()).ToList();
-            return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.status == 999).Select());
-
-        }
+        public Task<List<Rms_instructions>> GetRMSInstructionscOMPLETEList() =>
+            FindAsync(a => a.status == 999);
         /// <summary>
         /// 取出当前小任务号对应的任务
         /// </summary>
-        /// <param name="rmsInstructionNo"></param>
-        /// <returns></returns>
-        public async Task<List<Rms_instructions>> GetInstructionsNo(int rmsInstructionNo)
-        {
-            //return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.instructions_no == rmsInstructionNo).Select()).ToList();
-            return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.instructions_no == rmsInstructionNo).Select());
-        }
+        public Task<List<Rms_instructions>> GetInstructionsNo(int rmsInstructionNo) =>
+            FindAsync(a => a.instructions_no == rmsInstructionNo);
 
         /// <summary>
-        /// Update KUn 4.0 判断当前 命令 不能是3和4
+        /// 判断当前 命令 不能是3和4
         /// </summary>
-        /// <param name="rmsInstructionNo"></param>
-        /// <returns></returns>
-        public async Task<List<Rms_instructions>> GetTaskComand34(int rmsInstructionNo, int vehicle)
-        {
-
-            //return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => (a.device_command_index ==3 || a.device_command_index ==4)&& a.rms_no == vehicle && a.instructions_no != rmsInstructionNo).Select()).ToList();
-            return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => (a.device_command_index == 3 || a.device_command_index == 4) && a.rms_no == vehicle && a.instructions_no != rmsInstructionNo).Select());
-
-
-        }
-
+        public Task<List<Rms_instructions>> GetTaskComand34(int rmsInstructionNo, int vehicle) =>
+            FindAsync(a => (a.device_command_index == 3 || a.device_command_index == 4) && a.rms_no == vehicle && a.instructions_no != rmsInstructionNo);
 
         /// <summary>
         /// 取出所有LockedCell 不为空所有任务
         /// </summary>
-        /// <returns></returns>
         public async Task<List<Rms_instructions>> GetInstructionsListByLockedCell(int intLayer)
         {
-            ////z-x-y
-            //var filtered = new List<Rms_instructions>();
-            ////Update KUn 2.0
-            ////var all =  mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.locked_cell != null).Select()).ToList();// && Convert.ToInt32(a.start_cell.Substring(0, 2)== intLayer
-            //var all = mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.locked_cell != null).Select());// && Convert.ToInt32(a.start_cell.Substring(0, 2)== intLayer
-            //foreach (var inst in all)
-            //{
-            //    if (inst.start_cell == null || inst.start_cell.Length < 2)
-            //        continue;
-
-            //    if (int.TryParse(inst.start_cell.Substring(0, 2), out int startLayer))
-            //    {
-            //        // 匹配目标楼层则加入结果
-            //        if (startLayer == intLayer)
-            //        {
-            //            filtered.Add(inst);
-            //        }
-            //    }
-            //}
-            //return filtered;
-
-
             var layerPrefix = $"{intLayer:D2}-";
-            return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.locked_cell != null && a.start_cell.StartsWith(layerPrefix)).Select());
-
-
-
-
+            return await FindAsync(a => a.locked_cell != null && a.start_cell.StartsWith(layerPrefix));
         }
-
-
-
-
 
         /// <summary>
         /// 通过remark 查询对应remark的所有任务
         /// </summary>
-        /// <param name="remark"></param>
-        /// <returns></returns>
-        public async Task<List<Rms_instructions>> GetOnWayOtherCarInstructionsList(string remark)
-        {
-
-            //var remarktemp = await database.From<rms_instructions>().Where(a => a.remark !=null && a.remark !="" ).Select();
-            //return mapper.Map<IEnumerable<Rms_instructions>>(remarktemp.Where(a => a.remark.Contains(remark))).ToList();
-            //Update KUn 2.0
-            //return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.remark != null && a.remark != "" && a.remark.Contains(remark)).Select()).ToList();
-            return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.remark != null && a.remark != "" && a.remark.Contains(remark)).Select());
-        }
+        public Task<List<Rms_instructions>> GetOnWayOtherCarInstructionsList(string remark) =>
+            FindAsync(a => a.remark != null && a.remark != "" && a.remark.Contains(remark));
 
         /// <summary>
         /// 取出小任务的第一行
         /// </summary>
-        /// <param name="task"></param>
-        /// <returns></returns>
         public async Task<Rms_instructions> GetRMSInstructionsFirst(RMSTasks task)
         {
-            return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.task_no == task.Task_no).Select()).FirstOrDefault();
+            return (await FindAsync(a => a.task_no == task.Task_no)).FirstOrDefault();
         }
+
         /// <summary>
-        /// Udpate KUn 2.0 创建新指令
+        /// 创建新指令
         /// </summary>
-        /// <param name="bean"></param>
-        /// <returns></returns>
         public async Task<bool> InsertInstructionsTask(Rms_instructions bean)
         {
-
             var entity = mapper.Map<rms_instructions>(bean);
             entity.task_no = bean.task_no;
             entity.instructions_no = bean.instructions_no;
@@ -236,28 +138,14 @@ namespace Kean.Infrastructure.Repository
             entity.DoorClosingSign = "-";
             entity.IFPassDoor = "off";
             var id = await database.From<rms_instructions>().Add(entity);
-
-
-            if (id != null)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
+            return id != null;
         }
-
 
         /// <summary>
         /// 插入小任务
         /// </summary>
-        /// <param name="bean"></param>
-        /// <returns></returns>
-
         public async Task<bool> AStarInsertInstruction(Rms_instructions bean)
         {
-
             var entity = mapper.Map<rms_instructions>(bean);
             entity.instructions_no = bean.instructions_no;
             entity.task_no = bean.task_no;
@@ -282,33 +170,14 @@ namespace Kean.Infrastructure.Repository
             entity.DoorClosingSign = "-";
             entity.IFPassDoor = "off";
             var id = await database.From<rms_instructions>().Add(entity);
-            if (id != null)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return id != null;
         }
-
-
-
-
-
-
-
 
         /// <summary>
         /// 预发送 拆分
         /// </summary>
-        /// <param name="bean"></param>
-        /// <returns></returns>
-
         public async Task<bool> InsertInstructionsTaskRD(Rms_instructions bean)
         {
-
             var entity = mapper.Map<rms_instructions>(bean);
             entity.instructions_no = bean.instructions_no;
             entity.task_no = bean.task_no;
@@ -331,21 +200,11 @@ namespace Kean.Infrastructure.Repository
             entity.DoorClosingSign = "-";
             entity.IFPassDoor = "off";
             var id = await database.From<rms_instructions>().Add(entity);
-            if (id != null)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
+            return id != null;
         }
-
-
 
         public async Task<bool> InsertInstructionsTaskDoor(Rms_instructions bean)
         {
-
             var entity = mapper.Map<rms_instructions>(bean);
             entity.instructions_no = bean.instructions_no;
             entity.task_no = bean.task_no;
@@ -369,162 +228,51 @@ namespace Kean.Infrastructure.Repository
             entity.IFPassDoor = "on";
             entity.DoorClosingSign = bean.DoorClosingSign;
             var id = await database.From<rms_instructions>().Add(entity);
-            if (id != null)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
+            return id != null;
         }
 
         /// <summary>
         /// 删除四向车表中的任务  通过任务号删除   删除的任务状态要小于0
         /// </summary>
-        /// <param name="task"></param>
-        /// <returns></returns>
         public async Task<int> DeleteInstructionsTask(RMSTasks task)
         {
-            var boolR = await database.From<rms_instructions>().Where(p => p.task_no == task.Task_no && p.status <= 0).Delete();
-            return boolR;
+            return await database.From<rms_instructions>().Where(p => p.task_no == task.Task_no && p.status <= 0).Delete();
         }
 
         /// <summary>
         /// 删除小任务
         /// </summary>
-        /// <param name="task"></param>
-        /// <returns></returns>
         public async Task<int> DeleteInstructionsFinshTask(RMSTasks task)
         {
-            var boolR = await database.From<rms_instructions>().Where(p => p.task_no == task.Task_no).Delete();
-            return boolR;
-
+            return await database.From<rms_instructions>().Where(p => p.task_no == task.Task_no).Delete();
         }
-
 
         /// <summary>
         /// 四向车任务完成  删除对应任务号的所有小任务
         /// </summary>
-        /// <param name="task"></param>
-        /// <returns></returns>
         public async Task<int> CompleteInstructionsTask(RMSTasks task)
         {
-            var boolR = await database.From<rms_instructions>().Where(p => p.task_no == task.Task_no).Delete();
-            return boolR;
+            return await database.From<rms_instructions>().Where(p => p.task_no == task.Task_no).Delete();
         }
 
         /// <summary>
-        /// 找出当前车号对应的所有任务  
+        /// 找出当前车号对应的所有任务
         /// </summary>
-        /// <param name="task"></param>
-        /// <returns></returns>
-        public async Task<List<Rms_instructions>> GetRms_instructionsAsc(int rmsNo)
-        {
-
-            //return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.rms_no == rmsNo).Select()).ToList();
-            return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.rms_no == rmsNo).Select());
-
-        }
-
+        public Task<List<Rms_instructions>> GetRms_instructionsAsc(int rmsNo) =>
+            FindAsync(a => a.rms_no == rmsNo);
 
         /// <summary>
         /// 修改小任务的备注  提示信息
         /// </summary>
-        /// <param name="task"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateAsyncInstructionRemark(Rms_instructions instr)
         {
-            //var remark = instr.remark;
-            //if (remark ==null)
-            //{
-            //    remark = "1";
-            //}
-
-            //var id = 0;
-            //var tempRemark = await database.From<rms_instructions>().Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no).Select();
-            //if (tempRemark != null)
-            //{
-            //    if (!string.IsNullOrEmpty(tempRemark?.FirstOrDefault().remark))
-            //    {
-            //        id = await database.From<rms_instructions>()
-            //      .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no && d.remark != remark)
-            //      .Update(new
-            //      {
-            //          remark = string.IsNullOrEmpty(instr.remark.ToString()) ? string.Empty : instr.remark,
-            //      });
-            //    }
-            //    else
-            //    {
-            //        id = await database.From<rms_instructions>()
-            //    .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no)
-            //    .Update(new
-            //    {
-            //        remark = string.IsNullOrEmpty(instr.remark.ToString()) ? string.Empty : instr.remark,
-            //    });
-            //    }
-            //}
-
-
-
-
-            //if (id > 0)
-            //{
-            //    return true;
-            //}
-            //else
-            //{
-            //    return false;
-            //}
-            //if (instr.rms_no == 1022)
-            //{
-
-            //}
-
             // 处理remark默认值（避免null）
             var newRemark = string.IsNullOrEmpty(instr.remark) ? "-" : instr.remark;
-            //var currentRemarkIsEmpty = string.IsNullOrEmpty(instr.remark);
 
-            //var id = await database.From<rms_instructions>()
-            //    .Where(d => d.task_no == instr.task_no
-            //             && d.instructions_no == instr.instructions_no
-            //             && (currentRemarkIsEmpty ? string.IsNullOrEmpty(d.remark) == false : d.remark != newRemark))
-            //    .Update(new { remark = newRemark });
-
-            //return id > 0;
-
-            var id = await database
-                .From<rms_instructions>()
-                .Where(r => r.task_no == instr.task_no
-                         && r.instructions_no == instr.instructions_no
-                         && (r.remark != null && r.remark != newRemark))
-                .Update(new { remark = newRemark });
-
-
-            //Dapper 不能用  Lambda 
-            //var id = await database.From<rms_instructions>()
-            //    .Where("task_no = @taskNo AND instructions_no = @instrNo AND " +
-            //           "( (remark IS NOT NULL AND remark != @newRemark) OR remark IS NULL )",
-            //           new
-            //           {
-            //               taskNo = instr.task_no,
-            //               instrNo = instr.instructions_no,
-            //               newRemark = newRemark
-            //           })
-            //    .Update(new { remark = newRemark });
-
+            var id = await UpdateAsync(r => r.task_no == instr.task_no && r.instructions_no == instr.instructions_no && (r.remark != null && r.remark != newRemark),
+                new { remark = newRemark });
             return id > 0;
-
-
-
-
-
-
-
-
-
         }
-
 
         public async Task<bool> UpdateCurrentCell(int intNoSend, string currentCell)
         {
@@ -550,43 +298,14 @@ namespace Kean.Infrastructure.Repository
 
         }
 
-
-
-
-
-
-
         /// <summary>
         /// 修改对应任务状态 的任务 的任务状态
-        /// 绕口令
         /// </summary>
-        /// <param name="intStatus"></param>
-        /// <param name="longTaskNo"></param>
-        /// <param name="orgintStatus"></param>
-        /// <returns></returns>
-
         public async Task<bool> UpdateAsyncInstructionStatus(int intStatus, long longTaskNo, int orgintStatus)
         {
-
-            var id = await database.From<rms_instructions>()
-                        .Where(d => d.task_no == longTaskNo && d.status == orgintStatus && d.status != intStatus)
-                        .Update(new
-                        {
-                            status = intStatus
-                        });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
-
-
+            return await UpdateAsync(d => d.task_no == longTaskNo && d.status == orgintStatus && d.status != intStatus,
+                new { status = intStatus }) > 0;
         }
-
 
         /// <summary>
         /// 修改四向车小任务状态
@@ -804,15 +523,9 @@ namespace Kean.Infrastructure.Repository
 
         }
 
-
-
-
-
         /// <summary>
-        /// 更新  起点  锁定点   remark 
+        /// 更新  起点  锁定点   remark
         /// </summary>
-        /// <param name="instr"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateInstructionStartCellandLockCellandRemark(Rms_instructions instr)
         {
             if (instr == null)
@@ -823,26 +536,9 @@ namespace Kean.Infrastructure.Repository
             {
                 return false;
             }
-            var id = await database.From<rms_instructions>()
-                       .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no && d.start_cell != instr.start_cell && d.locked_cell != instr.locked_cell)
-                       .Update(new
-                       {
-                           start_cell = instr.start_cell,
-                           locked_cell = instr.locked_cell
-                       });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
-
+            return await UpdateAsync(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no && d.start_cell != instr.start_cell && d.locked_cell != instr.locked_cell,
+                new { start_cell = instr.start_cell, locked_cell = instr.locked_cell }) > 0;
         }
-
-
 
         public async Task<bool> UpdateInstructionDStartCellandLockCellandRemark(Rms_instructions instr)
         {
@@ -854,201 +550,54 @@ namespace Kean.Infrastructure.Repository
             {
                 return false;
             }
-            var id = await database.From<rms_instructions>()
-                       .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no && d.start_cell != instr.start_cell && d.locked_cell != instr.locked_cell)
-                       .Update(new
-                       {
-                           device_command_index = 1,
-                           start_cell = instr.start_cell,
-                           locked_cell = instr.locked_cell,
-                           IFPassDoor = instr.ifPassDoor,
-                           DoorClosingSign = instr.DoorClosingSign
-                       });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
-
+            return await UpdateAsync(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no && d.start_cell != instr.start_cell && d.locked_cell != instr.locked_cell,
+                new { device_command_index = 1, start_cell = instr.start_cell, locked_cell = instr.locked_cell, IFPassDoor = instr.ifPassDoor, DoorClosingSign = instr.DoorClosingSign }) > 0;
         }
-
-
-
 
         public async Task<bool> UpdateDoorFlag(int number, string openDoorFast)
         {
-            var id = await database.From<rms_instructions>()
-                       .Where(d => d.instructions_no == number)
-                       .Update(new
-                       {
-                           IFPassDoor = openDoorFast
-                       });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
-
+            return await UpdateAsync(d => d.instructions_no == number,
+                new { IFPassDoor = openDoorFast }) > 0;
         }
-
-
-
-
-
-
 
         /// <summary>
-        /// 根据任务号修改设备状态 Kevin
+        /// 根据任务号修改设备状态
         /// </summary>
-        /// <param name="instr"></param>
-        /// <param name="remark"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateRmsInstrRemak(Rms_instructions instr, string remark)
         {
-
-            var id = await database.From<rms_instructions>()
-                       .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no && d.remark != remark)
-                       .Update(new
-                       {
-                           //remark = string.IsNullOrEmpty(remark.ToString()) ? string.Empty : remark,
-                           //remark = remark?.ToString() ?? string.Empty,
-                           remark = remark?.ToString() ?? "-",
-
-                       });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
+            return await UpdateAsync(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no && d.remark != remark,
+                new { remark = remark?.ToString() ?? "-" }) > 0;
         }
-
-
 
         public async Task<bool> UpdateLastLocked(Rms_instructions instr, string strLastLocked)
         {
-
-
-            var id = await database.From<rms_instructions>()
-                         .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no)
-                         .Update(new
-                         {
-                             LastLocked = strLastLocked
-                         });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no,
+                new { LastLocked = strLastLocked }) > 0;
         }
-
-
 
         public async Task<bool> UpdateLockedcell(Rms_instructions instr, string strLastLocked)
         {
-            var id = await database.From<rms_instructions>()
-                             .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no)
-                             .Update(new
-                             {
-                                 locked_cell = strLastLocked
-                             });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
-
-
+            return await UpdateAsync(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no,
+                new { locked_cell = strLastLocked }) > 0;
         }
-
-
-
 
         /// <summary>
-        /// 修改remark 和 status 
+        /// 修改remark 和 status
         /// </summary>
-        /// <param name="instr"></param>
-        /// <param name="remark"></param>
-        /// <param name="intStatus"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateRmsInstrRemakAndStatus(Rms_instructions instr, string remark, int intStatus)
         {
-            var id = await database.From<rms_instructions>()
-                          .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no && d.status != intStatus)
-                          .Update(new
-                          {
-                              status = intStatus,
-                              //remark = string.IsNullOrEmpty(remark.ToString()) ? string.Empty : remark,
-                              remark = remark?.ToString() ?? "-",
-                              send_time = DateTime.Now
-                          });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no && d.status != intStatus,
+                new { status = intStatus, remark = remark?.ToString() ?? "-", send_time = DateTime.Now }) > 0;
         }
-
 
         /// <summary>
         /// 修改备注 和 状态
         /// </summary>
-        /// <param name="instr"></param>
-        /// <param name="remark"></param>
-        /// <param name="intStatus"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateRmsInstrStatusAndremark(Rms_instructions instr, string remark, int intStatus)
         {
-
-            var id = await database.From<rms_instructions>()
-                             .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no)
-                             .Update(new
-                             {
-                                 end_cell = instr.Cache_end_cell,
-                                 //remark = string.IsNullOrEmpty(remark.ToString()) ? string.Empty : remark,
-                                 remark = remark?.ToString() ?? "-",
-                                 status = intStatus
-                             });
-            //  database.Save();
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no,
+                new { end_cell = instr.Cache_end_cell, remark = remark?.ToString() ?? "-", status = intStatus }) > 0;
         }
-
-
-
-
-
-
-
 
         /// <summary>
         /// 修改小任务状态  小任务需要修改的状态
@@ -1058,240 +607,71 @@ namespace Kean.Infrastructure.Repository
         /// 4.remark
         /// 5.send_time
         /// </summary>
-        /// <param name="rms_Instructions"></param>
-        /// <returns></returns>
         public async Task<bool> updateRmsStatusSending(Rms_instructions rms_Instructions)
         {
             if (rms_Instructions == null)
             {
                 return false;
             }
-            var id = await database.From<rms_instructions>()
-                             .Where(d => d.task_no == rms_Instructions.task_no && d.instructions_no == rms_Instructions.instructions_no && d.status != rms_Instructions.status)
-                             .Update(new
-                             {
-                                 status = rms_Instructions.status,
-                                 send_count = rms_Instructions.send_count,
-                                 current_cell = rms_Instructions.current_cell,
-                                 //remark = string.IsNullOrEmpty(rms_Instructions.remark.ToString()) ? string.Empty : rms_Instructions.remark.ToString(),
-                                 remark = rms_Instructions.remark?.ToString() ?? "-",
-                                 send_time = rms_Instructions.send_time,
-                             });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
-
+            return await UpdateAsync(d => d.task_no == rms_Instructions.task_no && d.instructions_no == rms_Instructions.instructions_no && d.status != rms_Instructions.status,
+                new { status = rms_Instructions.status, send_count = rms_Instructions.send_count, current_cell = rms_Instructions.current_cell, remark = rms_Instructions.remark?.ToString() ?? "-", send_time = rms_Instructions.send_time }) > 0;
         }
-
 
         public async Task<bool> updateRmsSendTime(Rms_instructions rms_Instructions)
         {
-            var id = await database.From<rms_instructions>()
-                             .Where(d => d.task_no == rms_Instructions.task_no && d.instructions_no == rms_Instructions.instructions_no)
-                             .Update(new
-                             {
-                                 send_time = rms_Instructions.send_time,
-                             });
-            // database.Save();
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
-
+            return await UpdateAsync(d => d.task_no == rms_Instructions.task_no && d.instructions_no == rms_Instructions.instructions_no,
+                new { send_time = rms_Instructions.send_time }) > 0;
         }
-
-
 
         public async Task<bool> updateInslastTime(Rms_instructions rms_Instructions)
         {
-
-            var id = await database.From<rms_instructions>()
-                                .Where(d => d.task_no == rms_Instructions.task_no && d.instructions_no == rms_Instructions.instructions_no)
-                                .Update(new
-                                {
-                                    LastHandleTime = rms_Instructions.LastHandleTime
-                                });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.task_no == rms_Instructions.task_no && d.instructions_no == rms_Instructions.instructions_no,
+                new { LastHandleTime = rms_Instructions.LastHandleTime }) > 0;
         }
-
-
-
-
-
 
         /// <summary>
         /// 每次发送的时候更新 新的小任务号
         /// </summary>
-        /// <param name="rms_Instructions"></param>
-        /// <returns></returns>
         public async Task<bool> updateRmsSendinstructions_no_send(Rms_instructions rms_Instructions, int instructions_no_send)
         {
-
-            var id = await database.From<rms_instructions>()
-                                .Where(d => d.task_no == rms_Instructions.task_no && d.instructions_no == rms_Instructions.instructions_no)
-                                .Update(new
-                                {
-                                    instructions_no_send = instructions_no_send
-                                });
-            //   database.Save();
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.task_no == rms_Instructions.task_no && d.instructions_no == rms_Instructions.instructions_no,
+                new { instructions_no_send = instructions_no_send }) > 0;
         }
-
 
         /// <summary>
         /// 直行 + 直行修改标识
         /// </summary>
-        /// <param name="nextinstructions_no"></param>
-        /// <param name="curinstructions_no"></param>
-        /// <returns></returns>
-
         public async Task<bool> updateForwardRunAndRun(int nextinstructions_no, int curinstructions_no)
         {
-
-            var id = await database.From<rms_instructions>()
-                                   .Where(d => d.instructions_no == nextinstructions_no)
-                                   .Update(new
-                                   {
-                                       ForwardRunAndRun = curinstructions_no
-                                   });
-            //   database.Save();
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.instructions_no == nextinstructions_no,
+                new { ForwardRunAndRun = curinstructions_no }) > 0;
         }
-
-
-
-
-
-
-
-
-
 
         /// <summary>
         /// 修改
         /// </summary>
-        /// <param name="instr"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateRmsInstrRemakAndTaskLevel(Rms_instructions instr)
         {
-
-            var id = await database.From<rms_instructions>()
-                             .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no)
-                             .Update(new
-                             {
-                                 //remark = string.IsNullOrEmpty(instr.remark.ToString()) ? string.Empty : instr.remark,
-                                 remark = instr.remark?.ToString() ?? "-",
-                                 instructions_level = instr.instructions_level
-
-                             });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no,
+                new { remark = instr.remark?.ToString() ?? "-", instructions_level = instr.instructions_level }) > 0;
         }
-
 
         /// <summary>
         /// 通过任务号修改任务优先级
         /// </summary>
-        /// <param name="instr"></param>
-        /// <param name="intTaskLevel"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateRmsInstrTaskLevel(Rms_instructions instr, int intTaskLevel)
         {
-
-            var id = await database.From<rms_instructions>()
-                               .Where(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no)
-                               .Update(new
-                               {
-
-                                   instructions_level = intTaskLevel
-
-                               });
-            //  database.Save();
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.task_no == instr.task_no && d.instructions_no == instr.instructions_no,
+                new { instructions_level = intTaskLevel }) > 0;
         }
-
-
-
-
 
         /// <summary>
         /// 修改当前小任务的命令字
         /// </summary>
-        /// <param name="intInstructionNo"></param>
-        /// <param name="intCommand"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateRmsInstrDeviceCommand(int intInstructionNo, int intCommand)
         {
-
-            var id = await database.From<rms_instructions>()
-            .Where(d => d.instructions_no == intInstructionNo)
-            .Update(new
-            {
-                device_command_index = intCommand,
-
-            });
-            //   database.Save();
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
-
-
+            return await UpdateAsync(d => d.instructions_no == intInstructionNo,
+                new { device_command_index = intCommand }) > 0;
         }
 
         /// <summary>
@@ -1302,125 +682,53 @@ namespace Kean.Infrastructure.Repository
         /// 3.subsetString 前16个锁
         /// 4. endPoint 终点
         /// </summary>
-        /// <param name="intInstructionNo"></param>
-        /// <param name="intCommand"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateRmsInstrForwardAndForward(Rms_instructions instr, string remainingString, string subsetString, string endPoint)
         {
-            ////当前小任务  15个之后的元素  16个之前的锁定货位  15个点
             _logger.LogInformation(1, "发送1**** Cache_locked_cell" + remainingString + "****Cache_end_cell****" + instr.end_cell);
             int intMoreThan20 = instr.MoreThan20 + 1;
-            var id = await database.From<rms_instructions>()
-            .Where(d => d.instructions_no == instr.instructions_no)
-            .Update(new
-            {
-                Cache_end_cell = instr.end_cell,
-                Cache_locked_cell = instr.locked_cell,
-                locked_cell = subsetString,
-                end_cell = endPoint,
-                update_time = DateTime.UtcNow,
-                MoreThan20 = intMoreThan20,
-                Cache_end_cell_Last = instr.end_cell
-
-
-            });
+            var id = await UpdateAsync(d => d.instructions_no == instr.instructions_no,
+                new { Cache_end_cell = instr.end_cell, Cache_locked_cell = instr.locked_cell, locked_cell = subsetString, end_cell = endPoint, update_time = DateTime.UtcNow, MoreThan20 = intMoreThan20, Cache_end_cell_Last = instr.end_cell });
             _logger.LogInformation(1, "发送2**** Cache_locked_cell" + remainingString + "****Cache_end_cell****" + instr.end_cell + "****instrNo****" + instr.instructions_no + "****endpoint***" + endPoint);
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return id > 0;
         }
 
-
-        /*
-         *  Update KUn 3.0  20260527
-         *  UpdateRmsInstrForwardAndForwardMore(Rms_instructions instr, string remainingString, string subsetString, string endPoint) 方法实现
-         * 
-         * */
+        /// <summary>
+        /// UpdateRmsInstrForwardAndForwardMore(Rms_instructions instr, string remainingString, string subsetString, string endPoint) 方法实现
+        /// </summary>
         public async Task<bool> UpdateRmsInstrForwardAndForwardMore(Rms_instructions instr, string remainingString, string subsetString, string endPoint)
         {
-            ////当前小任务  15个之后的元素  16个之前的锁定货位  15个点
             _logger.LogInformation(1, "发送11**** Cache_locked_cell" + remainingString + "****Cache_end_cell****" + instr.end_cell);
 
             int intMoreThan20 = instr.MoreThan20 + 1;
-            var id = await database.From<rms_instructions>()
-            .Where(d => d.instructions_no == instr.instructions_no)
-            .Update(new
-            {
-                locked_cell = subsetString,
-                end_cell = endPoint,
-                update_time = DateTime.UtcNow,
-                MoreThan20 = intMoreThan20
-
-            });
+            var id = await UpdateAsync(d => d.instructions_no == instr.instructions_no,
+                new { locked_cell = subsetString, end_cell = endPoint, update_time = DateTime.UtcNow, MoreThan20 = intMoreThan20 });
             _logger.LogInformation(1, "发送22**** Cache_locked_cell" + remainingString + "****Cache_end_cell****" + instr.end_cell + "****instrNo****" + instr.instructions_no + "****endpoint***" + endPoint);
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return id > 0;
         }
-
-
-
 
         /// <summary>
         /// 通过大任务号 删除对应的小任务
         /// </summary>
-        /// <param name="intTaskNo"></param>
-        /// <returns></returns>
         public async Task<int> DeleteInstructionTask(long intTaskNo)
         {
-            var boolR = await database.From<rms_instructions>().Where(p => p.task_no == intTaskNo).Delete();
-            return boolR;
+            return await database.From<rms_instructions>().Where(p => p.task_no == intTaskNo).Delete();
         }
-
 
         /// <summary>
         /// 通过小任务号 删除对应的小任务
         /// </summary>
-        /// <param name="intInstructionNo"></param>
-        /// <returns></returns>
         public async Task<int> DeleteInstructionTaskByInstructionNo(int intInstructionNo)
         {
-            var boolR = await database.From<rms_instructions>().Where(p => p.instructions_no == intInstructionNo).Delete();
-            return boolR;
+            return await database.From<rms_instructions>().Where(p => p.instructions_no == intInstructionNo).Delete();
         }
+
         /// <summary>
         /// 修改任务状态为999
         /// </summary>
-        /// <param name="instr"></param>
-        /// <param name="remark"></param>
-        /// <param name="intStatus"></param>
-        /// <returns></returns>
-
         public async Task<bool> CompleteInstructionTask(int intTaskNo, int intInsNo, string remark, int intStatus)
         {
-            var id = await database.From<rms_instructions>()
-                                     .Where(d => d.task_no == intTaskNo && d.instructions_no == intInsNo)
-                                     .Update(new
-                                     {
-                                         remark = string.IsNullOrEmpty(remark.ToString()) ? "-" : remark,
-                                         status = intStatus,
-                                     });
-            //    database.Save();
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
+            return await UpdateAsync(d => d.task_no == intTaskNo && d.instructions_no == intInsNo,
+                new { remark = string.IsNullOrEmpty(remark.ToString()) ? "-" : remark, status = intStatus }) > 0;
         }
 
         /// <summary>
@@ -1435,12 +743,8 @@ namespace Kean.Infrastructure.Repository
 
         }
 
-
-        public async Task<IEnumerable<Rms_instructions>> SelectByinstructions_no(int RouteHaveGood)
-        {
-            return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.instructions_no == RouteHaveGood).Select());
-        }
-
+        public async Task<IEnumerable<Rms_instructions>> SelectByinstructions_no(int RouteHaveGood) =>
+            await FindAsync(a => a.instructions_no == RouteHaveGood);
 
         /// <summary>
         /// 通过发送任务号找到对应小任务
@@ -1454,62 +758,28 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.instructions_no_send == intInstructions_no_send && a.status <= 6 && a.status != -1).Select());
         }
 
-
-
-
-
-
-
         /// <summary>
         /// 返回送货到站台在途的任务
         /// </summary>
-        /// <param name="intInstructions_no"></param>
-        /// <returns></returns>
-        public async Task<IEnumerable<Rms_instructions>> SelectByInstructionsLevel(int intInstructions_no)
-        {
-
-            return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.instructions_level == intInstructions_no).Select());
-
-        }
-
+        public async Task<IEnumerable<Rms_instructions>> SelectByInstructionsLevel(int intInstructions_no) =>
+            await FindAsync(a => a.instructions_level == intInstructions_no);
 
         /// <summary>
-        /// 当前车号的任务已经发送过了 发送过了就不能在发 
+        /// 当前车号的任务已经发送过了 发送过了就不能在发
         /// 不能是充电任务
         /// </summary>
-        /// <param name="intRmsNo"></param>
-        /// <returns></returns>
-        public async Task<List<Rms_instructions>> HasBeenSend(int intRmsNo)
-        {
-            //return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.status > 0 && a.status != 999 && a.status != 900 && a.rms_no == intRmsNo && a.CommandType < 90).Select()).ToList();
-            return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.status > 0 && a.status != 999 && a.status != 900 && a.rms_no == intRmsNo && a.CommandType < 90).Select());
-        }
+        public Task<List<Rms_instructions>> HasBeenSend(int intRmsNo) =>
+            FindAsync(a => a.status > 0 && a.status != 999 && a.status != 900 && a.rms_no == intRmsNo && a.CommandType < 90);
         /// <summary>
         /// 判断当前任务状态是1的 已发送状态 没特么继续走的  就重发这个任务
         /// </summary>
-        /// <param name="intRmsNo"></param>
-        /// <returns></returns>
-        public async Task<List<Rms_instructions>> InstructionsTaskStatus(int instructions_no)
-        {
-
-            //return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.status > 0 && a.status == 1 && a.instructions_no == instructions_no).Select()).ToList();
-            return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.status > 0 && a.status == 1 && a.instructions_no == instructions_no).Select());
-
-        }
+        public Task<List<Rms_instructions>> InstructionsTaskStatus(int instructions_no) =>
+            FindAsync(a => a.status > 0 && a.status == 1 && a.instructions_no == instructions_no);
 
         /// <summary>
         /// 取出当前小任务的所有信息
         /// </summary>
-        /// <param name="instructions_no"></param>
-        /// <returns></returns>
-        public async Task<List<Rms_instructions>> InstructionsAllInfo(int instructions_no)
-        {
-            //return mapper.Map<IEnumerable<Rms_instructions>>(await database.From<rms_instructions>().Where(a =>a.instructions_no == instructions_no).Select()).ToList();
-            return mapper.Map<List<Rms_instructions>>(await database.From<rms_instructions>().Where(a => a.instructions_no == instructions_no).Select());
-
-        }
-
-
-
+        public Task<List<Rms_instructions>> InstructionsAllInfo(int instructions_no) =>
+            FindAsync(a => a.instructions_no == instructions_no);
     }
 }

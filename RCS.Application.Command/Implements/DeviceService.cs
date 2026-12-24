@@ -166,7 +166,7 @@ namespace Kean.Application.Command.Implements
         {
             var command = new AutoConnectCommand { ConnectionId = id };
             await commandBus.Execute(command);
-            command.SocketConnection.BroadcastHandler ??= e => broadcastHandler.Invoke(e).Wait();
+            command.SocketConnection.BroadcastHandler ??= broadcastHandler;
             return command.Acknowledgement as JObject;
         }
 

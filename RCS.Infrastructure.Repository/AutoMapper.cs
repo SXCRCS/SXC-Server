@@ -27,214 +27,27 @@ namespace Kean.Infrastructure.Repository
         public AutoMapper()
         {
             AllowNullCollections = true;
-
-            //四项车创建的map  
-            //四项车货位的map对应表 WCS_CELL表
-            //对应表的 cell_id 主键ID
-            //校验过了  Kevin 
+            // 同名字段自动对应，这里只写名字不同的
+            // 四向车货位表 WCS_CELL
             CreateMap<Domain.Device.Models.WCSCELL, WCS_CELL>()
-            .ForMember(entity => entity.cell_Id, options => options.MapFrom(model => model.cell_Id))
-            .ForMember(entity => entity.ware_house, options => options.MapFrom(model => model.ware_house))
-            .ForMember(entity => entity.lane_way, options => options.MapFrom(model => model.lane_way))
-            .ForMember(entity => entity.cell_code, options => options.MapFrom(model => model.cell_code))
-            .ForMember(entity => entity.cell_code_wms, options => options.MapFrom(model => model.cell_code_wms))
-            .ForMember(entity => entity.cell_code_rms, options => options.MapFrom(model => model.cell_code_rms))
-            .ForMember(entity => entity.x_seer, options => options.MapFrom(model => model.x_seer))
-            .ForMember(entity => entity.y_seer, options => options.MapFrom(model => model.y_seer))
-            .ForMember(entity => entity.cell_type, options => options.MapFrom(model => model.cell_type))
-            .ForMember(entity => entity.is_edge, options => options.MapFrom(model => model.is_edge))
-            .ForMember(entity => entity.group_cell, options => options.MapFrom(model => model.group_cell))
-            .ForMember(entity => entity.area, options => options.MapFrom(model => model.area))
-            .ForMember(entity => entity.cell_status, options => options.MapFrom(model => model.cell_status))
-            .ForMember(entity => entity.cell_status_rms, options => options.MapFrom(model => model.cell_status_rms))
-            .ForMember(entity => entity.run_status, options => options.MapFrom(model => model.run_status))
-            .ForMember(entity => entity.run_status_rms, options => options.MapFrom(model => model.run_status_rms))
-            .ForMember(entity => entity.f_z, options => options.MapFrom(model => model.f_z))
-            .ForMember(entity => entity.f_x, options => options.MapFrom(model => model.f_x))
-            .ForMember(entity => entity.f_y, options => options.MapFrom(model => model.f_y))
-            .ForMember(entity => entity.pallet_barcode, options => options.MapFrom(model => model.pallet_barcode))
-            .ForMember(entity => entity.stack, options => options.MapFrom(model => model.stack))
-            .ForMember(entity => entity.double_fork, options => options.MapFrom(model => model.double_fork))
-            .ForMember(entity => entity.create_time, options => options.MapFrom(model => model.create_time))
-            .ForMember(entity => entity.update_time, options => options.MapFrom(model => model.update_time))
-            .ForMember(entity => entity.is_delete, options => options.MapFrom(model => model.is_delete))
-            .ForMember(entity => entity.GroupDirection, options => options.MapFrom(model => model.GroupDirection))
-            .ForMember(entity => entity.cell_InRelation, options => options.MapFrom(model => model.cell_InRelation))
-            .ForMember(entity => entity.ChannelDirection, options => options.MapFrom(model => model.ChannelDirection))
-            .ForMember(entity => entity.ReserveStorge, options => options.MapFrom(model => model.ReserveStorge))
-            .ForMember(entity => entity.coefficient, options => options.MapFrom(model => model.coefficient))
             .ForMember(entity => entity.GuidNew, options => options.MapFrom(model => model.Guid))
-            .ForMember(entity => entity.MappingStation, options => options.MapFrom(model => model.MappingStation))
             .ReverseMap();
-
-
-
-
-
-
-
-            //四向车创建得rms_tasks 四项车任务表
-            //校验过
+            // 四向车任务表 rms_tasks
             CreateMap<Domain.Device.Models.RMSTasks, rms_tasks>()
-            .ForMember(entity => entity.Task_id, options => options.MapFrom(model => model.Task_id))
-            .ForMember(entity => entity.Task_no, options => options.MapFrom(model => model.Task_no))
-            .ForMember(entity => entity.Relative_task_no, options => options.MapFrom(model => model.Relative_task_no))
-            .ForMember(entity => entity.Start_Device, options => options.MapFrom(model => model.Start_Device))
-            .ForMember(entity => entity.Start_cell, options => options.MapFrom(model => model.Start_cell))
-            .ForMember(entity => entity.End_Device, options => options.MapFrom(model => model.End_Device))
-            .ForMember(entity => entity.End_Cell, options => options.MapFrom(model => model.End_Cell))
-            .ForMember(entity => entity.Current_Cell, options => options.MapFrom(model => model.Current_Cell))
-            .ForMember(entity => entity.Rms_Id, options => options.MapFrom(model => model.Rms_Id))
-            .ForMember(entity => entity.Rms_no, options => options.MapFrom(model => model.Rms_no))
-            .ForMember(entity => entity.pallet_barcode, options => options.MapFrom(model => model.pallet_barcode))
-            .ForMember(entity => entity.status, options => options.MapFrom(model => model.status))
-            .ForMember(entity => entity.origin_pallet_barcode, options => options.MapFrom(model => model.origin_pallet_barcode))
-            .ForMember(entity => entity.deal_flag, options => options.MapFrom(model => model.deal_flag))
-            .ForMember(entity => entity.task_level, options => options.MapFrom(model => model.task_level))
-            .ForMember(entity => entity.remark, options => options.MapFrom(model => model.remark))
-            .ForMember(entity => entity.task_kind, options => options.MapFrom(model => model.task_kind))
-            .ForMember(entity => entity.br_back, options => options.MapFrom(model => model.br_back))
-            .ForMember(entity => entity.start_time, options => options.MapFrom(model => model.start_time))
-            .ForMember(entity => entity.end_time, options => options.MapFrom(model => model.end_time))
-            .ForMember(entity => entity.create_time, options => options.MapFrom(model => model.create_time))
-            .ForMember(entity => entity.update_time, options => options.MapFrom(model => model.update_time))
-            .ForMember(entity => entity.wait_rms, options => options.MapFrom(model => model.wait_rms))
-            .ForMember(entity => entity.suspend, options => options.MapFrom(model => model.suspend))
-            .ForMember(entity => entity.wms_flag, options => options.MapFrom(model => model.wms_flag))
-            .ForMember(entity => entity.End_Z, options => options.MapFrom(model => model.End_Z))
-            .ForMember(entity => entity.Start_Z, options => options.MapFrom(model => model.Start_Z))
-            .ForMember(entity => entity.Error_SplitStatus, options => options.MapFrom(model => model.Error_SplitStatus))
-            .ForMember(entity => entity.CannelVehical, options => options.MapFrom(model => model.CannelVehical))
             .ForMember(entity => entity.remarkGuid, options => options.MapFrom(model => model.RemarkGuid))
             .ReverseMap();
-
-
-
-
-
-
-            //四向车创建的字典表sys_dict_data  用来定义特殊类型 或者特殊位置  
-            //Kevin  校验过了
+            // 字典表 sys_dict_data：特殊类型、特殊位置
             CreateMap<Domain.Device.Models.DictDataRep, sys_dict_data>()
-            .ForMember(entity => entity.Id, options => options.MapFrom(model => model.Id))
-            .ForMember(entity => entity.dict_type_id, options => options.MapFrom(model => model.dict_type_id))
-            .ForMember(entity => entity.value, options => options.MapFrom(model => model.value))
-            .ForMember(entity => entity.code, options => options.MapFrom(model => model.code))
-            .ForMember(entity => entity.order_no, options => options.MapFrom(model => model.order_no))
-            .ForMember(entity => entity.remark, options => options.MapFrom(model => model.remark))
-            .ForMember(entity => entity.status, options => options.MapFrom(model => model.status))
-            .ForMember(entity => entity.create_time, options => options.MapFrom(model => model.create_time))
-            .ForMember(entity => entity.update_time, options => options.MapFrom(model => model.update_time))
             .ReverseMap();
-
-
-            //四向车 创建的车表rms_vehicles 时时记录更新车信息
-            CreateMap<rms_vehicles, Domain.Device.Models.Rms_vehicles>()
-                .ForMember(entity => entity.rms_id, options => options.MapFrom(model => model.rms_id))
-                .ForMember(entity => entity.rms_name, options => options.MapFrom(model => model.rms_name))
-                .ForMember(entity => entity.current_cell, options => options.MapFrom(model => model.current_cell))
-                .ForMember(entity => entity.real_cell, options => options.MapFrom(model => model.real_cell))
-                .ForMember(entity => entity.auto, options => options.MapFrom(model => model.auto))
-                .ForMember(entity => entity.hand_status, options => options.MapFrom(model => model.hand_status))
-                .ForMember(entity => entity.battey, options => options.MapFrom(model => model.battey))
-                .ForMember(entity => entity.batteing, options => options.MapFrom(model => model.batteing))
-                .ForMember(entity => entity.rms_ip, options => options.MapFrom(model => model.rms_ip))
-                .ForMember(entity => entity.port, options => options.MapFrom(model => model.port))
-                .ForMember(entity => entity.rms_status, options => options.MapFrom(model => model.rms_status))
-                .ForMember(entity => entity.current_layer, options => options.MapFrom(model => model.current_layer))
-                .ForMember(entity => entity.jack_status, options => options.MapFrom(model => model.jack_status))
-                .ForMember(entity => entity.connected, options => options.MapFrom(model => model.connected))
-                .ForMember(entity => entity.create_time, options => options.MapFrom(model => model.create_time))
-                .ForMember(entity => entity.update_time, options => options.MapFrom(model => model.update_time))
-                .ForMember(entity => entity.wait_other, options => options.MapFrom(model => model.wait_other))
-                .ForMember(entity => entity.split, options => options.MapFrom(model => model.split))
-                .ForMember(entity => entity.logging, options => options.MapFrom(model => model.logging))
-                .ForMember(entity => entity.task_no, options => options.MapFrom(model => model.task_no))
-                .ForMember(entity => entity.previousTask_no, options => options.MapFrom(model => model.previousTask_no));
-
-
-
-
-
-            //四向车创建得rms_tasks_his 四项车任务表历史记录 kevin
+            // 车表 rms_vehicles：实时更新车的信息
+            CreateMap<rms_vehicles, Domain.Device.Models.Rms_vehicles>();
+            // 四向车任务历史表 rms_tasks_his
             CreateMap<Domain.Device.Models.Rmstasks_his, rms_tasks_his>()
-            .ForMember(entity => entity.Task_id, options => options.MapFrom(model => model.Task_id))
-            //.ForMember(entity => entity.Tenant_id, options => options.MapFrom(model => model.Tenant_id))
-            .ForMember(entity => entity.Task_no, options => options.MapFrom(model => model.Task_no))
-            .ForMember(entity => entity.Relative_task_no, options => options.MapFrom(model => model.Relative_task_no))
-            .ForMember(entity => entity.Start_Device, options => options.MapFrom(model => model.Start_Device))
-            .ForMember(entity => entity.Start_cell, options => options.MapFrom(model => model.Start_cell))
-            .ForMember(entity => entity.End_Device, options => options.MapFrom(model => model.End_Device))
-            .ForMember(entity => entity.End_Cell, options => options.MapFrom(model => model.End_Cell))
-            .ForMember(entity => entity.Current_Cell, options => options.MapFrom(model => model.Current_Cell))
-            .ForMember(entity => entity.Rms_Id, options => options.MapFrom(model => model.Rms_Id))
-            .ForMember(entity => entity.Rms_no, options => options.MapFrom(model => model.Rms_no))
-            .ForMember(entity => entity.pallet_barcode, options => options.MapFrom(model => model.pallet_barcode))
-            .ForMember(entity => entity.status, options => options.MapFrom(model => model.status))
-            .ForMember(entity => entity.origin_pallet_barcode, options => options.MapFrom(model => model.origin_pallet_barcode))
-            .ForMember(entity => entity.deal_flag, options => options.MapFrom(model => model.deal_flag))
-            .ForMember(entity => entity.task_level, options => options.MapFrom(model => model.task_level))
-            .ForMember(entity => entity.remark, options => options.MapFrom(model => model.remark))
-            .ForMember(entity => entity.task_kind, options => options.MapFrom(model => model.task_kind))
-            .ForMember(entity => entity.br_back, options => options.MapFrom(model => model.br_back))
-            .ForMember(entity => entity.start_time, options => options.MapFrom(model => model.start_time))
-            .ForMember(entity => entity.end_time, options => options.MapFrom(model => model.end_time))
-            .ForMember(entity => entity.create_time, options => options.MapFrom(model => model.create_time))
-            .ForMember(entity => entity.update_time, options => options.MapFrom(model => model.update_time))
-            .ForMember(entity => entity.wait_rms, options => options.MapFrom(model => model.wait_rms))
-            .ForMember(entity => entity.suspend, options => options.MapFrom(model => model.suspend))
-            .ForMember(entity => entity.wms_flag, options => options.MapFrom(model => model.wms_flag))
-            .ForMember(entity => entity.End_Z, options => options.MapFrom(model => model.End_Z))
-            .ForMember(entity => entity.Start_Z, options => options.MapFrom(model => model.Start_Z))
             .ReverseMap();
-
-
-
-
             // 四向车小任务表
-            //kevin
             CreateMap<rms_instructions, Domain.Device.Models.Rms_instructions>()
-             .ForMember(model => model.instructions_Id, options => options.MapFrom(entity => entity.instructions_Id))
-            // .ForMember(model => model.tenant_id, options => options.MapFrom(entity => entity.tenant_id))
-             .ForMember(model => model.task_no, options => options.MapFrom(entity => entity.task_no))
-             .ForMember(model => model.instructions_no, options => options.MapFrom(entity => entity.instructions_no))
-             .ForMember(model => model.task_kind, options => options.MapFrom(entity => entity.task_kind))
-             .ForMember(model => model.instructions_level, options => options.MapFrom(entity => entity.instructions_level))
-             .ForMember(model => model.rms_no, options => options.MapFrom(entity => entity.rms_no))
-             .ForMember(model => model.remark, options => options.MapFrom(entity => entity.remark))
-             .ForMember(model => model.device_command_index, options => options.MapFrom(entity => entity.device_command_index))
-             .ForMember(model => model.status, options => options.MapFrom(entity => entity.status))
-             .ForMember(model => model.start_cell, options => options.MapFrom(entity => entity.start_cell))
-             .ForMember(model => model.end_cell, options => options.MapFrom(entity => entity.end_cell))
-             .ForMember(model => model.current_cell, options => options.MapFrom(entity => entity.current_cell))
-             .ForMember(model => model.locked_cell, options => options.MapFrom(entity => entity.locked_cell))
-             .ForMember(model => model.another_locked_cell, options => options.MapFrom(entity => entity.another_locked_cell))
-             .ForMember(model => model.pallet_barcode, options => options.MapFrom(entity => entity.pallet_barcode))
-             .ForMember(model => model.send_count, options => options.MapFrom(entity => entity.send_count))
-             .ForMember(model => model.create_time, options => options.MapFrom(entity => entity.create_time))
-             .ForMember(model => model.send_time, options => options.MapFrom(entity => entity.send_time))
-             .ForMember(model => model.update_time, options => options.MapFrom(entity => entity.update_time))
-             .ForMember(model => model.write_conveyor_safe, options => options.MapFrom(entity => entity.write_conveyor_safe))
-             .ForMember(model => model.run_fast, options => options.MapFrom(entity => entity.run_fast))
-             .ForMember(model => model.pre_up_down, options => options.MapFrom(entity => entity.pre_up_down))
-             .ForMember(model => model.CommandType, options => options.MapFrom(entity => entity.CommandType))
-             .ForMember(model => model.instructions_no_send, options => options.MapFrom(entity => entity.instructions_no_send))
-             .ForMember(model => model.Cache_end_cell, options => options.MapFrom(entity => entity.Cache_end_cell))
-             .ForMember(model => model.Cache_locked_cell, options => options.MapFrom(entity => entity.Cache_locked_cell))
-             .ForMember(model => model.ForwardRunAndRun, options => options.MapFrom(entity => entity.ForwardRunAndRun))
-             .ForMember(model => model.MoreThan20, options => options.MapFrom(entity => entity.MoreThan20))
-             .ForMember(model => model.MoreThan20Rec, options => options.MapFrom(entity => entity.MoreThan20Rec))
-             .ForMember(model => model.orderIndex, options => options.MapFrom(entity => entity.orderIndex))
              .ForMember(model => model.ifPassDoor, options => options.MapFrom(entity => entity.IFPassDoor))
-             .ForMember(model => model.DoorClosingSign, options => options.MapFrom(entity => entity.DoorClosingSign))
-             .ForMember(model => model.lastEndCell, options => options.MapFrom(entity => entity.lastEndCell))
-             .ForMember(model => model.Cache_end_cell_Last, options => options.MapFrom(entity => entity.Cache_end_cell_Last))
-             .ForMember(model => model.LastHandleTime, options => options.MapFrom(entity => entity.LastHandleTime))
-             .ForMember(model => model.LastLocked, options => options.MapFrom(entity => entity.LastLocked))
              .ReverseMap();
-
-
-
 
             CreateMap<Domain.Basic.Models.Role, T_SYS_ROLE>()
                 .ForMember(entity => entity.ROLE_ID, options => options.MapFrom(model => model.Id))
@@ -283,9 +96,6 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(entity => entity.EXEC_INDEX, options => options.MapFrom(model => model.Executed))
                 .ForMember(entity => entity.EXEC_RESULT, options => options.MapFrom(model => model.Result))
                 .ForMember(entity => entity.EXEC_REMARK, options => options.MapFrom(model => model.Remark));
-
-
-            //指定类型 变量名 = JsonHelper.Deserialize<指定类型>(JSON字符串);
             CreateMap<Domain.Device.Models.Device, T_DEVICE_MAIN>()
                 .ForMember(entity => entity.DEVICE_ID, options => options.MapFrom(model => model.Id))
                 .ForMember(entity => entity.DEVICE_TYPE, options => options.MapFrom(model => model.Type))
@@ -308,7 +118,6 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(model => model.Locked, options => options.MapFrom(entity => JsonHelper.Deserialize<int[]>($"[{entity.DEVICE_LOCK}]")))
                 .ForMember(model => model.Data, options => options.MapFrom(entity => JObject.Parse(entity.DEVICE_DATA)));
 
-
             ///Kevin  路径映射
             CreateMap<Domain.Device.Models.Route, T_DEVICE_ROUTE>()
                 .ForMember(entity => entity.ROUTE_ID, options => options.MapFrom(model => model.Id))
@@ -321,8 +130,6 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(entity => entity.ROUTE_CHECK, options => options.MapFrom(model => model.Check))
                 .ForMember(entity => entity.ROUTE_ACTION, options => options.MapFrom(model => model.Action))
                 .ReverseMap();
-
-
 
             CreateMap<Domain.Device.Models.Instruction, T_DEVICE_TASK>()
                 .ForMember(entity => entity.TASK_ID, options => options.MapFrom(model => model.Id))
@@ -353,8 +160,6 @@ namespace Kean.Infrastructure.Repository
                 .ReverseMap()
                 .ForMember(model => model.Feedback, options => options.MapFrom(entity => entity.START_TIME));
 
-
-
             // 四向车：T_DEVICE_MAIN（DEVICE_TYPE = FourWayVehicle）-> WCSDEVICE。实时状态在 rms_vehicles 和内存里，不从这里取
             CreateMap<T_DEVICE_MAIN, Domain.Device.Models.WCSDEVICE>(MemberList.None)
                 .ForMember(model => model.DeviceId, options => options.MapFrom(entity => int.Parse(entity.DEVICE_ID)))
@@ -364,8 +169,8 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(model => model.Driver, options => options.MapFrom(entity => Domain.Device.Drivers.Factory.LoadDriverType(entity.DEVICE_DRIVER)));
 
             // ===== 内核（RCS.Domain.Kernel）模型映射 =====
-            // 1. WCS_CELL（可空只读实体）-> KernelWcsCellModel
-            // shk：源实体改为 KernelWcsCellSource，NULL 原样带到领域模型；作用逻辑：公共实体 WCS_CELL 为非空 int，读 NULL 会变 0【内核集成开发规格§1】
+            // WCS_CELL（可空只读实体）-> KernelWcsCellModel
+            // 用可空的 KernelWcsCellSource 读：WCS_CELL 是非空 int，读到 NULL 会变成 0
             CreateMap<KernelWcsCellSource, KernelWcsCellModel>()
                 .ForMember(model => model.CellCode, options => options.MapFrom(entity => entity.cell_code))
                 .ForMember(model => model.FZ, options => options.MapFrom(entity => entity.f_z))
@@ -373,7 +178,6 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(model => model.FY, options => options.MapFrom(entity => entity.f_y))
                 .ForMember(model => model.CellType, options => options.MapFrom(entity => entity.cell_type))
                 .ForMember(model => model.DoubleFork, options => options.MapFrom(entity => entity.double_fork))
-                .ForMember(model => model.GroupDirection, options => options.MapFrom(entity => entity.GroupDirection))
                 .ForMember(model => model.GroupCell, options => options.MapFrom(entity => entity.group_cell))
                 .ForMember(model => model.XSeer, options => options.MapFrom(entity => entity.x_seer))
                 .ForMember(model => model.YSeer, options => options.MapFrom(entity => entity.y_seer))
@@ -381,18 +185,18 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(model => model.CellStatus, options => options.MapFrom(entity => entity.cell_status))
                 .ForMember(model => model.CellCodeRms, options => options.MapFrom(entity => entity.cell_code_rms));
 
-            // 2. sys_dict_data -> KernelDictModel
+            // sys_dict_data -> KernelDictModel
             CreateMap<sys_dict_data, KernelDictModel>()
                 .ForMember(model => model.Code, options => options.MapFrom(entity => entity.code))
                 .ForMember(model => model.Value, options => options.MapFrom(entity => entity.value));
 
-            // shk：T_DEVICE_MAIN（提升机行）-> KernelLiftDeviceModel
+            // T_DEVICE_MAIN（提升机行）-> KernelLiftDeviceModel
             CreateMap<T_DEVICE_MAIN, KernelLiftDeviceModel>()
                 .ForMember(model => model.DeviceId, options => options.MapFrom(entity => entity.DEVICE_ID))
                 .ForMember(model => model.Params, options => options.MapFrom(entity => entity.DEVICE_PARAMS))
                 .ForMember(model => model.Enabled, options => options.MapFrom(entity => entity.DEVICE_FLAG));
 
-            // 3. site_config <-> SiteConfigModel
+            // site_config <-> SiteConfigModel
             CreateMap<SiteConfigModel, site_config>()
                 .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
                 .ForMember(entity => entity.config_version, options => options.MapFrom(model => model.ConfigVersion))
@@ -411,7 +215,7 @@ namespace Kean.Infrastructure.Repository
                 .ReverseMap()
                 .ForMember(model => model.PublishedAtUtc, options => options.MapFrom(entity => Utc(entity.published_at_utc)));
 
-            // 4. cell <-> SiteCellModel
+            // cell <-> SiteCellModel
             CreateMap<SiteCellModel, cell>()
                 .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
                 .ForMember(entity => entity.build_id, options => options.MapFrom(model => model.BuildId))
@@ -432,7 +236,7 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(entity => entity.empty_no_entry, options => options.MapFrom(model => model.EmptyNoEntry))
                 .ReverseMap();
 
-            // 5. lane <-> SiteLaneModel
+            // lane <-> SiteLaneModel
             CreateMap<SiteLaneModel, lane>()
                 .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
                 .ForMember(entity => entity.build_id, options => options.MapFrom(model => model.BuildId))
@@ -443,7 +247,7 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(entity => entity.dead_end, options => options.MapFrom(model => model.DeadEnd))
                 .ReverseMap();
 
-            // 6. lane_cell <-> SiteLaneCellModel
+            // lane_cell <-> SiteLaneCellModel
             CreateMap<SiteLaneCellModel, lane_cell>()
                 .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
                 .ForMember(entity => entity.build_id, options => options.MapFrom(model => model.BuildId))
@@ -453,7 +257,7 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(entity => entity.cell_idx, options => options.MapFrom(model => model.CellIdx))
                 .ReverseMap();
 
-            // 7. resource_definition <-> SiteResourceModel
+            // resource_definition <-> SiteResourceModel
             CreateMap<SiteResourceModel, resource_definition>()
                 .ForMember(entity => entity.site_id, options => options.MapFrom(model => model.SiteId))
                 .ForMember(entity => entity.build_id, options => options.MapFrom(model => model.BuildId))
@@ -466,9 +270,6 @@ namespace Kean.Infrastructure.Repository
                 .ForMember(entity => entity.cells_json, options => options.MapFrom(model => model.CellsJson))
                 .ForMember(entity => entity.params_json, options => options.MapFrom(model => model.ParamsJson))
                 .ReverseMap();
-
-            // 8～18、20～23：内核行模型 ⇄ 实体的映射已删除（2026-12-09 合并两层映射，持久化直接使用实体；
-            // 原映射经对拍证明是逐字段改名 + 读库标 UTC，见 outputs/ddd-evaluation/mapping-table.tsv 与 KernelEntityUtc）
 
             // 内核持久化表 <-> 模型（Kean.Domain.Kernel.Models.*Model，字段与实体同名，按名映射；读库时间先经 KernelEntityUtc.AsUtc 标 UTC 再映射）
             CreateMap<DeviceTaskModel, device_task>().ReverseMap();
@@ -492,13 +293,13 @@ namespace Kean.Infrastructure.Repository
             CreateMap<VehicleIntentModel, vehicle_intent>().ReverseMap();
             CreateMap<KernelOperationModel, kernel_operation>().ReverseMap();
             CreateMap<LeaseModel, lease>().ReverseMap();
-            // shk：【P0-A】移动请求账本 + 认领关闭 fence
+            // 移动请求账本 + 认领关闭 fence
             CreateMap<MoveRequestModel, move_request>().ReverseMap();
             CreateMap<move_request, move_request_his>();
             CreateMap<ClaimFenceModel, claim_fence>().ReverseMap();
             CreateMap<WcsUserOpModel, wcs_user_op>().ReverseMap();
 
-            // 19. rms_tasks -> BusinessTask
+            // rms_tasks -> BusinessTask
             CreateMap<rms_tasks, BusinessTask>()
                 .ConstructUsing(entity => new BusinessTask(
                     entity.Task_no,

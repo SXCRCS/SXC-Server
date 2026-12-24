@@ -99,7 +99,7 @@
 | # | 位置 | 做法 | 收益 | 风险 |
 |---|---|---|---|---|
 | O1 | `ResourceLedger.cs:137-141` | `IsQuarantined(int cell)` / `QuarantinedCells()` 每次扫描全部租约；增加 `HashSet<int> _quarantinedCells`，在 `Add`/`Remove` 时维护 | `CheckStep` 每一步都会调用，许可评估从 O(步数×租约数) 降到 O(步数) | 低：只在唯一写入点维护 |
-| O2 | `VehicleExecutor.cs:816-823`、`:880-892` | `LiftOfCell` / `LiftIdOf` 每帧都遍历全部设施的全部格；构造时预先算出 `Dictionary<int,int> cell→liftId` | 每帧状态处理少一次 O(设施×格) 遍历 | 低（提升机部分要重做，可以顺带做） |
+| O2 | `VehicleExecutor.cs:816-823`、`:880-892` | `LiftOfCell` / `LiftIdOf` 每帧都遍历全部设施的全部格；构造时预先算出 `Dictionary<int,int> cell→liftId` | 每帧状态处理少一次 O(设施×格) 遍历 | 低（2026-12-23 已做：`SiteMap.LiftOfCells`） |
 | O3 | `VehicleExecutor.cs:131` | `_stopping` 用字符串 "Cancel"/"Fail"/"Invalidate" 表示状态，改成枚举 `StopKind` | 避免拼写错误，`switch` 能做穷举检查 | 极低 |
 | O4 | 多处魔法数字 | `AdvanceAsync` 的 `guard < 32`（`:496`）、`_staleWarned.Count < 64`（`:392`）、空闲上报间隔 1 秒（`:365`）、网关积压告警间隔 10 秒（`TcpVehicleGateway.cs:108`）、关闭排空 5 秒（`:320`）、`_taskId` 种子 ×1000（`:53`），收进 `VehicleGatewayOptions` 或命名常量 | 现场调参不用改代码，语义清楚 | 极低 |
 | O5 | `TcpVehicleGateway.cs:226-232` | `DrainAsync` 用 `Task.Delay(1)` 轮询 `_pending`；改成计数归零时完成一个 `TaskCompletionSource` | 测试和关闭时 CPU 空转少，返回更及时 | 低 |

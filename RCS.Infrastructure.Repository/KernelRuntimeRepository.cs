@@ -78,37 +78,34 @@ namespace Kean.Infrastructure.Repository
 
         public async Task DeleteOrphanRoutesAsync(string siteId)
         {
-            var vehicles = await database.From<vehicle_runtime>()
-                .Lock(Lock.Ulock)
-                .Where(v => v.site_id == siteId)
-                .Select()
-                .ConfigureAwait(false);
-            var keep = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var v in vehicles)
-            {
-                if (!string.IsNullOrEmpty(v.current_route_id)) keep.Add(v.current_route_id);
-                if (!string.IsNullOrEmpty(v.residual_route_id)) keep.Add(v.residual_route_id);
-            }
-
+            var used = await UsedRoutesAsync(siteId).ConfigureAwait(false);
             var routes = await database.From<route>()
                 .Where(r => r.site_id == siteId)
                 .Select()
                 .ConfigureAwait(false);
             var orphans = routes
                 .Select(r => r.route_id)
-                .Where(id => !string.IsNullOrEmpty(id) && !keep.Contains(id))
+                .Where(id => !string.IsNullOrEmpty(id) && !used.Contains(id))
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
-            if (orphans.Count == 0) return;
+            await DeleteRoutesAsync(siteId, orphans).ConfigureAwait(false);
+        }
 
-            await database.From<route_step>()
-                .Where(st => st.site_id == siteId && orphans.Contains(st.route_id))
-                .Delete()
-                .ConfigureAwait(false);
-            await database.From<route>()
-                .Where(r => r.site_id == siteId && orphans.Contains(r.route_id))
-                .Delete()
-                .ConfigureAwait(false);
+        /// <summary>车正在走的和残留的路线。锁住车辆行，删路线期间不会又被引用</summary>
+        private async Task<HashSet<string>> UsedRoutesAsync(string siteId) => RoutesOf(await database.From<vehicle_runtime>()
+            .Lock(Lock.Ulock)
+            .Where(v => v.site_id == siteId)
+            .Select()
+            .ConfigureAwait(false));
+
+        private static HashSet<string> RoutesOf(IEnumerable<vehicle_runtime> vehicles) =>
+            vehicles.SelectMany(v => new[] { v.current_route_id, v.residual_route_id }).Where(id => !string.IsNullOrEmpty(id)).ToHashSet(StringComparer.Ordinal);
+
+        private async Task DeleteRoutesAsync(string siteId, List<string> ids)
+        {
+            if (ids.Count == 0) return;
+            await database.From<route_step>().Where(st => st.site_id == siteId && ids.Contains(st.route_id)).Delete().ConfigureAwait(false);
+            await database.From<route>().Where(r => r.site_id == siteId && ids.Contains(r.route_id)).Delete().ConfigureAwait(false);
         }
 
         public async Task<VehicleRuntimeModel> GetVehicleForUpdateAsync(string siteId, int rmsId)
@@ -192,33 +189,13 @@ namespace Kean.Infrastructure.Repository
         {
             if (candidateRouteIds.Count == 0) return;
 
-            var vehicles = await database.From<vehicle_runtime>()
-                .Lock(Lock.Ulock)
-                .Where(v => v.site_id == siteId)
-                .Select()
-                .ConfigureAwait(false);
-            var used = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var v in vehicles)
-            {
-                if (!string.IsNullOrEmpty(v.current_route_id)) used.Add(v.current_route_id);
-                if (!string.IsNullOrEmpty(v.residual_route_id)) used.Add(v.residual_route_id);
-            }
-
+            var used = await UsedRoutesAsync(siteId).ConfigureAwait(false);
             var drop = candidateRouteIds
                 .Where(id => !string.IsNullOrEmpty(id))
                 .Distinct(StringComparer.Ordinal)
                 .Where(id => !used.Contains(id))
                 .ToList();
-            if (drop.Count == 0) return;
-
-            await database.From<route_step>()
-                .Where(st => st.site_id == siteId && drop.Contains(st.route_id))
-                .Delete()
-                .ConfigureAwait(false);
-            await database.From<route>()
-                .Where(r => r.site_id == siteId && drop.Contains(r.route_id))
-                .Delete()
-                .ConfigureAwait(false);
+            await DeleteRoutesAsync(siteId, drop).ConfigureAwait(false);
         }
 
         public async Task<KernelOperationModel> GetOperationAsync(string siteId, Guid operationId)
@@ -269,10 +246,9 @@ namespace Kean.Infrastructure.Repository
                 .ConfigureAwait(false);
         }
 
-        /*
-         * 实现 Kean.Domain.Kernel.Repositories.IKernelRuntimeRepository.DeleteFinishedAsync 方法
-         * 结束后的行不会再变，先不加锁挑出一批；删之前先锁场地行，和内核写库（CheckFence）同一个顺序，只排队、不死锁。
-         */
+        /// <summary>
+        /// 结束后的行不会再变，先不加锁挑出一批；删之前先锁场地行，和内核写库（CheckFence）同一个顺序，只排队、不死锁。
+        /// </summary>
         public async Task<int> DeleteFinishedAsync(string siteId, DateTime beforeUtc, int batch)
         {
             var operations = (await database.From<kernel_operation>()
@@ -307,7 +283,7 @@ namespace Kean.Infrastructure.Repository
             return most;
         }
 
-        // shk：【P0-A】移动请求账本 + 认领关闭 fence
+        /// <summary>写行走请求；库里的版本不小于这次的（晚到的旧写）就不写，返回是否写了</summary>
         public async Task<bool> UpsertMoveRequestAsync(MoveRequestModel model)
         {
             string site = model.site_id;
@@ -324,7 +300,7 @@ namespace Kean.Infrastructure.Repository
                     .ConfigureAwait(false);
                 return true;
             }
-            if (cur.version >= model.version) return false;   // 版本单调：库里不小于入参 = 晚到的旧写，不写
+            if (cur.version >= model.version) return false;
             await database.From<move_request>()
                 .Update(mapper.Map<move_request>(model))
                 .ConfigureAwait(false);
@@ -408,16 +384,9 @@ namespace Kean.Infrastructure.Repository
                 .Select()
                 .ConfigureAwait(false)).ToList();
 
-            var routeIdSet = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var v in vehicles)
-            {
-                if (!string.IsNullOrEmpty(v.current_route_id)) routeIdSet.Add(v.current_route_id);
-                if (!string.IsNullOrEmpty(v.residual_route_id)) routeIdSet.Add(v.residual_route_id);
-            }
-
-            List<route> routes;
-            List<route_step> steps;
-            var routeIds = routeIdSet.ToList();
+            List<route> routes = [];
+            List<route_step> steps = [];
+            var routeIds = RoutesOf(vehicles).ToList();
             if (routeIds.Count > 0)
             {
                 routes = (await database.From<route>()
@@ -432,11 +401,6 @@ namespace Kean.Infrastructure.Repository
                     .OrderBy(st => st.step, Order.Ascending)
                     .Select()
                     .ConfigureAwait(false)).ToList();
-            }
-            else
-            {
-                routes = [];
-                steps = [];
             }
 
             return new KernelRawSnapshotData(

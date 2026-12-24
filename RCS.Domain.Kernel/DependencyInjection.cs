@@ -16,7 +16,7 @@ namespace Kean.Domain.Kernel
 {
     /// <summary>
     /// 依赖注入
-    /// shk：照 Domain.Device 的写法：AddDomain 注册本程序集的命令 / 事件处理器（MediatR），再注册内核单例【迁移方案§2.3.3】
+    /// 照 Domain.Device 的写法：AddDomain 注册本程序集的命令 / 事件处理器（MediatR），再注册内核单例
     /// </summary>
     public sealed class DependencyInjection
     {
@@ -28,17 +28,17 @@ namespace Kean.Domain.Kernel
         {
             services.AddDomain();
 
-            // shk：内核实例持有者（单例）：KernelBackground 构造内核后挂载，命令处理器经它取实例；未挂载 = 内核未启动
+            // 内核实例持有者（单例）：KernelBackground 构造内核后挂载，命令处理器经它取实例；未挂载 = 内核未启动
             services.AddSingleton<KernelHost>();
 
-            // shk：宿主层配置默认值；E-1 改为 TryAdd：Startup 先按 appsettings 的 Kernel 节注册绑定好的实例，这里只在没注册时兜底（默认 Mode=Off，主程序行为不变）【迁移方案§2.3.12 E-1】
+            // 宿主层配置默认值；改为 TryAdd：Startup 先按 appsettings 的 Kernel 节注册绑定好的实例，这里只在没注册时兜底（默认 Mode=Off，主程序行为不变）
             services.TryAddSingleton(new KernelOptions());
             services.AddScoped<TaskFlow.IManualFlowSnapshot, TaskFlow.ManualFlowSnapshot>();
 
             // 车辆实时上行反馈（进程级单例，经 Domain.Shared 供连接层无锁直投各车邮箱）
             services.AddSingleton<Shared.IKernelVehicleFeed, Services.KernelVehicleFeed>();
 
-            // shk：旧人工入口转调内核（旧处理器经 Domain.Shared 接口调用；Active 才转调）；命令总线是 Scoped，所以按 Scoped 注册【迁移方案§2.3.12 E-4】
+            // 旧人工入口转调内核（旧处理器经 Domain.Shared 接口调用；Active 才转调）；命令总线是 Scoped，所以按 Scoped 注册
             services.AddScoped<Shared.IKernelManualPort, Legacy.KernelManualPort>();
 
             // 场地地图服务：构造注入 Repositories.ISiteMapRepository，随命令作用域（Scoped）

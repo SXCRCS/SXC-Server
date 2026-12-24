@@ -38,11 +38,8 @@ namespace Kean.Infrastructure.Repository
         /// <summary>
         /// 更新data 表中的小任务号
         /// </summary>
-        /// <param name="rmsInstructionNo"></param>
-        /// <returns></returns>
         public async Task<int> UpdateAsyncDictDataValue(int rmsInstructionNo)
         {
-
             var id = await database.From<sys_dict_data>()
                     .Where(d => d.code == "MiniRMS指令号")
                     .Update(new
@@ -59,10 +56,8 @@ namespace Kean.Infrastructure.Repository
             }
         }
 
-
         public async Task<int> UpdateAsyncDictDataValueDoor(int rmsInstructionNo)
         {
-
             var id = await database.From<sys_dict_data>()
                         .Where(d => d.code == "MiniDoor指令号")
                         .Update(new
@@ -77,23 +72,13 @@ namespace Kean.Infrastructure.Repository
             {
                 return 0;
             }
-
         }
-
-
-
-
-
-
 
         /// <summary>
         /// 修改小任务号   RMS指令号
         /// </summary>
-        /// <param name="rmsInstructionNo"></param>
-        /// <returns></returns>
         public async Task<int> UpdateAsyncDictDataValueInstructionNo(int rmsInstructionNo)
         {
-
             var id = await database.From<sys_dict_data>()
                     .Where(d => d.code == "RMS指令号")
                     .Update(new
@@ -134,7 +119,6 @@ namespace Kean.Infrastructure.Repository
          */
         public async Task<int> UpdateValue(string value, string code)
         {
-
             var id = await database.From<sys_dict_data>()
                          .Where(d => d.code == code)
                          .Update(new
@@ -149,12 +133,10 @@ namespace Kean.Infrastructure.Repository
             {
                 return 0;
             }
-
         }
 
         public async Task<int> UpdateForbiddenVehicle(string value)
         {
-
             var id = await database.From<sys_dict_data>()
                           .Where(d => d.code == "一键禁用")
                           .Update(new
@@ -169,14 +151,7 @@ namespace Kean.Infrastructure.Repository
             {
                 return 0;
             }
-
-
         }
-
-
-
-
-
 
         /// <summary>
         /// 取出基本WCS任务号
@@ -196,8 +171,5 @@ namespace Kean.Infrastructure.Repository
             return ValueD.FirstOrDefault()?.value;
 
         }
-
-
-
     }
 }

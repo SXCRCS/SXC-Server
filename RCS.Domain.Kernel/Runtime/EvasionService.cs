@@ -1,7 +1,5 @@
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Adapters;
-using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -9,53 +7,29 @@ namespace Kean.Domain.Kernel.Runtime;
 /// 选停点 RankSpots 是唯一的选点方法，空闲让位、驮货等待、满电离桩（派车层经 PickParking 调）和堵车让路共用；
 /// 让路的车有要去的地方时记续程，让完再回原终点 RetryContinuations。只在循环线程上调用，不回调上层领域服务。
 /// </summary>
-internal sealed class EvasionService
+internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, RequestTracker requests, RouteDispatcher dispatch)
 {
-    private readonly SiteMap _map;
-    private readonly KernelConfig _cfg;
-    private readonly IClock _clock;
-    private readonly Dictionary<int, VehicleRuntime> _vehicles;
-    private readonly ResourceCatalog _catalog;
-    private readonly ResourceLedger _ledger;
-    private readonly DistanceCache _dist;
-    private readonly EvasionConfig _evasionCfg;
-    private readonly IReadOnlySet<int> _keyCells;
-    private readonly HashSet<int> _liftCells;
-    private readonly SpotMap _spots;
-    private readonly LiftZone _lifts;
-    private readonly RoadSegments _segments;
-    private readonly EvasionStats _stats;
-    private readonly SiteTicks _ticks;
-    private readonly KernelJournal _journal;
-    private readonly GoodsState _goods;
-    private readonly RequestTracker _requests;
-    private readonly RouteDispatcher _dispatch;
+    private readonly SiteMap _map = ctx.Map;
+    private readonly KernelConfig _cfg = ctx.Cfg;
+    private readonly IClock _clock = ctx.Clock;
+    private readonly Dictionary<int, VehicleRuntime> _vehicles = ctx.Vehicles;
+    private readonly ResourceCatalog _catalog = ctx.Catalog;
+    private readonly ResourceLedger _ledger = ctx.Ledger;
+    private readonly DistanceCache _dist = ctx.Dist;
+    private readonly EvasionConfig _evasionCfg = ctx.EvasionCfg;
+    private readonly IReadOnlySet<int> _keyCells = ctx.KeyCells;
+    private readonly HashSet<int> _liftCells = ctx.Map.LiftCells();
+    private readonly SpotMap _spots = ctx.Spots;
+    private readonly LiftZone _lifts = ctx.Lifts;
+    private readonly EvasionStats _stats = new(new RoadSegments(ctx.Map, ctx.Spots));
+    private readonly SiteTicks _ticks = ctx.Ticks;
+    private readonly KernelJournal _journal = ctx.Journal;
+    private readonly GoodsState _goods = goods;
+    private readonly RequestTracker _requests = requests;
+    private readonly RouteDispatcher _dispatch = dispatch;
 
     /// <summary>派车层报来的任务占用（只读输入，内核不反过来查派车层）</summary>
     public TrafficPlan Traffic { get; set; } = TrafficPlan.Empty;
-
-    public EvasionService(RuntimeContext ctx, GoodsState goods, RequestTracker requests, RouteDispatcher dispatch)
-    {
-        _map = ctx.Map;
-        _cfg = ctx.Cfg;
-        _clock = ctx.Clock;
-        _vehicles = ctx.Vehicles;
-        _catalog = ctx.Catalog;
-        _ledger = ctx.Ledger;
-        _dist = ctx.Dist;
-        _evasionCfg = ctx.EvasionCfg;
-        _keyCells = ctx.KeyCells;
-        _liftCells = ctx.Map.LiftCells();
-        _spots = ctx.Spots;
-        _lifts = ctx.Lifts;
-        _segments = new RoadSegments(ctx.Map, _spots);
-        _stats = new EvasionStats(_segments);
-        _ticks = ctx.Ticks;
-        _journal = ctx.Journal;
-        _goods = goods;
-        _requests = requests;
-        _dispatch = dispatch;
-    }
 
     // ==================== 选停点 ====================
 
@@ -163,7 +137,7 @@ internal sealed class EvasionService
 
     /// <summary>停稳后占着的格要满足的条件</summary>
     private string? ParkedReject(VehicleRuntime v, int cell, Field f) =>
-        _map.Cells[cell].NoStop || v.Load == LoadState.Loaded && _map.Cells[cell].LoadedNoStop ? "是禁停格"
+        _map.Cells[cell].NoStopFor(v.Load) ? "是禁停格"
         : _keyCells.Contains(cell) ? "是关键格"
         : f.Occupied.Contains(cell) ? "被别的车占用 / 隔离"
         : f.NoStop.Contains(cell) ? "别的车要走，或任务要用" : null;
@@ -202,15 +176,13 @@ internal sealed class EvasionService
     /// <summary>这台车现在在做、或排着队的作业</summary>
     public static JobContext? JobOf(VehicleRuntime v) => v.ActiveJob ?? v.Pending?.Job ?? v.Continuation?.Job;
 
-    /// <summary>退让结束后要去的终点；已经在临时退让中（续程未完成）就沿用最初的原终点，避免“退让的终点”被当成原终点</summary>
-    internal static int GoalOf(VehicleRuntime v) =>
-        v.Route is not { } r ? RequestTracker.WaitingGoal(v)!.Value : v.Continuation?.GoalCell ?? v.ReqProgress?.GoalCell ?? r.Poses[r.LastStep].CellIdx;
-
-    private bool HasGoal(VehicleRuntime v) => v.Route is not null || RequestTracker.WaitingGoal(v) is not null;
+    /// <summary>退让结束后要去的终点；已经在临时退让中（续程未完成）就沿用最初的原终点，避免“退让的终点”被当成原终点。没有要去的地方返回 null</summary>
+    internal static int? GoalOf(VehicleRuntime v) =>
+        v.Route is not { } r ? RequestTracker.WaitingGoal(v) : v.Continuation?.GoalCell ?? v.ReqProgress?.GoalCell ?? r.Poses[r.LastStep].CellIdx;
 
     /// <summary>给 group 里别的车让路时的选点条件：它们都停着在等，占着的格当障碍，后面的预约不作数；有要去的地方的车只是短停，可以停轨道</summary>
     private SpotQuery YieldQuery(VehicleRuntime v, IReadOnlyList<VehicleRuntime> group, bool relaxed) =>
-        new(HasGoal(v) ? GoalOf(v) : null, ConflictCellOf(v), HeldAgainst(v, group), ExcludeSoft: group.Where(u => u != v).Select(u => u.RmsId).ToHashSet(), ShortStop: relaxed || HasGoal(v), Relaxed: relaxed);
+        new(GoalOf(v), ConflictCellOf(v), HeldAgainst(v, group), ExcludeSoft: group.Where(u => u != v).Select(u => u.RmsId).ToHashSet(), ShortStop: relaxed || GoalOf(v) is not null, Relaxed: relaxed);
 
     /// <summary>一台车让到哪、它的退让负担</summary>
     public sealed record Step(VehicleRuntime V, Spot Spot, double Burden);
@@ -222,7 +194,7 @@ internal sealed class EvasionService
     /// <summary>others 都停着不动时挡住 self 的格：占着的、通道里前后相邻的保护格（两台车在通道里不能挨着）、归它们的整条通道（一次只进一台）；self 自己压着的不算</summary>
     public HashSet<int> HeldAgainst(VehicleRuntime self, IEnumerable<VehicleRuntime> others)
     {
-        var cells = others.Where(u => u != self).SelectMany(u => u.OccupiedCells().SelectMany(c => _catalog.Lanes.GuardOf(c).Append(c))
+        var cells = others.Where(u => u != self).SelectMany(u => _catalog.Lanes.WithGuards(u.OccupiedCells())
             .Concat(_ledger.OwnedBy(u.RmsId).Where(l => l.Resource.Kind == ResourceKind.Lane).SelectMany(l => _catalog.CellsOf(l.Resource)))).ToHashSet();
         cells.ExceptWith(self.OccupiedCells());
         return cells;
@@ -234,14 +206,17 @@ internal sealed class EvasionService
         if (JobOf(v) is not { } job) return best.Cost.Total;   // 没有任务的空闲车
         var c = _evasionCfg;
         bool loaded = v.Load == LoadState.Loaded;
-        double waited = Math.Max(0, (_clock.UtcNow - job.Key.OrderTimeUtc).TotalMinutes), left = _requests.StaticDistance(v, v.LastConfirmed.CellIdx, GoalOf(v)) * CellSeconds(v);
-        int recent = v.EvadedAtTicks.Count(t => (_ticks.Now - t) * (long)_map.TickMs <= 600_000);
+        double waited = Math.Max(0, (_clock.UtcNow - job.Key.OrderTimeUtc).TotalMinutes), left = _requests.StaticDistance(v, v.LastConfirmed.CellIdx, GoalOf(v)!.Value) * CellSeconds(v);
+        int recent = v.EvadedAtTicks.Count(EvadedRecently);
         double burden = (loaded ? c.LoadedFactor : 1) * best.Cost.Total + (loaded ? c.LoadedSeconds : 0)
             + Math.Clamp(job.Key.Priority, 0, 3) * c.PrioritySeconds + Math.Min(waited * c.WaitSecondsPerMinute, c.WaitMaxSeconds)
             + c.NearGoalSeconds * Math.Max(0, 1 - left / c.NearGoalWithinSeconds) + recent * c.RecentEvadeSeconds;
         EvasionLog(EvasionLogDetail.Summary, v, $"车{v.RmsId}（{(loaded ? "载货" : "空车")}）退让负担 {burden:F0} 秒：停点 Cell{best.CellIdx} 代价 {best.Cost.Total:F0}，优先级 {job.Key.Priority}，已等 {waited:F0} 分，离终点 {left:F0} 秒，近 10 分钟退过 {recent} 次");
         return burden;
     }
+
+    /// <summary>近 10 分钟内退让过</summary>
+    private bool EvadedRecently(int tick) => (_ticks.Now - tick) * (long)_map.TickMs <= 600_000;
 
     /// <summary>
     /// 让到选好的点。有要去的地方的车记续程，让完接着去原终点；没有任务的空闲车走到就算完。路线按现在的场上情况重算（选点时可能假设外面的车已走开）。
@@ -252,7 +227,7 @@ internal sealed class EvasionService
         var (v, spot, _) = step;
         var q = YieldQuery(v, group, relaxed);
         MoveResult res;
-        if (!HasGoal(v))
+        if (GoalOf(v) is not int goal)
         {
             if (await _requests.NewRequestIdAsync(v).ConfigureAwait(false) is not string rid) return false;
             // 驮着货等终点的车也会被叫来让路：照样按载货走，指令记在它那一单名下，之后核对“车停在上一条指令的终点”才对得上
@@ -266,14 +241,14 @@ internal sealed class EvasionService
             var basis = _dispatch.MakePlanBasis(v, q.Obstacles, q.ExcludeSoft, spot.CellIdx);
             var route = _dispatch.PlanRoute(v, basis, spot.CellIdx, routeId);
             if (!route.Success) return false;
-            var cont = v.Continuation ?? new ContinuationRecord(GoalOf(v), job, routeId);
+            var cont = v.Continuation ?? new ContinuationRecord(goal, job, routeId);
             // 没有路线的车：排队请求转成续程；最终停靠按提交时的场上情况再查一次
             var intent = new CommitIntent(RoutePurpose.TemporaryEvasion, cont, v.Route is null ? null : v.Pending, "临时退让", FinalStop: rt => FinalStopReject(v, rt, q, FieldOf(v, q)));
             int at = ConflictCellOf(v) ?? v.LastConfirmed.CellIdx;
             res = await _dispatch.CommitAndDispatchAsync(v, route with { Job = job }, basis, intent).ConfigureAwait(false);
             if (res.Accepted)
             {
-                v.EvadedAtTicks.RemoveAll(t => (_ticks.Now - t) * (long)_map.TickMs > 600_000);
+                v.EvadedAtTicks.RemoveAll(t => !EvadedRecently(t));
                 v.EvadedAtTicks.Add(_ticks.Now);
                 _stats.Evaded(v, at, _map.Cells[spot.CellIdx].Type == CellType.Road || spot.Cost.Travel > _evasionCfg.ReserveNearSeconds, _ticks.Now);
             }
@@ -298,11 +273,11 @@ internal sealed class EvasionService
         else if (blockers.Count > 0)
         {
             // 挡路的车让开整条去路；路上还有叫不动的车就不用折腾了
-            var way = stuck.SelectMany(RemainingCells).SelectMany(c => _catalog.Lanes.GuardOf(c).Append(c)).ToHashSet();
+            var way = _catalog.Lanes.WithGuards(stuck.SelectMany(RemainingCells));
             bool blocked = _vehicles.Values.Any(u => !group.Contains(u.RmsId) && u.IsFrozen && u.OccupiedCells().Overlaps(way));
             plans = blocked || !blockers.All(CanStepAside) ? [] : blockers.Select(u => Outward(u, way, group, new HashSet<int>(), _evasionCfg.OutwardLayers, helping: true));
         }
-        else plans = stuck.Where(v => JobOf(v) is not null && HasGoal(v) && !_lifts.Inside(v)).Select(v => Outward(v, new HashSet<int>(), group, new HashSet<int>(), _evasionCfg.OutwardLayers, helping: relaxed));
+        else plans = stuck.Where(v => JobOf(v) is not null && GoalOf(v) is not null && !_lifts.Inside(v)).Select(v => Outward(v, new HashSet<int>(), group, new HashSet<int>(), _evasionCfg.OutwardLayers, helping: relaxed));
         var best = plans.Where(p => p is not null).OrderBy(p => p!.Sum(x => x.Burden)).FirstOrDefault();
         if (best is not null) return (best, "");
         return ([], string.Join("；", stuck.Select(v => $"车{v.RmsId} 在 Cell{v.LastConfirmed.CellIdx}，" + (blockedBy[v.RmsId] is { Count: > 0 } by ? $"退路被车{string.Join("、", by.Order())} 挡住{(by.Any(id => _vehicles[id].IsFrozen) ? "（有故障 / 离线的车）" : "")}" : "没有能停的格"))));
@@ -318,7 +293,7 @@ internal sealed class EvasionService
             var gone = near.Where(CanStepAside).Select(u => u.RmsId).ToHashSet();
             foreach (var spot in gone.Count == 0 ? [] : Spots(gone.Union(moved).ToHashSet()).Take(3))
             {
-                var way = spot.Route.Poses.SelectMany(p => _catalog.Lanes.GuardOf(p.CellIdx).Append(p.CellIdx)).ToHashSet();
+                var way = _catalog.Lanes.WithGuards(spot.Route.Poses.Select(p => p.CellIdx));
                 var inWay = near.Where(u => gone.Contains(u.RmsId) && u.OccupiedCells().Overlaps(way)).OrderBy(u => u.RmsId).ToList();
                 BlockedBy(v).UnionWith(inWay.Select(u => u.RmsId));
                 var steps = new List<Step>();
@@ -348,9 +323,9 @@ internal sealed class EvasionService
 
     /// <summary>能叫它让路：停着没事的车、排着队的车、停在许可末端等别人的车；在桩上、进了层间线或轿厢还有地方要去、正在取放货、收尾、故障离线的，派车层说不能动的都不行</summary>
     private bool CanStepAside(VehicleRuntime v) =>
-        !v.IsFrozen && !v.CancelRequested && v.Residual is null && RouteDispatcher.CommitBlockedReason(v) is null && _dispatch.CanReplace(v) && !_lifts.Inside(v)
+        !v.IsFrozen && !v.CancelRequested && v.Residual is null && _dispatch.CanReroute(v) && !_lifts.Inside(v)
         && _map.Cells[v.LastConfirmed.CellIdx].Type != CellType.Charger && !_liftCells.Contains(v.LastConfirmed.CellIdx)
-        && (v.Route is { } r ? v.IsHalted && v.GrantedStep < r.LastStep && v.ActiveJob is not null : v.State == VehicleState.Idle && !Busy(v) && Traffic.Pinned?.Contains(v.RmsId) != true);
+        && (v.Route is not null ? v.IsHalted && v.ActiveJob is not null : v.State == VehicleState.Idle && !Busy(v) && Traffic.Pinned?.Contains(v.RmsId) != true);
 
     /// <summary>停着，但正在取放货。取完货在等终点的不算</summary>
     public bool Busy(VehicleRuntime v) => _requests.InService(v) && Traffic.Holding?.ContainsKey(v.RmsId) != true;
@@ -368,14 +343,14 @@ internal sealed class EvasionService
         var against = new Dictionary<(int, int), double>();
         foreach (var (segment, forward) in segments)
         {
-            var c = _segments.CellsOf(segment);
+            var c = _stats.Segments.CellsOf(segment);
             for (int i = 1; i < c.Count; i++) against[forward ? (c[i], c[i - 1]) : (c[i - 1], c[i])] = _evasionCfg.OneWaySeconds / (c.Count - 1);
         }
         _dispatch.Against = against.Count == 0 ? null : against;
     }
 
     /// <summary>
-    /// yzc: 一台车还会经过的格：当前路线已确认步 ~ 终点 ∪ 残余段未走完部分 ∪ 执行期占用（避让候选不能停在这些格上）。
+    /// 一台车还会经过的格：当前路线已确认步 ~ 终点 ∪ 残余段未走完部分 ∪ 执行期占用（避让候选不能停在这些格上）。
     /// 没有路线、但有排队 / 续程目标的车（路被挡住还没规划出来，如在层间线上取完货等着出来）按绕开货物、不看别的车的最短路算
     /// </summary>
     public HashSet<int> RemainingCells(VehicleRuntime u) {
@@ -398,22 +373,21 @@ internal sealed class EvasionService
         return set;
     }
 
-    /// <summary>yzc: 挂起车被挡的那一格（等待图边上的步）；没有挂起或越界返回 null</summary>
+    /// <summary>挂起车被挡的那一格（等待图边上的步）；没有挂起或越界返回 null</summary>
     public static int? ConflictCellOf(VehicleRuntime v) =>
         v.HoldBlocker is { } b && v.Route is { } r && b.Step >= 0 && b.Step <= r.LastStep ? r.Poses[b.Step].CellIdx : null;
 
     /// <summary>
-    /// yzc: 续程（§9.2、§13）：单独一槽、优先于普通排队请求，在 RetryPendingMoves 里先于排队请求执行。
-    /// yzc: 临时路线结束（车回到空闲、无残余、无别的排队）后才续程；按原优先序 / 原提交时间规划到原终点。
-    /// yzc: 避让规格批次 A：
-    /// yzc: · §16.4 内核接受续程 = 原子写组提交新的业务移动路线并同时清除续程槽（转移，不再先提交后单独清）；
-    /// yzc: · §16.3 触发 = 场地有变化，或到了定时重试拍（场地没变也重试）；同一请求同一拍最多试一次；待人工的不再自动试；
-    /// yzc: · 已在原终点：空闲且无路线 / 残余（路线已凭停稳证据结束）= 业务段完成，清续程并记请求完成；
-    /// yzc: · 车型静态图确认不可达（NoPath）才终止并记原因；其余失败保留，场上一变就重算
+    /// 续程：单独一槽、优先于普通排队请求，先于排队请求执行。
+    /// 临时路线结束（车回到空闲、无残余、无别的排队）后才续程；按原优先序 / 原提交时间规划到原终点。
+    /// · 内核接受续程 = 原子写组提交新的业务移动路线并同时清除续程槽；
+    /// · 触发 = 场地有变化，或到了定时重试拍（场地没变也重试）；同一请求同一拍最多试一次；待人工的不再自动试；
+    /// · 已在原终点：空闲且无路线 / 残余（路线已凭停稳证据结束）= 业务段完成，清续程并记请求完成；
+    /// · 车型静态图确认不可达（NoPath）才终止并记原因；其余失败保留，场上一变就重算
     /// </summary>
     public async Task RetryContinuationsAsync(int now, bool changed) {
         var list = _vehicles.Values.Where(v => v.Continuation != null)
-            .OrderBy(v => v.Continuation!.Job.Key).ToList();   // yzc: 编排层 #12：按续程请求自带的完整定序键
+            .OrderBy(v => v.Continuation!.Job.Key).ToList();   // 按续程请求自带的完整定序键
         foreach (var v in list) {
             var c = v.Continuation!;
             if (c.ManualRequired || !RequestTracker.ContinuationEligible(v)) continue;
@@ -432,13 +406,13 @@ internal sealed class EvasionService
                 _journal.Raise(AlarmLevel.Info, AlarmKind.EvasionContinuation, v.RmsId,
                       $"车{v.RmsId} 临时退让结束，续程到原终点 Cell{c.GoalCell}（请求 {c.Job.RequestId}）：{res.Message}");
             } else if (res.FailReason == RouteFailReason.NoPath) {
-                RequestTracker.DeclareEnd(v, c.Job.RequestId, RequestOutcome.Unreachable, null, $"续程原终点 Cell{c.GoalCell} 在车型静态图上不可达");   // yzc: 【章节12-Shk-策略模块】E-13
+                RequestTracker.DeclareEnd(v, c.Job.RequestId, RequestOutcome.Unreachable, null, $"续程原终点 Cell{c.GoalCell} 在车型静态图上不可达");
                 if (await _requests.ClearContinuationAsync(v, "原终点在车型静态动作图上不可达，终止续程").ConfigureAwait(false) && v.ReqProgress != null) await _requests.SetReqProgressAsync(v, null).ConfigureAwait(false);
             }
         }
     }
 
-    /// <summary>yzc: 避让决策日志（§11.1）：按场地配置的等级过滤；摘要级 = Info，完整级 = Debug</summary>
+    /// <summary>避让决策日志：按场地配置的等级过滤；摘要级 = Info，完整级 = Debug</summary>
     public void EvasionLog(EvasionLogDetail detail, VehicleRuntime v, string msg) {
         if (_evasionCfg.LogDetail < detail) return;
         _journal.Raise(detail == EvasionLogDetail.Full ? AlarmLevel.Debug : AlarmLevel.Info, AlarmKind.EvasionDecision, v.RmsId, msg);

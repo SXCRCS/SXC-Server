@@ -80,7 +80,6 @@ sealed class Fleet(SiteMap map) : IVehicleLink
         {
             var car = Cars[rms];
             Trace(rms, $"收到 {c.Kind} #{c.TaskNo} {c.FromCell}→{c.ToCell}（在 {car.Cell}）");
-            if (c.Kind == VehicleCommandKind.EmergencyStop) { car.Cmd = null; return Task.CompletedTask; }
             if (c.TaskNo == car.TaskNo) return Task.CompletedTask;   // 重发
             if (car.Cmd is not null) Bad($"车{rms} 上一条指令没做完就收到新指令 {c.Kind}");
             car.Cmd = c; car.TaskNo = c.TaskNo; car.Result = VehicleTaskResult.Received;
@@ -225,7 +224,10 @@ sealed class PlcSim : IOpcTagIo
             _db2 = [1, _state, (byte)(_no >> 8), (byte)_no, 0, 0, 0, (byte)_layer, (byte)((inside ? 1 : 0) | (_state != 1 ? 2 : 0) | (_enter ? 4 : 0) | (_exit ? 8 : 0)), 0, 0, 0, 0, 0, 0, 0];
     }
 
-    public Task<byte[]> ReadTagAsync(string server, string tag, CancellationToken ct = default) { lock (_lock) return Task.FromResult((byte[])_db2.Clone()); }
+    public Task<byte[]> ReadTagAsync(string server, string tag, CancellationToken ct = default)
+    {
+        lock (_lock) return Task.FromResult(tag.StartsWith("DB1.") ? _db1.AsSpan(int.Parse(tag.Split('.', ',')[1]) - 1000, 2).ToArray() : (byte[])_db2.Clone());
+    }
 }
 
 /// <summary>假站台：出口放下货以后，隔一段时间才被取走；没取走又放、或两台驮货车同时在一个口里，都记为危险动作</summary>

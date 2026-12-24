@@ -25,7 +25,7 @@ namespace Kean.Domain.Kernel.Repositories
         Task UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime);
         /// <summary>单事务批量进度回写（仅状态或车号实际变化的行更新，消除逐行 SELECT + N+1 事务）</summary>
         Task UpdateProgressBatchAsync(IReadOnlyList<(long TaskNo, int Status, int RmsId)> items, DateTime updateTime);
-        /// <summary>【TCP车辆链路补齐方案 §6】条件写开始时间（仅 start_time 为空时写入），返回是否首次写入</summary>
+        /// <summary>条件写开始时间（仅 start_time 为空时写入），返回是否首次写入</summary>
         Task<bool> TryMarkStartedAsync(long taskNo, DateTime startTime);
         Task<CellBroadcastHint> UpdateCellsForPickupAsync(BusinessTask task);
         Task<CellBroadcastHint> UpdateCellsForDropoffAsync(BusinessTask task);

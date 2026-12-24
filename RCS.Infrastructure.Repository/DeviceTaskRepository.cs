@@ -126,11 +126,10 @@ namespace Kean.Infrastructure.Repository
                 .ConfigureAwait(false);
         }
 
-        /*
-         * 实现 Kean.Domain.Kernel.Repositories.IDeviceTaskRepository.ArchiveFinishedAsync 方法
-         * 内核只读写执行中的行（LoadActiveAsync / 按 task_id 更新），结束超过宽限期的行不会再被改，可以整行迁走。
-         * 历史表主键沿用 task_id，重复归档覆盖；事务由命令总线的工作单元提供。
-         */
+        /// <summary>
+        /// 内核只读写执行中的行（LoadActiveAsync / 按 task_id 更新），结束超过宽限期的行不会再被改，可以整行迁走。
+        /// 历史表主键沿用 task_id，重复归档覆盖；事务由命令总线的工作单元提供。
+        /// </summary>
         public async Task<int> ArchiveFinishedAsync(DateTime updatedBeforeUtc, int batch)
         {
             var rows = (await database.From<device_task>()

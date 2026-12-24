@@ -133,7 +133,7 @@ namespace Kean.Domain.Kernel.Services
             foreach (var r in rows)
             {
                 if (r.CellCode == null) continue;
-                d[r.CellCode.Trim()] = new CellSeer(r.XSeer ?? 0, r.YSeer ?? 0);   // shk：实测坐标为空按 0，与旧实现一致【内核集成开发规格§1】
+                d[r.CellCode.Trim()] = new CellSeer(r.XSeer ?? 0, r.YSeer ?? 0);   // 实测坐标为空按 0
             }
             return d;
         }

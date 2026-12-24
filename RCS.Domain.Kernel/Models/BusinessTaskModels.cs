@@ -4,7 +4,7 @@ using Kean.Domain.Kernel.Adapters;
 namespace Kean.Domain.Kernel.Models;
 
 /// <summary>
-/// shk：业务任务行（rms_tasks 的桥接所需投影，与旧表列一一对应）
+/// 业务任务行（rms_tasks 的桥接所需投影，与旧表列一一对应）
 /// </summary>
 public sealed record BusinessTask(
     long TaskNo,

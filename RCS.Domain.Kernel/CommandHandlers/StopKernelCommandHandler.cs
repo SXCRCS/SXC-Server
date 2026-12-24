@@ -10,7 +10,7 @@ using Microsoft.Extensions.Logging;
 namespace Kean.Domain.Kernel.CommandHandlers
 {
     /// <summary>
-    /// shk：停止内核命令处理程序：先卸下会话（之后命令 / 门控立即按"内核未启动"处理），再按"网关 → 链路 → 内核"顺序回收【迁移方案§2.3.12 E-1】
+    /// 停止内核命令处理程序：先卸下会话（之后命令 / 门控立即按"内核未启动"处理），再按"网关 → 链路 → 内核"顺序回收
     /// </summary>
     public sealed class StopKernelCommandHandler(
         ILogger<StopKernelCommandHandler> logger,   // 日志
@@ -23,7 +23,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
         /// </summary>
         public override async Task Handle(StopKernelCommand command, CancellationToken cancellationToken)
         {
-            // shk：与 StartKernel 共用启停闸：启动组装中不卸载，回收完之前不开始下一次启动【TCP车辆链路补齐方案 T7】
+            // 与 StartKernel 共用启停闸：启动组装中不卸载，回收完之前不开始下一次启动
             await host.LifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {

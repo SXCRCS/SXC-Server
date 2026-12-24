@@ -19,6 +19,44 @@ internal sealed class LiftZone(SiteMap map, SpotMap spots, ResourceCatalog catal
     /// <summary>取消要不要等车开出来再执行。没有路线、停在层间线上的车还没动身，直接取消；停在轿厢里的不行，取消了它就不出来了</summary>
     public bool CancelWaits(VehicleRuntime v) => Inside(v) && (v.Route is not null || InCabin(v.LastConfirmed.CellIdx));
 
+    /// <summary>路线往下走还要进这台提升机</summary>
+    public bool WillRide(VehicleRuntime v, Resource lift) =>
+        v.Route is { } r && r.Poses.Skip(Math.Max(0, v.ConfirmedStep) + 1).Any(p => catalog.FacilitiesAt(p.CellIdx).Any(f => f.Resource == lift));
+
+    /// <summary>
+    /// u 只能排在 v 后面：它走到第 step 步之前，要先占上 v 正占着的提升机（要乘提升机的路线，第 1 步就要占上才能动）；
+    /// 或者它要从 v 脚下这个提升机口出来，v 不走开它过不来；或者 v 已经在轿厢里、要从它想进的口出来，它得等 v 出来
+    /// </summary>
+    public bool Behind(VehicleRuntime u, int step, VehicleRuntime v) =>
+        u.Route is { } r && r.Needs.Any(n => n.Step <= step && n.Step > u.GrantedStep && n.Resource.Kind == ResourceKind.Lift && ledger.Holds(v.RmsId, n.Resource.Normalize()))
+        || ComesOutBehind(u, v)
+        || step > u.GrantedStep && u.Route is { } x && x.Poses.Skip(Math.Max(0, u.GrantedStep) + 1).Any(p => ComingOut(u, p.CellIdx) == v.RmsId);
+
+    /// <summary>
+    /// v 还在外面、想进 cell 这个提升机口，有没有车已经在轿厢里、要从这个口出来（用户 2026-12-23 定）：有就先不进，返回那台车。
+    /// 进去占住了口，轿厢里的车就出不来，提升机也一直被它占着。已经在口里的不受限制：先办完先走
+    /// </summary>
+    public int? ComingOut(VehicleRuntime v, int cell) =>
+        _cabins.Contains(cell) || spots.LiftOfLine(cell) is not int cabin || Under(v).Any(c => spots.LiftOfLine(c) == cabin) ? null
+        : vehicles.Values.FirstOrDefault(u => u != v && u.Route is { } r && InCabin(r.Poses[Math.Max(0, u.GrantedStep)].CellIdx) && ComesOut(u, cabin))?.RmsId;
+
+    /// <summary>要从 v 脚下这个提升机口出来的车。v 不走开它们到不了，v 算路时不用让它们的计划；从口外迎面过来的不算</summary>
+    public HashSet<int> OutBehind(VehicleRuntime v) => vehicles.Values.Where(u => u != v && ComesOutBehind(u, v)).Select(u => u.RmsId).ToHashSet();
+
+    private bool ComesOutBehind(VehicleRuntime u, VehicleRuntime v) => spots.LiftOfLine(v.LastConfirmed.CellIdx) is int cabin && ComesOut(u, cabin);
+
+    /// <summary>u 的路线后面要从 cabin 这一层的轿厢格开出来，走进外面的层间线</summary>
+    private bool ComesOut(VehicleRuntime u, int cabin)
+    {
+        if (u.Route is not { } r) return false;
+        bool Line(int s) => r.Poses[s].CellIdx is var c && c != cabin && spots.LiftOfLine(c) == cabin;   // 轿厢格自己也记在层间线里
+        int s = Math.Max(0, u.GrantedStep) + 1;
+        while (s <= r.LastStep && !Line(s)) s++;
+        if (s > r.LastStep) return false;
+        while (s >= 0 && Line(s)) s--;
+        return s >= 0 && r.Poses[s].CellIdx == cabin;
+    }
+
     /// <summary>脚下和已放行还没走完的格</summary>
     private static IEnumerable<int> Under(VehicleRuntime v)
     {
@@ -51,21 +89,29 @@ internal sealed class LiftZone(SiteMap map, SpotMap spots, ResourceCatalog catal
         }
     }
 
+    /// <summary>
+    /// v 换成 route 会不会和别的车互相等死：v 还占着提升机、新路线接着乘它，要去的那一层口里却有车在等这台提升机。
+    /// 占着的提升机不用再申请，占之前那次检查管不到，所以提交路线时查。会就返回那台车
+    /// </summary>
+    public int? Ring(VehicleRuntime v, Route route)
+    {
+        var needs = new HashSet<(bool Lift, int Id)>();
+        foreach (var p in route.Poses) Pass(needs, p.CellIdx);
+        var held = Holds(v).Where(x => x.Lift && needs.Contains(x)).ToHashSet();
+        if (held.Count == 0) return null;
+        return vehicles.Values.FirstOrDefault(u => u != v && Holds(u).Any(x => !x.Lift && needs.Contains(x)) && Needs(u, null).Overlaps(held))?.RmsId;
+    }
+
     // 占着、要用的都用（是不是提升机，编号）表示：提升机按设施编号，层间线按它连着的那一层轿厢格
     private HashSet<(bool Lift, int Id)> Holds(VehicleRuntime v) =>
         [.. ledger.OwnedBy(v.RmsId).Where(l => l.Resource.Kind == ResourceKind.Lift).Select(l => (true, l.Resource.Id)), .. Under(v).Select(spots.LiftOfLine).OfType<int>().Select(c => (false, c))];
 
     private HashSet<(bool Lift, int Id)> Needs(VehicleRuntime v, int? goal)
     {
-        var set = new HashSet<(bool, int)>();
-        void Pass(int cell)
-        {
-            if (spots.LiftOfLine(cell) is int line) set.Add((false, line));
-            foreach (var f in _cabins.Contains(cell) ? catalog.FacilitiesAt(cell) : []) if (f.Resource.Kind == ResourceKind.Lift) set.Add((true, f.Resource.Id));
-        }
-        if (goal is null && v.Route is { } r) foreach (var p in r.Poses.Skip(Math.Max(0, v.ConfirmedStep))) Pass(p.CellIdx);
+        var set = new HashSet<(bool Lift, int Id)>();
+        if (goal is null && v.Route is { } r) foreach (var p in r.Poses.Skip(Math.Max(0, v.ConfirmedStep))) Pass(set, p.CellIdx);
         if ((goal ?? RequestTracker.WaitingGoal(v)) is not int to) return set;
-        Pass(to);
+        Pass(set, to);
         // 还没有路线、要去别的层：人在哪台提升机的口上，就按乘这台算
         int at = v.Route is { } now ? now.Poses[v.GrantedStep].CellIdx : v.LastConfirmed.CellIdx;
         if ((goal is not null || v.Route is null) && map.LayerOf(to) != map.LayerOf(at) && (InCabin(at) ? at : spots.LiftOfLine(at)) is int cabin)
@@ -75,5 +121,11 @@ internal sealed class LiftZone(SiteMap map, SpotMap spots, ResourceCatalog catal
                 foreach (int c in catalog.CellsOf(f.Resource).Where(c => map.LayerOf(c) == map.LayerOf(to))) set.Add((false, c));
             }
         return set;
+    }
+
+    private void Pass(HashSet<(bool Lift, int Id)> set, int cell)
+    {
+        if (spots.LiftOfLine(cell) is int line) set.Add((false, line));
+        foreach (var f in _cabins.Contains(cell) ? catalog.FacilitiesAt(cell) : []) if (f.Resource.Kind == ResourceKind.Lift) set.Add((true, f.Resource.Id));
     }
 }

@@ -8,7 +8,7 @@ namespace Kean.Domain.Kernel.Vehicles;
 /// <summary>
 /// 车型提供者（端口）：内核不引用任何具体车型 / 协议。车型运动学（IVehicleAdapter）与帧编解码（IVehicleCodec）
 /// 由设备适配层（RCS.Domain.Device，当前为 Galaxis 四向穿梭板）实现并在其 DependencyInjection 注册。
-/// 2026-12-09 DDD 重构：原 Adapters/FourWay* 与 Vehicles/Galaxis/* 自内核迁出，内核启动组装与地图校验经本端口取车型。
+/// 内核启动组装与地图校验经本端口取车型。
 /// </summary>
 public interface IVehicleModelProvider
 {

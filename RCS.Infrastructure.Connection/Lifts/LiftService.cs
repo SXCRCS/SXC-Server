@@ -15,7 +15,7 @@ using System.Threading.Tasks;
 namespace Kean.Infrastructure.Connection.Lifts
 {
     /// <summary>
-    /// shk：提升机换层服务（无状态）：唯一写提升机 DB1 的地方。每个方法做完一步就返回，不记换层进度（重启后从哪一步接着做由车辆执行器判断）；
+    /// shk：提升机换层服务：唯一写提升机 DB1 的地方。每个方法做完一步就返回，不记换层进度（重启后从哪一步接着做由车辆执行器判断），只记最近下发、应答过的任务号；
     /// shk：只保留同一台提升机的写串行化（每台一把锁，只在写的那一下持有，等待期间不持有，所以等待中也能人工复位 / 重发）。
     /// shk：提升机按设备号（T_DEVICE_MAIN.DEVICE_ID）找：设备参数 server / writeTag / readTag 建 S7 通道，conveyor{层} 为各层层间线设备号。
     /// shk：设备第一次用到时从 T_DEVICE_MAIN 加载；找不到的设备 10 秒内不重复查库。设计见 docs/提升机换层重构设计.md 第三、五、七节。
@@ -30,6 +30,10 @@ namespace Kean.Infrastructure.Connection.Lifts
         private const int MaxReadFailures = 10;
         /// <summary>shk：复位头字节写 0 之后隔多久再写 4（毫秒，同旧复位：让 PLC 先扫到 0）</summary>
         public const int ResetGapMs = 1000;
+        /// <summary>取车前等提升机收走上一次的 6，最多等多久（毫秒）；到时还在就由这边清掉</summary>
+        private const int ExitDoneWaitMs = 3000;
+        /// <summary>等进车、等出车满 1 分钟写一条日志说明卡在哪个条件，之后每 10 分钟一条</summary>
+        private static readonly TimeSpan WaitLogAfter = TimeSpan.FromMinutes(1), WaitLogEvery = TimeSpan.FromMinutes(10);
 
         /// <summary>shk：一台提升机：通道 + 各层层间线设备号 + 写锁</summary>
         public sealed class Unit(string deviceId, ILiftChannel channel, IReadOnlyDictionary<int, uint> targets)
@@ -39,6 +43,8 @@ namespace Kean.Infrastructure.Connection.Lifts
             /// <summary>shk：层号 → 层间线设备号（conveyor{层}）</summary>
             public IReadOnlyDictionary<int, uint> Targets { get; } = targets;
             public SemaphoreSlim WriteGate { get; } = new(1, 1);
+            /// <summary>最近一次下发、最近一次应答的任务号</summary>
+            internal volatile int Sent, Acked;
         }
 
         private readonly ILogger _logger;
@@ -80,14 +86,23 @@ namespace Kean.Infrastructure.Connection.Lifts
                 {
                     return LiftResult.Fail($"提升机 {lift} 没配 conveyor{layer}，不能到 {layer} 层");
                 }
-                await AckLeftoverAsync(unit, taskNo, ct).ConfigureAwait(false);
-                await WriteAsync(unit, c => c.WriteCommandAsync(ElevatorCommand.Pickup, taskNo, target, ct), ct).ConfigureAwait(false);
-                _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：下发取车，任务号 {TaskNo}，{Layer} 层，目标设备 {Target}。", lift, taskNo, layer, target);
-                return LiftResult.Success;
+                var s = await LeaveLastAsync(unit, taskNo, true, ct).ConfigureAwait(false);
+                if (s.HasTaken(taskNo))
+                {
+                    return LiftResult.Success;   // 自动重试时提升机其实已经收下：不再写
+                }
+                if (s.Faulted)
+                {
+                    return LiftResult.Fail($"提升机 {lift} 故障，故障码 {s.State}", s.State);
+                }
+                await SettleDoneAsync(unit, ct).ConfigureAwait(false);
+                var r = await CommandAsync(unit, ElevatorCommand.Pickup, taskNo, target, false, ct).ConfigureAwait(false);
+                if (r.Ok) _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：下发取车，任务号 {TaskNo}，{Layer} 层，目标设备 {Target}。", lift, taskNo, layer, target);
+                return r;
             });
 
-        public Task<LiftResult> WaitEntryReadyAsync(string lift, int taskNo, CancellationToken ct = default) =>
-            RunAsync(lift, "等进车", ct, unit => WaitAsync(unit, taskNo, s => s.EntryReady, ct));
+        public Task<LiftResult> WaitEntryReadyAsync(string lift, int layer, int taskNo, CancellationToken ct = default) =>
+            RunAsync(lift, "等进车", ct, unit => WaitAsync(unit, taskNo, s => s.EntryReady(layer), ct));
 
         public Task<LiftResult> EntryDoneAndSendAsync(string lift, int toLayer, int taskNo, CancellationToken ct = default) =>
             RunAsync(lift, "进车完成并送车", ct, async unit =>
@@ -97,22 +112,19 @@ namespace Kean.Infrastructure.Connection.Lifts
                     return LiftResult.Fail($"提升机 {lift} 没配 conveyor{toLayer}，不能送到 {toLayer} 层");
                 }
                 // shk：确认 .0 轿厢有物（车已在轿厢）再写 5
-                var occupied = await WaitAsync(unit, 0, s => s.CabinOccupied, ct).ConfigureAwait(false);
-                if (!occupied.Ok)
+                bool taken = false;
+                var occupied = await WaitAsync(unit, 0, s => (taken = s.HasTaken(taskNo)) || s.CabinOccupied, ct).ConfigureAwait(false);
+                if (!occupied.Ok || taken)
                 {
-                    return occupied;
+                    return occupied;   // 提升机已经收下这次送车（人工重发过）：不再写
                 }
-                await WriteAsync(unit, async c =>
-                {
-                    await c.WriteEntryDoneAsync(ct).ConfigureAwait(false);
-                    await c.WriteCommandAsync(ElevatorCommand.Send, taskNo, target, ct).ConfigureAwait(false);
-                }, ct).ConfigureAwait(false);
-                _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：已写入车完成 5，下发送车，任务号 {TaskNo}，{Layer} 层，目标设备 {Target}。", lift, taskNo, toLayer, target);
-                return LiftResult.Success;
+                var r = await CommandAsync(unit, ElevatorCommand.Send, taskNo, target, true, ct).ConfigureAwait(false);
+                if (r.Ok) _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：已写入车完成 5，下发送车，任务号 {TaskNo}，{Layer} 层，目标设备 {Target}。", lift, taskNo, toLayer, target);
+                return r;
             });
 
-        public Task<LiftResult> WaitExitReadyAsync(string lift, int taskNo, CancellationToken ct = default) =>
-            RunAsync(lift, "等出车", ct, unit => WaitAsync(unit, taskNo, s => s.ExitReady, ct));
+        public Task<LiftResult> WaitExitReadyAsync(string lift, int toLayer, int taskNo, CancellationToken ct = default) =>
+            RunAsync(lift, "等出车", ct, unit => WaitAsync(unit, taskNo, s => s.ExitReady(toLayer), ct));
 
         public Task<LiftResult> ExitDoneAsync(string lift, CancellationToken ct = default) =>
             RunAsync(lift, "出车完成", ct, async unit =>
@@ -149,10 +161,10 @@ namespace Kean.Infrastructure.Connection.Lifts
         public Task<LiftResult> ResendAsync(string lift, ElevatorCommand command, int taskNo, uint target, CancellationToken ct = default) =>
             RunAsync(lift, "重发", ct, async unit =>
             {
-                await AckLeftoverAsync(unit, taskNo, ct).ConfigureAwait(false);
-                await WriteAsync(unit, c => c.WriteCommandAsync(command, taskNo, target, ct), ct).ConfigureAwait(false);
-                _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：人工重发 {Command}，任务号 {TaskNo}，目标设备 {Target}。", lift, command, taskNo, target);
-                return LiftResult.Success;
+                await LeaveLastAsync(unit, taskNo, false, ct).ConfigureAwait(false);
+                var r = await CommandAsync(unit, command, taskNo, target, false, ct).ConfigureAwait(false);
+                if (r.Ok) _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：人工重发 {Command}，任务号 {TaskNo}，目标设备 {Target}。", lift, command, taskNo, target);
+                return r;
             });
 
         public async Task<(bool Found, uint Target)> GetTargetAsync(string lift, int layer, CancellationToken ct = default)
@@ -189,25 +201,95 @@ namespace Kean.Infrastructure.Connection.Lifts
         }
 
         /// <summary>
-        /// 提升机还停在别的任务号的"完成"（上一单在应答前被取消，只写过 6）时不收新命令：先头写 2 应答，等它退出"完成"。
-        /// 没应答上就每秒再写一次，没有超时，只随 ct 取消。
+        /// 等提升机从上一单里出来，返回这时的状态。停在别的任务号的"完成"（上一单在应答前被取消，只写过 6）时不收新命令：先头写 2 应答，没应答上每秒再写一次；
+        /// waitRunning：上一单取车被取消、提升机还在路上的，也等它做完，不然新命令会被它丢掉。提升机在做自己的托盘不用等，它会排队。没有超时，只随 ct 取消。
         /// </summary>
-        private async Task AckLeftoverAsync(Unit unit, int taskNo, CancellationToken ct)
+        private async Task<ElevatorStatus> LeaveLastAsync(Unit unit, int taskNo, bool waitRunning, CancellationToken ct)
         {
             var lastAck = DateTime.MinValue;
-            while (await unit.Channel.ReadStatusAsync(ct).ConfigureAwait(false) is { Completed: true } s && s.TaskNo != taskNo)
+            var logAt = DateTime.UtcNow + WaitLogAfter;
+            while (true)
             {
-                if (DateTime.UtcNow - lastAck >= TimeSpan.FromMilliseconds(ReAckIntervalMs))
+                var s = await unit.Channel.ReadStatusAsync(ct).ConfigureAwait(false);
+                bool last = s.TaskNo != taskNo && (s.Completed || waitRunning && s.Running && s.TaskNo == unit.Sent && s.TaskNo != unit.Acked);
+                if (!last)
                 {
-                    await WriteAsync(unit, c => c.WriteHeadAsync(ElevatorProtocol.HeadAck, ct), ct).ConfigureAwait(false);
+                    return s;
+                }
+                if (s.Completed && DateTime.UtcNow - lastAck >= TimeSpan.FromMilliseconds(ReAckIntervalMs))
+                {
+                    await AckAsync(unit, s.TaskNo, ct).ConfigureAwait(false);
                     lastAck = DateTime.UtcNow;
                     _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：上一单任务号 {TaskNo} 的完成没应答过，先应答（头写 2）再下发。", unit.DeviceId, s.TaskNo);
+                }
+                if (DateTime.UtcNow >= logAt)
+                {
+                    logAt = DateTime.UtcNow + WaitLogEvery;
+                    _logger.LogWarning(DomainParameter.LogEventId, "提升机 {Lift}：上一单任务号 {TaskNo} 一直没做完（状态 {State}），新的取车 {Next} 还不能下发。", unit.DeviceId, s.TaskNo, s.State, taskNo);
                 }
                 await Task.Delay(_pollMs, ct).ConfigureAwait(false);
             }
         }
 
-        /// <summary>shk：同一台提升机的写入串行</summary>
+        /// <summary>
+        /// 取车前确认上一次的 6 提升机已经收走（收到后它自己清掉 5、6）：6 和新取车挤在它的同一个扫描周期里，可能刚锁上又被 6 解开。
+        /// 等 3 秒还在，或只剩 5，就由这边清掉（协议：下发取车时上位机也清 5、6）。读不出来就不管，照常下发
+        /// </summary>
+        private async Task SettleDoneAsync(Unit unit, CancellationToken ct)
+        {
+            var until = DateTime.UtcNow.AddMilliseconds(ExitDoneWaitMs);
+            try
+            {
+                var (entry, exit) = await unit.Channel.ReadDoneAsync(ct).ConfigureAwait(false);
+                while (exit && DateTime.UtcNow < until)
+                {
+                    await Task.Delay(_pollMs, ct).ConfigureAwait(false);
+                    (entry, exit) = await unit.Channel.ReadDoneAsync(ct).ConfigureAwait(false);
+                }
+                if (!entry && !exit)
+                {
+                    return;
+                }
+                await WriteAsync(unit, c => c.ClearDoneAsync(ct), ct).ConfigureAwait(false);
+                _logger.LogWarning(DomainParameter.LogEventId, "提升机 {Lift}：上一次的{What}提升机没有清掉，取车前由调度清掉。", unit.DeviceId, exit ? "出车完成 6" : "入车完成 5");
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogWarning(DomainParameter.LogEventId, ex, "提升机 {Lift}：取车前核对 5、6 出错，照常下发。", unit.DeviceId);
+            }
+        }
+
+        /// <summary>写命令：（入车完成 5、）字节 1~7，最后头写 1。头写 1 之前出错 = 肯定没下发；头写 1 出错 = 说不清</summary>
+        private async Task<LiftResult> CommandAsync(Unit unit, ElevatorCommand command, int taskNo, uint target, bool entryDone, CancellationToken ct)
+        {
+            bool head = false;
+            try
+            {
+                await WriteAsync(unit, async c =>
+                {
+                    if (entryDone) await c.WriteEntryDoneAsync(ct).ConfigureAwait(false);
+                    await c.WriteCommandBodyAsync(command, taskNo, target, ct).ConfigureAwait(false);
+                    head = true;
+                    unit.Sent = taskNo;
+                    await c.WriteHeadAsync(ElevatorProtocol.HeadCommand, ct).ConfigureAwait(false);
+                }, ct).ConfigureAwait(false);
+                return LiftResult.Success;
+            }
+            catch (Exception ex) when (head)
+            {
+                _logger.LogError(DomainParameter.LogEventId, ex, "提升机 {Lift}：任务号 {TaskNo} 头写 1 出错，提升机收到没有说不清。", unit.DeviceId, taskNo);
+                return new LiftResult(false, $"提升机 {unit.DeviceId} 头字节写 1 出错，收到没有说不清：{ex.Message}", MaybeSent: true);
+            }
+        }
+
+        /// <summary>应答完成：头写 2</summary>
+        private static async Task AckAsync(Unit unit, int taskNo, CancellationToken ct)
+        {
+            await WriteAsync(unit, c => c.WriteHeadAsync(ElevatorProtocol.HeadAck, ct), ct).ConfigureAwait(false);
+            unit.Acked = taskNo;
+        }
+
+        /// <summary>shk：同一台提升机的写入串行</summary>        /// <summary>shk：同一台提升机的写入串行</summary>
         private static async Task WriteAsync(Unit unit, Func<ILiftChannel, Task> write, CancellationToken ct)
         {
             await unit.WriteGate.WaitAsync(ct).ConfigureAwait(false);
@@ -223,12 +305,14 @@ namespace Kean.Infrastructure.Connection.Lifts
 
         /// <summary>
         /// shk：轮询 DB2 直到 ready 满足。看到本任务号（taskNo &gt; 0）"完成"就头写 2 应答（PLC 没扫到时每秒再写一次）；
+        /// 应答过、或提升机空闲而任务号还是本任务号，才说明这条命令做完了；之前读到的门控是上一单留下的，不算（taskNo = 0 不管任务号）。
         /// shk：提升机报故障立即返回故障；连续读失败 MaxReadFailures 次返回失败。没有超时，只随 ct 取消。
         /// </summary>
         private async Task<LiftResult> WaitAsync(Unit unit, int taskNo, Func<ElevatorStatus, bool> ready, CancellationToken ct)
         {
             var failures = 0;
             var lastAck = DateTime.MinValue;
+            DateTime begin = DateTime.UtcNow, logAt = begin + WaitLogAfter;
             while (true)
             {
                 ElevatorStatus s;
@@ -256,13 +340,19 @@ namespace Kean.Infrastructure.Connection.Lifts
                 }
                 if (taskNo > 0 && s.IsCompleted(taskNo) && DateTime.UtcNow - lastAck >= TimeSpan.FromMilliseconds(ReAckIntervalMs))
                 {
-                    await WriteAsync(unit, c => c.WriteHeadAsync(ElevatorProtocol.HeadAck, ct), ct).ConfigureAwait(false);
+                    await AckAsync(unit, taskNo, ct).ConfigureAwait(false);
                     lastAck = DateTime.UtcNow;
                     _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：任务号 {TaskNo} 完成，已应答（头写 2）。", unit.DeviceId, taskNo);
                 }
-                else if (ready(s))
+                else if ((taskNo == 0 || unit.Acked == taskNo || s.Idle && s.TaskNo == taskNo) && ready(s))
                 {
                     return LiftResult.Success;
+                }
+                if (DateTime.UtcNow >= logAt)
+                {
+                    logAt = DateTime.UtcNow + WaitLogEvery;
+                    _logger.LogWarning(DomainParameter.LogEventId, "提升机 {Lift}：任务号 {TaskNo} 已等 {Seconds:0} 秒，提升机现在状态 {State}、任务号 {Now}、层号 {Layer}，有物 {Occupied}、到位 {AtFloor}、允许进 {Enter}、允许出 {Exit}。",
+                        unit.DeviceId, taskNo, (DateTime.UtcNow - begin).TotalSeconds, s.State, s.TaskNo, s.Layer, s.CabinOccupied, s.AtFloor, s.AllowEnter, s.AllowExit);
                 }
                 await Task.Delay(_pollMs, ct).ConfigureAwait(false);
             }

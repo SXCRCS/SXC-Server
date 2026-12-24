@@ -50,7 +50,7 @@ namespace Kean.Domain.Kernel.Services
                 ? Task.CompletedTask
                 : uow.Execute((repo, _) => repo.UpdateProgressBatchAsync(items, DateTime.Now));
 
-        /// <summary>【TCP车辆链路补齐方案 §6】首次开始：写 start_time（仅首次）+ 回告 WMS VehicleExecute（RelativeTaskNo>0 才回告，与旧 AutoReceiveFourEventHandler_Status 一致）</summary>
+        /// <summary>首次开始：写 start_time（仅首次）+ 回告 WMS VehicleExecute（RelativeTaskNo>0 才回告，与旧 AutoReceiveFourEventHandler_Status 一致）</summary>
         public Task StartedAsync(BusinessTask task) =>
             uow.Execute(async (repo, interfaces) =>
             {

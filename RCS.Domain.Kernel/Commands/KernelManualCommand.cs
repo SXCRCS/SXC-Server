@@ -4,12 +4,12 @@ using Kean.Domain.Kernel.Runtime;
 namespace Kean.Domain.Kernel.Commands
 {
     /// <summary>
-    /// shk：内核人工动作（用户 2026-12-09 确认按内核现有能力映射）：
-    /// shk：Disable 停用车 = 进维护；Enable 启用车 = 退出维护；Reset 复位 = 恢复请求（清待人工）+ 故障 / 维护车退出维护；
-    /// shk：CancelRoute 取消路线（Immediate = 立即，车型支持时网关自动发急停帧；否则走完当前段）；SelfRecover 自恢复（人工填回退距离）；
-    /// shk：QuarantineCell / ReleaseCell 隔离 / 解除格；RegisterPosition 人工登记位置；Move 人工移车（车号 + 目标格码，可跨层）；MoveToLayer 人工按层移车（车号 + 目标层，系统选停车格）；
-    /// shk：PickUp / DropOff 原地单步顶升取货 / 放下放货（仅空闲且无活动作业时经网关下发）；
-    /// shk：CancelJob 取消作业（复用 CancelJob）；ClearOrphan 清孤儿；PauseDispatch / ResumeDispatch 暂停 / 恢复派新作业（旧"一键禁用"）【迁移方案§2.3.12 E-4】
+    /// 内核人工动作（用户 2026-12-09 确认按内核现有能力映射）：
+    /// Disable 停用车 = 进维护；Enable 启用车 = 退出维护；Reset 复位 = 恢复请求（清待人工）+ 故障 / 维护车退出维护；
+    /// CancelRoute 取消路线（车走完手上这段停下）；SelfRecover 自恢复（人工填回退距离）；
+    /// QuarantineCell / ReleaseCell 隔离 / 解除格；RegisterPosition 人工登记位置；Move 人工移车（车号 + 目标格码，可跨层）；MoveToLayer 人工按层移车（车号 + 目标层，系统选停车格）；
+    /// PickUp / DropOff 原地单步顶升取货 / 放下放货（仅空闲且无活动作业时经网关下发）；
+    /// CancelJob 取消作业（复用 CancelJob）；ClearOrphan 清孤儿；PauseDispatch / ResumeDispatch 暂停 / 恢复派新作业（旧"一键禁用"）
     /// </summary>
     public enum KernelManualAction
     {
@@ -31,7 +31,7 @@ namespace Kean.Domain.Kernel.Commands
         PauseDispatch,
         ResumeDispatch,
         SetCellGoods,
-        /// <summary>shk 2026-12-18：人工按层移车（手动换层开关关）：车号 + 目标层（Layer），系统按层均衡的选点规则（LayerParking）在目标层选停车格后同 Move 提交。放末尾，不改已有动作的数值</summary>
+        /// <summary>人工按层移车（手动换层开关关）：车号 + 目标层（Layer），系统按层均衡的选点规则（LayerParking）在目标层选停车格后同 Move 提交。放末尾，不改已有动作的数值</summary>
         MoveToLayer,
         /// <summary>停用充电位（格码）：不再派车去该桩；正在去的车取消充电作业、由下一次充电评估重新选桩，已在桩上的车不受影响</summary>
         DisableCharger,
@@ -52,49 +52,49 @@ namespace Kean.Domain.Kernel.Commands
     }
 
     /// <summary>
-    /// shk：内核人工命令（KernelController / 旧人工入口转调都走它）：只在内核以 Active 挂载时执行（Off / Shadow 拒绝）；每次执行（含被拒）写一条 wcs_user_op【迁移方案§2.3.12 E-4】
+    /// 内核人工命令（KernelController / 旧人工入口转调都走它）：只在内核以 Active 挂载时执行（Off / Shadow 拒绝）；每次执行（含被拒）写一条 wcs_user_op
     /// </summary>
     public sealed class KernelManualCommand : CommandValidator<KernelManualCommand>, ICommand
     {
-        /// <summary>shk：人工动作</summary>
+        /// <summary>人工动作</summary>
         public KernelManualAction Action { get; set; }
 
-        /// <summary>shk：车号（车辆类动作必填）</summary>
+        /// <summary>车号（车辆类动作必填）</summary>
         public int? Vehicle { get; set; }
 
-        /// <summary>shk：格码（隔离 / 解除 / 登记位置 / 移车目标，WCS_CELL.cell_code）</summary>
+        /// <summary>格码（隔离 / 解除 / 登记位置 / 移车目标，WCS_CELL.cell_code）</summary>
         public string? Cell { get; set; }
 
-        /// <summary>shk 2026-12-18：目标层号（MoveToLayer 必填）</summary>
+        /// <summary>目标层号（MoveToLayer 必填）</summary>
         public int? Layer { get; set; }
 
-        /// <summary>shk：作业号（CancelJob）</summary>
+        /// <summary>作业号（CancelJob）</summary>
         public string? JobId { get; set; }
 
         /// <summary>人工到现场确认的货物位置（ResendJob 必填）：true = 货在车上，false = 货不在车上</summary>
         public bool? Loaded { get; set; }
 
-        /// <summary>shk：自恢复回退距离（毫米，SelfRecover 必填且 &gt; 0）</summary>
+        /// <summary>自恢复回退距离（毫米，SelfRecover 必填且 &gt; 0）</summary>
         public int? BackMm { get; set; }
 
-        /// <summary>shk：取消路线是否立即（false = 走完当前段）</summary>
+        /// <summary>取消路线是否立即：车不支持急停，都是走完手上这段再停，这个值不起作用（接口字段，前端还在传）</summary>
         public bool Immediate { get; set; } = true;
 
-        /// <summary>shk：原因（写入 wcs_user_op 与内核告警）</summary>
+        /// <summary>原因（写入 wcs_user_op 与内核告警）</summary>
         public string? Reason { get; set; }
 
-        /// <summary>shk：操作人（用户 id 或来源标识，如 legacy:禁用单车）</summary>
+        /// <summary>操作人（用户 id 或来源标识，如 legacy:禁用单车）</summary>
         public string Operator { get; set; } = "";
 
-        /// <summary>shk：是否已执行（被拒为 false）</summary>
+        /// <summary>是否已执行（被拒为 false）</summary>
         [Output]
         public bool Done { get; private set; }
 
-        /// <summary>shk：结果说明（成功说明或拒绝原因）</summary>
+        /// <summary>结果说明（成功说明或拒绝原因）</summary>
         [Output]
         public string? Message { get; private set; }
 
-        /// <summary>shk：本次操作号（wcs_user_op.operation_id）</summary>
+        /// <summary>本次操作号（wcs_user_op.operation_id）</summary>
         [Output]
         public Guid OperationId { get; private set; }
 

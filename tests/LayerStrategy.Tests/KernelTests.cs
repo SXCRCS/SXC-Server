@@ -352,7 +352,7 @@ static class KernelTests
             var memory = new InMemoryJobStore("s");
             var charges = new List<string>();
             var store = new ChargeLog(memory, charges);
-            var builder = new StrategySnapshotBuilder("s", rt, map, () => cfg, store, telemetry, [], chargers, () => DateTime.UtcNow, DateTime.UtcNow);
+            var builder = new StrategySnapshotBuilder("s", rt, map, () => cfg, store, telemetry, [], chargers, () => DateTime.UtcNow);
             var co = new DispatchCoordinator("s", cfg, map, new Dictionary<string, IVehicleAdapter> { ["m"] = model }, store, new KernelMoveGateway(rt), builder,
                 new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => DateTime.UtcNow);
             return new Site { Runtime = rt, Coordinator = co, Builder = builder, Store = memory, Config = cfg, Telemetry = telemetry, Charges = charges, Vehicles = io, Jobs = store };
@@ -408,7 +408,6 @@ static class KernelTests
             LoseWrite?.Invoke(to) == true ? Task.FromResult(false) : inner.TransitionAsync(jobId, claimVersion, from, to, nowTick, mutate);
         public Task<bool> ReleaseToPoolAsync(string jobId, long claimVersion, int nowTick, string reason) => inner.ReleaseToPoolAsync(jobId, claimVersion, nowTick, reason);
         public Task<bool> CompleteAsync(string jobId, long claimVersion, int nowTick) => inner.CompleteAsync(jobId, claimVersion, nowTick);
-        public IReadOnlyDictionary<string, int> PortRemaining() => inner.PortRemaining();
         public Task AppendOutboxAsync(OutboxEvent e) => inner.AppendOutboxAsync(e);
         public Task ChargeStartedAsync(JobRecord job, double? soc) { log.Add($"开始 {job.JobId} 车{job.ClaimedBy} {job.ChargerCode} {soc}"); return Task.CompletedTask; }
         public Task AddEvasionStatsAsync(DateTime day, IReadOnlyList<SegmentDay> rows) => inner.AddEvasionStatsAsync(day, rows);

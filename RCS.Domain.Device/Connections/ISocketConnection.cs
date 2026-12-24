@@ -10,9 +10,9 @@ namespace Kean.Domain.Device.Connections
     public interface ISocketConnection
     {
         /// <summary>
-        /// 广播处理程序
+        /// 广播处理程序（异步：由 MonitorHub 推给网页，不同步等待）
         /// </summary>
-        Action<JObject> BroadcastHandler { get; set; }
+        Func<JObject, Task> BroadcastHandler { get; set; }
 
         /// <summary>
         /// 设备状态广播

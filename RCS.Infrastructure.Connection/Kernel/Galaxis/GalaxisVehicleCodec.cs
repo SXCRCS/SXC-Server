@@ -94,7 +94,6 @@ public sealed class GalaxisVehicleCodec(GalaxisWireMap wire, GalaxisOptions opti
             VehicleCommandKind.DropOff => new(dev, c.TaskNo, GalaxisCodec.TaskTypes.Lower, 0, sx, sy, sz, sx, sy, sz, 1, 0),
             // shk：换层到位后告诉车新坐标：起终点都填目标层坐标，终点类型按提升机（D-8）
             VehicleCommandKind.SetPosition => new(dev, c.TaskNo, GalaxisCodec.TaskTypes.SetPosition, 0, ex, ey, ez, ex, ey, ez, rack, options.LiftNodeType),
-            VehicleCommandKind.EmergencyStop => new(dev, c.TaskNo, GalaxisCodec.TaskTypes.EmergencyStop, 0, sx, sy, sz, sx, sy, sz, rack, 0),
             VehicleCommandKind.SelfRecover => new(dev, c.TaskNo, GalaxisCodec.TaskTypes.SelfRecover, (uint)Math.Max(0, c.BackMm), sx, sy, sz, sx, sy, sz, rack, 0),
             _ => throw new InvalidOperationException($"Galaxis 不支持命令 {c.Kind}"),
         };

@@ -17,10 +17,10 @@ static class World
         new MotionContext(TravelAxis.Main, HeightState.Low, LoadState.Empty, true, 1), null, null, 1, VehicleBlock.None, null, "t", new VehicleCapability(), null, null);
 
     public static StrategyJob Job(string id, int layer, DateTime order) => new(id, 1, new PoseGoal(layer, Cell(layer, 30)), new PoseGoal(layer, Cell(layer, 50)),
-        0, order, null, 1, JobStatus.New, new JobRequirement());
+        0, order, 1, JobStatus.New);
 
     public static StrategySnapshot Snap(DateTime now, IReadOnlyList<StrategyVehicle> cars, IReadOnlyList<StrategyJob> jobs) =>
-        new("s", 1, 1, 100, now, now, 1000, SiteRunState.Running, cars, jobs, [], [], new Dictionary<string, int>(), [], [], new DispatchBudget());
+        new("s", 1, 1, 100, now, 1000, SiteRunState.Running, cars, jobs, [], [], [], [], new DispatchBudget());
 }
 
 /// <summary>固定耗时的试算：本层到取货点 30 秒，跨层 = 到梯 30 + 乘梯 10 + 5 × 层差 + 出梯到取货点 30；送货 60 秒。</summary>
@@ -34,7 +34,7 @@ sealed class FakePlanner : ITrialPlanner
     public JobTrialResult PlanJob(JobTrialRequest r, SearchLimit limit)
     {
         int t1 = Empty(r.From.Layer, r.Pickup.Layer);
-        return new JobTrialResult(TrialStatus.Ok, t1, 0, 60, 0, r.StartTick + t1 + 60, new Pose(r.Dropoff.Layer, r.Dropoff.CellIdx, TravelAxis.Main), 1, 1);
+        return new JobTrialResult(TrialStatus.Ok, r.StartTick + t1 + 60, new Pose(r.Dropoff.Layer, r.Dropoff.CellIdx, TravelAxis.Main), 1, 1);
     }
     public long? LowerBoundTicks(int rmsId, Pose from, PoseGoal goal, LoadState load) => Empty(from.Layer, goal.Layer);
     public long? JobLowerBoundTicks(JobTrialRequest r) => Empty(r.From.Layer, r.Pickup.Layer) + 60;

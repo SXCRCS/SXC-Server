@@ -1,23 +1,13 @@
 ﻿using AutoMapper;
-using Dapper;
-using Google.Protobuf.WellKnownTypes;
-using Kean.Domain.Device.Commands;
-using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
-using Kean.Domain.Device.Repositories;
-using Kean.Domain.Device.States;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
-using Kean.Infrastructure.NoSql.Redis;
 using Microsoft.Extensions.Logging;
-using Mysqlx.Crud;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text;
+using System.Linq.Expressions;
 using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Repository
@@ -29,11 +19,17 @@ namespace Kean.Infrastructure.Repository
         IMapper mapper,     // 模型映射
         IDefaultDb database, // 默认数据库
         ILogger<CellCommonRepository> logger
-
     ) : Domain.Device.Repositories.ICellCommonRepository
     {
-        //public static List<WCS_CELL> allCell = new List<WCS_CELL>();
-        //public static int CellType_Cell = 1;
+        /// <summary>按分号拆成不重复的编码</summary>
+        private static List<string> Codes(string text) => text.Split(';', StringSplitOptions.RemoveEmptyEntries).Distinct().ToList();
+
+        private async Task<List<WCSCELL>> FindAsync(Expression<Func<WCS_CELL, bool?>> where) =>
+            mapper.Map<List<WCSCELL>>(await database.From<WCS_CELL>().Where(where).Select());
+
+        /// <summary>改符合条件的行，返回改了几行</summary>
+        private Task<int> UpdateAsync(Expression<Func<WCS_CELL, bool?>> where, object values) => database.From<WCS_CELL>().Where(where).Update(values);
+
         public async Task<List<WCSCELL>> GetCell()
         {
             //数据库常用方法举例
@@ -81,23 +77,13 @@ namespace Kean.Infrastructure.Repository
         }
 
         /// <summary>
-        /// //检查要发送的指令，经过的坐标是否被其他车锁定
+        /// 检查要发送的指令，经过的坐标是否被其他车锁定
         /// </summary>
-        /// <param name="intlayer"></param>
-        /// <param name="willLockCell"></param>
-        /// <param name="intVehicleNo"></param>
-        /// <returns></returns>
         public async Task<List<WCSCELL>> GetCurLayerLockedCell(int intlayer, string willLockCell, int intVehicleNo)
         {
-            var uniqueCodes = new HashSet<string>(willLockCell.Split(';', StringSplitOptions.RemoveEmptyEntries));
-            willLockCell = string.Join(";", uniqueCodes);
-            var cellCodes = willLockCell.Split(';', StringSplitOptions.RemoveEmptyEntries).Distinct().ToList();
-            // var a = mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => cellCodes.Contains(a.cell_code)&& a.f_z == intlayer).Select()).ToList();&& a.run_status_rms != null
-            //return mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => cellCodes.Contains(a.cell_code) && (a.run_status_rms != 0 && a.run_status_rms != intVehicleNo) && a.f_z == intlayer).Select()).ToList();
-            return mapper.Map<List<WCSCELL>>(await database.From<WCS_CELL>().Where(a => cellCodes.Contains(a.cell_code) && (a.run_status_rms != 0 && a.run_status_rms != intVehicleNo) && a.f_z == intlayer).Select());
-
+            var cellCodes = Codes(willLockCell);
+            return await FindAsync(a => cellCodes.Contains(a.cell_code) && (a.run_status_rms != 0 && a.run_status_rms != intVehicleNo) && a.f_z == intlayer);
         }
-
 
         /// <summary>
         /// Cell的配置信息  cell_code 对应的是WCS货位编码
@@ -124,8 +110,6 @@ namespace Kean.Infrastructure.Repository
         /// <summary>
         /// 返回同组货位的集合
         /// </summary>
-        /// <param name="cell"></param>
-        /// <returns></returns>
         public async Task<List<WCSCELL>> GetGroupCell(WCSCELL cell)
         {
             if (string.IsNullOrEmpty(cell.group_cell) == true)
@@ -134,10 +118,7 @@ namespace Kean.Infrastructure.Repository
                 group.Add(cell);
                 return group;
             }
-            //   var endSameGroup = mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Select()).ToList().Where(a => a.group_cell == cell.group_cell);
-            //Update KUn 2.0
-            //var endSameGroup = mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.group_cell == cell.group_cell).Select()).ToList();
-            var endSameGroup = mapper.Map<List<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.group_cell == cell.group_cell).Select());
+            var endSameGroup = await FindAsync(a => a.group_cell == cell.group_cell);
             if (endSameGroup.Any())
             {
                 return endSameGroup.ToList();
@@ -150,19 +131,12 @@ namespace Kean.Infrastructure.Repository
 
         public async Task<WCSCELL> GetCellFromConveyor(int conveyor)
         {
-            //  return allCell.Where(a => a.CellCodeWms == conveyor.ToString()).FirstOrDefault();
             return mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Select()).ToList().Where(a => a.cell_code_wms == conveyor.ToString()).FirstOrDefault();
         }
 
-        /// <summary>
-        /// kevin
-        /// </summary>
-        /// <param name="cell"></param>
-        /// <returns></returns>
         public async Task<int> GetSameGroupCellCount(WCSCELL cell)
         {
-
-            var sameGroup = mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.group_cell == cell.group_cell).Select()).ToList();
+            var sameGroup = await FindAsync(a => a.group_cell == cell.group_cell);
             if (sameGroup.Any())
             {
                 return sameGroup.Count();
@@ -171,171 +145,63 @@ namespace Kean.Infrastructure.Repository
             {
                 return 0;
             }
-
         }
-
-
 
         public async Task<List<WCSCELL>> GetGroupCellExceptSelf(WCSCELL cell)
         {
-            //var sameGroup = mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Select()).ToList().Where(a => a.group_cell == cell.group_cell && a.cell_code != cell.cell_code && a.cell_type == 1); ;
-            //Update KUn 2.0
-            //var sameGroup = mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.group_cell == cell.group_cell && a.cell_code != cell.cell_code && a.cell_type == 1).Select()).ToList();
-            var sameGroup = mapper.Map<List<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.group_cell == cell.group_cell && a.cell_code != cell.cell_code && a.cell_type == 1).Select());
+            var sameGroup = await FindAsync(a => a.group_cell == cell.group_cell && a.cell_code != cell.cell_code && a.cell_type == 1);
 
             if (sameGroup?.Any() == true)
             {
-                //Update KUn 2.0
-                //return sameGroup.ToList();
                 return sameGroup;
             }
             else
             {
                 return new List<WCSCELL>();
             }
-
         }
-
-
 
         /// <summary>
         /// 保存方法加了  修改WCS_CELL 表对应的货位状态  有货
         /// </summary>
-        /// <param name="task"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateAsyncCellStatus(string strCellCode, int intCellType, int intCellStatus)
         {
-
-            var id = await database.From<WCS_CELL>()
-                    .Where(d => d.cell_code == strCellCode && d.cell_type == 1 && d.cell_status != intCellStatus)
-                    .Update(new
-                    {
-                        cell_status = intCellStatus
-                    });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
+            return await UpdateAsync(d => d.cell_code == strCellCode && d.cell_type == 1 && d.cell_status != intCellStatus,
+                new { cell_status = intCellStatus }) > 0;
         }
-
-
 
         public async Task<bool> UpdateBarcode(string strCellCode, string barcode)
         {
-
-            var id = await database.From<WCS_CELL>()
-                       .Where(d => d.cell_code == strCellCode && d.cell_type == 1)
-                       .Update(new
-                       {
-                           pallet_barcode = barcode
-                       });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
+            return await UpdateAsync(d => d.cell_code == strCellCode && d.cell_type == 1,
+                new { pallet_barcode = barcode }) > 0;
         }
-
-
-
-
-
 
         /// <summary>
         /// 修改货位表的 cell_status  和 run_status
         /// </summary>
-        /// <param name="strCellCode"></param>
-        /// <param name="cell_status"></param>
-        /// <param name="run_status"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateCellStatusandRunStatus(string strCellCode, string cell_status, string run_status)
         {
             int intcell_status = Convert.ToInt32(cell_status);
             int intrun_status = Convert.ToInt32(run_status);
 
-            var id = await database.From<WCS_CELL>()
-                       .Where(d => d.cell_code == strCellCode && d.cell_status != intcell_status)
-                       .Update(new
-                       {
-                           cell_status = intcell_status
-                           // run_status = run_status
-                           //run_status_rms = intrun_status
-
-                       });
-            //  database.Save();
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.cell_code == strCellCode && d.cell_status != intcell_status,
+                new { cell_status = intcell_status }) > 0;
         }
+
         /// <summary>
         /// 修改逻辑有货状态
         /// </summary>
-        /// <param name="strCellCode"></param>
-        /// <param name="status"></param>
-        /// <returns></returns>
-
         public async Task<bool> UpdateCellIsDelete(string strCellCode, bool status)
         {
-            var id = await database.From<WCS_CELL>()
-                          .Where(d => d.cell_code == strCellCode && d.is_delete != status)
-                          .Update(new
-                          {
-                              is_delete = status
-
-                          });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.cell_code == strCellCode && d.is_delete != status,
+                new { is_delete = status }) > 0;
         }
-
-
 
         public async Task<bool> UpdateCellClearLogic(string device, bool status)
         {
-
-            var id = await database.From<WCS_CELL>()
-                              .Where(d => d.cell_code_wms == device && d.is_delete != status)
-                              .Update(new
-                              {
-                                  is_delete = status
-
-                              });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.cell_code_wms == device && d.is_delete != status,
+                new { is_delete = status }) > 0;
         }
-
-
-
-
-
-
-
 
         /// <summary>
         /// 订阅解锁走过货位的
@@ -385,13 +251,6 @@ namespace Kean.Infrastructure.Repository
             }
         }
 
-
-
-
-
-
-
-
         /// <summary>
         /// 把货位表 被车锁定的全部解锁      
         /// </summary>
@@ -419,117 +278,46 @@ namespace Kean.Infrastructure.Repository
 
         }
 
-
         public async Task<bool> UpdateRunStatusRmsKun(int intRmsName, string cell)
         {
-            var id = await database.From<WCS_CELL>()
-                            .Where(d => d.run_status_rms == intRmsName && !cell.Contains(d.cell_code))
-                            .Update(new
-                            {
-                                run_status_rms = 0,
-                            });
+            var id = await UpdateAsync(d => d.run_status_rms == intRmsName && !cell.Contains(d.cell_code),
+                new { run_status_rms = 0 });
             logger.LogInformation(1, "UpdateRunStatusRms***发送拐弯强行解锁车辆***" + intRmsName.ToString() + "***id***" + id.ToString());
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return id > 0;
         }
 
-
         /// <summary>
-        ///     发送命令前  用作将本车相关锁定的货位全部解锁   
+        ///     发送命令前  用作将本车相关锁定的货位全部解锁
         ///     , string RealCell
         /// </summary>
-        /// <param name="intRmsName"></param>
-        /// <returns></returns>
         public async Task<bool> UpdateRunStatusRmsCurrentCar(int intRmsName, string CurrentCell)
         {
-
-            var id = await database.From<WCS_CELL>()
-                        .Where(d => d.run_status_rms == intRmsName && d.cell_code != CurrentCell)
-                        .Update(new
-                        {
-                            run_status_rms = 0,
-                        });
+            var id = await UpdateAsync(d => d.run_status_rms == intRmsName && d.cell_code != CurrentCell,
+                new { run_status_rms = 0 });
             logger.LogInformation(1, "UpdateRunStatusRmsCurrentCar***解锁车辆***" + intRmsName.ToString() + "***id***" + id.ToString());
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
-
+            return id > 0;
         }
 
         /// <summary>
         /// 发送任务前清锁
         /// </summary>
-        /// <param name="intRmsName"></param>
-        /// <param name="CurrentCell"></param>
-        /// <param name="locked"></param>
-        /// <returns></returns>
-
         public async Task<bool> UpdateRunStatusRmsCurrentCarExceptWillLocked(int intRmsName, string CurrentCell, string locked)
         {
-            //var uniqueCodes = new HashSet<string>(locked.Split(';', StringSplitOptions.RemoveEmptyEntries));
+            var cellCodes = Codes(locked);
 
-            //locked = string.Join(";", uniqueCodes);
-            //var cellCodes = locked.Split(';', StringSplitOptions.RemoveEmptyEntries).Distinct().ToList();
-
-            var cellCodes = new HashSet<string>(locked.Split(';', StringSplitOptions.RemoveEmptyEntries)).ToList();
-
-            var id = await database.From<WCS_CELL>()
-                          .Where(d => d.run_status_rms == intRmsName && d.cell_code != CurrentCell && d.run_status_rms != 0 && cellCodes.Contains(d.cell_code))//&& !cellCodes.Contains(d.cell_code)
-                          .Update(new
-                          {
-                              run_status_rms = 0,
-                          });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await UpdateAsync(d => d.run_status_rms == intRmsName && d.cell_code != CurrentCell && d.run_status_rms != 0 && cellCodes.Contains(d.cell_code),
+                new { run_status_rms = 0 }) > 0;
         }
-
-
-
-
 
         /// <summary>
         /// dapper 不能使用string  得用List<string>
         /// </summary>
-        /// <param name="DeviceNo"></param>
-        /// <param name="willLockCell"></param>
-        /// <returns></returns>
         public async Task<bool> LockedRunStatusRmsCurrentCar(int DeviceNo, string willLockCell)
         {
-            //var uniqueCodes = new HashSet<string>(willLockCell.Split(';', StringSplitOptions.RemoveEmptyEntries));
+            var cellCodes = Codes(willLockCell);
 
-            //willLockCell = string.Join(";", uniqueCodes);
-            //var cellCodes = willLockCell.Split(';', StringSplitOptions.RemoveEmptyEntries) .Distinct().ToList();
-
-
-            var cellCodes = new HashSet<string>(willLockCell.Split(';', StringSplitOptions.RemoveEmptyEntries)).ToList();
-
-
-            var id = await database.From<WCS_CELL>()
-                        .Where(d => cellCodes.Contains(d.cell_code))//&& d.run_status_rms != DeviceNo
-                        .Update(new
-                        {
-                            run_status_rms = DeviceNo,
-                        });
+            var id = await UpdateAsync(d => cellCodes.Contains(d.cell_code),
+                new { run_status_rms = DeviceNo });
             if (id > cellCodes.Count())
             {
                 return true;
@@ -538,48 +326,23 @@ namespace Kean.Infrastructure.Repository
             {
                 return false;
             }
-
-
         }
 
         public async Task<bool> LockedRunStatusRmsUpdate(string cellCode, string guid, int DeviceNo, string uniqueGuid)
         {
             logger.LogInformation(1, "LockedRunStatusRmsUpdate*****执行锁定1" + cellCode + "****cellCode***" + cellCode.ToString() + "****设备号***" + DeviceNo.ToString());
-            var id = await database.From<WCS_CELL>()
-                          .Where(d => d.cell_code == cellCode && d.GuidNew == guid && (d.run_status_rms == 0 || d.run_status_rms == DeviceNo))
-                          .Update(new
-                          {
-                              run_status_rms = DeviceNo,
-                              GuidNew = uniqueGuid
-                          });
+            var id = await UpdateAsync(d => d.cell_code == cellCode && d.GuidNew == guid && (d.run_status_rms == 0 || d.run_status_rms == DeviceNo),
+                new { run_status_rms = DeviceNo, GuidNew = uniqueGuid });
             logger.LogInformation(1, "LockedRunStatusRmsUpdate*****执行锁定2" + cellCode+ "****GuidNew***"+ uniqueGuid + "****结果***" + id.ToString());
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
-
+            return id > 0;
         }
-
-
 
         /// <summary>
         /// 利用当前层获取出所有货位信息
-        /// Update  KUn 2.0 获取当前层的所有货位信息
+        /// 获取当前层的所有货位信息
         /// </summary>
-        /// <param name="layer"></param>
-        /// <returns></returns>
-        public async Task<List<WCSCELL>> GetAllCurCell(int layer)
-        {
-            //var AllCell = mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.f_z == layer).Select());
-            //return AllCell.ToList();
-            return mapper.Map<List<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.f_z == layer).Select());
-        }
-
+        public Task<List<WCSCELL>> GetAllCurCell(int layer) =>
+            FindAsync(a => a.f_z == layer);
 
         public async Task<string> GetGuid(string cellCode, int Vehical)
         {
@@ -609,51 +372,30 @@ namespace Kean.Infrastructure.Repository
 
         }
 
-
-
-
         /// <summary>
         /// 返回除了当前车所有经过货位是不是有货
         /// </summary>
-        /// <param name="checkGoodsCell"></param>
-        /// <param name="StartCell"></param>
-        /// <returns></returns>
-
         public async Task<List<WCSCELL>> SelecthaveGoodCount(string checkGoodsCell, string StartCell)
         {
             if (string.IsNullOrEmpty(checkGoodsCell))
             {
                 return new List<WCSCELL>();
             }
-            var uniqueCodes = new HashSet<string>(checkGoodsCell.Split(';', StringSplitOptions.RemoveEmptyEntries));
-            checkGoodsCell = string.Join(";", uniqueCodes);
-            var cellCodes = checkGoodsCell.Split(';', StringSplitOptions.RemoveEmptyEntries).Distinct().ToList();
-            //Update KUn 2.0
-            //return mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => cellCodes.Contains(a.cell_code) && a.cell_status == 1 && a.cell_code != StartCell).Select()).ToList();
-            return mapper.Map<List<WCSCELL>>(await database.From<WCS_CELL>().Where(a => cellCodes.Contains(a.cell_code) && a.cell_status == 1 && a.cell_code != StartCell).Select());
-
+            var cellCodes = Codes(checkGoodsCell);
+            return await FindAsync(a => cellCodes.Contains(a.cell_code) && a.cell_status == 1 && a.cell_code != StartCell);
         }
 
-
-
-
         /// <summary>
-        /// 判断新锁定的货位存在不存在被其他车锁定的位置 Kevin
+        /// 判断新锁定的货位存在不存在被其他车锁定的位置
         /// </summary>
         /// <param name="newInstrLockedCell">新说定位置</param>
         /// <param name="RmsNo">当前车号</param>
-        /// <returns></returns>
         public async Task<List<WCSCELL>> SelectnewRouteLockedCount(string newInstrLockedCell, int RmsNo)
         {
-            //var uniqueCodes = new HashSet<string>(newInstrLockedCell.Split(';', StringSplitOptions.RemoveEmptyEntries));
-            //newInstrLockedCell = string.Join(";", uniqueCodes);
-            //var cellCodes = newInstrLockedCell.Split(';', StringSplitOptions.RemoveEmptyEntries).Distinct().ToList();//&& a.run_status_rms != null
-            //return mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => cellCodes.Contains(a.cell_code) && (a.run_status_rms != 0 && a.run_status_rms != RmsNo )).Select()).ToList();
             if (newInstrLockedCell == null)
             {
                 newInstrLockedCell = "";
             }
-            //logger.LogInformation(1, "SelectnewRouteLockedCount****newInstrLockedCell****" + newInstrLockedCell + "***RmsNo***" + RmsNo.ToString());
             var uniqueCodes = new HashSet<string>(newInstrLockedCell.Split(';', StringSplitOptions.RemoveEmptyEntries));
             newInstrLockedCell = uniqueCodes.Any() ? string.Join(";", uniqueCodes) : "";
             var cellCodes = uniqueCodes.ToList();
@@ -662,15 +404,6 @@ namespace Kean.Infrastructure.Repository
             {
                 return new List<WCSCELL>();
             }
-            //logger.LogInformation(1, "SelectnewRouteLockedCount2****newInstrLockedCell****" + newInstrLockedCell + "***RmsNo***" + RmsNo.ToString() + "***cellCodes**" + cellCodes);
-            //Update KUn 2.0
-            //var re = mapper.Map<IEnumerable<WCSCELL>>(
-            //        await database.From<WCS_CELL>()
-            //            .Where(a => a.run_status_rms != 0
-            //                     && a.run_status_rms != RmsNo
-            //                     && cellCodes.Contains(a.cell_code))
-            //            .Select()
-            //    ).ToList();
             var re = mapper.Map<List<WCSCELL>>(
                     await database.From<WCS_CELL>()
                         .Where(a => a.run_status_rms != 0
@@ -678,25 +411,14 @@ namespace Kean.Infrastructure.Repository
                                  && cellCodes.Contains(a.cell_code))
                         .Select()
                 );
-            //logger.LogInformation(1, "SelectnewRouteLockedCount3****newInstrLockedCell****" + newInstrLockedCell + "***RmsNo***" + RmsNo.ToString() + "***cellCodes**" + cellCodes + "***re***" + re.Count().ToString());
             return re;
-
         }
-
-
 
         /// <summary>
         /// 判断当前货位被锁没被锁
         /// </summary>
-        /// <param name="cell"></param>
-        /// <returns></returns>
-        public async Task<List<WCSCELL>> SelectCellLocked(string cell)
-        {
-
-            //return mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.cell_code == cell && a.run_status_rms != 0).Select()).ToList();
-            return mapper.Map<List<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.cell_code == cell && a.run_status_rms != 0).Select());
-
-        }
+        public Task<List<WCSCELL>> SelectCellLocked(string cell) =>
+            FindAsync(a => a.cell_code == cell && a.run_status_rms != 0);
 
         /// <summary>
         /// 取出自己车的所有锁
@@ -711,48 +433,21 @@ namespace Kean.Infrastructure.Repository
 
         }
 
-
-
-
-
-        /// <summary>
-        /// Update KUn 3.0
-        /// </summary>
-        /// <param name="cell"></param>
-        /// <returns></returns>
         public async Task<WCSCELL> SelectCellByCellWMS(string cell)
         {
-            //return mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.cell_code_wms == cell && a.is_delete == true).Select(a => a.cell_code)).FirstOrDefault();
            return mapper.Map<WCSCELL>(await database.From<WCS_CELL>().Where(a => a.cell_code_wms == cell && a.is_delete == true).Single(a => a.cell_code));
         }
 
-       /// <summary>
-       /// Update KUn 3.0
-       /// </summary>
-       /// <param name="cell"></param>
-       /// <returns></returns>
         public async Task<WCSCELL> SelectCellIsdelete(string cell)
         {
-            //return mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.cell_code == cell && a.is_delete == true).Select(a => a.cell_code)).FirstOrDefault();
             return mapper.Map<WCSCELL>(await database.From<WCS_CELL>().Where(a => a.cell_code == cell && a.is_delete == true).Single(a => a.cell_code));
         }
-
-
-
 
         /// <summary>
         /// 取出当前货位状态
         /// </summary>
-        /// <param name="cell"></param>
-        /// <returns></returns>
-        public async Task<List<WCSCELL>> SelectCellStatus(string cell)
-        {
-
-            //return mapper.Map<IEnumerable<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.cell_code == cell).Select()).ToList();
-            return mapper.Map<List<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.cell_code == cell).Select());
-        }
-
-
+        public Task<List<WCSCELL>> SelectCellStatus(string cell) =>
+            FindAsync(a => a.cell_code == cell);
 
         /*
          * 查出当前货位组是否有货
@@ -762,7 +457,6 @@ namespace Kean.Infrastructure.Repository
         {
             return mapper.Map<List<WCSCELL>>(await database.From<WCS_CELL>().Where(a => a.group_cell == cellGroup && a.cell_status !=0).Select());
         }
-
 
         /*
          * 取出当前货位是否有货
@@ -795,11 +489,5 @@ namespace Kean.Infrastructure.Repository
             return intCount;
 
         }
-
-
-
-
-
-
     }
 }

@@ -50,7 +50,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
 
                 try
                 {
-                    //shk : 1.开始创建地图
+                    // 1.开始创建地图
                     var session = await sessionFactory.BuildAsync(mode, command.Operator, cancellationToken).ConfigureAwait(false);
                     if (!host.Attach(session))
                     {

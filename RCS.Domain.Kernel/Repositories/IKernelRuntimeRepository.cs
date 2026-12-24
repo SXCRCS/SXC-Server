@@ -53,7 +53,7 @@ namespace Kean.Domain.Kernel.Repositories
         /// <summary>永久删除 beforeUtc 之前的写库回执、已结束的行走意图、已释放的资源占用（每张表一次最多 batch 条），返回删得最多的那张表的条数</summary>
         Task<int> DeleteFinishedAsync(string siteId, DateTime beforeUtc, int batch);
 
-        // shk：【P0-A】移动请求账本 + 认领关闭 fence
+        // 移动请求账本 + 认领关闭 fence
         /// <summary>按版本单调写账本行：库里没有则插入；库里 version 小于入参才覆盖；返回是否写入</summary>
         Task<bool> UpsertMoveRequestAsync(MoveRequestModel model);
         /// <summary>插入认领关闭 fence，已存在忽略（幂等）</summary>

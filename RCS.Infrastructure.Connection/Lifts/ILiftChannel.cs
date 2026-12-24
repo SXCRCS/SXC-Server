@@ -14,14 +14,20 @@ namespace Kean.Infrastructure.Connection.Lifts
         /// <summary>shk：只写 DB1 头字节（字节 0）：1 命令 / 2 应答 / 0、4 复位</summary>
         Task WriteHeadAsync(byte value, CancellationToken ct = default);
 
-        /// <summary>shk：写命令：先写字节 1~7（指令、任务号、目标层间线设备号），成功后再单独把头写成 1</summary>
-        Task WriteCommandAsync(ElevatorCommand command, int taskNo, uint target, CancellationToken ct = default);
+        /// <summary>shk：写命令体字节 1~7（指令、任务号、目标层间线设备号）；写成功后再用 WriteHeadAsync 把头写成 1，提升机才动作</summary>
+        Task WriteCommandBodyAsync(ElevatorCommand command, int taskNo, uint target, CancellationToken ct = default);
 
         /// <summary>shk：只写字节 8 = 5（入车完成）</summary>
         Task WriteEntryDoneAsync(CancellationToken ct = default);
 
         /// <summary>shk：只写字节 9 = 6（出车完成）</summary>
         Task WriteExitDoneAsync(CancellationToken ct = default);
+
+        /// <summary>DB1 里还留着的 5、6（字节 8、9）：6 提升机收到后会自己清掉两个</summary>
+        Task<(bool EntryDone, bool ExitDone)> ReadDoneAsync(CancellationToken ct = default);
+
+        /// <summary>清掉字节 8、9</summary>
+        Task ClearDoneAsync(CancellationToken ct = default);
 
         /// <summary>shk：读 DB2 并解码；读不到 / 报文不够长抛异常</summary>
         Task<ElevatorStatus> ReadStatusAsync(CancellationToken ct = default);

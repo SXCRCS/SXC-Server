@@ -11,7 +11,7 @@ namespace Kean.Domain.Kernel.Models
 
     /// <summary>
     /// 调度内核设备任务（同车最多一条 active）
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 device_task，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class DeviceTaskModel
@@ -112,7 +112,7 @@ namespace Kean.Domain.Kernel.Models
         public long adapter_generation { get; set; }
 
         /// <summary>
-        /// 创建时间（UTC）
+        /// 创建时间
         /// </summary>
         public DateTime created_at_utc { get; set; }
 
@@ -122,12 +122,12 @@ namespace Kean.Domain.Kernel.Models
         public string? job_id { get; set; }
 
         /// <summary>
-        /// 车确认接收、开始执行的时间（UTC）
+        /// 车确认接收、开始执行的时间
         /// </summary>
         public DateTime? started_at_utc { get; set; }
 
         /// <summary>
-        /// 结束时间（UTC）
+        /// 结束时间
         /// </summary>
         public DateTime? finished_at_utc { get; set; }
 
@@ -137,7 +137,7 @@ namespace Kean.Domain.Kernel.Models
         public long version { get; set; }
 
         /// <summary>
-        /// 更新时间（UTC）
+        /// 更新时间
         /// </summary>
         public DateTime updated_at_utc { get; set; }
     }
@@ -146,7 +146,7 @@ namespace Kean.Domain.Kernel.Models
 
     /// <summary>
     /// 调度内核作业库真源（一个作业一行）
-    /// shk：调度内核线 E 实体（类名 = 表名，与现有实体同风格；列按 Version_003 脚本）【迁移方案§2.3.12 E-2】
+    /// 调度内核线 E 实体（类名 = 表名，与现有实体同风格；列按 Version_003 脚本）
     /// 对应表 kernel_job，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class KernelJobModel
@@ -182,7 +182,7 @@ namespace Kean.Domain.Kernel.Models
         public int priority { get; set; }
 
         /// <summary>
-        /// 下单时间（UTC）
+        /// 下单时间
         /// </summary>
         public DateTime order_time_utc { get; set; }
 
@@ -252,7 +252,7 @@ namespace Kean.Domain.Kernel.Models
         public bool preconditions_met { get; set; }
 
         /// <summary>
-        /// 业务期限（UTC）
+        /// 业务期限
         /// </summary>
         public DateTime? deadline_utc { get; set; }
 
@@ -282,39 +282,39 @@ namespace Kean.Domain.Kernel.Models
         public string request_id { get; set; }
 
         /// <summary>
-        /// 进入当前状态时刻（UTC）
+        /// 进入当前状态时刻
         /// </summary>
         public DateTime? status_since_utc { get; set; }
 
         /// <summary>
-        /// 排队起始（UTC）
+        /// 排队起始
         /// </summary>
         public DateTime? queued_since_utc { get; set; }
 
         /// <summary>
-        /// 结果未知起始（UTC）
+        /// 结果未知起始
         /// </summary>
         public DateTime? unknown_since_utc { get; set; }
 
         /// <summary>
-        /// 请求丢失起始（UTC）
+        /// 请求丢失起始
         /// </summary>
         public DateTime? lost_since_utc { get; set; }
 
         /// <summary>
-        /// 创建时间（UTC）
+        /// 创建时间
         /// </summary>
         public DateTime created_at_utc { get; set; }
 
         /// <summary>
-        /// 更新时间（UTC）
+        /// 更新时间
         /// </summary>
         public DateTime updated_at_utc { get; set; }
     }
 
     /// <summary>
     /// 业务事件出箱
-    /// shk：调度内核线 E 实体（类名 = 表名，与现有实体同风格；列按 Version_003 脚本）【迁移方案§2.3.12 E-2】
+    /// 调度内核线 E 实体（类名 = 表名，与现有实体同风格；列按 Version_003 脚本）
     /// 对应表 outbox_msg，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class OutboxMsgModel
@@ -355,17 +355,17 @@ namespace Kean.Domain.Kernel.Models
         public long seq { get; set; }
 
         /// <summary>
-        /// 创建时间（UTC）
+        /// 创建时间
         /// </summary>
         public DateTime created_at_utc { get; set; }
 
         /// <summary>
-        /// 已消费时刻（UTC）
+        /// 已消费时刻
         /// </summary>
         public DateTime? published_at_utc { get; set; }
 
         /// <summary>
-        /// 下次重试（UTC）
+        /// 下次重试
         /// </summary>
         public DateTime? next_retry_utc { get; set; }
 
@@ -380,7 +380,7 @@ namespace Kean.Domain.Kernel.Models
         public long version { get; set; }
 
         /// <summary>
-        /// 更新时间（UTC）
+        /// 更新时间
         /// </summary>
         public DateTime updated_at_utc { get; set; }
     }
@@ -389,7 +389,7 @@ namespace Kean.Domain.Kernel.Models
 
     /// <summary>
     /// 调度内核审计（只追加）
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 kernel_audit，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class KernelAuditModel
@@ -435,14 +435,14 @@ namespace Kean.Domain.Kernel.Models
         public string after_json { get; set; }
 
         /// <summary>
-        /// 时间（UTC）
+        /// 时间
         /// </summary>
         public DateTime at_utc { get; set; }
     }
 
     /// <summary>
     /// 调度内核告警
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 vehicle_alarm，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class VehicleAlarmModel
@@ -483,7 +483,7 @@ namespace Kean.Domain.Kernel.Models
         public string code { get; set; }
 
         /// <summary>
-        /// 结构化参数（JSON）
+        /// 结构化参数
         /// </summary>
         public string params_json { get; set; }
 
@@ -523,7 +523,7 @@ namespace Kean.Domain.Kernel.Models
         public string route_id { get; set; }
 
         /// <summary>
-        /// 时间（UTC）
+        /// 时间
         /// </summary>
         public DateTime at_utc { get; set; }
 
@@ -533,12 +533,12 @@ namespace Kean.Domain.Kernel.Models
         public string ack_by { get; set; }
 
         /// <summary>
-        /// 确认时间（UTC）
+        /// 确认时间
         /// </summary>
         public DateTime? ack_at_utc { get; set; }
 
         /// <summary>
-        /// 清除时间（UTC）
+        /// 清除时间
         /// </summary>
         public DateTime? cleared_at_utc { get; set; }
 
@@ -548,7 +548,7 @@ namespace Kean.Domain.Kernel.Models
         public long version { get; set; }
 
         /// <summary>
-        /// 更新时间（UTC）
+        /// 更新时间
         /// </summary>
         public DateTime updated_at_utc { get; set; }
     }
@@ -608,7 +608,7 @@ namespace Kean.Domain.Kernel.Models
 
     /// <summary>
     /// 车辆占用投影
-    /// shk：调度内核线 E 实体（类名 = 表名，与现有实体同风格；列按 Version_003 脚本）【迁移方案§2.3.12 E-2】
+    /// 调度内核线 E 实体（类名 = 表名，与现有实体同风格；列按 Version_003 脚本）
     /// 对应表 vehicle_occupancy，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class VehicleOccupancyModel
@@ -654,7 +654,7 @@ namespace Kean.Domain.Kernel.Models
         public long source_version { get; set; }
 
         /// <summary>
-        /// 投影时刻（UTC）
+        /// 投影时刻
         /// </summary>
         public DateTime projected_at_utc { get; set; }
     }
@@ -663,7 +663,7 @@ namespace Kean.Domain.Kernel.Models
 
     /// <summary>
     /// 调度内核场地运行态（每场地一行，写权令牌）
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 site_runtime，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class SiteRuntimeModel
@@ -684,7 +684,7 @@ namespace Kean.Domain.Kernel.Models
         public long fencing_token { get; set; }
 
         /// <summary>
-        /// 写权心跳（UTC）
+        /// 写权心跳
         /// </summary>
         public DateTime writer_heartbeat_utc { get; set; }
 
@@ -729,14 +729,14 @@ namespace Kean.Domain.Kernel.Models
         public long version { get; set; }
 
         /// <summary>
-        /// 更新时间（UTC）
+        /// 更新时间
         /// </summary>
         public DateTime updated_at_utc { get; set; }
     }
 
     /// <summary>
     /// 调度内核启动审计（只追加）
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 tick_epoch，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class TickEpochModel
@@ -762,12 +762,12 @@ namespace Kean.Domain.Kernel.Models
         public long fencing_token { get; set; }
 
         /// <summary>
-        /// 启动时间（UTC）
+        /// 启动时间
         /// </summary>
         public DateTime startup_utc { get; set; }
 
         /// <summary>
-        /// 结束时间（UTC）
+        /// 结束时间
         /// </summary>
         public DateTime? ended_at_utc { get; set; }
 
@@ -793,8 +793,8 @@ namespace Kean.Domain.Kernel.Models
     }
 
     /// <summary>
-    /// 调度内核单车整行快照（单一版本，v0.5）
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核单车整行快照
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 vehicle_runtime，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class VehicleRuntimeModel
@@ -845,7 +845,7 @@ namespace Kean.Domain.Kernel.Models
         public string state_cause { get; set; }
 
         /// <summary>
-        /// 生命周期进入时刻（UTC）
+        /// 生命周期进入时刻
         /// </summary>
         public DateTime? state_since_utc { get; set; }
 
@@ -860,7 +860,7 @@ namespace Kean.Domain.Kernel.Models
         public string state_operator { get; set; }
 
         /// <summary>
-        /// 在线性最近变化时刻（UTC）
+        /// 在线性最近变化时刻
         /// </summary>
         public DateTime? online_since_utc { get; set; }
 
@@ -895,7 +895,7 @@ namespace Kean.Domain.Kernel.Models
         public byte last_axis { get; set; }
 
         /// <summary>
-        /// 最后确认时刻（UTC）
+        /// 最后确认时刻
         /// </summary>
         public DateTime last_confirmed_at_utc { get; set; }
 
@@ -950,7 +950,7 @@ namespace Kean.Domain.Kernel.Models
         public string route_cancel_mode { get; set; }
 
         /// <summary>
-        /// 路线状态进入时刻（UTC）
+        /// 路线状态进入时刻
         /// </summary>
         public DateTime? route_state_since_utc { get; set; }
 
@@ -1030,7 +1030,7 @@ namespace Kean.Domain.Kernel.Models
         public int priority { get; set; }
 
         /// <summary>
-        /// 当前活跃作业定序时间（UTC）
+        /// 当前活跃作业定序时间
         /// </summary>
         public DateTime? order_time_utc { get; set; }
 
@@ -1055,7 +1055,7 @@ namespace Kean.Domain.Kernel.Models
         public string req_request_id { get; set; }
 
         /// <summary>
-        /// 请求进展记账：原目标所在层（shk：v0.5 补列，Version_002；多层下目标格存本层格号）【迁移方案§2.3.10】
+        /// 请求进展记账：原目标所在层
         /// </summary>
         public int? req_goal_layer { get; set; }
 
@@ -1075,7 +1075,7 @@ namespace Kean.Domain.Kernel.Models
         public int? req_no_progress { get; set; }
 
         /// <summary>
-        /// 请求进展记账：进入自动恢复时刻（UTC）
+        /// 请求进展记账：进入自动恢复时刻
         /// </summary>
         public DateTime? req_recovery_since_utc { get; set; }
 
@@ -1110,7 +1110,7 @@ namespace Kean.Domain.Kernel.Models
         public long? last_seq { get; set; }
 
         /// <summary>
-        /// 位置排序基准：设备时间（UTC）
+        /// 位置排序基准：设备时间
         /// </summary>
         public DateTime? last_device_utc { get; set; }
 
@@ -1130,14 +1130,14 @@ namespace Kean.Domain.Kernel.Models
         public Guid last_operation_id { get; set; }
 
         /// <summary>
-        /// 更新时间（UTC）
+        /// 更新时间
         /// </summary>
         public DateTime updated_at_utc { get; set; }
     }
 
     /// <summary>
     /// 调度内核路线（不可变执行产物，不存拍窗）
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 route，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class RouteModel
@@ -1213,12 +1213,12 @@ namespace Kean.Domain.Kernel.Models
         public int priority { get; set; }
 
         /// <summary>
-        /// 定序时间（UTC）
+        /// 定序时间
         /// </summary>
         public DateTime order_time_utc { get; set; }
 
         /// <summary>
-        /// 首次提交（UTC）
+        /// 首次提交
         /// </summary>
         public DateTime first_submitted_at_utc { get; set; }
 
@@ -1263,14 +1263,14 @@ namespace Kean.Domain.Kernel.Models
         public byte[] payload_hash { get; set; }
 
         /// <summary>
-        /// 创建时间（UTC）
+        /// 创建时间
         /// </summary>
         public DateTime created_at_utc { get; set; }
     }
 
     /// <summary>
     /// 调度内核路线逐步内容
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 route_step，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class RouteStepModel
@@ -1361,14 +1361,14 @@ namespace Kean.Domain.Kernel.Models
         public string resource_needs_json { get; set; }
 
         /// <summary>
-        /// 动作固定耗时（秒，换层用；shk：v0.5 补列，Version_002）【迁移方案§2.3.10】
+        /// 动作固定耗时（秒，换层用；）
         /// </summary>
         public double? fixed_sec { get; set; }
     }
 
     /// <summary>
     /// 调度内核排队与续程意图（每车每种类一个 Active 槽）
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 vehicle_intent，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class VehicleIntentModel
@@ -1419,7 +1419,7 @@ namespace Kean.Domain.Kernel.Models
         public int priority { get; set; }
 
         /// <summary>
-        /// 定序时间（UTC）
+        /// 定序时间
         /// </summary>
         public DateTime order_time_utc { get; set; }
 
@@ -1474,22 +1474,22 @@ namespace Kean.Domain.Kernel.Models
         public string continuation_id { get; set; }
 
         /// <summary>
-        /// 首次具备续程资格时刻（UTC）
+        /// 首次具备续程资格时刻
         /// </summary>
         public DateTime? eligible_since_utc { get; set; }
 
         /// <summary>
-        /// 排队请求被接受时刻（UTC）
+        /// 排队请求被接受时刻
         /// </summary>
         public DateTime? accepted_at_utc { get; set; }
 
         /// <summary>
-        /// 提交时间（UTC）
+        /// 提交时间
         /// </summary>
         public DateTime submitted_at_utc { get; set; }
 
         /// <summary>
-        /// 续程临时退让全程期限（UTC）
+        /// 续程临时退让全程期限
         /// </summary>
         public DateTime? queue_deadline_utc { get; set; }
 
@@ -1499,14 +1499,14 @@ namespace Kean.Domain.Kernel.Models
         public long version { get; set; }
 
         /// <summary>
-        /// 更新时间（UTC）
+        /// 更新时间
         /// </summary>
         public DateTime updated_at_utc { get; set; }
     }
 
     /// <summary>
     /// 调度内核安全写操作回执
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 kernel_operation，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class KernelOperationModel
@@ -1552,14 +1552,14 @@ namespace Kean.Domain.Kernel.Models
         public long? committed_version { get; set; }
 
         /// <summary>
-        /// 时间（UTC）
+        /// 时间
         /// </summary>
         public DateTime at_utc { get; set; }
     }
 
     /// <summary>
     /// 调度内核资源账本
-    /// shk：调度内核线 B 实体（类名 = 表名，与现有实体同风格；列按《数据库设计-表结构-v0.5》）【迁移方案§2.3.4】
+    /// 调度内核实体（类名 = 表名）
     /// 对应表 lease，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class LeaseModel
@@ -1610,12 +1610,12 @@ namespace Kean.Domain.Kernel.Models
         public byte status { get; set; }
 
         /// <summary>
-        /// 申请时间（UTC）
+        /// 申请时间
         /// </summary>
         public DateTime acquired_at_utc { get; set; }
 
         /// <summary>
-        /// 释放时间（UTC）
+        /// 释放时间
         /// </summary>
         public DateTime? released_at_utc { get; set; }
 
@@ -1650,7 +1650,7 @@ namespace Kean.Domain.Kernel.Models
         public long version { get; set; }
 
         /// <summary>
-        /// 更新时间（UTC）
+        /// 更新时间
         /// </summary>
         public DateTime updated_at_utc { get; set; }
     }
@@ -1659,7 +1659,7 @@ namespace Kean.Domain.Kernel.Models
 
     /// <summary>
     /// 人工操作授权 / 请求记录
-    /// shk：调度内核线 E 实体（类名 = 表名，与现有实体同风格；列按 Version_003 脚本）【迁移方案§2.3.12 E-2】
+    /// 调度内核线 E 实体（类名 = 表名，与现有实体同风格；列按 Version_003 脚本）
     /// 对应表 wcs_user_op，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
     /// </summary>
     public class WcsUserOpModel
@@ -1715,7 +1715,7 @@ namespace Kean.Domain.Kernel.Models
         public string authorization_state { get; set; }
 
         /// <summary>
-        /// 请求时间（UTC）
+        /// 请求时间
         /// </summary>
         public DateTime requested_at_utc { get; set; }
 
@@ -1725,13 +1725,13 @@ namespace Kean.Domain.Kernel.Models
         public long version { get; set; }
 
         /// <summary>
-        /// 更新时间（UTC）
+        /// 更新时间
         /// </summary>
         public DateTime updated_at_utc { get; set; }
     }
 
     /// <summary>
-    /// shk：【P0-A】移动请求账本行（对应表 move_request，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射）
+    /// 移动请求账本行（对应表 move_request，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射）
     /// </summary>
     public class MoveRequestModel
     {
@@ -1746,12 +1746,12 @@ namespace Kean.Domain.Kernel.Models
         public string request_id { get; set; }
 
         /// <summary>
-        /// 作业号（shk：【P0-A】可空：人工 / 避让等无认领的请求不带作业号）
+        /// 作业号（可空：人工 / 避让等无认领的请求不带作业号）
         /// </summary>
         public string job_id { get; set; }
 
         /// <summary>
-        /// 认领版本（shk：【P0-A】可空，无认领的请求为空）
+        /// 认领版本（可空，无认领的请求为空）
         /// </summary>
         public long? claim_version { get; set; }
 
@@ -1796,7 +1796,7 @@ namespace Kean.Domain.Kernel.Models
         public int priority { get; set; }
 
         /// <summary>
-        /// 定序时间（UTC）
+        /// 定序时间
         /// </summary>
         public DateTime order_time_utc { get; set; }
 
@@ -1836,7 +1836,7 @@ namespace Kean.Domain.Kernel.Models
         public string state { get; set; }
 
         /// <summary>
-        /// 拒绝原因（shk：【P0-A】加宽到 400，存请求被拒 / 结束的原因文本）
+        /// 拒绝原因（加宽到 400，存请求被拒 / 结束的原因文本）
         /// </summary>
         public string reject_reason { get; set; }
 
@@ -1846,12 +1846,12 @@ namespace Kean.Domain.Kernel.Models
         public string current_route_id { get; set; }
 
         /// <summary>
-        /// 提交时间（UTC）
+        /// 提交时间
         /// </summary>
         public DateTime submitted_at_utc { get; set; }
 
         /// <summary>
-        /// 排队期限（UTC）
+        /// 排队期限
         /// </summary>
         public DateTime? queue_deadline_utc { get; set; }
 
@@ -1861,28 +1861,28 @@ namespace Kean.Domain.Kernel.Models
         public long version { get; set; }
 
         /// <summary>
-        /// 更新时间（UTC）
+        /// 更新时间
         /// </summary>
         public DateTime updated_at_utc { get; set; }
 
         /// <summary>
-        /// shk：【P0-A】结局（请求唯一出口结束后才有）
+        /// 结局（请求唯一出口结束后才有）
         /// </summary>
         public string outcome { get; set; }
 
         /// <summary>
-        /// shk：【P0-A】是否已请求取消
+        /// 是否已请求取消
         /// </summary>
         public bool cancel_requested { get; set; }
 
         /// <summary>
-        /// shk：【P0-A】结局说明
+        /// 结局说明
         /// </summary>
         public string detail { get; set; }
     }
 
     /// <summary>
-    /// shk：【P0-A】认领关闭 fence 行（对应表 claim_fence，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射）
+    /// 认领关闭 fence 行（对应表 claim_fence，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射）
     /// </summary>
     public class ClaimFenceModel
     {
@@ -1902,7 +1902,7 @@ namespace Kean.Domain.Kernel.Models
         public long claim_version { get; set; }
 
         /// <summary>
-        /// 关闭时间（UTC）
+        /// 关闭时间
         /// </summary>
         public DateTime closed_at_utc { get; set; }
     }

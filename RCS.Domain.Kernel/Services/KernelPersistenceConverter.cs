@@ -1,30 +1,20 @@
 using Kean.Domain.Kernel.Adapters;
-using Kean.Domain.Kernel.Strategies.Execution;
-using Kean.Domain.Kernel.Strategies.Snapshot;
-using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Repositories;
 using Kean.Domain.Kernel.Runtime;
-using Kean.Domain.Kernel.Services;
 using Kean.Domain.Kernel.Strategies;
-using Kean.Domain.Kernel;
-using Kean.Domain.Shared;
-using Kean.Domain;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
-using System.Text.Json;
 using System.Text;
-using System.Threading.Tasks;
-using System.Threading;
-using System;
+using System.Text.Json;
 
 namespace Kean.Domain.Kernel.Services
 {
     /// <summary>
-    /// 调度内核持久化的显式领域转换器（领域行模型 ↔ 运行期领域对象）：
-    /// 零 DB 实体依赖；保持多层坐标换算、JSON schema（layer, cell_idx, kind, resource_id）及 SHA-256 与原版完全兼容。
+    /// 表行和内核对象互相换算。表里的格号是“层 + 本层格号”，内核里是全局格号。
+    /// JSON 字段名和摘要算法不能改：库里已有的数据要能读回，同号重发要能对上。
     /// </summary>
     internal static class KernelPersistenceConverter
     {
@@ -38,33 +28,32 @@ namespace Kean.Domain.Kernel.Services
 
         internal static byte[] Sha256(string s) => SHA256.HashData(Encoding.UTF8.GetBytes(s));
 
-        /// <summary>格号几何：内核全局格号 ↔ (层, 本层格号)；Map 为空 = 单层恒等换算</summary>
-        internal sealed class CellGeo
-        {
-            private readonly SiteMap? _map;
-            private readonly int _fallback;
-            internal CellGeo(SiteMap? map, int fallbackLayer) { _map = map; _fallback = fallbackLayer; }
-            internal int Layer(int g) => _map?.LayerOf(g) ?? _fallback;
-            internal int Local(int g) => _map?.LocalOf(g) ?? g;
-            internal int Global(int layer, int local) => _map == null ? local : _map.GlobalOf(layer, local);
-            internal bool Valid(int layer) => _map?.HasLayer(layer) ?? layer == _fallback;
-        }
+        // 没有地图时格号不换算，层用给定的 fallback
+        internal static int LayerOf(SiteMap? map, int cell, int fallback) => map?.LayerOf(cell) ?? fallback;
+        internal static int Local(this SiteMap? map, int cell) => map?.LocalOf(cell) ?? cell;
+        internal static int Global(this SiteMap? map, int layer, int local) => map?.GlobalOf(layer, local) ?? local;
+
+        /// <summary>资源在表里的编号：格子记本层格号，其他资源记自己的编号</summary>
+        private static int ResourceId(SiteMap? map, Resource r) => r.Kind == ResourceKind.Cell ? map.Local(r.CellIdx) : r.Id;
+
+        private static Resource ToResource(SiteMap? map, ResourceKind kind, int layer, int id) =>
+            kind == ResourceKind.Cell ? Resource.Cell(layer, map.Global(layer, id)) : new Resource(kind, layer, -1, id);
 
         /// <summary>格集合 → [{"layer":L,"cell_idx":本层格号}]；空为 []</summary>
-        internal static string CellsJson(CellGeo geo, IEnumerable<int> cells) =>
-            JsonSerializer.Serialize(cells.Select(c => new { layer = geo.Layer(c), cell_idx = geo.Local(c) }));
+        internal static string CellsJson(SiteMap? map, int layer, IEnumerable<int> cells) =>
+            JsonSerializer.Serialize(cells.Select(c => new { layer = LayerOf(map, c, layer), cell_idx = map.Local(c) }));
 
-        /// <summary>[{"layer":L,"cell_idx":c}] → 全局格号列表；层不是地图上的合法层就拒绝</summary>
-        internal static List<int> ParseCells(string json, CellGeo geo, string what)
+        /// <summary>[{"layer":L,"cell_idx":c}] → 全局格号列表；层不在地图上（没有地图时不是 onlyLayer）就拒绝</summary>
+        internal static List<int> ParseCells(string json, SiteMap? map, int onlyLayer, string what)
         {
             var list = new List<int>();
             using var doc = JsonDocument.Parse(string.IsNullOrEmpty(json) ? "[]" : json);
             foreach (var e in doc.RootElement.EnumerateArray())
             {
                 int layer = e.GetProperty("layer").GetInt32();
-                if (!geo.Valid(layer))
+                if (!(map?.HasLayer(layer) ?? layer == onlyLayer))
                     throw new InvalidOperationException($"{what} 的层 {layer} 不是地图上的合法层，拒绝加载");
-                list.Add(geo.Global(layer, e.GetProperty("cell_idx").GetInt32()));
+                list.Add(map.Global(layer, e.GetProperty("cell_idx").GetInt32()));
             }
             return list;
         }
@@ -80,7 +69,7 @@ namespace Kean.Domain.Kernel.Services
             var cmd = s.Command;
             var rp = s.RequestProgress;
             var ob = s.OrderBasis;
-            var geo = new CellGeo(map, s.LastConfirmed.Layer);
+            int at = s.LastConfirmed.Layer;
             return new VehicleRuntimeModel
             {
                 site_id = siteId,
@@ -99,8 +88,8 @@ namespace Kean.Domain.Kernel.Services
                 online = rec?.Online ?? false,
                 height_state = (byte)s.Height,
                 load_state = (byte)s.Load,
-                last_layer = s.LastConfirmed.Layer,
-                last_cell_idx = geo.Local(s.LastConfirmed.CellIdx),
+                last_layer = at,
+                last_cell_idx = map.Local(s.LastConfirmed.CellIdx),
                 last_axis = (byte)s.LastConfirmed.Axis,
                 last_confirmed_at_utc = s.LastConfirmedAtUtc,
                 current_route_id = s.Route?.RouteId,
@@ -126,16 +115,16 @@ namespace Kean.Domain.Kernel.Services
                 residual_route_id = s.Residual?.Route.RouteId,
                 residual_confirmed = s.Residual?.ConfirmedStep,
                 residual_granted = s.Residual?.GrantedStep,
-                tail_cells_json = CellsJson(geo, s.TailCells),
-                extra_cells_json = CellsJson(geo, s.ExtraCells),
+                tail_cells_json = CellsJson(map, at, s.TailCells),
+                extra_cells_json = CellsJson(map, at, s.ExtraCells),
                 priority = job?.Key.Priority ?? 0,
                 order_time_utc = job?.Key.OrderTimeUtc,
                 job_id = job?.JobId,
                 active_request_id = job?.RequestId,
                 claim_version = job?.ClaimVersion,
                 req_request_id = rp?.RequestId,
-                req_goal_layer = rp == null ? null : geo.Layer(rp.GoalCell),
-                req_goal_cell_idx = rp == null ? null : geo.Local(rp.GoalCell),
+                req_goal_layer = rp == null ? null : LayerOf(map, rp.GoalCell, at),
+                req_goal_cell_idx = rp == null ? null : map.Local(rp.GoalCell),
                 req_best_distance = rp?.BestDistance,
                 req_exhausted = rp?.Exhausted,
                 last_ended_request_id = s.LastEndedRequestId,
@@ -159,7 +148,6 @@ namespace Kean.Domain.Kernel.Services
             ContinuationRecord? continuation,
             SiteMap? map)
         {
-            var geo = new CellGeo(map, r.last_layer);
             Route? Ref(string? id) => id == null ? null
                 : routes.TryGetValue(id, out var x) ? x
                 : throw new InvalidOperationException($"车{r.rms_id} 引用的路线 {id} 在 route 表里不存在，拒绝加载（不按缺失路线少占）");
@@ -189,12 +177,12 @@ namespace Kean.Domain.Kernel.Services
             RequestProgressRecord? rp = r.req_request_id == null ? null
                 : new RequestProgressRecord(
                     r.req_request_id,
-                    geo.Global(r.req_goal_layer ?? r.last_layer, r.req_goal_cell_idx ?? 0),
+                    map.Global(r.req_goal_layer ?? r.last_layer, r.req_goal_cell_idx ?? 0),
                     r.req_best_distance ?? 0,
                     r.req_exhausted ?? false);
             ResidualRecord? residual = r.residual_route_id == null ? null
                 : new ResidualRecord(Ref(r.residual_route_id)!, r.residual_confirmed ?? 0, r.residual_granted ?? 0);
-            var pose = new Pose(r.last_layer, geo.Global(r.last_layer, r.last_cell_idx), (TravelAxis)r.last_axis);
+            var pose = new Pose(r.last_layer, map.Global(r.last_layer, r.last_cell_idx), (TravelAxis)r.last_axis);
             var basis = new PositionOrderKey(r.device_session_id == null ? null : int.Parse(r.device_session_id), r.last_seq, Utc(r.last_device_utc));
             return new VehicleSnapshot(
                 r.rms_id,
@@ -206,8 +194,8 @@ namespace Kean.Domain.Kernel.Services
                 r.granted_route_id == null ? null : new StepMark(r.granted_route_id, r.granted_step),
                 r.confirmed_route_id == null ? null : new StepMark(r.confirmed_route_id, r.confirmed_step),
                 residual,
-                ParseCells(r.extra_cells_json, geo, $"车{r.rms_id} 附加冻结格"),
-                ParseCells(r.tail_cells_json, geo, $"车{r.rms_id} 车尾格"),
+                ParseCells(r.extra_cells_json, map, r.last_layer, $"车{r.rms_id} 附加冻结格"),
+                ParseCells(r.tail_cells_json, map, r.last_layer, $"车{r.rms_id} 车尾格"),
                 continuation,
                 r.version,
                 pending,
@@ -246,7 +234,6 @@ namespace Kean.Domain.Kernel.Services
             var job = r.Job;
             var last = r.Poses[r.LastStep];
             int goalCell = r.Purpose == RoutePurpose.TemporaryEvasion && s.Continuation is { } c && c.TempRouteId == r.RouteId ? c.GoalCell : last.CellIdx;
-            var geo = new CellGeo(map, last.Layer);
             return new RouteModel
             {
                 site_id = siteId,
@@ -268,28 +255,28 @@ namespace Kean.Domain.Kernel.Services
                 last_step = r.LastStep,
                 total_duration_seconds = r.TotalDuration,
                 total_cost = r.TotalCost,
-                original_goal_layer = geo.Layer(goalCell),
-                original_goal_cell_idx = geo.Local(goalCell),
+                original_goal_layer = LayerOf(map, goalCell, last.Layer),
+                original_goal_cell_idx = map.Local(goalCell),
                 commit_version = r.CommitVersion,
                 continuation_id = r.ContinuationId,
                 payload_hash = Sha256(JsonSerializer.Serialize(steps.Select(x => new
                 {
-                    step = x.step,
-                    layer = x.layer,
-                    cell_idx = x.cell_idx,
-                    axis = x.axis,
-                    move_kind = x.move_kind,
-                    from_axis = x.from_axis,
-                    to_axis = x.to_axis,
-                    from_height = x.from_height,
-                    to_height = x.to_height,
-                    from_load = x.from_load,
-                    to_load = x.to_load,
-                    stop_at_end = x.stop_at_end,
-                    legal_stop = x.legal_stop,
-                    footprint_json = x.footprint_json,
-                    resource_needs_json = x.resource_needs_json,
-                    fixed_sec = x.fixed_sec,
+                    x.step,
+                    x.layer,
+                    x.cell_idx,
+                    x.axis,
+                    x.move_kind,
+                    x.from_axis,
+                    x.to_axis,
+                    x.from_height,
+                    x.to_height,
+                    x.from_load,
+                    x.to_load,
+                    x.stop_at_end,
+                    x.legal_stop,
+                    x.footprint_json,
+                    x.resource_needs_json,
+                    x.fixed_sec,
                 }))),
                 created_at_utc = now,
             };
@@ -302,14 +289,13 @@ namespace Kean.Domain.Kernel.Services
             {
                 var p = r.Poses[s];
                 var a = s < r.Actions.Count ? r.Actions[s] : null;
-                var geo = new CellGeo(map, p.Layer);
                 rows.Add(new RouteStepModel
                 {
                     site_id = siteId,
                     route_id = r.RouteId,
                     step = s,
                     layer = p.Layer,
-                    cell_idx = geo.Local(p.CellIdx),
+                    cell_idx = map.Local(p.CellIdx),
                     axis = (byte)p.Axis,
                     move_kind = a == null ? null : (byte)a.Kind,
                     from_axis = a?.FromAxis is TravelAxis fa ? (byte)fa : null,
@@ -320,12 +306,12 @@ namespace Kean.Domain.Kernel.Services
                     to_load = a?.ToLoad is LoadState tl ? (byte)tl : null,
                     stop_at_end = a?.StopAtEnd ?? false,
                     legal_stop = r.LegalStops is { } ls && s < ls.Count && ls[s],
-                    footprint_json = r.Footprints is { } fp && s < fp.Count ? CellsJson(geo, fp[s]) : "[]",
+                    footprint_json = r.Footprints is { } fp && s < fp.Count ? CellsJson(map, p.Layer, fp[s]) : "[]",
                     resource_needs_json = JsonSerializer.Serialize(r.Needs.Where(n => n.Step == s).Select(n => new
                     {
                         kind = (int)n.Resource.Kind,
                         layer = n.Resource.Layer,
-                        resource_id = n.Resource.Kind == ResourceKind.Cell ? new CellGeo(map, n.Resource.Layer).Local(n.Resource.CellIdx) : n.Resource.Id,
+                        resource_id = ResourceId(map, n.Resource),
                     })),
                     fixed_sec = a?.FixedSec,
                 });
@@ -333,13 +319,12 @@ namespace Kean.Domain.Kernel.Services
             return rows;
         }
 
-        internal static Route FromRouteRows(RouteModel r, IReadOnlyList<RouteStepModel> steps, SiteMap? map)
+        internal static Route FromRouteRows(RouteModel r, IEnumerable<RouteStepModel> steps, SiteMap? map)
         {
             var ordered = steps.OrderBy(x => x.step).ToList();
             if (ordered.Count != r.last_step + 1 || ordered.Where((x, i) => x.step != i).Any())
                 throw new InvalidOperationException($"路线 {r.route_id} 的步序不连续（应为 0..{r.last_step}），拒绝加载");
-            CellGeo Geo(int layer) => new(map, layer);
-            var poses = ordered.Select(x => new Pose(x.layer, Geo(x.layer).Global(x.layer, x.cell_idx), (TravelAxis)x.axis)).ToList();
+            var poses = ordered.Select(x => new Pose(x.layer, map.Global(x.layer, x.cell_idx), (TravelAxis)x.axis)).ToList();
             var actions = ordered.Select(x => x.move_kind == null ? null : new MoveAction(
                 (MoveKind)x.move_kind.Value,
                 x.from_axis is byte fa ? (TravelAxis)fa : null,
@@ -358,10 +343,9 @@ namespace Kean.Domain.Kernel.Services
                     foreach (var e in doc.RootElement.EnumerateArray())
                     {
                         var kind = (ResourceKind)e.GetProperty("kind").GetInt32();
-                        int layer = e.GetProperty("layer").GetInt32(), rid = e.GetProperty("resource_id").GetInt32();
-                        needs.Add(new ResourceNeed(x.step, kind == ResourceKind.Cell ? Resource.Cell(layer, Geo(layer).Global(layer, rid)) : new Resource(kind, layer, -1, rid)));
+                        needs.Add(new ResourceNeed(x.step, ToResource(map, kind, e.GetProperty("layer").GetInt32(), e.GetProperty("resource_id").GetInt32())));
                     }
-                footprints.Add(ParseCells(x.footprint_json, Geo(x.layer), $"路线 {r.route_id} 第 {x.step} 步占格"));
+                footprints.Add(ParseCells(x.footprint_json, map, x.layer, $"路线 {r.route_id} 第 {x.step} 步占格"));
             }
             JobContext? job = r.job_key_version == null ? null
                 : new JobContext(r.job_id, new OrderKey(r.priority, Utc(r.order_time_utc), r.rms_id), r.job_key_version.Value, r.request_id, r.claim_version);
@@ -387,56 +371,43 @@ namespace Kean.Domain.Kernel.Services
         internal const string PendingKind = "Pending";
         internal const string ContinuationKind = "Continuation";
 
-        internal static VehicleIntentModel ToIntentRow(string siteId, int rmsId, CellGeo geo, PendingRecord p) => new VehicleIntentModel()
+        internal static VehicleIntentModel ToIntentRow(string siteId, VehicleSnapshot s, PendingRecord p, SiteMap? map)
         {
-            state = "",   // 原行模型默认值（合并两层映射时保留）
-            site_id = siteId,
-            rms_id = rmsId,
-            intent_kind = PendingKind,
-            goal_layer = geo.Layer(p.GoalCell),
-            goal_cell_idx = geo.Local(p.GoalCell),
-            goal_axis = null,
-            priority = p.Job.Key.Priority,
-            order_time_utc = p.Job.Key.OrderTimeUtc,
-            job_id = p.Job.JobId,
-            request_id = p.Job.RequestId,
-            claim_version = p.Job.ClaimVersion,
-            job_key_version = p.Job.Version,
-            temp_route_id = null,
-            reason = p.LastReason.ToString(),
-            purpose = p.Purpose.ToString(),
-            timer_retries = p.TimerRetries,
-            manual_required = p.ManualRequired,
-            continuation_id = null,
-            eligible_since_utc = null,
-            accepted_at_utc = p.AcceptedUtc,
-            submitted_at_utc = p.AcceptedUtc ?? p.Job.Key.OrderTimeUtc,
-            queue_deadline_utc = null,
-        };
+            var row = IntentRow(siteId, s, PendingKind, p.GoalCell, p.Job, map);
+            row.reason = p.LastReason.ToString();
+            row.purpose = p.Purpose.ToString();
+            row.timer_retries = p.TimerRetries;
+            row.manual_required = p.ManualRequired;
+            row.accepted_at_utc = p.AcceptedUtc;
+            row.submitted_at_utc = p.AcceptedUtc ?? p.Job.Key.OrderTimeUtc;
+            return row;
+        }
 
-        internal static VehicleIntentModel ToIntentRow(string siteId, int rmsId, CellGeo geo, ContinuationRecord c) => new VehicleIntentModel()
+        internal static VehicleIntentModel ToIntentRow(string siteId, VehicleSnapshot s, ContinuationRecord c, SiteMap? map)
         {
-            state = "",   // 原行模型默认值（合并两层映射时保留）
+            var row = IntentRow(siteId, s, ContinuationKind, c.GoalCell, c.Job, map);
+            row.temp_route_id = c.TempRouteId;
+            row.manual_required = c.ManualRequired;
+            row.continuation_id = c.ContinuationId;
+            row.submitted_at_utc = c.Job.Key.OrderTimeUtc;
+            return row;
+        }
+
+        /// <summary>两种意图共有的列；意图号、状态、版本在写库时才定</summary>
+        private static VehicleIntentModel IntentRow(string siteId, VehicleSnapshot s, string kind, int goalCell, JobContext job, SiteMap? map) => new()
+        {
+            state = "",
             site_id = siteId,
-            rms_id = rmsId,
-            intent_kind = ContinuationKind,
-            goal_layer = geo.Layer(c.GoalCell),
-            goal_cell_idx = geo.Local(c.GoalCell),
-            goal_axis = null,
-            priority = c.Job.Key.Priority,
-            order_time_utc = c.Job.Key.OrderTimeUtc,
-            job_id = c.Job.JobId,
-            request_id = c.Job.RequestId,
-            claim_version = c.Job.ClaimVersion,
-            job_key_version = c.Job.Version,
-            temp_route_id = c.TempRouteId,
-            reason = null,
-            purpose = null,
-            timer_retries = 0,
-            manual_required = c.ManualRequired,
-            continuation_id = c.ContinuationId,
-            accepted_at_utc = null,
-            submitted_at_utc = c.Job.Key.OrderTimeUtc,
+            rms_id = s.RmsId,
+            intent_kind = kind,
+            goal_layer = LayerOf(map, goalCell, s.LastConfirmed.Layer),
+            goal_cell_idx = map.Local(goalCell),
+            priority = job.Key.Priority,
+            order_time_utc = job.Key.OrderTimeUtc,
+            job_id = job.JobId,
+            request_id = job.RequestId,
+            claim_version = job.ClaimVersion,
+            job_key_version = job.Version,
         };
 
         internal static bool SameIntent(VehicleIntentModel a, VehicleIntentModel b) =>
@@ -449,9 +420,12 @@ namespace Kean.Domain.Kernel.Services
         private static long Ms(DateTime d) => d.Ticks / TimeSpan.TicksPerMillisecond;
         private static long? Ms(DateTime? d) => d is DateTime x ? Ms(x) : null;
 
+        private static JobContext JobOf(VehicleIntentModel x) =>
+            new(x.job_id, new OrderKey(x.priority, Utc(x.order_time_utc), x.rms_id), x.job_key_version, x.request_id, x.claim_version);
+
         internal static PendingRecord ToPending(VehicleIntentModel x, SiteMap? map) => new(
-            new CellGeo(map, x.goal_layer).Global(x.goal_layer, x.goal_cell_idx),
-            new JobContext(x.job_id, new OrderKey(x.priority, Utc(x.order_time_utc), x.rms_id), x.job_key_version, x.request_id, x.claim_version),
+            map.Global(x.goal_layer, x.goal_cell_idx),
+            JobOf(x),
             Parse<RouteFailReason>(x.reason!),
             Utc(x.accepted_at_utc),
             x.timer_retries,
@@ -459,8 +433,8 @@ namespace Kean.Domain.Kernel.Services
             x.purpose == null ? RoutePurpose.BusinessMove : Parse<RoutePurpose>(x.purpose));
 
         internal static ContinuationRecord ToContinuation(VehicleIntentModel x, SiteMap? map) => new(
-            new CellGeo(map, x.goal_layer).Global(x.goal_layer, x.goal_cell_idx),
-            new JobContext(x.job_id, new OrderKey(x.priority, Utc(x.order_time_utc), x.rms_id), x.job_key_version, x.request_id, x.claim_version),
+            map.Global(x.goal_layer, x.goal_cell_idx),
+            JobOf(x),
             x.temp_route_id!,
             x.continuation_id,
             x.manual_required);
@@ -474,7 +448,7 @@ namespace Kean.Domain.Kernel.Services
             build_id = buildId,
             layer = l.Resource.Layer,
             resource_kind = (byte)l.Resource.Kind,
-            resource_id = l.Resource.Kind == ResourceKind.Cell ? new CellGeo(map, l.Resource.Layer).Local(l.Resource.CellIdx) : l.Resource.Id,
+            resource_id = ResourceId(map, l.Resource),
             owner_rms = l.OwnerRmsId,
             direction_mask = (byte)l.Direction,
             status = (byte)l.Status,
@@ -482,45 +456,37 @@ namespace Kean.Domain.Kernel.Services
             released_at_utc = l.Status == LeaseStatus.Released ? now : null,
             reason = l.Reason ?? "",
             release_reason = l.Status == LeaseStatus.Released ? l.Reason : null,
-            release_op_id = null,
             route_id = l.RouteId,
             step = l.Step,
             version = 1,
             updated_at_utc = now,
         };
 
-        internal static Lease FromLeaseRow(LeaseModel x, SiteMap? map)
-        {
-            var kind = (ResourceKind)x.resource_kind;
-            var res = kind == ResourceKind.Cell
-                ? Resource.Cell(x.layer, new CellGeo(map, x.layer).Global(x.layer, x.resource_id))
-                : new Resource(kind, x.layer, -1, x.resource_id);
-            return new Lease(
-                x.lease_id,
-                res,
-                x.owner_rms,
-                (DirectionMask)x.direction_mask,
-                (LeaseStatus)x.status,
-                Utc(x.acquired_at_utc),
-                x.reason ?? "",
-                x.route_id,
-                x.step);
-        }
+        internal static Lease FromLeaseRow(LeaseModel x, SiteMap? map) => new(
+            x.lease_id,
+            ToResource(map, (ResourceKind)x.resource_kind, x.layer, x.resource_id),
+            x.owner_rms,
+            (DirectionMask)x.direction_mask,
+            (LeaseStatus)x.status,
+            Utc(x.acquired_at_utc),
+            x.reason ?? "",
+            x.route_id,
+            x.step);
 
-        // ==================== shk：【P0-A】移动请求账本 + 认领关闭 fence ====================
+        // ==================== 移动请求账本、认领关闭记录 ====================
 
         private static string? Clip(string? s, int max) => s is { Length: > 0 } && s.Length > max ? s[..max] : s;
 
         /// <summary>
-        /// shk：【P0-A】账本行 → 表行：完整记录序列化进 payload_json（加载时据此无损还原），其余列只用于查询与审计；
-        /// shk：goal_layer 用地图求层号（Map 为空 = 单层恒等，层号记 0）；payload_hash 把 64 位十六进制转成 32 字节，空 / 非法写 32 个零字节
+        /// 账本 → 表行：完整记录存在 payload_json，加载只认它；其余列只供查询。
+        /// 目标格不在地图上（准入时就拒的请求）层号记 0；摘要不是 64 位十六进制就记 32 个 0 字节。
         /// </summary>
         internal static MoveRequestModel ToMoveRequestRow(string siteId, MoveRequestRecord r, SiteMap? map)
         {
             byte[] hash = new byte[32];
             if (r.Admission.PayloadHash is { Length: 64 } hex)
             {
-                try { hash = Convert.FromHexString(hex); } catch (FormatException) { hash = new byte[32]; }
+                try { hash = Convert.FromHexString(hex); } catch (FormatException) { }
             }
             return new MoveRequestModel
             {
@@ -532,9 +498,8 @@ namespace Kean.Domain.Kernel.Services
                 rms_id = r.RmsId,
                 purpose = r.Admission.Authority.ToString(),
                 abortable = true,
-                goal_layer = map != null && r.GoalCell >= 0 && r.GoalCell < map.Cells.Count ? map.LayerOf(r.GoalCell) : 0,   // shk：【P0-A】越界目标格（准入前就被拒的请求）不抛异常
+                goal_layer = map != null && r.GoalCell >= 0 && r.GoalCell < map.Cells.Count ? map.LayerOf(r.GoalCell) : 0,
                 goal_cell_idx = r.GoalCell,
-                goal_axis = null,
                 priority = r.Priority,
                 order_time_utc = r.OrderTimeUtc ?? r.SubmittedUtc,
                 expected_build_id = r.Admission.ExpectedBuildId ?? 0,
@@ -547,7 +512,6 @@ namespace Kean.Domain.Kernel.Services
                 reject_reason = Clip(r.Reason, 400),
                 current_route_id = r.RouteId,
                 submitted_at_utc = r.SubmittedUtc,
-                queue_deadline_utc = null,
                 version = r.Version,
                 updated_at_utc = r.UpdatedUtc,
                 outcome = r.Outcome?.ToString(),
@@ -556,7 +520,7 @@ namespace Kean.Domain.Kernel.Services
             };
         }
 
-        /// <summary>shk：【P0-A】表行 → 账本行：只信 payload_json；库里的 version 列与记录里不一致时以列为准（列是版本条件写的依据）</summary>
+        /// <summary>表行 → 账本：版本以 version 列为准，写库时按这一列判断新旧</summary>
         internal static MoveRequestRecord FromMoveRequestRow(MoveRequestModel x)
         {
             var r = JsonSerializer.Deserialize<MoveRequestRecord>(x.payload_json)

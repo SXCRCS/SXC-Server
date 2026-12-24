@@ -1,18 +1,15 @@
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Adapters;
-using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 using System.Threading.Channels;
 
 /// <summary>
-/// 有序外发通道（宿主接入机制，迁移方案 §5-C-7 / C-14）：许可推送（宿主异步模式下）、审计事件、告警都在循环线程上按产生顺序写入同一条通道，
+/// 有序外发通道（宿主接入机制）：许可推送（宿主异步模式下）、审计事件、告警都在循环线程上按产生顺序写入同一条通道，
 /// 由一个独立发布任务逐条回调宿主；循环线程从不直接回调宿主代码，宿主回调慢也不拖住调度。
 /// 订阅者 / 端口异常隔离：推送订阅者异常经 reportFault 记告警；审计端口异常只在连续失败的第一次告警，成功一次即清零。
-/// 2026-12-09 DDD 重构自 SiteRuntime.Host 抽出（线程 / 通道属基础设施），逻辑不变。
 /// </summary>
-internal sealed class HostOutbox
+internal sealed class HostOutbox(IKernelAuditSink? sink, Action<PermitPush> publishPush, Action<object, int?, string> reportFault)
 {
     /// <summary>有序外发通道里的一项：许可推送 / 审计事件 / 告警 / 告警复位四选一</summary>
     private sealed record HostItem(PermitPush? Push, KernelAuditEvent? AuditEvent, Alarm? AlarmItem, AlarmClear? Clear = null);
@@ -22,19 +19,12 @@ internal sealed class HostOutbox
     private readonly Channel<HostItem> _out =
         Channel.CreateUnbounded<HostItem>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
     // 可选审计外发端口，为空时审计 / 告警只留在内存环形缓冲
-    private readonly IKernelAuditSink? _sink;
-    private readonly Action<PermitPush> _publishPush;
-    // 故障上报：(载荷, 车号, 告警文本, 输入名)；由 SiteRuntime 投递进收件箱记告警（不在发布线程改内核状态）
-    private readonly Action<object, int?, string, string> _reportFault;
+    private readonly IKernelAuditSink? _sink = sink;
+    private readonly Action<PermitPush> _publishPush = publishPush;
+    // 故障上报：(载荷, 车号, 告警文本)；由 SiteRuntime 投递进收件箱记告警（不在发布线程改内核状态）
+    private readonly Action<object, int?, string> _reportFault = reportFault;
     // 审计端口连续失败计数：只在一轮连续失败的第一次告警，避免"告警写失败 → 再告警 → 再写失败"自激
     private int _sinkFailStreak;
-
-    public HostOutbox(IKernelAuditSink? sink, Action<PermitPush> publishPush, Action<object, int?, string, string> reportFault)
-    {
-        _sink = sink;
-        _publishPush = publishPush;
-        _reportFault = reportFault;
-    }
 
     /// <summary>需要时启动有序外发任务：宿主异步模式（推送走通道）或接了审计端口</summary>
     public void Start(bool hostedAsyncMode)
@@ -77,7 +67,7 @@ internal sealed class HostOutbox
             if (item.Push is { } p)
             {
                 try { _publishPush(p); }
-                catch (Exception ex) { _reportFault(p, p.RmsId, $"许可推送订阅者异常（已隔离）：{ex.Message}", "PermitPushFault"); }
+                catch (Exception ex) { _reportFault(p, p.RmsId, $"许可推送订阅者异常（已隔离）：{ex.Message}"); }
                 continue;
             }
             if (_sink == null) continue;
@@ -91,7 +81,7 @@ internal sealed class HostOutbox
             catch (Exception ex)
             {
                 if (_sinkFailStreak++ == 0)
-                    _reportFault(item, null, $"审计外发端口写入失败（已隔离，后续连续失败不再重复告警）：{ex.Message}", "AuditSinkFault");
+                    _reportFault(item, null, $"审计外发端口写入失败（已隔离，后续连续失败不再重复告警）：{ex.Message}");
             }
         }
     }

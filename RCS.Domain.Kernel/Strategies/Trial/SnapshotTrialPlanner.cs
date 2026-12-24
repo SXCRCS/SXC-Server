@@ -8,19 +8,18 @@ using Kean.Domain.Kernel.Strategies.Dispatch;
 using Kean.Domain.Kernel.Strategies.Execution;
 using Kean.Domain.Kernel.Strategies.Rules;
 using Kean.Domain.Kernel.Strategies.Snapshot;
-// shk：迁自 kernel-demo Scheduling.Strategies/Trial/SnapshotTrialPlanner.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies.Trial，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 
 namespace Kean.Domain.Kernel.Strategies.Trial;
 
-// yzc: 策略规格 §2 / §3.3 / §3.4 / D2 / D7 —— 锁外只读试算服务。
-//      内核 PathPlanner/PlanningView 是 internal 且引用活状态，不能搬到线程池（规格 D7）。
+// 锁外只读试算服务。
+//      内核 PathPlanner/PlanningView 是 internal 且引用活状态，不能搬到线程池。
 //      本实现只读一份不可变 StrategySnapshot：他车有效计划投影（OccupancyWindow，来自 SiteSnapshot.Routes 的公开预约窗）+ 静止车/隔离格永久占用，
 //      在此之上做时空 A*（移动/停靠两种到达、等待 1 拍），动作展开与耗时全部复用车型适配器 IVehicleAdapter。
-//      无副作用：不消耗路线序号、不写预约、不改车辆状态；同快照同输入同输出（ST-2/ST-5）。
-//      与内核正式规划的差异（demo 声明）：不做稀缺度等待加权（只求最短时长 TotalDuration），不做内核 SIPP 安全区间剪枝；
-//      正式提交仍由内核以最新状态重新规划（规格边界 1："试算路线不复用为提交路线"）。
+//      无副作用：不消耗路线序号、不写预约、不改车辆状态；同快照同输入同输出。
+//      与内核正式规划的差异：不做稀缺度等待加权（只求最短时长 TotalDuration），不做内核 SIPP 安全区间剪枝；
+//      正式提交仍由内核以最新状态重新规划，试算路线不复用为提交路线。
 
-/// <summary>yzc: 动作能耗模型：E = P(MoveKind, Load) × 秒 / 3600（Wh，§4.3）。</summary>
+/// <summary>动作能耗模型：E = P(MoveKind, Load) × 秒 / 3600（Wh）。</summary>
 public static class EnergyModel
 {
     public static double ActionWh(MoveKind? kind, LoadState load, double seconds, PowerTable p)
@@ -32,7 +31,7 @@ public static class EnergyModel
             MoveKind.Turn90 or MoveKind.Turn180 => p.TurnW,
             MoveKind.PickUp or MoveKind.DropOff => p.PickDropW,
             MoveKind.ChangeLayer => p.ChangeLayerW,
-            _ => p.MoveLoadedW,   // yzc: 未知动作取保守上界
+            _ => p.MoveLoadedW,   // 未知动作取保守上界
         };
         return w * seconds / 3600.0;
     }
@@ -163,14 +162,14 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
     private readonly StrategySnapshot _snap;
     private readonly PowerTable _power;
     private readonly Dictionary<int, StrategyVehicle> _vehicles;
-    // shk：【TCP车辆链路补齐方案 L5】换层开关（StrategyConfig.Layer.AllowChangeLayer）；构造时未传配置按 false（跨层仍判不可行，与改造前一致）
+    // 换层开关（StrategyConfig.Layer.AllowChangeLayer）；构造时未传配置按 false
     private readonly bool _allowChangeLayer;
     private readonly HashSet<int> _lifts;
-    // yzc: (层,格) → 他车占用窗；格键带层号，不同层同号格互不干扰（§5.2 要求 2）
+    // (层,格) → 他车占用窗；格键带层号，不同层同号格互不干扰（要求 2）
     private readonly Dictionary<long, List<OccupancyWindow>> _windows = new();
     private readonly HashSet<long> _blocked = new();
     private readonly List<OccupancyWindow> _forever = new();   // 没有结束时间的占用（停着的车、行驶车的终点）
-    // yzc: 静态跳数缓存（反向 BFS，按目标格），线程安全：只读快照 + 锁保护的缓存
+    // 静态跳数缓存（反向 BFS，按目标格），线程安全：只读快照 + 锁保护的缓存
     private readonly Dictionary<long, int[]> _hops = new();
     private readonly object _hopLock = new();
     private const int Unreachable = int.MaxValue / 4;
@@ -180,11 +179,11 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
     {
         _reach = reach;
         _stop = stop;
-        // shk：【TCP车辆链路补齐方案 L5】新增可选参数 cfg：仅用来读换层开关；调用方（DispatchCoordinator.PlannerFor）需传入 _cfg 才会启用跨层试算，不传即 false
+        // 新增可选参数 cfg：仅用来读换层开关；调用方（DispatchCoordinator.PlannerFor）需传入 _cfg 才会启用跨层试算，不传即 false
         _allowChangeLayer = cfg?.Layer.AllowChangeLayer ?? false;
         _lifts = map.LiftCells();
         if (map.BuildId != snap.BuildId)
-            throw new ArgumentException($"yzc: 试算地图 BuildId={map.BuildId} 与快照 BuildId={snap.BuildId} 不一致，同一轮混用即整轮作废（§2）");
+            throw new ArgumentException($"试算地图 BuildId={map.BuildId} 与快照 BuildId={snap.BuildId} 不一致，同一轮混用即整轮作废");
         _map = map;
         _models = models;
         _snap = snap;
@@ -197,7 +196,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             l.Add(w);
             if (w.To == Tick.Forever) _forever.Add(w);
         }
-        foreach (var c in snap.BlockedCells) _blocked.Add(Key(map.LayerOf(c), c));   // 隔离格是全局格号，按它所在层登记（原来一律记成首层，其它层的隔离格不生效）
+        foreach (var c in snap.BlockedCells) _blocked.Add(Key(map.LayerOf(c), c));   // 隔离格是全局格号，按它所在层登记
     }
 
     private static long Key(int layer, int cell) => ((long)layer << 32) | (uint)cell;
@@ -221,34 +220,32 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         var v = _vehicles[r.RmsId];
         var model = Model(v.ModelId);
         double mult = v.TimingMultiplier;
-        // yzc: 倍率只应用一次：适配器 GetDuration 已乘 ctx.TimingMultiplier（IVehicleAdapter.cs:157），这里不再乘
+        // 倍率只应用一次：适配器 GetDuration 已乘 ctx.TimingMultiplier（IVehicleAdapter.cs:157），这里不再乘
         var before = r.BeforePickup with { TimingMultiplier = mult };
         var after = r.AfterPickup with { TimingMultiplier = mult };
-        var afterDrop = r.AfterDropoff with { TimingMultiplier = mult };
         int tpick = ServiceTicks(model, MoveKind.PickUp, before, LoadState.Empty, LoadState.Loaded);
         int tdrop = ServiceTicks(model, MoveKind.DropOff, after, LoadState.Loaded, LoadState.Empty);
 
-        // yzc: 段1：终点"虚拟永久窗"在私有草稿里改为"取货停留 Tpick 后离开"，不改全场预约（§3.3 T2 口径）
+        // 段1：终点"虚拟永久窗"在私有草稿里改为"取货停留 Tpick 后离开"，不改全场预约
         var s1 = Search(model, r.RmsId, r.From, r.StartTick, r.Pickup, before, tpick, limit.MaxNodes, true);
         if (s1.Status != TrialStatus.Ok)
-            return new JobTrialResult(s1.Status, 0, tpick, 0, tdrop, 0, r.From, 0, s1.NodesUsed, "段1:" + s1.Reason);
+            return new JobTrialResult(s1.Status, 0, r.From, 0, s1.NodesUsed, "段1:" + s1.Reason);
 
-        // yzc: 段2：起点 = 段1 终点位姿；起点拍 = 段1 到达拍 + Tpick；使用取货后的 Height/Load；合计节点不额外获得隐藏预算
+        // 段2：起点 = 段1 终点位姿；起点拍 = 段1 到达拍 + Tpick；使用取货后的 Height/Load；合计节点不额外获得隐藏预算
         int start2 = s1.ArrivalTick + tpick;
         var s2 = Search(model, r.RmsId, s1.EndPose, start2, r.Dropoff, after with { Axis = s1.EndPose.Axis, FromStandstill = true },
             null, Math.Max(0, limit.MaxNodes - s1.NodesUsed), true);
         int nodes = s1.NodesUsed + s2.NodesUsed;
         if (s2.Status != TrialStatus.Ok)
-            return new JobTrialResult(s2.Status, s1.DurationTicks, tpick, 0, tdrop, 0, s1.EndPose, 0, nodes, "段2:" + s2.Reason);
+            return new JobTrialResult(s2.Status, 0, s1.EndPose, 0, nodes, "段2:" + s2.Reason);
 
-        // yzc: 卸货停留之后车留在终点：段2 的终点永久窗已在 Search(dwell=null) 中校验
+        // 卸货停留之后车留在终点：段2 的终点永久窗已在 Search(dwell=null) 中校验
         double sec(int ticks) => ticks * _snap.TickMs / 1000.0;
         double e = s1.EnergyWh + s2.EnergyWh
                    + EnergyModel.ActionWh(MoveKind.PickUp, LoadState.Empty, sec(tpick), _power)
                    + EnergyModel.ActionWh(MoveKind.DropOff, LoadState.Loaded, sec(tdrop), _power);
-        _ = afterDrop;   // yzc: 卸货后上下文用于后续到桩能耗估算（由策略按 EndPose 另行试算），此处不参与整单时长
         int completion = s2.ArrivalTick + tdrop;
-        return new JobTrialResult(TrialStatus.Ok, s1.DurationTicks, tpick, s2.DurationTicks, tdrop, completion, s2.EndPose, e, nodes);
+        return new JobTrialResult(TrialStatus.Ok, completion, s2.EndPose, e, nodes);
     }
 
     public long? LowerBoundTicks(int rmsId, Pose from, PoseGoal goal, LoadState load)
@@ -262,7 +259,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             var r = _reach.Query(model, from, goal, new MotionContext(from.Axis, v.Context.Height, load, true, v.TimingMultiplier), _snap.NowTick, _snap.TickMs);
             return r.Status == TrialStatus.Ok ? r.DurationTicks : null;
         }
-        // shk：【TCP车辆链路补齐方案 L5】跨层：下界 = 最快一台提升机的乘梯拍数（两条腿的行驶下界取 0，仍是真下界）；不允许换层或无提升机 → 不可达（与改造前口径一致）
+        // 跨层：下界 = 最快一台提升机的乘梯拍数（两条腿的行驶下界取 0，仍是真下界）；不允许换层或无提升机 → 不可达
         if (goal.Layer != from.Layer)
             return CrossLayerLowerBound(model, v.TimingMultiplier, v.Context.Height, load, from.Layer, goal.Layer, from.Axis);
         int hops = Hops(goal.Layer, goal.CellIdx)[from.CellIdx];
@@ -278,10 +275,10 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         if (a is null) return null;
         var before = r.BeforePickup with { TimingMultiplier = v.TimingMultiplier };
         var after = r.AfterPickup with { TimingMultiplier = v.TimingMultiplier };
-        long mid;   // yzc: 载货段下界
+        long mid;   // 载货段下界
         if (r.Dropoff.Layer != r.Pickup.Layer)
         {
-            // shk：【TCP车辆链路补齐方案 L5】取货层 ≠ 卸货层：载货段下界 = 载货车可乘的最快提升机乘梯拍数；无则不可达
+            // 取货层 ≠ 卸货层：载货段下界 = 载货车可乘的最快提升机乘梯拍数；无则不可达
             var cross = CrossLayerLowerBound(model, v.TimingMultiplier, after.Height, LoadState.Loaded, r.Pickup.Layer, r.Dropoff.Layer, TravelAxis.Main);
             if (cross is null) return null;
             mid = cross.Value;
@@ -299,14 +296,14 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
 
     #endregion
 
-    /// <summary>yzc: 取/放货停留拍数：适配器 GetDuration(PickUp/DropOff, ctx)（已含倍率），量化到拍。</summary>
+    /// <summary>取/放货停留拍数：适配器 GetDuration(PickUp/DropOff, ctx)（已含倍率），量化到拍。</summary>
     public int ServiceTicks(IVehicleAdapter model, MoveKind kind, MotionContext ctx, LoadState fromLoad, LoadState toLoad) =>
         Quantize(model.GetDuration(new MoveAction(kind, FromLoad: fromLoad, ToLoad: toLoad), ctx with { FromStandstill = true }), _snap.TickMs);
 
     private IVehicleAdapter Model(string modelId) =>
-        _models.TryGetValue(modelId, out var m) ? m : throw new ArgumentException($"yzc: 未知车型 {modelId}");
+        _models.TryGetValue(modelId, out var m) ? m : throw new ArgumentException($"未知车型 {modelId}");
 
-    // yzc: 单格最小量化耗时（两轴滚动直行取最小），作为启发/下界；量化单调，故为真下界
+    // 单格最小量化耗时（两轴滚动直行取最小），作为启发/下界；量化单调，故为真下界
     private int MinCellTicks(IVehicleAdapter model, double mult, HeightState height, LoadState load)
     {
         int best = int.MaxValue;
@@ -318,7 +315,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         return Math.Max(1, best);
     }
 
-    // yzc: 反向 BFS 跳数（排除墙格）。四向网格无向，跳数作为格距下界；有向/加权/跨层图需改反向 Dijkstra（§3.3 粗筛）
+    // 反向 BFS 跳数（排除墙格）。四向网格无向，跳数作为格距下界；有向/加权/跨层图需改反向 Dijkstra（粗筛）
     private int[] Hops(int layer, int goalCell)
     {
         var k = Key(layer, goalCell);
@@ -356,7 +353,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         var q = new Queue<int>();
         dist[goalCell] = 0;
         q.Enqueue(goalCell);
-        // shk：【TCP车辆链路补齐方案 L5】多层图：格号是全局格号，按本层格号求坐标、邻居只在同层找（层基址 + 本层格号）；单层图层基址为 0，与改造前逐字等价
+        // 图：格号是全局格号，按本层格号求坐标、邻居只在同层找（层基址 + 本层格号）；单层图层基址为 0
         int layerBase = goalCell - _map.LocalOf(goalCell);
         while (q.Count > 0)
         {
@@ -376,7 +373,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         return dist;
     }
 
-    // yzc: [a,b) 内该格是否不与他车投影冲突；冲突时给出最晚的阻塞结束拍（Forever=永久）
+    // [a,b) 内该格是否不与他车投影冲突；冲突时给出最晚的阻塞结束拍（Forever=永久）
     private bool IsFree(int selfRms, int layer, int cell, int a, int b, bool useProjection, out int blockedUntil)
     {
         blockedUntil = a;
@@ -388,7 +385,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         {
             foreach (var w in list)
             {
-                if (w.RmsId == selfRms) continue;   // yzc: 每辆候选车用自己的视图试算（否则起点被自身占用挡住，§3.4 硬约束）
+                if (w.RmsId == selfRms) continue;   // 每辆候选车用自己的视图试算（否则起点被自身占用挡住，硬约束）
                 int to = w.To == Tick.Forever ? Tick.Forever : Tick.AddSaturating(w.To, _snap.MinFollowGapTicks);
                 if (Tick.Overlaps(a, b, w.From, to)) { free = false; blockedUntil = Math.Max(blockedUntil, to); }
             }
@@ -403,12 +400,12 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         public bool Stopped;
         public int T;
         public int Parent = -1;
-        public MoveKind? Kind;     // yzc: 进入本节点的动作（null=起点）
+        public MoveKind? Kind;     // 进入本节点的动作（null=起点）
         public int ActionTicks;
     }
 
     /// <summary>
-    /// yzc: 时空 A*：代价 = 到达拍（最短时长），启发 = 跳数 × 单格最小拍（可采纳）。
+    /// 时空 A*：代价 = 到达拍（最短时长），启发 = 跳数 × 单格最小拍（可采纳）。
     ///      dwell=null：终点须从到达起永久空闲（最终停靠）；dwell=n：终点只需空闲 n 拍（取货停留后离开）。
     ///      节点超限 → Unknown；超出时域/终点被永久占用/静态不可达 → Infeasible（分开记原因）。
     /// </summary>
@@ -416,19 +413,19 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         int? dwell, int maxNodes, bool useProjection)
     {
         _stop.ThrowIfCancellationRequested();
-        // shk：【TCP车辆链路补齐方案 L5】跨层：换层开关为 false 时原样判不可行；为 true 时走 SearchCrossLayer（腿1 + 乘梯 + 腿2，每条腿仍是同层 Search）
+        // 跨层：换层开关为 false 时原样判不可行；为 true 时走 SearchCrossLayer（腿1 + 乘梯 + 腿2，每条腿仍是同层 Search）
         if (goal.Layer != from.Layer)
             return SearchCrossLayer(model, selfRms, from, startTick, goal, baseCtx, dwell, maxNodes, useProjection);
         var hops = Hops(goal.Layer, goal.CellIdx);
         if (hops[from.CellIdx] >= Unreachable)
             return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "拓扑不可达");
-        // yzc: 最终停靠的终点存在他车永久窗（静止他车/他车路线终点/隔离）→ [到达,∞) 必然重叠，确定不可行，不做无效搜索
+        // 最终停靠的终点存在他车永久窗（静止他车/他车路线终点/隔离）→ [到达,∞) 必然重叠，确定不可行，不做无效搜索
         //      取货停留（dwell 有值）时，永久窗已开始则同样不可行
         if (useProjection && FirstForeverStart(selfRms, goal.Layer, goal.CellIdx) is int fs && (dwell is null || fs <= startTick))
             return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "终点被永久占用");
 
         // 别的车从现在起一直停着的格，这次搜索里永远进不去，当墙处理：通路被停车堵死时立刻判不可行，
-        // 不用把整段时域搜完才放弃（原来要算满节点上限）；没堵死时按绕行后的真实距离估算，也少走弯路
+        // 不用把整段时域搜完才放弃；没堵死时按绕行后的真实距离估算，也少走弯路
         if (useProjection && Detour(selfRms, startTick, from, goal) is { } detour)
         {
             hops = detour;
@@ -470,14 +467,14 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
                 return new TrialResult(TrialStatus.Unknown, 0, startTick, from, 0, expanded - 1, "搜索节点预算截断");
             if (cur.T >= horizon) { horizonHit = true; continue; }
 
-            // yzc: 等待 1 拍（只能在停稳状态下等待），占用当前格
+            // 等待 1 拍（只能在停稳状态下等待），占用当前格
             if (cur.Stopped && cur.T < steady && IsFree(selfRms, from.Layer, cur.Cell, cur.T, cur.T + 1, useProjection, out _))
                 Push(new Node { Cell = cur.Cell, Axis = cur.Axis, Stopped = true, T = cur.T + 1, Parent = idx, Kind = MoveKind.Wait, ActionTicks = 1 });
 
             var ctx = baseCtx with { Axis = cur.Axis, FromStandstill = cur.Stopped };
             foreach (var opt in model.Expand(_map, pose, ctx))
             {
-                // shk：【TCP车辆链路补齐方案 L5】同层搜索不乘梯：车在提升机口时模型会给出 ChangeLayer 邻居（别层格），这里跳过，换层只由 SearchCrossLayer 显式组合；无提升机的地图不会走到这行
+                // 同层搜索不乘梯：车在提升机口时模型会给出 ChangeLayer 邻居（别层格），这里跳过，换层只由 SearchCrossLayer 显式组合；无提升机的地图不会走到这行
                 if (opt.Action.Kind == MoveKind.ChangeLayer || opt.Next.Layer != from.Layer) continue;
                 foreach (bool stop in new[] { true, false })
                 {
@@ -496,7 +493,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             horizonHit ? "时域内无无冲突路线（暂被占）" : "无路线");
     }
 
-    // shk：【TCP车辆链路补齐方案 L5】起点层 → 目标层的"乘梯选项"（起点层提升机成员格、目标层出口位姿、乘梯拍数）。
+    // 起点层 → 目标层的"乘梯选项"（起点层提升机成员格、目标层出口位姿、乘梯拍数）。
     //      只考虑成员格同时覆盖起点层与目标层的提升机（SiteMap.Facilities 里 Kind == Lift）；乘梯动作一律让车型 Expand 在成员格上展开，
     //      只取 ChangeLayer 且落在目标层的邻居：载货车遇到"不能载载货车"的提升机（CarriesLoaded=false）时模型不产生该邻居，自然被排除，这里不另判。
     //      乘梯拍数 = Quantize(GetDuration(ChangeLayer))：动作的 FixedSec = FixedSec + 层差 × SecPerLayer 已由模型按提升机参数算好（不乘单车倍率），
@@ -515,7 +512,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             {
                 if (c.Layer != fromLayer) continue;
                 int s = _map.GlobalOf(fromLayer, c.CellIdx);
-                if (!seen.Add(s)) continue;   // yzc: 同一成员格只展开一次（多台提升机共用同一格时 Expand 会一并给出各自的选项）
+                if (!seen.Add(s)) continue;   // 同一成员格只展开一次（多台提升机共用同一格时 Expand 会一并给出各自的选项）
                 foreach (var opt in model.Expand(_map, new Pose(fromLayer, s, axis), ctx))
                 {
                     if (opt.Action.Kind != MoveKind.ChangeLayer || opt.Next.Layer != toLayer) continue;
@@ -526,7 +523,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         return rides;
     }
 
-    // shk：【TCP车辆链路补齐方案 L5】跨层时间下界：最快一次乘梯拍数（两条腿的行驶下界取 0，仍是真下界）；不允许换层或没有可乘提升机 → null（不可达）
+    // 跨层时间下界：最快一次乘梯拍数（两条腿的行驶下界取 0，仍是真下界）；不允许换层或没有可乘提升机 → null（不可达）
     private long? CrossLayerLowerBound(IVehicleAdapter model, double mult, HeightState height, LoadState load, int fromLayer, int toLayer, TravelAxis axis)
     {
         if (!_allowChangeLayer) return null;
@@ -535,7 +532,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
     }
 
     /// <summary>
-    /// shk：【TCP车辆链路补齐方案 L5】跨层试算：对每台同时服务起点层与目标层的提升机（每个起点层成员格 × 模型给出的出口），
+    /// 跨层试算：对每台同时服务起点层与目标层的提升机（每个起点层成员格 × 模型给出的出口），
     ///      总时长 = 腿1（起点 → 起点层成员格，按途经停留：成员格只需空闲乘梯那么多拍）+ 乘梯拍数 + 腿2（目标层出口格 → 目标，起始拍 = 腿1 到达拍 + 乘梯拍数，终点语义沿用 dwell）；
     ///      取到达拍最小的方案，并列取先枚举到的（确定性）。每条腿都是同层 Search，节点预算合计共用（不额外获得隐藏预算）。
     ///      任一腿不可行则该方案不可行；全部不可行 → Infeasible；有腿被节点预算截断且没有可行方案 → Unknown（不当作不可行）。
@@ -545,7 +542,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         int? dwell, int maxNodes, bool useProjection)
     {
         if (!_allowChangeLayer)
-            return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "跨层未实现（AllowChangeLayer=false，§5）");
+            return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "跨层未实现（AllowChangeLayer=false）");
         var rides = LiftRides(model, baseCtx, from.Layer, goal.Layer, from.Axis);
         if (rides.Count == 0)
             return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "跨层：无可用提升机");
@@ -554,7 +551,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         bool unknown = false;
         string lastReason = "跨层：某腿不可达";
         TrialResult? best = null;
-        var leg1Cache = new Dictionary<(int Cell, int Ride), TrialResult>();   // yzc: 同一成员格 + 同一乘梯拍数的腿1结果相同，只搜一次
+        var leg1Cache = new Dictionary<(int Cell, int Ride), TrialResult>();   // 同一成员格 + 同一乘梯拍数的腿1结果相同，只搜一次
         foreach (var (startCell, exit, rideTicks) in rides)
         {
             if (maxNodes - used <= 0) { unknown = true; break; }
@@ -568,8 +565,8 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             if (l1.Status != TrialStatus.Ok) { lastReason = "跨层：腿1不可达（" + l1.Reason + "）"; continue; }
 
             int start2 = Tick.AddSaturating(l1.ArrivalTick, rideTicks);
-            if (best is not null && start2 >= best.ArrivalTick) continue;   // yzc: 腿2 至少 0 拍，已不可能更快
-            var pose2 = new Pose(goal.Layer, exit.CellIdx, l1.EndPose.Axis);   // yzc: 换层不换轴
+            if (best is not null && start2 >= best.ArrivalTick) continue;   // 腿2 至少 0 拍，已不可能更快
+            var pose2 = new Pose(goal.Layer, exit.CellIdx, l1.EndPose.Axis);   // 换层不换轴
             var l2 = Search(model, selfRms, pose2, start2, goal, baseCtx with { Axis = pose2.Axis, FromStandstill = true }, dwell,
                 Math.Max(0, maxNodes - used), useProjection);
             used += l2.NodesUsed;

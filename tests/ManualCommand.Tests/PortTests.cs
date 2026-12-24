@@ -38,7 +38,7 @@ static class PortTests
         check(InOutTurn.Parse("2:1") == (2, 1) && InOutTurn.Parse(" 1 : 1 ") == (1, 1), "出入库比例：正确写法");
         check(new[] { null, "", "1", "0:1", "a:b", "1:2:3" }.All(x => InOutTurn.Parse(x) is null), "出入库比例：写错当没配");
         var t0 = new DateTime(2026, 12, 21);
-        StrategyJob Job(string id, JobFlow flow, int priority = 0, bool ready = true) => new(id, 1, new PoseGoal(1, 1), new PoseGoal(1, 2), priority, t0, null, 1, JobStatus.New, new JobRequirement(), PreconditionsMet: ready, Flow: flow);
+        StrategyJob Job(string id, JobFlow flow, int priority = 0, bool ready = true) => new(id, 1, new PoseGoal(1, 1), new PoseGoal(1, 2), priority, t0, 1, JobStatus.New, PreconditionsMet: ready, Flow: flow);
         string Order((int, int) ratio, InOutTurn turn, params StrategyJob[] jobs) =>
             string.Concat(InOutTurn.Order(jobs, ratio, new Dictionary<int, InOutTurn> { [1] = turn }).Select(j => j.JobId));
         StrategyJob I(string id) => Job(id, JobFlow.In);

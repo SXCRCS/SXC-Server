@@ -440,7 +440,7 @@ static class EvasionTests
             await s.UntilAsync(() => s.Cell(1) == At(cancel ? 4 : 1, 4));
             if (cancel)
             {
-                await s.Runtime.ManualAsync(new ManualCommand.CancelRoute(1, CancelMode.FinishCurrentSegment));
+                await s.Runtime.ManualAsync(new ManualCommand.CancelRoute(1));
                 await s.UntilAsync(() => s.GrantWalked(1), 15);   // 已放行的格照走，走完停下，不报停在哪
             }
             s.Hold.Add(1);
@@ -481,7 +481,7 @@ static class EvasionTests
             await s.UntilAsync(() => false, 2);
             string what = byHand ? "界面取消路线" : "取消作业";
             string? note = null;
-            if (byHand) note = (await s.Runtime.ManualAsync(new ManualCommand.CancelRoute(1, CancelMode.FinishCurrentSegment))).Message;
+            if (byHand) note = (await s.Runtime.ManualAsync(new ManualCommand.CancelRoute(1))).Message;
             else check(!await s.Runtime.CloseClaimAsync("J1", 1), "取消作业：车在层间线里，回答还没取消完");
             await s.UntilAsync(() => false, 2);
             var v = (await s.Runtime.QueryAsync()).Vehicles.Single();
@@ -1420,7 +1420,7 @@ static class EvasionTests
             _telemetry = new TelemetryStore();
             var cfg = StrategyConfig.Default(_map.ConfigVersion);
             if (charging is not null) cfg = cfg with { Charging = charging with { MaxQueueLength = 0 } };
-            var builder = new StrategySnapshotBuilder("s", Runtime, _map, () => cfg, _store, _telemetry, [], _charger is int c ? [new ChargerConfig("C1", 1, c, TravelAxis.Main)] : [], () => _clock.UtcNow, Runtime.UtcOfTick(0));
+            var builder = new StrategySnapshotBuilder("s", Runtime, _map, () => cfg, _store, _telemetry, [], _charger is int c ? [new ChargerConfig("C1", 1, c, TravelAxis.Main)] : [], () => _clock.UtcNow);
             _co = new DispatchCoordinator("s", cfg, _map, new Dictionary<string, IVehicleAdapter> { ["m"] = new FourWayModelAdapter("m") }, _store, gateway, builder,
                 new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { OneWay = oneWay ?? [], TasksOfJob = TasksAsync };
             return (_store, _co);

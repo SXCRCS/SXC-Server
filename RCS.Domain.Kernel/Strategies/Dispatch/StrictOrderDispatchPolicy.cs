@@ -7,14 +7,12 @@ using Kean.Domain.Kernel.Strategies.Execution;
 using Kean.Domain.Kernel.Strategies.Rules;
 using Kean.Domain.Kernel.Strategies.Snapshot;
 using Kean.Domain.Kernel.Strategies.Trial;
-// shk：迁自 kernel-demo Scheduling.Strategies/Dispatch/StrictOrderDispatchPolicy.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies.Dispatch，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
-using System.Diagnostics;
 
 namespace Kean.Domain.Kernel.Strategies.Dispatch;
 
 /// <summary>
-/// yzc: 策略规格 §3 —— 默认派车策略 StrictOrder + MinSumCost（纯函数，无 I/O、不读壁钟/随机数）。
-///      流程（§3.4）：
+/// 默认派车策略 StrictOrder + MinSumCost（纯函数，无 I/O、不读壁钟/随机数）。
+///      流程：
 ///      ① 候选车硬过滤 + 作业准入（本层有车能做的单优先，见 OrderJobs）：按排队顺序一批一批看，车都配上就停；派不了的单不占 MaxJobsScanned；
 ///      ② 每行按时间下界初筛 K 车 → 两段时空整单试算（PlanJob）→ 电量硬项 → 只把 Ok 对连边；
 ///      ③ 第一级增广选行（保序），可选一次扩 K（Hall 瓶颈交替可达行集合）；
@@ -29,46 +27,41 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
     {
         public required StrategyJob Job;
         public (IReadOnlyList<int> Vehicles, bool Quarantined, string? Text) Held = (Array.Empty<int>(), false, null);   // 起终点被谁占住
-        public readonly List<(int Col, long Lb)> Ranked = new();   // yzc: 按 (LB, RmsId) 排好的可试候选
-        public SkipReason? FilterReason;                            // yzc: 无候选时的原因
-        public int Tried;                                           // yzc: Ranked 中已安排试算的前缀长度
+        public readonly List<(int Col, long Lb)> Ranked = new();   // 按 (LB, RmsId) 排好的可试候选
+        public SkipReason? FilterReason;                            // 无候选时的原因
+        public int Tried;                                           // Ranked 中已安排试算的前缀长度
         public bool AnyUnknown, AnyEnergyFail, AnyUntriedBudget, AnyInfeasible;
         public string? FullText;                                    // 有车能做但要去的层车数已到上限
+        public int Untried => Ranked.Count - Tried;                 // 粗筛 K 之外没查的车
     }
 
     private sealed record Trial(int Row, int Col);
 
     public AssignmentResult Assign(StrategySnapshot snap, ITrialPlanner planner, DispatchBudget budget)
     {
-        string hash = InputHasher.Hash(snap, _cfg);
-        // yzc: Budget 与调用参数必须一致，否则拒绝该轮（§2）；配置版本不符同样整轮作废
-        if (budget != snap.Budget) return Reject(hash, "快照 Budget 与调用参数不一致");
-        if (snap.ConfigVersion != _cfg.Version) return Reject(hash, $"ConfigVersion 不符：快照 {snap.ConfigVersion} / 策略 {_cfg.Version}");
-        if (snap.RunState != SiteRunState.Running) return Reject(hash, $"场地 {snap.RunState}，不派车");
+        // Budget 与调用参数必须一致，否则拒绝该轮；配置版本不符同样整轮作废
+        if (budget != snap.Budget) return Reject("快照 Budget 与调用参数不一致");
+        if (snap.ConfigVersion != _cfg.Version) return Reject($"ConfigVersion 不符：快照 {snap.ConfigVersion} / 策略 {_cfg.Version}");
+        if (snap.RunState != SiteRunState.Running) return Reject($"场地 {snap.RunState}，不派车");
 
         var d = _cfg.Dispatch;
-        var sw = Stopwatch.StartNew();
-        bool deterministic = true;
 
-        // ---------- ① 候选车硬过滤（§3.2，任一不满足即不进矩阵，不是罚分）----------
+        // ---------- ① 候选车硬过滤（任一不满足即不进矩阵，不是罚分）----------
         var vehicles = snap.Vehicles.Where(IsCandidate).OrderBy(v => v.RmsId).ToList();
         var energy = vehicles.ToDictionary(v => v.RmsId, v => EnergyEstimator.Of(v, snap, _cfg.Charging));
 
         // ---------- ① 作业准入（按作业键：优先级降序 → OrderTimeUtc 升序 → JobId）----------
         var endpoints = new EndpointOccupancy(snap);
         var capacity = new LayerCapacity(snap, _cfg.Layer);
+        // 不频繁换层（用户 2026-12-23 定）：单子那一层有车能干活，或者车一走本层就没车了，单都先等满 CrossLayerWaitSec 秒再跨层派
+        var able = snap.Vehicles.Where(v => Rules.DispatchEligibility.CanWork(v, EnergyEstimator.Of(v, snap, _cfg.Charging).SocPercent, _cfg.Charging)).GroupBy(Rules.DispatchEligibility.FinalLayer).ToDictionary(g => g.Key, g => g.Count());
+        bool Stays(StrategyJob j, StrategyVehicle v, IReadOnlyDictionary<int, int> able) => _cfg.Layer.CrossLayerWaitSec > 0 && v.Pose.Layer != j.Pickup.Layer && (snap.NowUtc - j.OrderTimeUtc).TotalSeconds < _cfg.Layer.CrossLayerWaitSec
+            && (able.GetValueOrDefault(j.Pickup.Layer) > 0 || able.GetValueOrDefault(v.Pose.Layer) <= 1);
         var (ordered, last) = OrderJobs(snap, vehicles, energy, endpoints);
         if (d.InOutRatio is { } ratio) ordered = InOutTurn.Order(ordered, ratio, snap.InOut, last);
         var skipped = new List<SkippedJob>();
         var rows = new List<Row>();
         var scannedIds = new List<string>();
-        var spSeen = new HashSet<string>(StringComparer.Ordinal);
-        // yzc: 已有活动认领的服务点键（同货物双取拒绝，ST-18）
-        foreach (var j in snap.Jobs)
-            if (j.ServicePointKey is not null && j.Status is not (JobStatus.New or JobStatus.Completed or JobStatus.Cancelled))
-                spSeen.Add(j.ServicePointKey);
-        var portUsed = new Dictionary<string, int>(StringComparer.Ordinal);
-        var lanes = snap.Lanes.ToDictionary(l => l.LaneId);
         bool scanTruncated = false;
         int trialsUsed = 0, cursor = 0, evaluated = 0;
 
@@ -83,20 +76,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                 var job = ordered[cursor++];
                 scannedIds.Add(job.JobId);
                 if (!job.PreconditionsMet) { skipped.Add(new SkippedJob(job.JobId, SkipReason.PreconditionNotMet)); continue; }
-                if (job.ServicePointKey is not null && spSeen.Contains(job.ServicePointKey))
-                { skipped.Add(new SkippedJob(job.JobId, SkipReason.ServicePointBusy, job.ServicePointKey)); continue; }
-                if (job.PortKey is not null)
-                {
-                    int remain = snap.PortRemaining.TryGetValue(job.PortKey, out var left) ? left : int.MaxValue;
-                    if (portUsed.GetValueOrDefault(job.PortKey) >= remain)
-                    { skipped.Add(new SkippedJob(job.JobId, SkipReason.PortFull, job.PortKey)); continue; }
-                }
-                // yzc: 【章节12-Shk-策略模块】§3.2 巷道准入不做派车期容量限制：同一巷道可同时准入多单，冲突交执行期方向锁 / 判据①（ST-25）
-
-                // yzc: 准入不刷新 OrderTimeUtc；被跳过的作业保持原位置下一轮按原键参与
-                if (job.ServicePointKey is not null) spSeen.Add(job.ServicePointKey);
-                if (job.PortKey is not null) portUsed[job.PortKey] = portUsed.GetValueOrDefault(job.PortKey) + 1;
-
+                // 准入不刷新 OrderTimeUtc；被跳过的作业保持原位置下一轮按原键参与
                 // ---------- ② 边级过滤 + 时间下界排序（粗筛）----------
                 var row = new Row { Job = job, Held = endpoints.Of(job.Pickup, job.Dropoff) };
                 rows.Add(row);
@@ -106,15 +86,16 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                     var v = vehicles[ci];
                     var why = EdgeFilter(job, v, energy[v.RmsId]);
                     if (why is not null) { reasons.Add(why.Value); continue; }
+                    if (Stays(job, v, able)) { reasons.Add(SkipReason.LayerChangeHeld); continue; }
                     if (capacity.FullLayer(v.RmsId, LayersOf(job)) is int full) { reasons.Add(SkipReason.LayerFull); row.FullText = capacity.Text(full); continue; }
                     // 起终点被别的车占住：除占位车自己外谁去都不可行，不进试算（占位车自己能接就由它接）
                     if (row.Held.Quarantined || row.Held.Vehicles.Any(r => r != v.RmsId)) { reasons.Add(SkipReason.EndpointOccupied); continue; }
                     var lb = planner.JobLowerBoundTicks(Request(snap, job, v));
-                    if (lb is null) { reasons.Add(SkipReason.Infeasible); continue; }   // yzc: 拓扑确定不可达
+                    if (lb is null) { reasons.Add(SkipReason.Infeasible); continue; }   // 拓扑确定不可达
                     row.Ranked.Add((ci, lb.Value));
                 }
                 if (row.Ranked.Count == 0) { row.FilterReason = MostSpecific(reasons); continue; }
-                // yzc: 平局 RmsId（列下标即 RmsId 升序）
+                // 平局 RmsId（列下标即 RmsId 升序）
                 row.Ranked.Sort((a, b) => a.Lb != b.Lb ? a.Lb.CompareTo(b.Lb) : a.Col.CompareTo(b.Col));
                 evaluated++;
                 added.Add(rows.Count - 1);
@@ -125,27 +106,16 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         // ---------- ② 两段时空试算（预算：试算次数 / 单次节点 / 轮内展开总量）----------
         long expansionsUsed = 0;
         var edges = new List<MatchEdge>();
-        var edgeInfo = new Dictionary<(int, int), (JobTrialResult Trial, AssignmentCost Cost)>();
 
         void RunTrials(List<Trial> plan)
         {
             if (plan.Count == 0) return;
-            // yzc: 确定性配额：先按行键/车号划定每次试算的节点上限再启动，结果与并行度无关（ST-5）
+            // 确定性配额：先按行键/车号划定每次试算的节点上限再启动，结果与并行度无关
             long remainingExp = budget.MaxPlanningExpansions - expansionsUsed;
             int quota = (int)Math.Min(budget.SearchNodeLimit, Math.Max(0, remainingExp / plan.Count));
             var results = new JobTrialResult[plan.Count];
             var po = new ParallelOptions { MaxDegreeOfParallelism = d.Parallelism };
-            Parallel.For(0, plan.Count, po, i =>
-            {
-                var t = plan[i];
-                // yzc: ms 急停：只作急停并标"非确定"（§3 边界 3）
-                if (budget.EmergencyStopMs > 0 && sw.ElapsedMilliseconds > budget.EmergencyStopMs)
-                {
-                    results[i] = new JobTrialResult(TrialStatus.Unknown, 0, 0, 0, 0, 0, vehicles[t.Col].Pose, 0, 0, "急停");
-                    return;
-                }
-                results[i] = TrialOne(snap, planner, rows[t.Row].Job, vehicles[t.Col], quota);
-            });
+            Parallel.For(0, plan.Count, po, i => results[i] = planner.PlanJob(Request(snap, rows[plan[i].Row].Job, vehicles[plan[i].Col]), new SearchLimit(quota)));
             for (int i = 0; i < plan.Count; i++)
             {
                 var t = plan[i];
@@ -153,18 +123,16 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                 trialsUsed++;
                 expansionsUsed += res.NodesUsed;
                 var row = rows[t.Row];
-                if (res.Reason == "急停") deterministic = false;
                 switch (res.Status)
                 {
-                    case TrialStatus.Unknown: row.AnyUnknown = true; continue;   // yzc: Unknown 不入图，也不得用估算冒充
+                    case TrialStatus.Unknown: row.AnyUnknown = true; continue;   // Unknown 不入图，也不得用估算冒充
                     case TrialStatus.Infeasible: row.AnyInfeasible = true; continue;
                 }
                 var v = vehicles[t.Col];
-                // yzc: 电量硬项（§3.3）：Eavail ≥ k×(Ejob + E终点到桩 + E排队上界) + E保底；否则不连边
-                if (!EnergyOk(snap, planner, v, energy[v.RmsId], res, out _)) { row.AnyEnergyFail = true; continue; }
-                var cost = Cost(snap, row.Job, v, energy[v.RmsId], res, lanes);
-                edges.Add(new MatchEdge(t.Row, t.Col, cost.Total));
-                edgeInfo[(t.Row, t.Col)] = (res, cost);
+                // 电量硬项：Eavail ≥ k×(Ejob + E终点到桩 + E排队上界) + E保底；否则不连边
+                if (!EnergyOk(snap, planner, v, energy[v.RmsId], res)) { row.AnyEnergyFail = true; continue; }
+                // 代价 = 从现在到做完要几拍
+                edges.Add(new MatchEdge(t.Row, t.Col, (long)res.CompletionTick - snap.NowTick));
             }
         }
 
@@ -172,9 +140,9 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         // 选行按行序贪心：车都配上以后，后面的单不可能再入选，也不影响前面的结果，所以不用看完所有单
         var ops = new OperationCounter(budget.MaxMatchingOperations);
         var sel = new RowSelectionResult(Array.Empty<int>(), new Dictionary<int, int>(), true, null);
-        var colOrder = Enumerable.Range(0, vehicles.Count).ToList();   // yzc: 列已按 RmsId 升序
+        var colOrder = Enumerable.Range(0, vehicles.Count).ToList();   // 列已按 RmsId 升序
         bool expandedK = false;
-        CostAssignmentResult level2;
+        IReadOnlyDictionary<int, int> level2;
         while (true)
         {
             while (sel.SelectionComplete && sel.SelectedRows.Count < vehicles.Count)
@@ -193,7 +161,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                 sel = RowSelector.Select(rows.Count, vehicles.Count, edges, ops);
             }
 
-            // yzc: 扩 K（KMax>K 才启用，默认关闭）：从失败行的交替可达行集合 H 补试，增边后从首行重跑第一级；最多一次扩展轮
+            // 扩 K（KMax>K 才启用，默认关闭）：从失败行的交替可达行集合 H 补试，增边后从首行重跑第一级；最多一次扩展轮
             if (!expandedK && d.KMax > d.K && sel.SelectionComplete && vehicles.Count > sel.Matching.Count)
             {
                 var selectedSet = sel.SelectedRows.ToHashSet();
@@ -220,45 +188,49 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
 
             // ---------- ④ 第二级：矩形最小 Σ 代价覆盖 ----------
             level2 = sel.SelectedRows.Count == 0
-                ? new CostAssignmentResult(new Dictionary<int, int>(), 0, true, true)
+                ? new Dictionary<int, int>()
                 : MinCostAssigner.Solve(sel.SelectedRows, colOrder, edges, sel.Matching, ops);
             // 超员时每次至少去掉一条边，去掉后空出来的车接着往后看单，所以循环必定结束
-            if (!TrimOverfull(level2.Assignment)) break;
+            if (!TrimOverfull(level2)) break;
             sel = RowSelector.Select(rows.Count, vehicles.Count, edges, ops);
         }
 
-        // 这一轮进某层的车超过剩余名额：按作业键序留下名额以内的，该层其余进层的边去掉；有超员返回 true
+        // 这一轮进某层的车超过剩余名额，或者几台车一起走把一层走空、一起去同一层：按作业键序留下合规的，其余的边去掉；有去掉的返回 true
         bool TrimOverfull(IReadOnlyDictionary<int, int> assignment)
         {
             var cap = new LayerCapacity(snap, _cfg.Layer);
             var kept = new HashSet<(int Row, int Col)>();
             var over = new HashSet<int>();
+            var staff = new Dictionary<int, int>(able);
             foreach (var (r, c) in assignment.OrderBy(x => x.Key))
             {
                 var layers = LayersOf(rows[r].Job);
-                if (cap.FullLayer(vehicles[c].RmsId, layers) is int full) { over.Add(full); rows[r].FullText = cap.Text(full); }
-                else { cap.Enter(vehicles[c].RmsId, layers); kept.Add((r, c)); }
+                if (cap.FullLayer(vehicles[c].RmsId, layers) is int full) { over.Add(full); rows[r].FullText = cap.Text(full); continue; }
+                if (Stays(rows[r].Job, vehicles[c], staff)) continue;
+                cap.Enter(vehicles[c].RmsId, layers);
+                kept.Add((r, c));
+                if (vehicles[c].Pose.Layer == rows[r].Job.Dropoff.Layer) continue;
+                staff[vehicles[c].Pose.Layer] = staff.GetValueOrDefault(vehicles[c].Pose.Layer) - 1;
+                staff[rows[r].Job.Dropoff.Layer] = staff.GetValueOrDefault(rows[r].Job.Dropoff.Layer) + 1;
             }
-            if (over.Count == 0) return false;
+            if (kept.Count == assignment.Count) return false;
+            edges.RemoveAll(e => !kept.Contains((e.Row, e.Col)) && Stays(rows[e.Row].Job, vehicles[e.Col], staff));
             edges.RemoveAll(e => !kept.Contains((e.Row, e.Col)) && LayersOf(rows[e.Row].Job).Any(l => over.Contains(l) && vehicles[e.Col].Pose.Layer != l));
             return true;
         }
 
         // ---------- ⑤ 输出 ----------
         var assignments = new List<Assignment>();
-        foreach (var (ri, ci) in level2.Assignment)
+        foreach (var (ri, ci) in level2)
         {
-            var (trial, cost) = edgeInfo[(ri, ci)];
             var job = rows[ri].Job;
             var v = vehicles[ci];
-            assignments.Add(new Assignment(job.JobId, job.Segment, v.RmsId, cost.Total, trial.CompletionTick, cost,
-                new AssignmentBasis(snap.BuildId, snap.ConfigVersion, v.Generation, job.Version),
-                job.Priority, job.OrderTimeUtc, trial.EnergyWh));
+            assignments.Add(new Assignment(job.JobId, job.Segment, v.RmsId, new AssignmentBasis(snap.BuildId, snap.ConfigVersion, v.Generation, job.Version), job.Priority, job.OrderTimeUtc));
         }
-        // yzc: 提交/让行/牺牲车统一用（优先级降序、OrderTimeUtc 升序、RmsId 升序）
+        // 提交/让行/牺牲车统一用（优先级降序、OrderTimeUtc 升序、RmsId 升序）
         assignments = assignments.OrderByDescending(a => a.Priority).ThenBy(a => a.OrderTimeUtc).ThenBy(a => a.RmsId).ToList();
 
-        var assignedRows = level2.Assignment.Keys.ToHashSet();
+        var assignedRows = level2.Keys.ToHashSet();
         bool anyIncompleteRow = false;
         var rowsWithEdge = edges.Select(e => e.Row).ToHashSet();
         for (int ri = 0; ri < rows.Count; ri++)
@@ -266,33 +238,34 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
             if (assignedRows.Contains(ri)) continue;
             var row = rows[ri];
             bool hasEdge = rowsWithEdge.Contains(ri);
-            bool untriedBeyondK = row.Ranked.Count > row.Tried;   // yzc: 粗筛外未查
-            if (row.AnyUnknown || row.AnyUntriedBudget || untriedBeyondK) anyIncompleteRow = true;
-            SkipReason reason =
-                row.FilterReason is SkipReason fr ? fr
-                : !hasEdge && row.FullText is not null ? SkipReason.LayerFull
-                : hasEdge ? (sel.StoppedAtRow is int stop && ri >= stop ? SkipReason.MatchingBudgetExhausted : SkipReason.NotSelected)
-                : row.AnyUntriedBudget ? SkipReason.TrialBudgetExhausted
-                : row.AnyUnknown ? SkipReason.TrialUnknown
-                : row.AnyEnergyFail ? SkipReason.EnergyInsufficient
-                : SkipReason.Infeasible;
-            var detail = new[] { row.Held.Text, reason == SkipReason.LayerFull ? row.FullText : null, untriedBeyondK ? $"K 外未查 {row.Ranked.Count - row.Tried} 车" : null }.Where(x => x is not null).ToList();
-            skipped.Add(new SkippedJob(row.Job.JobId, reason, detail.Count == 0 ? null : string.Join("；", detail), row.Held.Text is null ? null : row.Held.Vehicles));
+            if (row.AnyUnknown || row.AnyUntriedBudget || row.Untried > 0) anyIncompleteRow = true;
+            skipped.Add(SkipOf(row, hasEdge, sel.StoppedAtRow is int stop && ri >= stop));
         }
 
-        bool selectionComplete = sel.SelectionComplete;
-        bool isComplete = !scanTruncated && !anyIncompleteRow && selectionComplete && deterministic;
-        var graphHash = InputHasher.Sha(string.Join(";", edges.OrderBy(e => e.Row).ThenBy(e => e.Col).Select(e => $"{e.Row}-{e.Col}:{e.Cost}")));
-        var scope = new MatchingScope(scannedIds, sel.SelectedRows.Select(r => rows[r].Job.JobId).ToList(),
-            vehicles.Select(v => v.RmsId).ToList(), graphHash);
-        return new AssignmentResult(assignments, skipped, isComplete, selectionComplete,
-            selectionComplete && level2.CostOptimal, scope, trialsUsed, expansionsUsed, ops.Used, hash, deterministic, NotReached: ordered.Count - cursor);
+        bool isComplete = !scanTruncated && !anyIncompleteRow && sel.SelectionComplete;
+        var scope = new MatchingScope(scannedIds, vehicles.Select(v => v.RmsId).ToList());
+        return new AssignmentResult(assignments, skipped, isComplete, scope, trialsUsed, expansionsUsed, NotReached: ordered.Count - cursor);
     }
 
-    #region 过滤 / 试算 / 代价
+    /// <summary>这一行没派出去的原因和说明；stopped = 配对运算超预算，停在它前面</summary>
+    private static SkippedJob SkipOf(Row row, bool hasEdge, bool stopped)
+    {
+        SkipReason reason =
+            row.FilterReason is SkipReason fr ? fr
+            : hasEdge ? (stopped ? SkipReason.MatchingBudgetExhausted : SkipReason.NotSelected)
+            : row.FullText is not null ? SkipReason.LayerFull
+            : row.AnyUntriedBudget ? SkipReason.TrialBudgetExhausted
+            : row.AnyUnknown ? SkipReason.TrialUnknown
+            : row.AnyEnergyFail ? SkipReason.EnergyInsufficient
+            : SkipReason.Infeasible;
+        var detail = new[] { row.Held.Text, reason == SkipReason.LayerFull ? row.FullText : null, row.Untried > 0 ? $"K 外未查 {row.Untried} 车" : null }.Where(x => x is not null).ToList();
+        return new SkippedJob(row.Job.JobId, reason, detail.Count == 0 ? null : string.Join("；", detail), row.Held.Text is null ? null : row.Held.Vehicles);
+    }
 
-    /// <summary>yzc: 候选车硬过滤（§3.2）：场地 Running 已在入口判；车 Idle、无路线/排队/续程/取消/下发未知；无活动认领。</summary>
-    // yzc: 【章节12-Shk-策略模块】E-12：候选口径唯一映射（与快照 Blocks / 置脏签名同源）
+    #region 过滤 / 试算
+
+    /// <summary>候选车硬过滤：场地 Running 已在入口判；车 Idle、无路线/排队/续程/取消/下发未知；无活动认领。</summary>
+    // 候选口径唯一映射（与快照 Blocks / 置脏签名同源）
     private static bool IsCandidate(StrategyVehicle v) => Rules.DispatchEligibility.IsCandidate(v);
 
     private static int[] LayersOf(StrategyJob job) =>
@@ -308,7 +281,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
     private (List<StrategyJob> Jobs, IReadOnlySet<string> Last) OrderJobs(StrategySnapshot snap, List<StrategyVehicle> vehicles, IReadOnlyDictionary<int, EnergyEstimator.Available> energy, EndpointOccupancy endpoints)
     {
         var ordered = snap.Jobs
-            .Where(j => j.Status == JobStatus.New && j.Segment == 1)   // yzc: 段2续派不是新作业，不重新指派
+            .Where(j => j.Status == JobStatus.New && j.Segment == 1)   // 段2续派不是新作业，不重新指派
             .OrderByDescending(j => j.Priority).ThenBy(j => j.OrderTimeUtc).ThenBy(j => j.JobId, StringComparer.Ordinal)
             .ToList();
         int delay = _cfg.Layer.AllowChangeLayer ? _cfg.Layer.CrossLayerOrderDelaySec : 0;
@@ -337,23 +310,20 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
     {
         if (job.Barred?.Contains(v.RmsId) == true) return SkipReason.Jammed;
         var cap = v.Capability;
-        if (job.Requirement.LoadKg > cap.MaxLoadKg) return SkipReason.CapabilityMismatch;
-        if (job.Requirement.ForkKind is not null && cap.ForkKind is not null && job.Requirement.ForkKind != cap.ForkKind) return SkipReason.CapabilityMismatch;
         if (cap.ReachableLayers is not null && (!cap.ReachableLayers.Contains(job.Pickup.Layer) || !cap.ReachableLayers.Contains(job.Dropoff.Layer)))
             return SkipReason.CapabilityMismatch;
-        // yzc: AllowChangeLayer=false 是展开硬过滤（§5.3）；跨层偏好绝不降级成硬过滤，但开关本身是硬的
+        // AllowChangeLayer=false 是展开硬过滤；跨层偏好绝不降级成硬过滤，但开关本身是硬的
         if (!_cfg.Layer.AllowChangeLayer && (v.Pose.Layer != job.Pickup.Layer || job.Pickup.Layer != job.Dropoff.Layer))
             return SkipReason.LayerChangeForbidden;
-        if (_cfg.Charging.Enabled && e.Wh is null) return SkipReason.EnergyUnknown;   // yzc: 遥测未知生产默认不派新单
+        if (_cfg.Charging.Enabled && e.Wh is null) return SkipReason.EnergyUnknown;   // 遥测未知生产默认不派新单
         if (_cfg.Charging.Enabled && e.SocPercent < _cfg.Charging.ChargeThreshold) return SkipReason.EnergyInsufficient;   // 低电量线以下不派新任务，等充电
-        // yzc: 【章节12-Shk-策略模块】巷道不是边级硬过滤（§3.2/ST-25），只在 Cost 里加 LaneCongestionPenalty 软项
         return null;
     }
 
     private static SkipReason MostSpecific(List<SkipReason> reasons)
     {
-        // yzc: 多车各自原因不同时，取"最接近可行"的原因，便于业务判断留池等待
-        foreach (var r in new[] { SkipReason.EndpointOccupied, SkipReason.LayerFull, SkipReason.EnergyUnknown, SkipReason.EnergyInsufficient, SkipReason.Jammed, SkipReason.Infeasible,
+        // 多车各自原因不同时，取"最接近可行"的原因，便于业务判断留池等待
+        foreach (var r in new[] { SkipReason.EndpointOccupied, SkipReason.LayerFull, SkipReason.LayerChangeHeld, SkipReason.EnergyUnknown, SkipReason.EnergyInsufficient, SkipReason.Jammed, SkipReason.Infeasible,
                      SkipReason.LayerChangeForbidden, SkipReason.CapabilityMismatch })
             if (reasons.Contains(r)) return r;
         return SkipReason.NoCandidateVehicle;
@@ -361,81 +331,37 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
 
     internal static JobTrialRequest Request(StrategySnapshot snap, StrategyJob job, StrategyVehicle v)
     {
-        // yzc: 真实上下文：段1 用车当前 Height/Load；段2 用取货后的上下文（Load=Loaded）
+        // 真实上下文：段1 用车当前 Height/Load；段2 用取货后的上下文（Load=Loaded）
         var before = v.Context with { Axis = v.Pose.Axis, FromStandstill = true, TimingMultiplier = v.TimingMultiplier };
         var after = before with { Load = LoadState.Loaded };
-        var afterDrop = before with { Load = LoadState.Empty };
-        return new JobTrialRequest(v.RmsId, v.Pose, snap.NowTick, job.Pickup, job.Dropoff, before, after, afterDrop);
+        return new JobTrialRequest(v.RmsId, v.Pose, snap.NowTick, job.Pickup, job.Dropoff, before, after);
     }
 
-    private JobTrialResult TrialOne(StrategySnapshot snap, ITrialPlanner planner, StrategyJob job, StrategyVehicle v, int quota)
+    /// <summary>电量硬项：全部 Wh；到桩能耗用静态最短 × 拥堵系数作估算上界（需现场标定）。</summary>
+    private bool EnergyOk(StrategySnapshot snap, ITrialPlanner planner, StrategyVehicle v, EnergyEstimator.Available e, JobTrialResult res)
     {
-        var req = Request(snap, job, v);
-        if (_cfg.Dispatch.Segment2 == Segment2Mode.SpatioTemporal) return planner.PlanJob(req, new SearchLimit(quota));
-        // yzc: Static 段2 仅另期实验模式（§3.3【偏离】）：段1 时空 + 段2 静态估算；不承诺误差抵消
-        var s1 = planner.Plan(v.RmsId, v.Pose, job.Pickup, req.BeforePickup, snap.NowTick, new SearchLimit(quota));
-        if (s1.Status != TrialStatus.Ok) return new JobTrialResult(s1.Status, 0, 0, 0, 0, 0, v.Pose, 0, s1.NodesUsed, s1.Reason);
-        var s2 = planner.StaticDuration(v.ModelId, v.TimingMultiplier, s1.EndPose, job.Dropoff, req.AfterPickup, new SearchLimit(Math.Max(0, quota - s1.NodesUsed)));
-        int nodes = s1.NodesUsed + s2.NodesUsed;
-        if (s2.Status != TrialStatus.Ok) return new JobTrialResult(s2.Status, s1.DurationTicks, 0, 0, 0, 0, s1.EndPose, 0, nodes, s2.Reason);
-        return new JobTrialResult(TrialStatus.Ok, s1.DurationTicks, 0, s2.DurationTicks, 0,
-            s1.ArrivalTick + s2.DurationTicks, s2.EndPose, s1.EnergyWh + s2.EnergyWh, nodes);
-    }
-
-    /// <summary>yzc: 电量硬项（§3.3 / §4.3）：全部 Wh；到桩能耗用静态最短 × 拥堵系数作估算上界（demo 声明：需现场标定）。</summary>
-    private bool EnergyOk(StrategySnapshot snap, ITrialPlanner planner, StrategyVehicle v, EnergyEstimator.Available e, JobTrialResult res, out string note)
-    {
-        note = "";
         var c = _cfg.Charging;
         if (!c.Enabled) return true;
-        if (e.Wh is null) { note = e.Note; return false; }
+        if (e.Wh is null) return false;
         var toCharger = ChargerReach.MinEnergyToCharger(snap, planner, v, res.EndPose, c);
         // 充电位全停用或都到不了：电量到工作电量的车照常派（用户 2026-12-22 定）
-        if (toCharger is null && !(e.SocPercent >= c.WorkSoc)) { note = "作业终点无可达正常充电位"; return false; }
+        if (toCharger is null && !(e.SocPercent >= c.WorkSoc)) return false;
         double need = c.SafetyFactor * (res.EnergyWh + (toCharger ?? 0)) + c.ReserveWh;
-        note = $"Eavail={e.Wh:F1} need={need:F1}";
         return e.Wh.Value >= need;
-    }
-
-    private AssignmentCost Cost(StrategySnapshot snap, StrategyJob job, StrategyVehicle v, EnergyEstimator.Available e, JobTrialResult res,
-        IReadOnlyDictionary<int, LaneView> lanes)
-    {
-        var d = _cfg.Dispatch;
-        // yzc: 代价单位统一为拍，全部非负（§3.3）；Duration = 预计完成拍 − 当前拍（T1+Tpick+T2+Tdrop，ETA 口径）
-        long duration = checked((long)res.CompletionTick - snap.NowTick);
-        long cross = v.Pose.Layer != job.Pickup.Layer ? checked(d.Wcross + _cfg.Layer.CrossLayerPreferencePenalty) : 0;
-        long late = job.DeadlineTick is int dl ? checked(d.Wlate * Math.Max(0, (long)res.CompletionTick - dl)) : 0;
-        long soc = 0;
-        if (d.Wsoc > 0 && e.Wh is double wh)
-        {
-            double socAfter = (wh - res.EnergyWh) / _cfg.Charging.EffectiveCapacityWh * 100.0;
-            // yzc: 钳位后再转 long：极端权重 / 异常电量不会溢出成负代价（负代价边会让匹配器抛异常）
-            double pen = Math.Ceiling(d.Wsoc * Math.Max(0, d.SocSoftPercent - socAfter));
-            soc = double.IsFinite(pen) ? (long)Math.Min(pen, long.MaxValue / 8) : long.MaxValue / 8;
-        }
-        // yzc: 【章节12-Shk-策略模块】巷道拥堵软项（§3.3）：LaneCongestionPenalty × LaneLoad(目标巷道)，默认 0，只改代价不改可行性（ST-25）。
-        //      注意：LaneLoad 只与作业相关 → 对同一行所有车是同一常数，按 ST-12 在第二级（行集合已定）不改指派；
-        //      它只在代价分解/ETA 诊断里可见。要真正改变排序需映射进作业优先级或做成车相关项（规格评审意见，见工作存档）。
-        long lanePen = 0;
-        if (d.LaneCongestionPenalty > 0 && job.Lane is not null && lanes.TryGetValue(job.Lane.LaneId, out var lane))
-            lanePen = checked(d.LaneCongestionPenalty * lane.Load);
-        return new AssignmentCost(duration, cross, late, soc, lanePen);
     }
 
     #endregion
 
-    private static AssignmentResult Reject(string hash, string reason) =>
-        new(Array.Empty<Assignment>(), Array.Empty<SkippedJob>(), false, false, false,
-            new MatchingScope(Array.Empty<string>(), Array.Empty<string>(), Array.Empty<int>(), ""), 0, 0, 0, hash, true, reason);
+    private static AssignmentResult Reject(string reason) => new([], [], false, new MatchingScope([], []), 0, 0, reason);
 }
 
 /// <summary>一个能去的桩；EtoWh = 预计到桩耗能</summary>
 public sealed record ChargerOption(ChargerView Charger, double EtoWh);
 
-/// <summary>yzc: 到桩能耗估算（派车电量硬项与充电策略共用同一安全口径，§4.2）。</summary>
+/// <summary>到桩能耗估算（派车电量硬项与充电策略共用同一安全口径）。</summary>
 public static class ChargerReach
 {
-    /// <summary>yzc: 从 from 到任一正常可达桩的最小 (静态能耗×拥堵系数 + 排队能耗上界)；无可达桩返回 null。
+    /// <summary>从 from 到任一正常可达桩的最小 (静态能耗×拥堵系数 + 排队能耗上界)；无可达桩返回 null。
     /// 只算做完这单还够不够开到桩：现在桩上有没有车不管，做完时多半已经换了，占着的按排队多算能耗</summary>
     public static double? MinEnergyToCharger(StrategySnapshot snap, ITrialPlanner planner, StrategyVehicle v, Pose from, ChargingConfig c)
     {
@@ -451,9 +377,9 @@ public static class ChargerReach
         return best;
     }
 
-    /// <summary>yzc: 正常可用桩：健康，且空闲或排队未超上界（有界排队）。
-    /// yzc: 评审修正：桩上停着一台没有充电意图的车（充完电 / 被派到桩格后空闲）时，它不会自己离开，排队永远轮不到——视为不可用；
-    /// yzc: 停着的正是本车（forRms）时可原地充电，照常可用</summary>
+    /// <summary>正常可用桩：健康，且空闲或排队未超上界（有界排队）。
+    /// 桩上停着一台没有充电意图的车（充完电 / 被派到桩格后空闲）时，它不会自己离开，排队永远轮不到——视为不可用；
+    /// 停着的正是本车（forRms）时可原地充电，照常可用</summary>
     public static IEnumerable<ChargerView> Usable(StrategySnapshot snap, ChargingConfig c, int? forRms = null) =>
         snap.Chargers.Where(ch => ch.Healthy && (!ch.ParkedBlocked || ch.OccupiedByRmsId == forRms)
                                   && (ch.OccupiedByRmsId is null || ch.OccupiedByRmsId == forRms || ch.QueueLength < c.MaxQueueLength))
@@ -472,7 +398,7 @@ public static class ChargerReach
             if (ch.OccupiedByRmsId == v.RmsId) options.Add(new ChargerOption(ch, 0));
             else if (r.Status == TrialStatus.Ok) options.Add(new ChargerOption(ch, r.EnergyWh * c.ChargerReachCongestionFactor));
         }
-        // yzc: 选位顺序（§4.4）：本车所在桩 → 当前层 → 空闲 → 排队最少；平局按预计到桩耗能、Code
+        // 选位顺序：本车所在桩 → 当前层 → 空闲 → 排队最少；平局按预计到桩耗能、Code
         return options
             .OrderBy(o => o.Charger.OccupiedByRmsId == v.RmsId ? 0 : 1)
             .ThenBy(o => o.Charger.Layer == v.Pose.Layer ? 0 : 1)

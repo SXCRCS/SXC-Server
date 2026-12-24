@@ -47,7 +47,7 @@ Check((await rt.SubmitMoveAsync(MoveAdmission.Manual, 3, At(8, 3))).Accepted, "3
 io.GoOffline(4);
 io.Report(5, At(6, 5));   // 空闲车报到别的格：不自洽，自动转维护
 Check((await rt.SubmitMoveAsync(MoveAdmission.Manual, 6, At(8, 6))).Accepted, "6 号车开始作业");
-await rt.ManualAsync(new ManualCommand.CancelRoute(6, CancelMode.FinishCurrentSegment));
+await rt.ManualAsync(new ManualCommand.CancelRoute(6));
 Check((await View(5)).State == VehicleState.Maintenance, "5 号车位置不自洽，转维护");
 string route3 = (await View(3)).RouteId!;
 
@@ -83,8 +83,8 @@ Check((await View(6)) is { PendingRegisterCell: null } v6 && v6.State != Vehicle
         [2] = [G(2, 9, 3), G(2, 5, 0), G(2, 2, 0), G(2, 6, 1), G(2, 3, 1)],
     });
     StrategySnapshot Snap(IReadOnlyList<OccupancyWindow> occ, IReadOnlyList<int> blocked) =>
-        new("s", 1, 1, 100, DateTime.UtcNow, DateTime.UtcNow, 1000, SiteRunState.Running, [], [], [], [],
-            new Dictionary<string, int>(), occ, blocked, new DispatchBudget());
+        new("s", 1, 1, 100, DateTime.UtcNow, 1000, SiteRunState.Running, [], [], [], [],
+            occ, blocked, new DispatchBudget());
 
     Check(LegacyDictConfigAdapter.ParkingDictName(1) == "一层自由避让点" && LegacyDictConfigAdapter.ParkingDictName(10) == "十层自由避让点"
         && LegacyDictConfigAdapter.ParkingDictName(11) == "十一层自由避让点" && LegacyDictConfigAdapter.ParkingDictName(19) == "十九层自由避让点"

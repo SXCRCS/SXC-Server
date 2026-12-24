@@ -15,7 +15,7 @@ namespace Kean.Domain.Kernel
 {
     /// <summary>
     /// 领域参数
-    /// shk：内核领域的日志标识，与 Device(1) / Interface(2) 错开取 3【迁移方案§2.3.3】
+    /// 内核领域的日志标识，与 Device(1) / Interface(2) 错开取 3
     /// </summary>
     public static class DomainParameter
     {

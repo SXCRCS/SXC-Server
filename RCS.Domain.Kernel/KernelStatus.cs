@@ -11,15 +11,15 @@ using Kean.Domain.Kernel.Vehicles;
 using Kean.Domain.Kernel.Legacy;
 namespace Kean.Domain.Kernel
 {
-    /// <summary>shk：内核状态里的一台车（格码、状态、在线、载货、路线、是否待人工）【迁移方案§2.3.12 E-4】</summary>
+    /// <summary>内核状态里的一台车（格码、状态、在线、载货、路线、是否待人工）</summary>
     public sealed record KernelVehicleStatus(int RmsId, string State, bool Online, string? Cell, int Layer, bool Loaded, string? RouteId, string? RequestId, bool ManualRequired, string? StateDetail);
 
-    /// <summary>shk：内核状态里的一个活动作业【迁移方案§2.3.12 E-4】</summary>
+    /// <summary>内核状态里的一个活动作业</summary>
     public sealed record KernelJobStatus(string JobId, string Kind, string Status, int? ClaimedBy, int Segment, int Priority);
 
     /// <summary>
-    /// shk：内核状态（KernelController 的状态查询）：模式、是否在运行、场地运行状态、链路是否在监听（E-3 遗留：端口没绑上一眼可见）、地图版本、
-    /// shk：车辆、活动作业、派车是否暂停、孤儿车、最近告警、投影最近错误【迁移方案§2.3.12 E-4】
+    /// 内核状态（KernelController 的状态查询）：模式、是否在运行、场地运行状态、链路是否在监听（遗留：端口没绑上一眼可见）、地图版本、
+    /// 车辆、活动作业、派车是否暂停、孤儿车、最近告警、投影最近错误
     /// </summary>
     public sealed record KernelStatus(
         string Mode,
@@ -34,7 +34,7 @@ namespace Kean.Domain.Kernel
         IReadOnlyList<string> RecentAlarms,
         string? ProjectionError)
     {
-        /// <summary>shk：从当前会话取一份状态（未运行返回只有模式的空状态）</summary>
+        /// <summary>从当前会话取一份状态（未运行返回只有模式的空状态）</summary>
         public static async Task<KernelStatus> OfAsync(KernelHost host)
         {
             var s = host.Session;

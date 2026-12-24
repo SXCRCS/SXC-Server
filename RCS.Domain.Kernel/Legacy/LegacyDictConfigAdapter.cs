@@ -20,7 +20,7 @@ namespace Kean.Domain.Kernel.Legacy;
 /// </summary>
 public interface ILegacyDictConfigAdapter
 {
-    /// <summary>shk：地图发布配置：格类型码 / 拍长沿用 appsettings 的 Kernel:Map，地图字典名按旧字典固定填入，提升机清单由 T_DEVICE_MAIN 的提升机设备生成</summary>
+    /// <summary>地图发布配置：格类型码 / 拍长沿用 appsettings 的 Kernel:Map，地图字典名按旧字典固定填入，提升机清单由 T_DEVICE_MAIN 的提升机设备生成</summary>
     Task<SiteMapOptions> BuildSiteMapOptionsAsync(SiteMapOptions baseline);
     Task<ChargingConfig> BuildChargingConfigAsync(ChargingConfig baseline);
     Task<LayerConfig> BuildLayerConfigAsync(LayerConfig baseline, SiteMap map, CellCodeIndex codes);
@@ -35,7 +35,7 @@ public sealed class LegacyDictConfigAdapter(
     ILogger<LegacyDictConfigAdapter> logger
 ) : ILegacyDictConfigAdapter
 {
-    // shk：提升机耗时 / 能否载载货车：T_DEVICE_MAIN 里没有这几项，先按原 appsettings 的值（耗时待现场标定；2026-12-07 用户确认载货车不能乘）
+    // 提升机耗时 / 能否载载货车：T_DEVICE_MAIN 里没有这几项，先用固定值（耗时待现场标定；载货车不能乘，用户 2026-12-07 确认）
     private const double LiftSecPerLayer = 5;
     private const double LiftFixedSec = 10;
     private const bool LiftCarriesLoaded = false;
@@ -68,8 +68,8 @@ public sealed class LegacyDictConfigAdapter(
     }
 
     /// <summary>
-    /// shk：T_DEVICE_MAIN 的提升机设备 → 内核提升机清单：DEVICE_PARAMS 的 coord{层} 是该层出入口格码（WCS_CELL.cell_code，层-X-Y），
-    /// shk：由它反推服务层与 X-Y（各层 X-Y 必须相同）；停用、参数解析不了、不足两层的跳过并告警。编号按设备号升序编 1..n（资源号不与充电位全局格号混用）
+    /// T_DEVICE_MAIN 的提升机设备 → 内核提升机清单：DEVICE_PARAMS 的 coord{层} 是该层出入口格码（WCS_CELL.cell_code，层-X-Y），
+    /// 由它反推服务层与 X-Y（各层 X-Y 必须相同）；停用、参数解析不了、不足两层的跳过并告警。编号按设备号升序编 1..n（资源号不与充电位全局格号混用）
     /// </summary>
     private async Task<List<LiftOptions>> BuildLiftsAsync()
     {
@@ -89,7 +89,7 @@ public sealed class LegacyDictConfigAdapter(
                 continue;
             }
             var coords = new SortedDictionary<int, (int X, int Y)>();
-            var conveyors = new Dictionary<int, string>();   // shk：层 → 层间线设备号（conveyor{层}），用来取层间线格
+            var conveyors = new Dictionary<int, string>();   // 层 → 层间线设备号（conveyor{层}），用来取层间线格
             try
             {
                 using var doc = System.Text.Json.JsonDocument.Parse(string.IsNullOrWhiteSpace(d.Params) ? "{}" : d.Params);
@@ -146,8 +146,8 @@ public sealed class LegacyDictConfigAdapter(
     }
 
     /// <summary>
-    /// shk：提升机各层层间线格（2026-12-18 换层重构）：conveyor{层} 设备（T_DEVICE_MAIN）参数的 pickCoordinate（取货格，列-03）和 dropCoordinate（放货格，列-02），
-    /// shk：格码"层-X-Y"、层号要与本层一致；取不到的层只告警（那一层车停在层间线时会被当成已离开）
+    /// 提升机各层层间线格：conveyor{层} 设备（T_DEVICE_MAIN）参数的 pickCoordinate（取货格，列-03）和 dropCoordinate（放货格，列-02），
+    /// 格码"层-X-Y"、层号要与本层一致；取不到的层只告警（那一层车停在层间线时会被当成已离开）
     /// </summary>
     private async Task<List<LiftApproachCell>> BuildApproachAsync(int liftDeviceId, IEnumerable<int> layers, IReadOnlyDictionary<int, string> conveyors)
     {
@@ -266,7 +266,7 @@ public sealed class LegacyDictConfigAdapter(
             logger.LogWarning(DomainParameter.LogEventId, "第 {Layer} 层车数上限设成了 0：系统不会派车去这一层，这一层的任务要等本层的车做。", ly);
         logger.LogInformation(DomainParameter.LogEventId, "每层车数上限：{Caps}。",
             caps.Count == 0 ? "没有设置" : string.Join("，", caps.OrderBy(x => x.Key).Select(x => $"第 {x.Key} 层 {x.Value} 台")));
-        baseline = baseline with { MaxVehicles = caps.Count > 0 ? caps : null, CrossLayerOrderDelaySec = o.CrossLayerOrderDelaySec };
+        baseline = baseline with { MaxVehicles = caps.Count > 0 ? caps : null, CrossLayerOrderDelaySec = o.CrossLayerOrderDelaySec, CrossLayerWaitSec = o.CrossLayerWaitSec };
         // 自由避让点不只给层均衡用：满电离桩也停到这里，没有提升机时同样要读
         if (!baseline.LayerRebalanceEnabled) return baseline with { FreeParkingCells = Parking() };
         double? soc = null;

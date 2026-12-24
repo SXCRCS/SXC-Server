@@ -1,7 +1,5 @@
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Adapters;
-using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -12,7 +10,7 @@ namespace Kean.Domain.Kernel.Runtime;
 /// 进了层间线、轿厢的车不动它（LiftZone）：不换路、不让，任务也不放回，只叫外面的车让。
 /// 只在循环线程上调用。
 /// </summary>
-internal sealed class JamResolver
+internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitService permits, RequestTracker requests, RouteDispatcher dispatch, EvasionService evasion)
 {
     // 执行过的办法：让到哪一格记格号，其余记下面几个负数
     private const int Detour = -1, Resequence = -2, Swap = -3;
@@ -26,44 +24,23 @@ internal sealed class JamResolver
         public bool Told;
     }
 
-    private readonly SiteMap _map;
-    private readonly KernelConfig _cfg;
-    private readonly Dictionary<int, VehicleRuntime> _vehicles;
-    private readonly ReservationTable _table;
-    private readonly ResourceCatalog _catalog;
-    private readonly ResourceLedger _ledger;
-    private readonly SiteState _state;
-    private readonly SiteTicks _ticks;
-    private readonly KernelJournal _journal;
-    private readonly GoodsState _goods;
-    private readonly PermitService _permits;
-    private readonly RequestTracker _requests;
-    private readonly RouteDispatcher _dispatch;
-    private readonly EvasionService _evasion;
-    private readonly LiftZone _lifts;
+    private readonly Dictionary<int, VehicleRuntime> _vehicles = ctx.Vehicles;
+    private readonly ReservationTable _table = ctx.Table;
+    private readonly ResourceCatalog _catalog = ctx.Catalog;
+    private readonly ResourceLedger _ledger = ctx.Ledger;
+    private readonly SiteState _state = ctx.State;
+    private readonly SiteTicks _ticks = ctx.Ticks;
+    private readonly KernelJournal _journal = ctx.Journal;
+    private readonly GoodsState _goods = goods;
+    private readonly PermitService _permits = permits;
+    private readonly RequestTracker _requests = requests;
+    private readonly RouteDispatcher _dispatch = dispatch;
+    private readonly EvasionService _evasion = evasion;
+    private readonly LiftZone _lifts = ctx.Lifts;
 
     private readonly Dictionary<string, Attempts> _attempts = new(StringComparer.Ordinal);   // 哪几台车 → 试过什么
     private readonly List<(JamReport Report, int Scene, IReadOnlyList<VehicleRuntime> Cars)> _reports = new();   // 等派车层来取
     private readonly HashSet<int> _known = new();   // 已经看到停下来等的车
-
-    public JamResolver(RuntimeContext ctx, GoodsState goods, PermitService permits, RequestTracker requests, RouteDispatcher dispatch, EvasionService evasion)
-    {
-        _map = ctx.Map;
-        _cfg = ctx.Cfg;
-        _vehicles = ctx.Vehicles;
-        _table = ctx.Table;
-        _catalog = ctx.Catalog;
-        _ledger = ctx.Ledger;
-        _state = ctx.State;
-        _ticks = ctx.Ticks;
-        _journal = ctx.Journal;
-        _goods = goods;
-        _permits = permits;
-        _requests = requests;
-        _dispatch = dispatch;
-        _evasion = evasion;
-        _lifts = ctx.Lifts;
-    }
 
     /// <summary>停在路上等的车各在等谁（界面和派车层看）</summary>
     public IReadOnlyList<WaitEdgeView> Edges => _vehicles.Values.Where(v => v.IsHalted)
@@ -123,13 +100,13 @@ internal sealed class JamResolver
         var nodes = new Dictionary<int, WaitNode>();
         foreach (var v in _vehicles.Values.Where(Waits))
         {
-            if (!v.IsHalted) { nodes[v.RmsId] = new(v.RmsId, OnPath(v) is { Count: > 0 } by ? by : v.Pending?.TimerRetries > 0 ? [v.RmsId] : [], false); continue; }
+            if (!v.IsHalted) { nodes[v.RmsId] = new(v.RmsId, OnPath(v) is { Count: > 0 } by ? by : v.Pending?.TimerRetries > 0 ? [v.RmsId] : []); continue; }
             var hold = v.HoldBlocker!;
             // 停着的车还占着提升机：换层没收尾，正常等
             var ids = hold.Blockers.Where(id => _vehicles.TryGetValue(id, out var u) && !(hold.Reason == WaitReason.ResourceBusy && Parked(u))).ToList();
-            nodes[v.RmsId] = new(v.RmsId, hold.Blockers.Count == 0 ? [v.RmsId] : ids, WaitGraph.IsAnyOf(hold.Reason));
+            nodes[v.RmsId] = new(v.RmsId, hold.Blockers.Count == 0 ? [v.RmsId] : ids);
         }
-        foreach (int id in nodes.Values.SelectMany(n => n.Blockers).Where(id => !nodes.ContainsKey(id) && Dead(_vehicles[id])).ToHashSet()) nodes[id] = new(id, [id], false);
+        foreach (int id in nodes.Values.SelectMany(n => n.Blockers).Where(id => !nodes.ContainsKey(id) && Dead(_vehicles[id])).ToHashSet()) nodes[id] = new(id, [id]);
         return nodes;
     }
 
@@ -156,7 +133,7 @@ internal sealed class JamResolver
         if (isNew || a!.Progress != progress) _attempts[key] = a = new Attempts(progress);
         if (a.Hopeless == Site(group)) return false;
         if (isNew && group.Count > 1) Audit(LivenessEventKind.JamDetected, group, null, $"检测到等待环：{key}");
-        foreach (var v in group.OrderBy(PermitService.KeyOf)) if (await TryGrantAsync(v).ConfigureAwait(false)) return true;
+        foreach (var v in group.OrderBy(PermitService.KeyOf)) if (v.IsHalted && await _permits.ReevaluateAsync(v).ConfigureAwait(false)) return true;
 
         int scene = Scene(group);
         bool Used(VehicleRuntime v, int act) => a.Done.Contains((scene, v.RmsId, act));
@@ -207,23 +184,14 @@ internal sealed class JamResolver
     }
 
     /// <summary>能换路、能让的车：路线还可以替换，后面还有没放行的步</summary>
-    private bool CanMove(VehicleRuntime v) => RouteDispatcher.CommitBlockedReason(v) is null && _dispatch.CanReplace(v) && !_lifts.Inside(v)
-        && EvasionService.JobOf(v) is not null && (v.Route is not { } r || v.GrantedStep < r.LastStep);
-
-    private async Task<bool> TryGrantAsync(VehicleRuntime v)
-    {
-        if (!v.IsHalted || v.Route is not { } r || v.GrantedStep >= r.LastStep) return false;
-        int before = v.GrantedStep;
-        await _permits.ReevaluateAsync(v).ConfigureAwait(false);
-        return v.GrantedStep > before;
-    }
+    private bool CanMove(VehicleRuntime v) => _dispatch.CanReroute(v) && !_lifts.Inside(v) && EvasionService.JobOf(v) is not null;
 
     /// <summary>两台都空着去取货：换过来各走各的，比一台让开再回来省时间</summary>
     private bool SwapIsFaster(VehicleRuntime a, VehicleRuntime b, double yieldSeconds)
     {
         bool Picking(VehicleRuntime v) => v.Load == LoadState.Empty && CanMove(v) && EvasionService.JobOf(v) is { JobId: not null, RequestId: string id, Loaded: false } && _requests.LedgerOf(id)?.Admission is { Service: true, Segment: 1 };
         if (!Picking(a) || !Picking(b)) return false;
-        int ga = EvasionService.GoalOf(a), gb = EvasionService.GoalOf(b);
+        int ga = EvasionService.GoalOf(a)!.Value, gb = EvasionService.GoalOf(b)!.Value;
         double Go(VehicleRuntime v, int goal) => _requests.StaticDistance(v, v.LastConfirmed.CellIdx, goal) is var d && d < DistanceCache.Unreachable ? d * EvasionService.CellSeconds(v) : double.PositiveInfinity;
         return Go(a, gb) + Go(b, ga) < Go(a, ga) + Go(b, gb) + yieldSeconds;
     }
@@ -231,12 +199,11 @@ internal sealed class JamResolver
     /// <summary>后车已经停在这一格前面、排在它前面的车过了点还没到：让晚点的车重新排时间，后车先走</summary>
     private async Task ResequenceAsync()
     {
-        if (!_cfg.StrictPassageOrder) return;
         foreach (var v in _vehicles.Values.Where(v => v.IsHalted).OrderBy(PermitService.KeyOf).ToList())
         {
             if (!v.IsHalted || v.HoldBlocker is not { Reason: WaitReason.YieldOrder, BlockedByRmsId: int id } hold || !_vehicles.TryGetValue(id, out var late) || late.Route is not { } r) continue;
             int cell = v.Route!.Poses[hold.Step].CellIdx;
-            if (!_table.At(_map.LayerOf(cell), cell).Any(x => x.RouteId == r.RouteId && x.Step > late.ConfirmedStep && x.ToTick <= _ticks.Now)) continue;
+            if (!_table.At(cell).Any(x => x.RouteId == r.RouteId && x.Step > late.ConfirmedStep && x.ToTick <= _ticks.Now)) continue;
             string key = $"{v.RmsId}<{id}", at = $"{v.Route.RouteId}:{hold.Step}";
             if (_attempts.TryGetValue(key, out var a) && a.Progress == at) continue;   // 同一次等待只重排一次
             _attempts[key] = new Attempts(at);
@@ -263,22 +230,21 @@ internal sealed class JamResolver
 
     // ---------- 场面 ----------
 
-    private static int GoalOrNone(VehicleRuntime v) => v.Route is not null || RequestTracker.WaitingGoal(v) is not null ? EvasionService.GoalOf(v) : -1;
-
     /// <summary>这几台车各自在哪、去哪、载没载货</summary>
     private static int Scene(IEnumerable<VehicleRuntime> group)
     {
         var h = new HashCode();
-        foreach (var v in group) h.Add((v.RmsId, v.LastConfirmed.CellIdx, GoalOrNone(v), v.Load));
+        foreach (var v in group) h.Add((v.RmsId, v.LastConfirmed.CellIdx, EvasionService.GoalOf(v) ?? -1, v.Load));
         return h.ToHashCode();
     }
 
-    /// <summary>这几层场上的样子：每台车、货、任务占用。没变就不用再算一遍</summary>
+    /// <summary>这几层场上的样子：每台车、货、任务占用、提升机归谁。没变就不用再算一遍</summary>
     private int Site(IReadOnlyList<VehicleRuntime> group)
     {
         var layers = group.Select(v => v.LastConfirmed.Layer).ToHashSet();
         var h = new HashCode();
-        foreach (var u in _vehicles.Values.Where(u => layers.Contains(u.LastConfirmed.Layer))) h.Add((u.RmsId, u.LastConfirmed.CellIdx, GoalOrNone(u), u.State, u.Load, _evasion.Busy(u)));
+        foreach (var u in _vehicles.Values.Where(u => layers.Contains(u.LastConfirmed.Layer))) h.Add((u.RmsId, u.LastConfirmed.CellIdx, EvasionService.GoalOf(u) ?? -1, u.State, u.Load, _evasion.Busy(u)));
+        foreach (var u in _vehicles.Values) foreach (var l in _ledger.OwnedBy(u.RmsId)) if (l.Resource.Kind == ResourceKind.Lift) h.Add((u.RmsId, l.Resource.Id));
         h.Add((_goods.Version, _evasion.Traffic));
         return h.ToHashCode();
     }

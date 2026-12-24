@@ -1,14 +1,10 @@
-using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Adapters;
-using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
-/// 场地写权与操作身份（v0.4 §1.3 / §3.7；迁移方案 §2.1 阶段0 写组接口）：
+/// 场地写权与操作身份：
 /// 本实例持有的写权令牌（Recover 时取得；0 = 存储不支持写权 / 尚未取得）、操作序号（只在循环线程上读写）、
 /// 写权被新实例接管后的 fail-closed 标志。
-/// 2026-12-09 DDD 重构自 SiteRuntime.Host 抽出，逻辑不变。
 /// </summary>
 internal sealed class WriterFence
 {

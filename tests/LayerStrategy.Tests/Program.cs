@@ -16,6 +16,8 @@ static void Check(bool ok, string what)
     Console.WriteLine("通过 " + what);
 }
 
+if (args is ["dispatch"]) { DispatchTests.Run(Check); return; }   // 只跑派车这一组
+if (args is ["standoff"]) { await StandoffTests.RunAsync(Check); return; }   // 只跑提升机口这一组
 if (args is ["evasion"]) { await EvasionTests.RunAsync(Check); return; }   // 只跑避让这一组
 // 卡住测试：random 起始种子 结束种子 每层几台车 拍数 载货比例，数有几组卡住
 if (args is ["random", ..])

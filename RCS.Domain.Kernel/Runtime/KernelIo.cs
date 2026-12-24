@@ -1,49 +1,35 @@
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Adapters;
-using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
 /// 内核对外 IO（循环线程上调用）：设备端口与落库的限时等待、写权与操作身份、唯一的车辆整行快照写、异步写失败观测队列。
 /// 只依赖存储端口、配置、写权、拍号与内核日志，不回调任何领域服务。
-/// 2026-12-10 DDD 重构（SiteRuntime 解环第 2 步）自 SiteRuntime.Host（限时等待 / 写权）、SiteRuntime.Recovery（落库辅助）、
-/// SiteRuntime.Occupancy（异步写观测）抽出，逻辑不变。
 /// </summary>
-internal sealed class KernelIo
+internal sealed class KernelIo(IKernelStore store, KernelConfig cfg, IClock clock, WriterFence fence, SiteTicks ticks, KernelJournal journal)
 {
-    private readonly IKernelStore _store;
-    private readonly KernelConfig _cfg;
-    private readonly IClock _clock;
-    private readonly WriterFence _fence;
-    private readonly SiteTicks _ticks;
-    private readonly KernelJournal _journal;
+    private readonly IKernelStore _store = store;
+    private readonly KernelConfig _cfg = cfg;
+    private readonly IClock _clock = clock;
+    private readonly WriterFence _fence = fence;
+    private readonly SiteTicks _ticks = ticks;
+    private readonly KernelJournal _journal = journal;
 
-    public KernelIo(IKernelStore store, KernelConfig cfg, IClock clock, WriterFence fence, SiteTicks ticks, KernelJournal journal)
-    {
-        _store = store;
-        _cfg = cfg;
-        _clock = clock;
-        _fence = fence;
-        _ticks = ticks;
-        _journal = journal;
-    }
+    // ==================== 限时等待 ====================
 
-    // ==================== 限时等待（迁移方案 §5-C-1 / C-2） ====================
-
-    /// <summary>设备端口"尽力而为"调用：限时等待，失败只记 Warning 告警（结果未知由各处既有出口继续处理）；合并自 Occupancy / Recovery / Liveness 中 4 处相同的 try/catch（2026-12-09）</summary>
+    /// <summary>设备端口"尽力而为"调用：限时等待，失败只记 Warning 告警（结果未知由各处既有出口继续处理）</summary>
     public async Task TryDeviceAsync(Func<CancellationToken, Task> call, string what, AlarmKind kind, int rmsId, Func<Exception, string> message) {
         try { await WaitDeviceAsync(call, what).ConfigureAwait(false); }
         catch (Exception ex) { _journal.Raise(AlarmLevel.Warning, kind, rmsId, message(ex)); }
     }
 
-    /// <summary>shk：循环线程上调用设备端口的限时等待（DevicePortTimeoutMs；0 = 不限时）【§5-C-1】</summary>
+    /// <summary>循环线程上调用设备端口的限时等待（DevicePortTimeoutMs；0 = 不限时）</summary>
     public Task WaitDeviceAsync(Func<CancellationToken, Task> call, string what) =>
         BoundedWait.DeviceAsync(call, what, _cfg.DevicePortTimeoutMs);
 
     /// <summary>
-    /// shk：循环线程上同步落库的限时等待（StoreTimeoutMs；0 = 不限时），超时交给调用点既有的写失败出口；
-    /// shk：写权已被接管时先转 fail-closed 再把异常交给调用点【§5-C-2 / v0.4 §1.3】
+    /// 循环线程上同步落库的限时等待（StoreTimeoutMs；0 = 不限时），超时交给调用点既有的写失败出口；
+    /// 写权已被接管时先转 fail-closed 再把异常交给调用点
     /// </summary>
     public async Task WaitStoreAsync(Task t, string what) {
         try { await BoundedWait.StoreAsync(t, what, _cfg.StoreTimeoutMs).ConfigureAwait(false); }
@@ -53,50 +39,66 @@ internal sealed class KernelIo
         }
     }
 
-    /// <summary>shk：带返回值的限时落库等待（LoadAsync / NextRouteSeqAsync / GetCommitVersionAsync 用），语义同 WaitStoreAsync【§5-C-2】</summary>
+    /// <summary>带返回值的限时落库等待（LoadAsync / NextRouteSeqAsync / GetCommitVersionAsync 用），语义同 WaitStoreAsync</summary>
     public async Task<T> WaitStoreAsync<T>(Task<T> t, string what) {
         await WaitStoreAsync((Task)t, what).ConfigureAwait(false);
         return await t.ConfigureAwait(false);
     }
 
-    // ==================== shk：写权与操作回执（v0.4 §1.3 / §3.1 / §3.7；迁移方案 §2.1-阶段0 写组接口） ====================
+    // ==================== 写权与操作回执 ====================
 
-    /// <summary>shk：Recover 第一步：向存储取场地写权（fencing_token 原子加一），记下令牌并把操作序号清零【v0.4 §10.4-1】</summary>
+    /// <summary>Recover 第一步：向存储取场地写权（fencing_token 原子加一），记下令牌并把操作序号清零</summary>
     public async Task AcquireWriterAsync(string writerInstanceId) {
         var grant = await WaitStoreAsync(_store.AcquireWriterAsync(writerInstanceId), "AcquireWriterAsync").ConfigureAwait(false);
         _fence.Acquire(grant.FencingToken);
     }
 
-    /// <summary>shk：生成一次安全写操作的身份（令牌 + 序号，确定性，可回放）【v0.4 §3.7】</summary>
+    /// <summary>
+    /// 从存储的持久序列取下一个号，格式 "{前缀}{序号}-V{车号}"（路线号 R、请求号 Q 共用一个序列）。序列全历史单调，进程重启、
+    /// 库里路线删净都不会复用旧号，迟到的旧路线事件不会被当成新路线的输入。取号失败告警并返回 null
+    /// </summary>
+    public async Task<string?> NewIdAsync(char prefix, int rmsId, string what) {
+        try { return $"{prefix}{await WaitStoreAsync(_store.NextRouteSeqAsync(), "NextRouteSeqAsync").ConfigureAwait(false)}-V{rmsId}"; }
+        catch (Exception ex) {
+            _journal.Raise(AlarmLevel.Critical, AlarmKind.ReplanFailed, rmsId, $"车{rmsId} 取{what}失败：{ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>限时落一条租约 / 隔离记录</summary>
+    public Task SaveLeaseAsync(Lease lease) => WaitStoreAsync(_store.SaveLeaseAsync(lease), "SaveLeaseAsync");
+
+    /// <summary>生成一次安全写操作的身份（令牌 + 序号，确定性，可回放）</summary>
     public KernelOperation NewOp(string kind, int rmsId, string? requestId) =>
         _fence.NewOperation(kind, rmsId, requestId, _clock.UtcNow);
 
-    /// <summary>shk：存储报告写权被接管：置 fail-closed 标志，发一次 Critical（之后的拒绝不重复告警）【v0.4 §1.3】</summary>
+    /// <summary>存储报告写权被接管：置 fail-closed 标志，发一次 Critical（之后的拒绝不重复告警）</summary>
     private void EnterFenced(KernelWriterFencedException ex, string what) {
         if (!_fence.TryEnterFenced()) return;
         _journal.Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, null,
               $"场地写权已被新实例接管（落库{what}被拒：{ex.Message}），本实例已 fail-closed：不再写入、不再签发许可，由新实例接管");
     }
 
-    // ==================== 落库辅助（原 SiteRuntime.Recovery） ====================
+    // ==================== 落库辅助 ====================
 
     /// <summary>
-    /// yzc: 编排层 #16：位置组原子写——已确认步（带路线号）、车尾格、残余、最后确认位姿一次写成，版本单调加一。
-    /// yzc: 扩大或保持占用（注册、生成残余、结束路线、人工登记、空闲车移动）同步写；只缩小占用（确认推进、残余推进 / 清除）可异步写，
-    /// yzc: 存储按版本丢弃晚到的旧写，异步写不会覆盖之后的同步写，也不会出现"步号写成、车尾没写"的半成功
+    /// 位置组原子写——已确认步（带路线号）、车尾格、残余、最后确认位姿一次写成，版本单调加一。
+    /// 扩大或保持占用（注册、生成残余、结束路线、人工登记、空闲车移动）同步写；只缩小占用（确认推进、残余推进 / 清除）可异步写，
+    /// 存储按版本丢弃晚到的旧写，异步写不会覆盖之后的同步写，也不会出现"步号写成、车尾没写"的半成功
+    /// 附加冻结格也在这一行里：增加（扩大占用）必须同步，清空可异步
     /// </summary>
-    // shk：线 B：位置组写改为整行快照写（Kind=Progress），同步 / 异步属性不变【迁移方案§2.3.8】
-    public Task SaveProgressAsync(VehicleRuntime v, bool sync) {
-        var task = SaveVehicleTask(v, VehicleWriteKind.Progress);
-        if (sync) return WaitStoreAsync(task, "位置组");   // shk：同步写限时等待，超时按写失败走调用点的 PersistFault 出口【迁移方案§5-C-2】
-        ObserveAsyncWrite(task, v.RmsId, "位置组");   // yzc: 【章节8.4-Shk-执行期占用】S5：异步写失败入观测队列，Pump 里补写
+    /// <param name="what">写失败时报警里的叫法</param>
+    public Task SaveProgressAsync(VehicleRuntime v, bool sync, string what = "位置组") {
+        var task = SaveVehicleTask(v);
+        if (sync) return WaitStoreAsync(task, what);   // 同步写限时等待，超时按写失败走调用点的 PersistFault 出口
+        ObserveAsyncWrite(task, v.RmsId, what);   // 异步写失败入观测队列，Pump 里补写
         return Task.CompletedTask;
     }
 
     /// <summary>
-    /// shk：按当前内存组装整行单车快照（版本加一），取代原 BuildProgressRecord 与各分组写的参数【迁移方案§2.3.8 / v0.4 §10.2-1】。
-    /// shk：只有状态列例外：取最近一次写成的状态写组 PersistedStateRecord（状态只由状态写组 / 对账写组改变；状态写组写失败时内存照常迁移、
-    /// shk：库里在对账前保持旧写组——与改造前"其它组不碰状态"的语义一致）。其余字段一律取内存现值：内存先于库只会让库里偏新，不会少占
+    /// 按当前内存组装整行单车快照（版本加一）。
+    /// 只有状态列例外：取最近一次写成的状态写组 PersistedStateRecord（状态只由状态写组 / 对账写组改变；状态写组写失败时内存照常迁移、
+    /// 库里在对账前保持旧写组）。其余字段一律取内存现值：内存先于库只会让库里偏新，不会少占
     /// </summary>
     public VehicleSnapshot BuildSnapshot(VehicleRuntime v) {
         var rec = v.PersistedStateRecord;
@@ -118,9 +120,9 @@ internal sealed class KernelIo
             v.CommitVersion,
             v.Height, v.Load,
             rec,
-            ClosingRouteId: v.IsClosing ? v.Route!.RouteId : null,   // yzc: 【章节8.4-Shk-执行期占用】S2：收尾中标记派生自 IsClosing，与水位同组写（不新增车辆字段）
-            OrderBasis: v.OrderBasis,   // yzc: 【章节6.3-Shk-位置事件】E-9：排序基准与水位同一快照写（§8.6 位置组）
-            RouteState: v.RouteState,   // yzc: 【章节10-Shk-指令与任务状态机】E-11：路线状态记录（活跃路线的状态 / 收尾意图 / 取消属性，或最近一条终态）随位置组写
+            ClosingRouteId: v.IsClosing ? v.Route!.RouteId : null,   // 收尾中标记派生自 IsClosing
+            OrderBasis: v.OrderBasis,   // 排序基准与水位同一快照写（位置组）
+            RouteState: v.RouteState,   // 路线状态记录（活跃路线的状态 / 收尾意图 / 取消属性，或最近一条终态）随位置组写
             LastEndedRequestId: v.LastEndedRequestId, LastEndedOutcome: v.LastEndedOutcome, LastCompletedRequestId: v.LastCompletedRequestId,
             ModelVersion: v.Model.ModelVersion,
             StateBeforeFreeze: v.StateBeforeFreeze,
@@ -131,35 +133,26 @@ internal sealed class KernelIo
     }
 
     /// <summary>
-    /// shk：唯一的车辆写：组装整行快照（with 带出"先落库后改内存"的待生效新值）→ 交存储。带操作身份时快照的 LastOperationId 记成本次操作号，
-    /// shk：内存的 LastOperationId 由调用方在同步写成功后更新（OnOpPersisted）。返回存储任务，同步 / 异步由调用方决定【迁移方案§2.3.8】
+    /// 唯一的车辆写：组装整行快照（with 带出"先落库后改内存"的待生效新值）→ 交存储。带操作身份时快照的 LastOperationId 记成本次操作号，
+    /// 内存的 LastOperationId 由调用方在同步写成功后更新（OnOpPersisted）。返回存储任务，同步 / 异步由调用方决定
     /// </summary>
-    public Task SaveVehicleTask(VehicleRuntime v, VehicleWriteKind kind, Func<VehicleSnapshot, VehicleSnapshot>? with = null,
+    public Task SaveVehicleTask(VehicleRuntime v, Func<VehicleSnapshot, VehicleSnapshot>? with = null,
                                 KernelOperation? op = null, IReadOnlyList<string>? deleteRouteIds = null) {
         var snap = BuildSnapshot(v);
         if (with != null) snap = with(snap);
         if (op != null) snap = snap with { LastOperationId = op.OperationId };
-        return _store.SaveVehicleAsync(new VehicleWrite(snap, kind, op, deleteRouteIds));
+        return _store.SaveVehicleAsync(new VehicleWrite(snap, op, deleteRouteIds));
     }
 
-    /// <summary>shk：带操作身份的写已写成：内存记下最近操作号（之后的整行快照都带它，对应 v0.4 vehicle_runtime.last_operation_id）【迁移方案§2.3.8】</summary>
+    /// <summary>带操作身份的写已写成：内存记下最近操作号（之后的整行快照都带它）</summary>
     public static void OnOpPersisted(VehicleRuntime v, KernelOperation? op) { if (op != null) v.LastOperationId = op.OperationId; }
 
-    /// <summary>yzc: 附加冻结格落库：增加（扩大占用）必须同步；清空（缩小占用）可异步</summary>
-    // shk：线 B：改为整行快照写（Kind=ExtraCells）【迁移方案§2.3.8】
-    public Task SaveExtraCellsAsync(VehicleRuntime v, bool sync) {
-        var task = SaveVehicleTask(v, VehicleWriteKind.ExtraCells);
-        if (sync) return WaitStoreAsync(task, "附加冻结格");   // shk：同步写限时等待【迁移方案§5-C-2】
-        ObserveAsyncWrite(task, v.RmsId, "附加冻结格");   // yzc: 【章节8.4-Shk-执行期占用】S5：异步写失败入观测队列
-        return Task.CompletedTask;
-    }
+    // ==================== 异步写失败观测 ====================
 
-    // ==================== 异步写失败观测（原 SiteRuntime.Occupancy，§8.4 S5） ====================
-
-    // yzc: 【章节8.4-Shk-执行期占用】S5：异步写（只缩小占用的写）失败的观测队列。回调线程只入队，不碰内核状态，单写者不变；Pump 里由写者线程取出处理
+    // 异步写（只缩小占用的写）失败的观测队列。回调线程只入队，不碰内核状态，单写者不变；Pump 里由写者线程取出处理
     public System.Collections.Concurrent.ConcurrentQueue<(int RmsId, string What, string Error)> AsyncWriteFaults { get; } = new();
 
-    /// <summary>yzc: 【章节8.4-Shk-执行期占用】S5：给异步写挂故障观察；回调线程只入队，不碰内核状态</summary>
+    /// <summary>给异步写挂故障观察；回调线程只入队，不碰内核状态</summary>
     public void ObserveAsyncWrite(Task t, int rmsId, string what) {
         if (t.IsCompletedSuccessfully) return;
         t.ContinueWith(x => AsyncWriteFaults.Enqueue((rmsId, what, x.Exception?.GetBaseException().Message ?? "未知错误")),

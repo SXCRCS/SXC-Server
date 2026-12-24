@@ -7,11 +7,10 @@ using Kean.Domain.Kernel.Strategies.Execution;
 using Kean.Domain.Kernel.Strategies.Rules;
 using Kean.Domain.Kernel.Strategies.Snapshot;
 using Kean.Domain.Kernel.Strategies.Trial;
-// shk：迁自 kernel-demo Scheduling.Strategies/Charging/ChargingPolicy.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 
 namespace Kean.Domain.Kernel.Strategies;
 
-// yzc: 策略规格 §4 —— 充电策略（纯决策）。
+// 充电策略（纯决策）。
 //      档位规则（用户 2026-12-11 确定，数值全部在 ChargingConfig）：
 //        SoC < 保护线          不派车、不自动充，告警等人工遥控去充电
 //        SoC < 低电量线        不派新任务；空闲立即充，有任务的做完（转空闲）再充
@@ -29,7 +28,7 @@ public enum ChargingLevel { MustCharge, ShouldCharge, Unreachable, EnergyRisk, E
 /// <param name="FullCharge">本次必须充到 100%（强制充满，或配置为满电不离桩）</param>
 public sealed record ChargingAdvice(int RmsId, ChargingLevel Level, string? ChargerCode, double? EavailWh, double? EneedWh, string Reason, bool FullCharge = false);
 
-/// <summary>yzc: 业务侧去抖记忆（由执行器按采纳的建议更新），策略只读。</summary>
+/// <summary>业务侧去抖记忆（由执行器按采纳的建议更新），策略只读。</summary>
 /// <param name="IdleSinceUtc">各车从何时起空闲；整体不传 = 不计空闲时间（按已满足处理）</param>
 /// <param name="ForceFull">充电次数已满、下一次必须充到 100% 的车</param>
 /// <param name="ChargingSinceUtc">正在充电的车从何时开始充</param>
@@ -56,13 +55,13 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
         {
             var e = EnergyEstimator.Of(v, snap, c);
             bool atCharger = chargerCells.Contains((v.Pose.Layer, v.Pose.CellIdx)) && v.RouteId is null;
-            // yzc: 告警类建议共用一个冷却，不每轮重复报
+            // 告警类建议共用一个冷却，不每轮重复报
             void Warn(ChargingLevel level, string? charger, double? need, string reason)
             {
                 if (!Cooling(memory.LastUnreachableTick, v.RmsId, snap.NowTick, c.CooldownTicks))
                     advices.Add(new ChargingAdvice(v.RmsId, level, charger, e.Wh, need, reason));
             }
-            // yzc: 在途抑制 + 迟滞：已有充电意图的车不再建议；在桩上充到本次目标才建议结束
+            // 在途抑制 + 迟滞：已有充电意图的车不再建议；在桩上充到本次目标才建议结束
             if (v.ActivePurpose == DispatchPurpose.Charging)
             {
                 double target = !c.LeaveWhenFull || JobRules.IsFullChargeJob(v.ActiveClaimJobId) ? 100 : c.ResumeThreshold;
@@ -73,14 +72,14 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
             if (v.State is VehicleState.Fault or VehicleState.Offline or VehicleState.Maintenance or VehicleState.Locating) continue;
             if (e.Wh is not double avail || e.SocPercent is not double soc)
             {
-                Warn(ChargingLevel.EnergyUnknown, null, null, e.Note);   // yzc: 未知不当满电
+                Warn(ChargingLevel.EnergyUnknown, null, null, e.Note);   // 未知不当满电
                 continue;
             }
 
             bool busy = v.RouteId is not null || v.ActiveClaimJobId is not null || v.Blocks != VehicleBlock.None;
             if (busy)
             {
-                // yzc: 在途车 EnergyRisk：与派车硬项同一安全系数口径；不能自动删除载货作业或覆盖载货路线
+                // 在途车 EnergyRisk：与派车硬项同一安全系数口径；不能自动删除载货作业或覆盖载货路线
                 var end = v.RemainingIntentEndPose ?? v.Pose;
                 var eto = ChargerReach.MinEnergyToCharger(snap, planner, v, end, c);
                 double margin = eto is null ? double.NegativeInfinity
@@ -105,7 +104,7 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
             double idleSec = memory.IdleSinceUtc is null ? double.PositiveInfinity
                 : memory.IdleSinceUtc.TryGetValue(v.RmsId, out var since) ? (snap.NowUtc - since).TotalSeconds : 0;
             bool low = soc < c.ChargeThreshold;
-            // yzc: 冷却只压闲时充电，不压低电量
+            // 冷却只压闲时充电，不压低电量
             bool cooling = Cooling(memory.LastAdviceTick, v.RmsId, snap.NowTick, c.CooldownTicks);
             string? why =
                 low ? $"SoC {soc:F1} < 低电量线 {c.ChargeThreshold}"
@@ -115,7 +114,7 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
                 : soc < c.RechargeBelowSoc && soc < c.ResumeThreshold && idleSec >= c.IdleWaitHighSec ? $"闲时充电：SoC {soc:F1}，已空闲 {idleSec:F0}s"
                 : null;
 
-            // yzc: 枚举正常可用桩（可达性/电量安全优先于层偏好）；本车停在桩上时可原地充电
+            // 枚举正常可用桩（可达性/电量安全优先于层偏好）；本车停在桩上时可原地充电
             bool cross = _cfg.Layer.AllowChangeLayer && c.CrossLayerCharge && soc < c.EffectiveSameLayerOnlySoc;
             var options = ChargerReach.Options(snap, planner, v, c, capacity, cross);
             if (options.Count == 0 && !low)
@@ -142,12 +141,12 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
                 why ?? $"Eavail {avail:F1} ≤ k×Eneed+保底 {c.SafetyFactor * eneed + c.ReserveWh:F1}", options));
         }
 
-        // yzc: 选车（§4.4）：MustCharge 先于 ShouldCharge；同级低电量优先；平局 RmsId。每桩 1 台 + 有界排队
+        // 选车：MustCharge 先于 ShouldCharge；同级低电量优先；平局 RmsId。每桩 1 台 + 有界排队
         var swapped = new HashSet<int>();   // 这一轮已经要让桩的车
         var load = snap.Chargers.ToDictionary(ch => ch.Code, ch => (ch.OccupiedByRmsId is null ? 0 : 1) + ch.QueueLength, StringComparer.Ordinal);
         foreach (var p in pending.OrderBy(p => p.Level == ChargingLevel.MustCharge ? 0 : 1).ThenBy(p => p.Soc).ThenBy(p => p.V.RmsId))
         {
-            // yzc: 本车自己停着的桩不算被占
+            // 本车自己停着的桩不算被占
             var pick = p.Options.FirstOrDefault(o => load[o.Charger.Code] - (o.Charger.OccupiedByRmsId == p.V.RmsId ? 1 : 0) < 1 + c.MaxQueueLength
                 && capacity.FullLayer(p.V.RmsId, o.Charger.Layer) is null);
             // 本层没有空桩：先看本层桩上的车能不能让，换桩比跨层快；正在让的就等它走

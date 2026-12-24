@@ -3,14 +3,14 @@ using Kean.Domain.Kernel.Runtime;
 using Kean.Domain.Kernel.Adapters;
 namespace Kean.Domain.Kernel.Models;
 
-/// <summary>shk：一个格的实测坐标（毫米，WCS_CELL.x_seer / y_seer；0 = 未测，由距离表插值兜底）【迁移方案§2.3.11 D-6】</summary>
+/// <summary>一个格的实测坐标（毫米，WCS_CELL.x_seer / y_seer；0 = 未测，由距离表插值兜底）</summary>
 public readonly record struct CellSeer(int XMm, int YMm);
 
-/// <summary>shk：一次发布 / 加载的结果：地图版本、配置版本、内核地图、格码对照、是否沿用了已有版本、发布时的告警（如字典里有地图上不存在的格码）</summary>
+/// <summary>一次发布 / 加载的结果：地图版本、配置版本、内核地图、格码对照、是否沿用了已有版本、发布时的告警（如字典里有地图上不存在的格码）</summary>
 public sealed record SitePublication(long BuildId, long ConfigVersion, SiteMap Map, CellCodeIndex Codes, bool Reused, IReadOnlyList<string> Warnings);
 
 /// <summary>
-/// shk：格码对照：业务格码（如 01-06-02）↔ 内核全局格号。线 D 的 curBarcode、线 E 的业务库位都经它换算，不自己拼算【迁移方案§2.3.10】
+/// 格码对照：业务格码（如 01-06-02）↔ 内核全局格号。线 D 的 curBarcode、线 E 的业务库位都经它换算，不自己拼算
 /// </summary>
 public sealed class CellCodeIndex
 {
@@ -30,49 +30,48 @@ public sealed class CellCodeIndex
 
     public int Count => _byCode.Count;
     public bool TryGetCell(string code, out int cell) => _byCode.TryGetValue(code.Trim(), out cell);
-    public int CellOf(string code) => TryGetCell(code, out int c) ? c : throw new KeyNotFoundException($"地图上没有格码 {code}");
     public string? CodeOf(int cell) => _byCell.TryGetValue(cell, out var c) ? c : null;
 }
 
 /// <summary>
-/// shk：地图转换与场地规则配置（对应 appsettings 的 Kernel:Map 节）。用户要求：不写死任何位置数据，都做成配置项以适配不同地图。
-/// shk：格类型码对应 WCS_CELL.cell_type / double_fork 的含义；*Dicts 是 sys_dict_data.code（字典名称），格列表在 value 里用 ; 或 , 分隔【迁移方案§2.3.9】
+/// 地图转换与场地规则配置（对应 appsettings 的 Kernel:Map 节）。用户要求：不写死任何位置数据，都做成配置项以适配不同地图。
+/// 格类型码对应 WCS_CELL.cell_type / double_fork 的含义；*Dicts 是 sys_dict_data.code（字典名称），格列表在 value 里用 ; 或 , 分隔
 /// </summary>
 public sealed class SiteMapOptions
 {
-    /// <summary>shk：货位的 cell_type（转为内核 Cell，方向由 WCS_CELL.GroupDirection 有向出边决定）</summary>
+    /// <summary>货位的 cell_type（转为内核 Cell，方向由 WCS_CELL.GroupDirection 有向出边决定）</summary>
     public int StorageCellType { get; set; } = 1;
-    /// <summary>shk：轨道的 cell_type（母轨 / 子轨，均映射为内核 Road，由 AllowedOut 区分连通方向）</summary>
+    /// <summary>轨道的 cell_type（母轨 / 子轨，均映射为内核 Road，由 AllowedOut 区分连通方向）</summary>
     public int TrackCellType { get; set; } = 10;
-    /// <summary>shk：禁用格的 cell_type（转为 Wall）</summary>
+    /// <summary>禁用格的 cell_type（转为 Wall）</summary>
     public int DisabledCellType { get; set; } = -1;
-    /// <summary>shk：子轨的 double_fork 值（保留配置兼容字段）</summary>
+    /// <summary>子轨的 double_fork 值（保留配置兼容字段）</summary>
     public int SubTrackFork { get; set; } = 1;
 
-    // shk：以下 *Dicts 与 Lifts 不再从 appsettings 读，由 LegacyDictConfigAdapter.BuildSiteMapOptionsAsync 在内核启动时填（旧字典名隔离在 Legacy 防腐层；提升机取 T_DEVICE_MAIN）
-    /// <summary>shk：禁停格来源字典（不能作段尾 / 临时停点；任务终点不受影响）</summary>
+    // 以下 *Dicts 与 Lifts 不再从 appsettings 读，由 LegacyDictConfigAdapter.BuildSiteMapOptionsAsync 在内核启动时填（旧字典名隔离在 Legacy 防腐层；提升机取 T_DEVICE_MAIN）
+    /// <summary>禁停格来源字典（不能作段尾 / 临时停点；任务终点不受影响）</summary>
     public List<string> NoStopDicts { get; set; } = new();
-    /// <summary>shk：关键格来源字典（空闲车不长期停）</summary>
+    /// <summary>关键格来源字典（空闲车不长期停）</summary>
     public List<string> KeyCellDicts { get; set; } = new();
-    /// <summary>shk：充电位来源字典</summary>
+    /// <summary>充电位来源字典</summary>
     public List<string> ChargerDicts { get; set; } = new();
-    /// <summary>shk：载货禁入 / 载货禁停 / 空载禁入来源字典（可空）</summary>
+    /// <summary>载货禁入 / 载货禁停 / 空载禁入来源字典（可空）</summary>
     public List<string> LoadedNoEntryDicts { get; set; } = new();
     public List<string> LoadedNoStopDicts { get; set; } = new();
     public List<string> EmptyNoEntryDicts { get; set; } = new();
-    /// <summary>shk：原样存进 site_config 的其它字典（避让点、安全区、阈值等，线 E 绑定到策略）</summary>
+    /// <summary>原样存进 site_config 的其它字典（避让点、安全区、阈值等，线 E 绑定到策略）</summary>
     public List<string> PolicyDicts { get; set; } = new();
 
-    /// <summary>shk：提升机清单（位置 X-Y、服务层、耗时、能否载载货车）；由 T_DEVICE_MAIN 的提升机设备生成，没有 = 没有跨层能力</summary>
+    /// <summary>提升机清单（位置 X-Y、服务层、耗时、能否载载货车）；由 T_DEVICE_MAIN 的提升机设备生成，没有 = 没有跨层能力</summary>
     public List<LiftOptions> Lifts { get; set; } = new();
 
-    /// <summary>shk：拍长（毫秒）</summary>
+    /// <summary>拍长（毫秒）</summary>
     public double TickMs { get; set; } = 1000;
 }
 
 /// <summary>
-/// shk：一台提升机：编号、显示码、位置（WCS_CELL 的 f_x / f_y）、服务层（空 = 该位置存在的全部层）、每层升降秒数、固定耗时、能否载载货车。
-/// shk：用户确认（2026-12-07）：载货车不能乘（CarriesLoaded 默认 false）；提升机能载货或载车但不能同时（载货占用由提升机适配器登记）【迁移方案§2.3.10】
+/// 一台提升机：编号、显示码、位置（WCS_CELL 的 f_x / f_y）、服务层（空 = 该位置存在的全部层）、每层升降秒数、固定耗时、能否载载货车。
+/// 用户确认（2026-12-07）：载货车不能乘（CarriesLoaded 默认 false）；提升机能载货或载车但不能同时（载货占用由提升机适配器登记）
 /// </summary>
 public sealed class LiftOptions
 {
@@ -84,18 +83,18 @@ public sealed class LiftOptions
     public double SecPerLayer { get; set; }
     public double FixedSec { get; set; }
     public bool CarriesLoaded { get; set; }
-    /// <summary>shk：L4：提升机的设备号 = 原程序提升机设备的 DEVICE_ID（T_DEVICE_MAIN，如 15001；旧 OPC UA 连接的设备字典按它取），提升机适配器按它找原驱动和连接；0 = 未配，这台提升机不能乘梯【TCP车辆链路补齐方案 L4】</summary>
+    /// <summary>提升机的设备号 = 原程序提升机设备的 DEVICE_ID（T_DEVICE_MAIN，如 15001；旧 OPC UA 连接的设备字典按它取），提升机适配器按它找原驱动和连接；0 = 未配，这台提升机不能乘梯</summary>
     public int DeviceId { get; set; }
-    /// <summary>shk：各层层间线格（conveyor{层} 设备的 pickCoordinate 取货格、dropCoordinate 放货格），只用于本车租约释放与出车完成判定，不加入成员格（2026-12-18 换层重构）</summary>
+    /// <summary>各层层间线格（conveyor{层} 设备的 pickCoordinate 取货格、dropCoordinate 放货格），只用于本车租约释放与出车完成判定，不加入成员格</summary>
     public List<LiftApproachCell> Approach { get; set; } = new();
 }
 
-/// <summary>shk：提升机一个层间线格：层、X、Y（WCS_CELL 的 f_z / f_x / f_y）</summary>
+/// <summary>提升机一个层间线格：层、X、Y（WCS_CELL 的 f_z / f_x / f_y）</summary>
 public sealed record LiftApproachCell(int Layer, int X, int Y);
 
 /// <summary>
 /// 业务源货位领域模型（映射 WCS_CELL）
-/// shk：数值列保持可空，与库里 NULL 一一对应；作用逻辑：构图跳过坐标为空的格、类型为空按停用格、实测坐标为空按 0，由领域服务按旧语义处理【内核集成开发规格§1】
+/// 数值列保持可空，与库里 NULL 一一对应；作用逻辑：构图跳过坐标为空的格、类型为空按停用格、实测坐标为空按 0，由领域服务按旧语义处理
 /// </summary>
 public sealed class KernelWcsCellModel
 {
@@ -121,7 +120,7 @@ public sealed class KernelDictModel
     public string? Value { get; set; }
 }
 
-/// <summary>shk：提升机设备领域模型（映射 T_DEVICE_MAIN 中 DEVICE_TYPE = Elevator 的行）；作用逻辑：内核提升机清单由它的 coord{层} 参数反推位置与服务层，不再在 appsettings 配</summary>
+/// <summary>提升机设备领域模型（映射 T_DEVICE_MAIN 中 DEVICE_TYPE = Elevator 的行）；作用逻辑：内核提升机清单由它的 coord{层} 参数反推位置与服务层，不再在 appsettings 配</summary>
 public sealed class KernelLiftDeviceModel
 {
     public string? DeviceId { get; set; }

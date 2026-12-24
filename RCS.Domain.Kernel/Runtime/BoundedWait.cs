@@ -1,13 +1,8 @@
-using Kean.Domain.Kernel.Enums;
-using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Adapters;
-using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
-/// 循环线程上调用外部 I/O 的限时等待（迁移方案 §5-C-1 / C-2）：超时抛 TimeoutException，交给各调用点既有的"结果未知 / 写失败"出口；
+/// 循环线程上调用外部 I/O 的限时等待：超时抛 TimeoutException，交给各调用点既有的"结果未知 / 写失败"出口；
 /// 0 = 不限时。超时后迟到的异常被观察掉，不会成为未观察异常；正常完成时抛出实现自己的原始异常（不包 AggregateException）。
-/// 2026-12-09 DDD 重构自 SiteRuntime.Host 抽出，逻辑不变。
 /// </summary>
 internal static class BoundedWait
 {

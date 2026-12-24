@@ -1,13 +1,10 @@
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
-using System;
-using System.Collections.Generic;
-using System.Linq;
 
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
-/// 货位实时有货状态（WCS_CELL.cell_status 内存同步）与载货禁穿判据（复刻旧版 AStar MakeMappNodeState）：
+/// 货位实时有货状态（WCS_CELL.cell_status 内存同步）与载货禁穿判据：
 /// 维护 O(1) 组级有货计数（_groupLoadedCount）与按版本号失效的禁穿集缓存（_blockedCache），
 /// 消除热路径 PermitService.CheckStep 的 O(N) 全图线性扫描与 MakePlanBasis 重复全图遍历。
 /// 纯状态 + 判据（只在单写者循环线程上读写），不回调任何领域服务。
@@ -33,16 +30,13 @@ internal sealed class GoodsState
         Cells = new bool[n];
         _normGroups = new string?[n];
         for (int i = 0; i < n; i++)
-        {
-            if (map.Cells[i].Type == CellType.Cell)
-                _normGroups[i] = NormGroupCode(map.Cells[i].GroupCode);
-        }
+            if (map.Cells[i].Type == CellType.Cell && !string.IsNullOrWhiteSpace(map.Cells[i].GroupCode))
+                _normGroups[i] = map.Cells[i].GroupCode!.Trim();
     }
 
-    public static string? NormGroupCode(string? g) => string.IsNullOrWhiteSpace(g) ? null : g.Trim();
+    private string? GroupOf(int? cell) => cell is int c && c >= 0 && c < _normGroups.Length ? _normGroups[c] : null;
 
-    public static bool IsSameGroup(string? a, string? b) =>
-        a != null && b != null && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    private static bool IsSameGroup(string? a, string? b) => a != null && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>有货的格（不可变副本，有货态没变就一直是同一个对象）</summary>
     public IReadOnlySet<int> Loaded()
@@ -58,56 +52,49 @@ internal sealed class GoodsState
 
     public void Reset()
     {
-        Array.Clear(Cells);
-        _groupLoadedCount.Clear();
-        _blockedCache.Clear();
-        _loadedCount = 0;
+        Clear();
         _loaded = null;
         Version = 0;
     }
 
     public void SetInitial(IReadOnlyList<int> loadedCells)
     {
-        Array.Clear(Cells);
-        _groupLoadedCount.Clear();
-        _blockedCache.Clear();
-        _loadedCount = 0;
-        for (int i = 0; i < loadedCells.Count; i++)
-        {
-            int c = loadedCells[i];
-            if (c < 0 || c >= Cells.Length || _map.Cells[c].Type != CellType.Cell || Cells[c]) continue;
-            Cells[c] = true;
-            _loadedCount++;
-            if (_normGroups[c] is { } grp)
-                _groupLoadedCount[grp] = _groupLoadedCount.TryGetValue(grp, out int cnt) ? cnt + 1 : 1;
-        }
+        Clear();
+        foreach (int c in loadedCells) if (CanSet(c, true)) Set(c, true);
         Version++;
     }
 
     /// <summary>更新单格有货态，返回是否实际发生变化</summary>
     public bool SetCell(int cellIdx, bool hasGoods)
     {
-        if (cellIdx < 0 || cellIdx >= Cells.Length || _map.Cells[cellIdx].Type != CellType.Cell) return false;
-        if (Cells[cellIdx] == hasGoods) return false;
-        Cells[cellIdx] = hasGoods;
-        if (hasGoods)
-        {
-            _loadedCount++;
-            if (_normGroups[cellIdx] is { } grp)
-                _groupLoadedCount[grp] = _groupLoadedCount.TryGetValue(grp, out int cnt) ? cnt + 1 : 1;
-        }
-        else
-        {
-            _loadedCount = Math.Max(0, _loadedCount - 1);
-            if (_normGroups[cellIdx] is { } grp && _groupLoadedCount.TryGetValue(grp, out int cnt))
-            {
-                if (cnt <= 1) _groupLoadedCount.Remove(grp);
-                else _groupLoadedCount[grp] = cnt - 1;
-            }
-        }
+        if (!CanSet(cellIdx, hasGoods)) return false;
+        Set(cellIdx, hasGoods);
         _blockedCache.Clear();
         Version++;
         return true;
+    }
+
+    private void Clear()
+    {
+        Array.Clear(Cells);
+        _groupLoadedCount.Clear();
+        _blockedCache.Clear();
+        _loadedCount = 0;
+    }
+
+    /// <summary>是货位，而且有货态真的要变</summary>
+    private bool CanSet(int cell, bool hasGoods) =>
+        cell >= 0 && cell < Cells.Length && _map.Cells[cell].Type == CellType.Cell && Cells[cell] != hasGoods;
+
+    /// <summary>改一格，同步总数和组计数（组里没货了就去掉这一组）</summary>
+    private void Set(int cell, bool hasGoods)
+    {
+        int d = hasGoods ? 1 : -1;
+        Cells[cell] = hasGoods;
+        _loadedCount += d;
+        if (_normGroups[cell] is not { } grp) return;
+        int left = _groupLoadedCount.GetValueOrDefault(grp) + d;
+        if (left > 0) _groupLoadedCount[grp] = left; else _groupLoadedCount.Remove(grp);
     }
 
     /// <summary>
@@ -117,17 +104,16 @@ internal sealed class GoodsState
     public List<int>? ComputeLoadedGoodsBlocked(int startCell, int? goalCell, LoadState load)
     {
         if (load != LoadState.Loaded || _loadedCount == 0) return null;
-        string? goalGroup = goalCell is int gc && gc >= 0 && gc < _normGroups.Length ? _normGroups[gc] : null;
+        string? goalGroup = GroupOf(goalCell);
         var cacheKey = (startCell, goalGroup);
         if (_blockedCache.TryGetValue(cacheKey, out var cached)) return cached;
 
-        string? startGroup = startCell >= 0 && startCell < _normGroups.Length ? _normGroups[startCell] : null;
+        string? startGroup = GroupOf(startCell);
         List<int>? blocked = null;
         int n = _map.Cells.Count;
         for (int c = 0; c < n; c++)
         {
-            if (c == startCell) continue;
-            if (_map.Cells[c].Type != CellType.Cell) continue;
+            if (c == startCell || _map.Cells[c].Type != CellType.Cell) continue;
             var grp = _normGroups[c];
             bool block = grp != null
                 ? (IsSameGroup(grp, startGroup) || IsSameGroup(grp, goalGroup) ? Cells[c] : _groupLoadedCount.ContainsKey(grp))
@@ -151,14 +137,8 @@ internal sealed class GoodsState
         int startCell = v.Route != null ? v.Route.Poses[0].CellIdx : v.LastConfirmed.CellIdx;
         if (cell == startCell || cell == v.LastConfirmed.CellIdx) return false;
         if (Cells[cell]) return true;
-        if (_normGroups[cell] is { } grp && _groupLoadedCount.ContainsKey(grp))
-        {
-            int? goalCell = v.Route != null ? v.Route.Poses[v.Route.LastStep].CellIdx : v.Continuation?.GoalCell ?? v.Pending?.GoalCell;
-            string? startGroup = startCell >= 0 && startCell < _normGroups.Length ? _normGroups[startCell] : null;
-            string? goalGroup = goalCell is int gc && gc >= 0 && gc < _normGroups.Length ? _normGroups[gc] : null;
-            if (!IsSameGroup(grp, startGroup) && !IsSameGroup(grp, goalGroup))
-                return true;
-        }
-        return false;
+        if (_normGroups[cell] is not { } grp || !_groupLoadedCount.ContainsKey(grp)) return false;
+        int? goalCell = v.Route != null ? v.Route.Poses[v.Route.LastStep].CellIdx : v.Continuation?.GoalCell ?? v.Pending?.GoalCell;
+        return !IsSameGroup(grp, GroupOf(startCell)) && !IsSameGroup(grp, GroupOf(goalCell));
     }
 }

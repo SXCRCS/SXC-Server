@@ -136,6 +136,96 @@ static class StandoffTests
             s.Hold.Clear();
             check(await s.UntilAsync(() => s.Cell(1) == At(2, 9, 3), 120), $"里面没有单的车开出来，下面的车上来走到终点（车1 在 {s.Cell(1)}，车2 在 {s.Cell(2)}）" + await s.WhyAsync());
         }
+        // 换了路线、旧路线的"换层结束"才报上来：新路线还要乘这台提升机，不能放给别的车，不然两台车同时叫梯
+        await using (var s = await Site.CreateAsync())
+        {
+            await s.Runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.Lift(2), "测试：只留一台"));
+            await s.AddAsync(1, At(1, 9, 3));
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(2, 9, 3), requestId: "UP");
+            await s.UntilAsync(() => false, 2);
+            s.Hold.Add(1);
+            await s.AddAsync(2, At(2, 6, 1));
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, At(1, 6, 1), requestId: "DOWN");
+            s.LiftDone(1, 1);
+            await s.UntilAsync(() => false, 5);
+            check(await s.LiftOwnerAsync(1) == 1, $"晚到的换层结束：提升机还归要乘它的车（现在归车{await s.LiftOwnerAsync(1)}）");
+            s.Hold.Clear();
+            check(await s.UntilAsync(() => s.Cell(1) == At(2, 9, 3)), "晚到的换层结束：乘完走到终点" + await s.WhyAsync());
+            s.LiftDone(1, 1);
+            check(await s.UntilAsync(() => s.Cell(2) == At(1, 6, 1)), "晚到的换层结束：真乘完再报就放开，后面的车接着乘" + await s.WhyAsync());
+        }
+        // 计划上甲先走，提升机却先给了乙（甲那时出不来）：甲要等乙用完才能动，乙不能再让甲先走
+        await using (var s = await Site.CreateAsync())
+        {
+            await s.Runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.Lift(2), "测试：只留一台"));
+            await s.AddAsync(3, At(1, 2, 2));
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 3, At(2, 4, 2), requestId: "FIRST");
+            await s.UntilAsync(() => false, 1);
+            s.Hold.Add(3);
+            await s.AddAsync(1, At(1, 4, 2));
+            await s.AddAsync(2, At(1, 9, 3));
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(2, 9, 3), requestId: "A");
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, At(2, 6, 1), requestId: "B");
+            s.Hold.Clear();
+            await s.UntilAsync(() => s.Cell(3) == At(2, 4, 2));
+            await s.UntilAsync(() => false, 120);   // 等到两台都过了计划出发的时间
+            await s.AddAsync(4, At(1, 6, 1));
+            await s.PlaceAsync(4, At(1, 4, 3));     // 车1 的门口被挡一下
+            s.LiftDone(3, 1);
+            await s.UntilAsync(() => false, 1);
+            check(await s.LiftOwnerAsync(1) == 2, $"占着提升机的先走：车1 出不来，提升机给了车2（现在归车{await s.LiftOwnerAsync(1)}）");
+            check(await s.UntilAsync(() => s.Cell(2) == At(2, 6, 1), 200), $"占着提升机的先走：车2 不等还没占上提升机的车1（车1 在 {s.Cell(1)}，车2 在 {s.Cell(2)}）" + await s.WhyAsync());
+            s.LiftDone(2, 1);
+            check(await s.UntilAsync(() => s.Cell(1) == At(2, 9, 3)), $"占着提升机的先走：车1 随后也走到终点（车1 在 {s.Cell(1)}）" + await s.WhyAsync());
+        }
+        // 轿厢里的车要从这个口出来，口里的车刚取完货要往外走：轿厢里的车过不来，它的计划不用让，口里的先走
+        await using (var s = await Site.CreateAsync())
+        {
+            await s.Runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.Lift(2), "测试：只留一台"));
+            await s.AddAsync(3, At(1, 2, 2));
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 3, At(2, 4, 2), requestId: "FIRST");
+            await s.UntilAsync(() => false, 1);
+            await s.AddAsync(1, At(1, 9, 3));
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(2, 9, 3), requestId: "UP");   // 计划排在车3 后面，等提升机
+            await s.UntilAsync(() => s.Cell(3) == At(2, 4, 2));
+            await s.AddAsync(2, At(2, 2, 1));
+            await s.UntilAsync(() => false, 120);   // 车1 过了计划的时间还没坐上
+            var up = await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, At(2, 6, 1), requestId: "OUT");
+            s.Hold.Add(2);
+            s.LiftDone(3, 1);
+            await s.AddAsync(5, At(1, 6, 1));
+            check(s.ComingOut(5, At(2, 2, 2)) is null, "提升机口：轿厢里还没有车，外面的车可以进口");
+            check(await s.UntilAsync(() => s.Cell(1) == At(1, 2, 0), 60), $"口里的先走：车1 进了轿厢，出口里有车2（车1 在 {s.Cell(1)}，车2 {up.Message}）");
+            check(s.ComingOut(5, At(2, 2, 2)) == 1 && s.ComingOut(5, At(2, 2, 1)) == 1 && s.ComingOut(5, At(2, 3, 3)) is null && s.ComingOut(5, At(1, 2, 2)) is null, "提升机口：轿厢里的车1 要从 2 层这个口出来，外面的车先不进这个口，别的口、口外不管");
+            check(s.ComingOut(2, At(2, 2, 2)) is null, "提升机口：已经在口里的车2 不受限制，先办完先走");
+            s.Hold.Clear();
+            bool done = await s.UntilAsync(() => s.Cell(1) == At(2, 9, 3) && s.Cell(2) == At(2, 6, 1));
+            check(done, $"口里的先走：两台都走到终点（车1 在 {s.Cell(1)}，车2 在 {s.Cell(2)}）" + await s.WhyAsync());
+        }
+        // 车占着提升机换了路线，出口层间线里的车接了要坐这台提升机的单；这时不能再换回乘这台提升机的路线
+        await using (var s = await Site.CreateAsync())
+        {
+            await s.Runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.Lift(2), "测试：只留一台"));
+            await s.AddAsync(4, At(1, 6, 3));
+            s.Hold.Add(4);                          // 前面有车没走开，车1 占上提升机后停在半路
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 4, At(1, 4, 2), requestId: "AHEAD");
+            await s.AddAsync(1, At(1, 9, 3));
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(2, 9, 3), requestId: "UP");
+            await s.UntilAsync(() => s.Cell(1) == At(1, 7, 3), 20);
+            s.Hold.Add(1);
+            var side = await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(1, 9, 3), requestId: "SIDE");
+            check(side.Accepted, $"换回乘梯：车1 改去同层（{side.Message}）");
+            await s.AddAsync(2, At(2, 2, 2));
+            var down = await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, At(1, 6, 1), requestId: "DOWN");
+            check(down.Accepted && await s.LiftOwnerAsync(1) == 1, $"换回乘梯：准备，提升机还没放开，出口里的车已接了单（{down.Message}）");
+            var again = await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, At(2, 9, 3), requestId: "UP2");
+            check(!again.Accepted && again.Message.Contains("互相等死"), $"换回乘梯：会和出口里的车互相等死，先不换（{again.Message}）");
+            s.Hold.Clear();
+            s.LiftDone(1, 1);
+            check(await s.UntilAsync(() => s.Cell(2) == At(1, 6, 1)), $"换回乘梯：提升机放开后，出口里的车先乘走（车1 在 {s.Cell(1)}，车2 在 {s.Cell(2)}）" + await s.WhyAsync());
+            s.LiftDone(2, 1);
+            check(await s.UntilAsync(() => s.Cell(1) == At(2, 9, 3)), $"换回乘梯：随后车1 也走到终点（车1 在 {s.Cell(1)}）" + await s.WhyAsync());
+        }
         // 出口被一台不动的车堵住：同层移动只能排队，不能坐提升机从别的层绕过去
         await using (var s = await Site.CreateAsync())
         {
@@ -177,6 +267,18 @@ static class StandoffTests
 
         /// <summary>车离开层间线、换层结束，提升机放开（平时由执行器报）</summary>
         public void LiftDone(int id, int lift) => _cars.LiftDone(id, lift);
+
+        /// <summary>内核判断：id 这台车想进 cell 这个提升机口时，轿厢里要从这里出来的是哪台车</summary>
+        public int? ComingOut(int id, int cell)
+        {
+            const System.Reflection.BindingFlags Inner = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+            object zone = typeof(SiteRuntime).GetField("_lifts", Inner)!.GetValue(Runtime)!;
+            var cars = (System.Collections.IDictionary)typeof(SiteRuntime).GetField("_vehicles", Inner)!.GetValue(Runtime)!;
+            return (int?)zone.GetType().GetMethod("ComingOut", Inner)!.Invoke(zone, [cars[id], cell]);
+        }
+
+        /// <summary>这台提升机现在归哪台车</summary>
+        public async Task<int?> LiftOwnerAsync(int lift) => (await Runtime.QueryAsync()).Leases.FirstOrDefault(l => l.Resource.Kind == ResourceKind.Lift && l.Resource.Id == lift && l.Status == LeaseStatus.Held)?.OwnerRmsId;
 
         /// <summary>人把车弄到别处，登记位置后重新上线</summary>
         public async Task PlaceAsync(int id, int cell)

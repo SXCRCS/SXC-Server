@@ -51,14 +51,14 @@ namespace Kean.Infrastructure.Connection.Kernel
         public Task<LiftStepResult> SendPickupAsync(int liftId, int layer, int taskNo, CancellationToken ct = default) =>
             Run(liftId, d => lifts.SendPickupAsync(d, layer, taskNo, ct));
 
-        public Task<LiftStepResult> WaitEntryReadyAsync(int liftId, int taskNo, CancellationToken ct = default) =>
-            Run(liftId, d => lifts.WaitEntryReadyAsync(d, taskNo, ct));
+        public Task<LiftStepResult> WaitEntryReadyAsync(int liftId, int layer, int taskNo, CancellationToken ct = default) =>
+            Run(liftId, d => lifts.WaitEntryReadyAsync(d, layer, taskNo, ct));
 
         public Task<LiftStepResult> EntryDoneAndSendAsync(int liftId, int toLayer, int taskNo, CancellationToken ct = default) =>
             Run(liftId, d => lifts.EntryDoneAndSendAsync(d, toLayer, taskNo, ct));
 
-        public Task<LiftStepResult> WaitExitReadyAsync(int liftId, int taskNo, CancellationToken ct = default) =>
-            Run(liftId, d => lifts.WaitExitReadyAsync(d, taskNo, ct));
+        public Task<LiftStepResult> WaitExitReadyAsync(int liftId, int toLayer, int taskNo, CancellationToken ct = default) =>
+            Run(liftId, d => lifts.WaitExitReadyAsync(d, toLayer, taskNo, ct));
 
         public Task<LiftStepResult> ExitDoneAsync(int liftId, CancellationToken ct = default) =>
             Run(liftId, d => lifts.ExitDoneAsync(d, ct));
@@ -80,7 +80,7 @@ namespace Kean.Infrastructure.Connection.Kernel
                 return new LiftStepResult(false, $"内核提升机 {liftId} 没配设备号");
             }
             var r = await step(device).ConfigureAwait(false);
-            return new LiftStepResult(r.Ok, r.Reason, r.Fault);
+            return new LiftStepResult(r.Ok, r.Reason, r.Fault, r.MaybeSent);
         }
     }
 
@@ -88,6 +88,7 @@ namespace Kean.Infrastructure.Connection.Kernel
     /// shk：换层设备指令组台账：写旧设备指令表 T_DEVICE_TASK（约定见 Domain.Device.Lifts.LiftChangeRows）。
     /// 读写都经后台工作单元：只开作用域不会提交，写入会被回滚。
     /// shk：取车、送车任务号在 1~1000 里循环取，避开表里在用的换层任务号；建组串行，防两台提升机同时取到同一个号。
+    /// 也避开这台提升机现在报的任务号：重启后从 1 重新取，撞上就会把上一单的"完成"当成这一单的。
     /// </summary>
     internal sealed class LiftTaskLog(ILiftOperator lifts, IReadOnlyDictionary<int, string> devices, IBackgroundWorkUnit<IInstructionRepository> instructions, ILogger logger) : ILiftTaskLog
     {
@@ -102,6 +103,7 @@ namespace Kean.Infrastructure.Connection.Kernel
             }
             var from = await lifts.GetTargetAsync(device, fromLayer, ct).ConfigureAwait(false);
             var to = await lifts.GetTargetAsync(device, toLayer, ct).ConfigureAwait(false);
+            var (_, now0) = await lifts.ReadStatusAsync(device, ct).ConfigureAwait(false);
             await CreateGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
@@ -109,6 +111,7 @@ namespace Kean.Infrastructure.Connection.Kernel
                 {
                     var used = (await repo.GetInstructions().ConfigureAwait(false))
                         .Where(LiftChangeRows.Is).Select(i => i.Number).ToHashSet();
+                    if (now0 != null) used.Add(now0.TaskNo);
                     int pickupNo = NextNo(used);
                     used.Add(pickupNo);
                     int sendNo = NextNo(used);

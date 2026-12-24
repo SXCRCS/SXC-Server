@@ -31,10 +31,12 @@ byte[] Db2(byte state, int taskNo, int layer, byte sensor) =>
 var s = ElevatorProtocol.Decode(Db2(2, 300, 11, 0b0110));
 Check(s.Completed && s.TaskNo == 300 && s.Layer == 11 && s.IsCompleted(300) && !s.IsCompleted(301), "解码完成状态、任务号、层号");
 Check(!s.CabinOccupied && s.AtFloor && s.AllowEnter && !s.AllowExit, "解码开关位 .0~.3");
-Check(ElevatorProtocol.Decode(Db2(0, 1, 3, 0b0110)).EntryReady, "进车门控：空闲 + 无物 + 到位 + 允许进车");
-Check(!ElevatorProtocol.Decode(Db2(1, 1, 3, 0b0110)).EntryReady, "执行中不能进车");
-Check(!ElevatorProtocol.Decode(Db2(0, 1, 3, 0b0111)).EntryReady, "轿厢有物不能进车");
-Check(ElevatorProtocol.Decode(Db2(1, 1, 3, 0b1011)).ExitReady && !ElevatorProtocol.Decode(Db2(0, 1, 3, 0b0011)).ExitReady, "出车门控：到位 + 允许出车");
+Check(ElevatorProtocol.Decode(Db2(0, 1, 3, 0b0110)).EntryReady(3), "进车门控：空闲 + 停在本层 + 无物 + 到位 + 允许进车");
+Check(!ElevatorProtocol.Decode(Db2(0, 1, 3, 0b0110)).EntryReady(4), "提升机停在别的层：到位、允许进车也不能进");
+Check(!ElevatorProtocol.Decode(Db2(1, 1, 3, 0b0110)).EntryReady(3), "执行中不能进车");
+Check(!ElevatorProtocol.Decode(Db2(0, 1, 3, 0b0111)).EntryReady(3), "轿厢有物不能进车");
+Check(ElevatorProtocol.Decode(Db2(1, 1, 3, 0b1011)).ExitReady(3) && !ElevatorProtocol.Decode(Db2(0, 1, 3, 0b0011)).ExitReady(3), "出车门控：停在本层 + 到位 + 允许出车");
+Check(!ElevatorProtocol.Decode(Db2(0, 1, 3, 0b1011)).ExitReady(4), "提升机停在别的层：到位、允许出车也不能出");
 Check(ElevatorProtocol.Decode(Db2(150, 1, 3, 0)).Faulted && !ElevatorProtocol.Decode(Db2(2, 1, 3, 0)).Faulted, "状态 > 2 为故障");
 Check(ElevatorProtocol.Decode(new byte[8]) == null, "数据不够返回 null");
 
@@ -50,7 +52,8 @@ var ch = new S7LiftChannel(plc, "S7 connection_1", "DB1.226,b,16", "DB2.226,b,16
 Check(S7LiftChannel.ParseTag("DB1.274,b,16") == ("DB1", 274) && ch.ByteTag(9) == "DB1.235,b,1", "解析 writeTag、单字节标签 DB1.{基址+偏移},b,1");
 Check(ThrowsArg(() => S7LiftChannel.ParseTag("DB1,b,16")), "writeTag 格式不对拒绝");
 plc.Db1[8] = 5; plc.Db1[9] = 6;
-await ch.WriteCommandAsync(ElevatorCommand.Pickup, 300, 12031);
+await ch.WriteCommandBodyAsync(ElevatorCommand.Pickup, 300, 12031);
+await ch.WriteHeadAsync(1);
 Check(plc.Requests.Count == 2 && plc.Requests[0].Count == 7 && plc.Requests[1].Count == 1, "命令 = 一次写 7 个单字节 + 再单独写头");
 Check(plc.Requests[0].Select(t => t.Offset).SequenceEqual(new[] { 1, 2, 3, 4, 5, 6, 7 }) && plc.Requests[1][0] == (0, (byte)1), "先写字节 1~7，后写头 1");
 Check(plc.Db1[1] == 2 && plc.Db1[2] == 1 && plc.Db1[3] == 44 && plc.Db1[6] == 0x2E && plc.Db1[7] == 0xFF && plc.Db1[8] == 5 && plc.Db1[9] == 6, "命令字节正确，字节 8、9 不动");
@@ -71,17 +74,17 @@ Check((await svc.SendPickupAsync("15001", 1, 11)).Ok && plc.Flat() == "1=2|2=0|3
 plc.Clear();
 plc.SetDb2(2, 11, 1, 0b0110);
 plc.OnHead = v => { if (v == 2) plc.SetDb2(0, 11, 1, 0b0110); };   // 模拟 PLC：收到应答回空闲
-Check((await svc.WaitEntryReadyAsync("15001", 11)).Ok && plc.Flat() == "0=2", "等进车：取车完成先应答（只写头 2），空闲 + 无物 + 到位 + 允许进车后返回");
+Check((await svc.WaitEntryReadyAsync("15001", 1, 11)).Ok && plc.Flat() == "0=2", "等进车：取车完成先应答（只写头 2），空闲 + 无物 + 到位 + 允许进车后返回");
 plc.Clear();
 plc.SetDb2(0, 11, 1, 0b0111);
 Check((await svc.EntryDoneAndSendAsync("15001", 2, 12)).Ok && plc.Flat() == "8=5|1=3|2=0|3=12|4=0|5=0|6=86|7=15|0=1", "进车完成并送车：先写 8=5，再写送车命令、头 1");
 plc.Clear();
 plc.SetDb2(150, 12, 1, 0b0001);
-var fault = await svc.WaitExitReadyAsync("15001", 12);
+var fault = await svc.WaitExitReadyAsync("15001", 2, 12);
 Check(!fault.Ok && fault.Fault == 150 && plc.Requests.Count == 0, "等出车：提升机故障立即返回故障码，不写");
 plc.SetDb2(2, 12, 2, 0b1011);
 plc.OnHead = v => { if (v == 2) plc.SetDb2(0, 12, 2, 0b1011); };
-Check((await svc.WaitExitReadyAsync("15001", 12)).Ok && plc.Flat() == "0=2", "等出车：送车完成先应答，到位 + 允许出车后返回");
+Check((await svc.WaitExitReadyAsync("15001", 2, 12)).Ok && plc.Flat() == "0=2", "等出车：送车完成先应答，到位 + 允许出车后返回");
 plc.Clear();
 Check((await svc.ExitDoneAsync("15001")).Ok && plc.Flat() == "9=6", "出车完成：只写字节 9 = 6");
 plc.Clear();
@@ -92,9 +95,14 @@ plc.Clear();
 plc.SetDb2(1, 12, 1, 0);
 using (var cts = new CancellationTokenSource(50))
 {
-    var cancelled = await svc.WaitEntryReadyAsync("15001", 12, cts.Token);
+    var cancelled = await svc.WaitEntryReadyAsync("15001", 1, 12, cts.Token);
     Check(!cancelled.Ok && cancelled.Fault == 0 && plc.Requests.Count == 0, "等待没有超时，只随取消结束");
 }
+plc.SetDb2(0, 11, 2, 0b0110);
+using (var cts = new CancellationTokenSource(50))
+    Check(!(await svc.WaitEntryReadyAsync("15001", 1, 13, cts.Token)).Ok, "等进车：提升机空闲停在 2 层、允许进车，1 层的车要接着等");
+plc.SetDb2(0, 13, 1, 0b0110);
+Check((await svc.WaitEntryReadyAsync("15001", 1, 13)).Ok, "等进车：提升机到了 1 层才放车");
 plc.FailWrites = true;
 Check(!(await svc.ExitDoneAsync("15001")).Ok, "写失败返回失败（不抛）");
 
@@ -131,10 +139,10 @@ Check(!(await svc.ExitDoneAsync("15001")).Ok, "写失败返回失败（不抛）
     // 场景 1：正常换层 1 层 → 2 层
     p.Clear();
     Check((await s7.SendPickupAsync("15001", 1, 21)).Ok, "场景 1 正常换层：路线开始即下发取车");
-    Check((await s7.WaitEntryReadyAsync("15001", 21)).Ok, "场景 1：车到层间线，取车完成已应答、进车门控满足");
+    Check((await s7.WaitEntryReadyAsync("15001", 1, 21)).Ok, "场景 1：车到层间线，取车完成已应答、进车门控满足");
     CarIn();
     Check((await s7.EntryDoneAndSendAsync("15001", 2, 22)).Ok, "场景 1：车进轿厢，写 5 并送车");
-    Check((await s7.WaitExitReadyAsync("15001", 22)).Ok, "场景 1：送车完成已应答、出车门控满足");
+    Check((await s7.WaitExitReadyAsync("15001", 2, 22)).Ok, "场景 1：送车完成已应答、出车门控满足");
     CarOut();
     Check((await s7.ExitDoneAsync("15001")).Ok && unlocked, "场景 1：车离开层间线，写 6，提升机解锁");
     Check(p.Flat() == "1=2|2=0|3=21|4=0|5=0|6=46|7=255|0=1|0=2|8=5|1=3|2=0|3=22|4=0|5=0|6=86|7=15|0=1|0=2|9=6",
@@ -149,19 +157,84 @@ Check(!(await svc.ExitDoneAsync("15001")).Ok, "写失败返回失败（不抛）
     // 场景 2 之后的下一单：提升机还停在 23 的"完成"，先应答再取车
     p.Clear();
     Check(p.Db2[1] == 2 && (await s7.SendPickupAsync("15001", 1, 25)).Ok && p.Flat() == "0=2|1=2|2=0|3=25|4=0|5=0|6=46|7=255|0=1", "取消后下一单：先应答残留的完成，再下发取车");
-    Check((await s7.WaitEntryReadyAsync("15001", 25)).Ok, "取消后下一单：取车完成，进车门控通过");
+    Check((await s7.WaitEntryReadyAsync("15001", 1, 25)).Ok, "取消后下一单：取车完成，进车门控通过");
 
     // 场景 3：提升机故障 → 复位 → 人工重发（同一任务号）
     p.Clear();
     plcFault = true;
     Check((await s7.SendPickupAsync("15001", 1, 24)).Ok, "场景 3 复位后重发：取车已下发");
-    var f3 = await s7.WaitEntryReadyAsync("15001", 24);
+    var f3 = await s7.WaitEntryReadyAsync("15001", 1, 24);
     Check(!f3.Ok && f3.Fault == 150, "场景 3：提升机报故障 150，等进车返回故障（执行器标行、稍后再等）");
     p.Clear();
     Check((await s7.ResetAsync("15001")).Ok && p.Flat() == "0=0|0=4" && p.Db2[1] == 0, "场景 3：复位只写头 0、4，故障清除");
     p.Clear();
     Check((await s7.ResendAsync("15001", ElevatorCommand.Pickup, 24, 12031)).Ok && p.Flat() == "1=2|2=0|3=24|4=0|5=0|6=46|7=255|0=1", "场景 3：人工重发取车，同一任务号 24");
-    Check((await s7.WaitEntryReadyAsync("15001", 24)).Ok, "场景 3：重发后取车完成，再等进车门控通过，换层继续");
+    Check((await s7.WaitEntryReadyAsync("15001", 1, 24)).Ok, "场景 3：重发后取车完成，再等进车门控通过，换层继续");
+}
+
+// ---------- 和协议逐条对照（2026-12-23 评审）----------
+{
+    static async Task<bool> Soon(Task t) => await Task.WhenAny(t, Task.Delay(300)) == t;
+    // 协议第 2 步：任务号一致的取车完成才算数。提升机本来就空闲停在这一层、允许进车，这时的信号是上一单留下的
+    var p = new FakePlc(226);
+    var s8 = NewService(p);
+    p.SetDb2(0, 40, 1, 0b0110);
+    await s8.SendPickupAsync("15001", 1, 41);
+    var wait = s8.WaitEntryReadyAsync("15001", 1, 41);
+    Check(!await Soon(wait), "等进车：提升机还没收下这次取车，本来就停在这一层、允许进车也不能进");
+    p.OnHead = v => { if (v == 2) p.SetDb2(0, 0, 1, 0b0110); };   // 应答后任务号清 0 的提升机也要认
+    p.SetDb2(2, 41, 1, 0b0110);
+    Check(await Soon(wait) && wait.Result.Ok, "等进车：取车完成、应答过以后放车，应答后任务号清 0 也认");
+    p.OnHead = _ => { };
+    p.SetDb2(1, 42, 2, 0b1011);
+    var exit = s8.WaitExitReadyAsync("15001", 2, 42);
+    Check(!await Soon(exit), "等出车：送车还在执行，没报完成、没应答过不能出");
+    p.SetDb2(2, 42, 2, 0b1011);
+    Check(await Soon(exit) && exit.Result.Ok, "等出车：送车完成并应答过再出");
+
+    // 协议末尾的提醒：写完 6 马上又下发取车。等提升机把 6 收走（自己清 0）再写
+    p = new FakePlc(226);
+    s8 = NewService(p);
+    p.SetDb2(0, 0, 1, 0b0110);
+    await s8.ExitDoneAsync("15001");
+    var next = s8.SendPickupAsync("15001", 1, 43);
+    Check(!await Soon(next) && p.Flat() == "9=6", "写完 6 马上取车：提升机还没收走 6 就先不写取车");
+    p.Db1[8] = p.Db1[9] = 0;
+    Check(await Soon(next) && next.Result.Ok && p.Flat().StartsWith("9=6|1=2") && p.Flat().EndsWith("|0=1"), "写完 6 马上取车：6 被收走后再下发");
+    p.Db1[9] = 6; p.Clear();
+    Check((await s8.SendPickupAsync("15001", 1, 44)).Ok && p.Flat().StartsWith("8=0|9=0|1=2"), "写完 6 马上取车：3 秒还在，由调度清掉再下发");
+
+    // 上一单取车被取消时提升机还在路上：等它做完、应答了再下发，不然新取车会被它丢掉
+    p = new FakePlc(226);
+    s8 = NewService(p);
+    p.OnWrite = (off, v) => { if (off == 9 && v == 6) p.Db1[9] = 0; };
+    p.SetDb2(0, 0, 3, 0b0010);
+    await s8.SendPickupAsync("15001", 2, 45);
+    p.SetDb2(1, 45, 3, 0);
+    await s8.ExitDoneAsync("15001");
+    p.Clear();
+    next = s8.SendPickupAsync("15001", 1, 46);
+    Check(!await Soon(next) && p.Requests.Count == 0, "取消后下一单：提升机还在做上一单的取车，先不下发");
+    p.OnHead = v => { if (v == 2) p.SetDb2(0, 45, 2, 0b0110); };
+    p.SetDb2(2, 45, 2, 0b0110);
+    Check(await Soon(next) && next.Result.Ok && p.Flat().StartsWith("0=2|1=2|2=0|3=46"), "取消后下一单：上一单做完、应答过，再下发");
+    p.SetDb2(1, 2001, 2, 0); p.Clear();
+    Check(await Soon(next = s8.SendPickupAsync("15001", 1, 47)) && next.Result.Ok, "提升机在做自己的托盘：照常下发，由它排队");
+
+    // 没写出去和说不清要分开
+    p = new FakePlc(226) { FailOffset = off => off == 3 };
+    s8 = NewService(p);
+    p.SetDb2(0, 0, 1, 0b0110);
+    var half = await s8.SendPickupAsync("15001", 1, 48);
+    p.FailOffset = off => off == 0;
+    var unsure = await s8.SendPickupAsync("15001", 1, 48);
+    Check(!half.Ok && !half.MaybeSent && !unsure.Ok && unsure.MaybeSent, "取车写失败：头字节还没写就出错 = 没下发，写头字节出错 = 说不清");
+    p.FailOffset = _ => false; p.Clear();
+    p.SetDb2(1, 48, 1, 0);
+    Check((await s8.SendPickupAsync("15001", 1, 48)).Ok && p.Requests.Count == 0, "再写一次：提升机其实已经收下，不重复写");
+    p.SetDb2(30, 0, 1, 0);
+    var manual = await s8.SendPickupAsync("15001", 1, 49);
+    Check(!manual.Ok && !manual.MaybeSent && manual.Fault == 30 && p.Requests.Count == 0, "取车时提升机在手动、故障：不下发，等它好了再写");
 }
 
 // ---------- 重启后接着换层（真实内核 + 车辆网关 + 提升机服务，假车、假 PLC、内存台账）----------
@@ -185,7 +258,8 @@ sealed class FakePlc(int baseAddr) : IOpcTagIo
     public List<string> Reads = [];
     public Action<byte> OnHead;
     public Action<int, byte> OnWrite;   // 每写一个字节回调一次（模拟 PLC）
-    public bool FailWrites;
+    public volatile bool FailWrites, FailReads;
+    public Func<int, bool> FailOffset = _ => false;   // 写到这个字节时出错
     public void Clear() => Requests.Clear();
     public string Flat() => string.Join("|", Requests.SelectMany(r => r).Select(t => $"{t.Offset}={t.Value}"));
     public void SetDb2(byte state, int taskNo, int layer, byte sensor) =>
@@ -200,6 +274,7 @@ sealed class FakePlc(int baseAddr) : IOpcTagIo
             var m = System.Text.RegularExpressions.Regex.Match(t.Key, @"^DB1\.(\d+),b,1$");
             if (!m.Success || t.Value.Length != 1) throw new InvalidOperationException("非单字节节点 " + t.Key);
             var off = int.Parse(m.Groups[1].Value) - baseAddr;
+            if (FailOffset(off)) throw new InvalidOperationException("写失败");
             Db1[off] = t.Value[0];
             req.Add((off, t.Value[0]));
             OnWrite?.Invoke(off, t.Value[0]);
@@ -211,7 +286,9 @@ sealed class FakePlc(int baseAddr) : IOpcTagIo
 
     public Task<byte[]> ReadTagAsync(string server, string tag, CancellationToken ct = default)
     {
+        if (FailReads) throw new InvalidOperationException("读失败");
         Reads.Add(tag);
-        return Task.FromResult((byte[])Db2.Clone());
+        var m = System.Text.RegularExpressions.Regex.Match(tag, @"^DB1\.(\d+),b,(\d+)$");
+        return Task.FromResult(m.Success ? Db1.AsSpan(int.Parse(m.Groups[1].Value) - baseAddr, int.Parse(m.Groups[2].Value)).ToArray() : (byte[])Db2.Clone());
     }
 }

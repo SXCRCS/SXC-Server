@@ -33,7 +33,7 @@ namespace Kean.Domain.Kernel.Repositories
         Task<List<KernelLiftDeviceModel>> GetLiftDevicesAsync();
 
         /// <summary>
-        /// shk：按设备号取 T_DEVICE_MAIN 的设备（设备号 + 参数；提升机层间线格要读 conveyor{层} 设备的 pickCoordinate / dropCoordinate）
+        /// 按设备号取 T_DEVICE_MAIN 的设备（设备号 + 参数；提升机层间线格要读 conveyor{层} 设备的 pickCoordinate / dropCoordinate）
         /// </summary>
         Task<List<KernelLiftDeviceModel>> GetDevicesAsync(IReadOnlyCollection<string> ids);
 

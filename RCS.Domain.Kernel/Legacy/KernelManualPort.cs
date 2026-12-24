@@ -6,15 +6,15 @@ using Kean.Domain.Kernel.Runtime;
 using Kean.Domain.Kernel.Strategies;
 using Kean.Domain.Kernel.Strategies.Execution;
 using Kean.Domain.Kernel.Strategies.Snapshot;
-// 迁移期旧系统桥接（防腐层）：只为对接旧表 / 旧作业 / 旧人工入口而存在；旧系统下线后整个 Legacy 目录删除（2026-12-09 DDD 重构集中到此）
+// 迁移期旧系统桥接（防腐层）：只为对接旧表 / 旧作业 / 旧人工入口而存在；旧系统下线后整个 Legacy 目录删除
 using Kean.Domain.Kernel.Commands;
 using Kean.Domain.Shared;
 
 namespace Kean.Domain.Kernel.Legacy
 {
     /// <summary>
-    /// shk：旧人工入口转调内核的实现（Domain.Shared.IKernelManualPort）：判断 Active 与"车是否由内核管理"，执行经命令总线发 KernelManualCommand（与新控制器同一条路，同样写 wcs_user_op）；
-    /// shk：作用逻辑：旧处理器只认 Shared 接口，Active 时把与内核冲突的旧写库路径（rms_vehicles.auto、手动建 rms_tasks）换成内核人工命令【迁移方案§2.3.12 E-4】
+    /// 旧人工入口转调内核的实现（Domain.Shared.IKernelManualPort）：判断 Active 与"车是否由内核管理"，执行经命令总线发 KernelManualCommand（与新控制器同一条路，同样写 wcs_user_op）；
+    /// 作用逻辑：旧处理器只认 Shared 接口，Active 时把与内核冲突的旧写库路径（rms_vehicles.auto、手动建 rms_tasks）换成内核人工命令
     /// </summary>
     public sealed class KernelManualPort(KernelHost host, IScopeFactory<ICommandBus> commandBusFactory) : IKernelManualPort
     {
@@ -43,7 +43,7 @@ namespace Kean.Domain.Kernel.Legacy
         }
 
         /*
-         * 实现 Kean.Domain.Shared.IKernelManualPort.MoveToLayer 方法（shk 2026-12-18：手动换层开关关，系统选停车格）
+         * 实现 Kean.Domain.Shared.IKernelManualPort.MoveToLayer 方法（手动换层开关关：系统选停车格）
          */
         public async Task<(bool Done, string Message)> MoveToLayer(int vehicle, int layer, string reason, string operatorId)
         {
@@ -55,7 +55,7 @@ namespace Kean.Domain.Kernel.Legacy
 
         /*
          * 实现 Kean.Domain.Shared.IKernelManualPort.EndLiftChange 方法
-         * shk：只在 Active 时可用：车是否停稳、是否在轿厢里由车辆网关（本车执行器）判断
+         * 只在 Active 时可用：车是否停稳、是否在轿厢里由车辆网关（本车执行器）判断
          */
         public Task<(bool Done, string Message)> EndLiftChange(int vehicle, int liftId) =>
             host.Session is { Mode: KernelMode.Active } s

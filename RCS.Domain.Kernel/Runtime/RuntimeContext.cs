@@ -1,14 +1,11 @@
-using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Connections;
-using Kean.Domain.Kernel.Adapters;
 using Kean.Domain.Kernel.Models;
-using System.Collections.Generic;
 
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
 /// 单写者循环共享基础设施上下文（聚合地图、配置、时钟、端口、车辆表、预约表、账本、拍号、IO 与日志）：
-/// 统一注入到 11 个单向 Runtime 领域服务，消除 15~22 参构造膨胀，保持单写者无锁与严格单向依赖。
+/// 统一注入各个 Runtime 领域服务，服务之间只单向依赖。
 /// </summary>
 internal sealed class RuntimeContext
 {
@@ -23,7 +20,6 @@ internal sealed class RuntimeContext
     public required ResourceCatalog Catalog { get; init; }
     public required ResourceLedger Ledger { get; init; }
     public required LaneIndex Lanes { get; init; }
-    public required ZoneIndex Zones { get; init; }
     public required DistanceCache Dist { get; init; }
     public required PathPlanner Planner { get; init; }
     public required SiteState State { get; init; }

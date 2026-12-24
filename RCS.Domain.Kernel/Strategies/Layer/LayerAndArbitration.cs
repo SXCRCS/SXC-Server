@@ -7,30 +7,9 @@ using Kean.Domain.Kernel.Strategies.Execution;
 using Kean.Domain.Kernel.Strategies.Rules;
 using Kean.Domain.Kernel.Strategies.Snapshot;
 using Kean.Domain.Kernel.Strategies.Trial;
-// shk：迁自 kernel-demo Scheduling.Strategies/Layer/LayerAndArbitration.cs（693e0a4），命名空间改为 Kean.Domain.Kernel.Strategies，正文未改；内核各子命名空间由 GlobalUsings.cs 统一引入【迁移方案§2.3.3】
 namespace Kean.Domain.Kernel.Strategies;
 
-// yzc: 策略规格 §5.3 换层策略（首版只出偏好，不出动作）+ §8 跨策略仲裁（每车一个活动意图，固定裁决顺序）。
-
-/// <summary>yzc: 换层偏好：AllowChangeLayer=false 是展开硬过滤；true 时偏好只进 TotalCost，绝不进 TotalDuration。</summary>
-public sealed record LayerPreference(bool AllowChangeLayer, long CrossLayerPenaltyTicks, IReadOnlyDictionary<int, IReadOnlyList<int>> PreferredLayers);
-
-public sealed class DefaultLayerChangePolicy(StrategyConfig config) : ILayerChangePolicy
-{
-    public LayerPreference Preference(StrategySnapshot snap)
-    {
-        var layers = snap.Vehicles.Select(v => v.Pose.Layer).Distinct().OrderBy(x => x).ToList();
-        var pref = new Dictionary<int, IReadOnlyList<int>>();
-        foreach (var v in snap.Vehicles.OrderBy(v => v.RmsId))
-        {
-            // yzc: 当前层优先；不允许换层时只给当前层（另期 LayerRebalanceAdvice 才提出层平衡动作）
-            var list = new List<int> { v.Pose.Layer };
-            if (config.Layer.AllowChangeLayer) list.AddRange(layers.Where(l => l != v.Pose.Layer));
-            pref[v.RmsId] = list;
-        }
-        return new LayerPreference(config.Layer.AllowChangeLayer, config.Layer.CrossLayerPreferencePenalty, pref);
-    }
-}
+// 自动调车 + 跨策略仲裁（每车一个活动意图，固定裁决顺序）。
 
 // 自动调车（层均衡）：能派的任务由派车直接叫车（可跨层），不用等这里；这里只管两种情况：
 // 某层有任务但现在还不能派（起终点被占、前置没满足），先放车过去等着；保留车层没车了，补 1 台。
@@ -61,7 +40,7 @@ public interface ILayerRebalancePolicy
 /// <summary>
 /// 默认自动调车策略：先按各层未完成的任务数把全部可用车分一遍（应有几台），再让多车层的空闲车去缺车层。
 ///   分车 = 保留车层先各 1 台；其余一台一台分，每次给"任务数 ÷（已分台数 + 1）"最大的层，一层的车不多于任务数，直到车分完。
-///          多层同时缺车时由此按任务数分，不会都涌向一层；车比层少时，任务少的层分不到车，等派车跨层叫车。
+///          同时缺车时由此按任务数分，不会都涌向一层；车比层少时，任务少的层分不到车，等派车跨层叫车。
 /// 防止来回跑：缺车要连续满 DebounceSeconds；车到一层后至少停 MinStaySeconds；本层原有的车分车时按 1.5 倍任务数算，别层明显更忙才调走；
 ///            同时在途不超过 MaxConcurrentMoves 台。
 /// </summary>
@@ -98,13 +77,8 @@ public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap m
         }
 
         double? SocOf(StrategyVehicle v) => EnergyEstimator.Of(v, snap, config.Charging).SocPercent;
-        // 可用车：在线、没故障、不在充电（闲充可叫走的不算在充电）、电量够接单；在途的算到要去的层
-        bool Usable(StrategyVehicle v) => v.State is VehicleState.Idle or VehicleState.Working && v.ActivePurpose != DispatchPurpose.Charging
-            && (v.Blocks & (VehicleBlock.ManualRequired | VehicleBlock.Frozen | VehicleBlock.DispatchUnknown)) == 0
-            && (!config.Charging.Enabled || SocOf(v) >= config.Charging.ChargeThreshold);
-        static int FinalLayer(StrategyVehicle v) => v.HeadingLayers is { Count: > 0 } h ? h[^1] : v.Pose.Layer;
-        var usable = snap.Vehicles.Where(Usable).ToList();
-        var have = layers.ToDictionary(l => l, l => usable.Count(v => FinalLayer(v) == l));
+        var usable = snap.Vehicles.Where(v => DispatchEligibility.CanWork(v, SocOf(v), config.Charging)).ToList();
+        var have = layers.ToDictionary(l => l, l => usable.Count(v => DispatchEligibility.FinalLayer(v) == l));   // 在途的算到要去的层
 
         // ---------- 分车：每层应有几台 ----------
         var capacity = new LayerCapacity(snap, c);
@@ -158,8 +132,8 @@ public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap m
 }
 
 /// <summary>
-/// shk 2026-12-18：层的停车格选点（从层均衡 DefaultLayerRebalancePolicy.ParkingGoal 抽出，层均衡与人工按层移车 MoveToLayer 共用，规则不变）：
-/// shk：该层自由避让点（字典"X层自由避让点"）里没被占（占用投影窗还没结束）、没被隔离、不是充电 / 禁停格的，离本层提升机格最近（曼哈顿距离）的一个；同距离取格号小的。
+/// 层的停车格选点（层均衡与人工按层移车 MoveToLayer 共用）：
+/// 该层自由避让点（字典"X层自由避让点"）里没被占（占用投影窗还没结束）、没被隔离、不是充电 / 禁停格的，离本层提升机格最近（曼哈顿距离）的一个；同距离取格号小的。
 /// </summary>
 public static class LayerParking
 {
@@ -183,15 +157,15 @@ public static class LayerParking
     }
 }
 
-/// <summary>yzc: 意图来源，数值越小优先级越高（§8：人工授权 > 内核活性 > MustCharge > 普通作业 > ShouldCharge > 空闲移位 > 层平衡）。</summary>
+/// <summary>意图来源，数值越小优先级越高（人工授权 > 内核活性 > MustCharge > 普通作业 > ShouldCharge > 空闲移位 > 层平衡）。</summary>
 public enum IntentSource { ManualAuthorized = 0, KernelLiveness = 1, MustCharge = 2, Job = 3, ShouldCharge = 4, IdleRelocation = 5, LayerRebalance = 6 }
 
-public sealed record IntentCandidate(int RmsId, IntentSource Source, string Key, string DecisionId);
+public sealed record IntentCandidate(int RmsId, IntentSource Source, string Key);
 
 public static class IntentArbiter
 {
     /// <summary>
-    /// yzc: 集中裁决：每车最多一个意图；已有活动意图（作业库认领 / 内核退让续程 / 充电中 / 载货 / 人工接管）的车不参与，
+    /// 集中裁决：每车最多一个意图；已有活动意图（作业库认领 / 内核退让续程 / 充电中 / 载货 / 人工接管）的车不参与，
     ///      优先序只在"有资格的意图之间"裁决，不授权覆盖正在载货/充电/提升机动作（首版不抢占任何活动认领）。
     ///      同一作业 Key 只能给一辆车（充电桩的"1 台 + 有界排队"容量已由充电策略分配，这里不再按桩去重）。同输入同输出。
     /// </summary>

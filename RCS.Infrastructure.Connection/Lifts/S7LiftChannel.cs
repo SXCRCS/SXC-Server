@@ -10,7 +10,7 @@ namespace Kean.Infrastructure.Connection.Lifts
     /// <summary>
     /// shk：S7（OPC UA）提升机通道：按字节地址写单字节节点 "{DB}.{基址+偏移},b,1"，值为 byte[1]（2026-12-18 用户已在现场验证可用）。
     /// shk：基址、DB 号取自设备参数 writeTag（如 "DB1.226,b,16"）；读状态用 readTag 整块读 DB2。
-    /// shk：命令 = 先在一次请求里写字节 1~7（7 个单字节节点），成功后再单独写头字节 1，保证 PLC 看到头 1 时命令体已经写好。
+    /// shk：命令体 = 在一次请求里写字节 1~7（7 个单字节节点）；成功后调用方再单独写头字节 1，保证 PLC 看到头 1 时命令体已经写好。
     /// </summary>
     public sealed class S7LiftChannel : ILiftChannel
     {
@@ -51,7 +51,7 @@ namespace Kean.Infrastructure.Connection.Lifts
         public Task WriteHeadAsync(byte value, CancellationToken ct = default) =>
             WriteByteAsync(ElevatorProtocol.HeadOffset, value, ct);
 
-        public async Task WriteCommandAsync(ElevatorCommand command, int taskNo, uint target, CancellationToken ct = default)
+        public Task WriteCommandBodyAsync(ElevatorCommand command, int taskNo, uint target, CancellationToken ct = default)
         {
             var body = ElevatorProtocol.EncodeCommandBody(command, taskNo, target);
             var tags = new List<KeyValuePair<string, byte[]>>(body.Length);
@@ -59,8 +59,7 @@ namespace Kean.Infrastructure.Connection.Lifts
             {
                 tags.Add(new(ByteTag(ElevatorProtocol.CommandBodyOffset + i), [body[i]]));
             }
-            await _io.WriteTagsAsync(_server, tags, ct).ConfigureAwait(false);
-            await WriteByteAsync(ElevatorProtocol.HeadOffset, ElevatorProtocol.HeadCommand, ct).ConfigureAwait(false);
+            return _io.WriteTagsAsync(_server, tags, ct);
         }
 
         public Task WriteEntryDoneAsync(CancellationToken ct = default) =>
@@ -68,6 +67,16 @@ namespace Kean.Infrastructure.Connection.Lifts
 
         public Task WriteExitDoneAsync(CancellationToken ct = default) =>
             WriteByteAsync(ElevatorProtocol.ExitDoneOffset, ElevatorProtocol.ExitDoneValue, ct);
+
+        public async Task<(bool EntryDone, bool ExitDone)> ReadDoneAsync(CancellationToken ct = default)
+        {
+            var data = await _io.ReadTagAsync(_server, $"{_db}.{_base + ElevatorProtocol.EntryDoneOffset},b,2", ct).ConfigureAwait(false);
+            return data is { Length: >= 2 } ? (data[0] == ElevatorProtocol.EntryDoneValue, data[1] == ElevatorProtocol.ExitDoneValue)
+                : throw new InvalidOperationException("提升机 DB1 字节 8、9 读出来是空的");
+        }
+
+        public Task ClearDoneAsync(CancellationToken ct = default) =>
+            _io.WriteTagsAsync(_server, [new(ByteTag(ElevatorProtocol.EntryDoneOffset), [0]), new(ByteTag(ElevatorProtocol.ExitDoneOffset), [0])], ct);
 
         public async Task<ElevatorStatus> ReadStatusAsync(CancellationToken ct = default)
         {

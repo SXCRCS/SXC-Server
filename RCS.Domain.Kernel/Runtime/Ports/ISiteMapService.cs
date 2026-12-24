@@ -1,7 +1,4 @@
-using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
-using Kean.Domain.Kernel.Adapters;
-using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
@@ -24,7 +21,7 @@ public interface ISiteMapService
         Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
 
     /// <summary>读 T_DEVICE_MAIN 中的提升机设备（设备号 + 参数）</summary>
-    /// <summary>shk：按设备号读 T_DEVICE_MAIN 的设备（设备号 + 参数）</summary>
+    /// <summary>按设备号读 T_DEVICE_MAIN 的设备（设备号 + 参数）</summary>
     Task<IReadOnlyList<KernelLiftDeviceModel>> LoadDevicesAsync(IReadOnlyCollection<string> ids) =>
         Task.FromResult<IReadOnlyList<KernelLiftDeviceModel>>(Array.Empty<KernelLiftDeviceModel>());
 

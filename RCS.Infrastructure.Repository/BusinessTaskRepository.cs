@@ -101,7 +101,7 @@ namespace Kean.Infrastructure.Repository
             }
         }
 
-        /// <summary>【TCP车辆链路补齐方案 §6】条件写开始时间（等价旧 RmsTaskRunInstruction，但仅 start_time 为空时写入，保证每任务只首次生效）</summary>
+        /// <summary>写开始时间：只在 start_time 还空着时写，每张任务只生效一次</summary>
         public async Task<bool> TryMarkStartedAsync(long taskNo, DateTime startTime)
         {
             int n = await database.From<rms_tasks>()

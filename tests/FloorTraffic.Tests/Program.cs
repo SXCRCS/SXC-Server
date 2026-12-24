@@ -38,9 +38,9 @@ Check(upper.Routes.Single().Steps.Count == 2 && upper.Routes.Single().GrantedSte
     upper.Blocks.Count == 0, "跨层折返不补线，未获许可也保留预判路线");
 var clear = snap with { Vehicles = [blocked with { HoldBlocker = null }, moving, ahead with { CancelPending = true }] };
 Check(Floor(clear).Blocks.Count == 0, "旧等待边、取消和几何交叉不产生阻挡");
-var multi = snap with { Vehicles = [blocked with { HoldBlocker = new(1005, 3, WaitReason.ZoneFull, [1005, 1011, 1005]) },
-    moving, ahead with { HoldBlocker = null }], WaitEdges = [new(1009, 1005, 3, WaitReason.ZoneFull), new(1009, 1011, 3, WaitReason.ZoneFull)] };
-Check(Floor(multi).Blocks.Single().BlockerIds.SequenceEqual([1005, 1011]), "区域满时保留多个阻挡车号并去重");
+var multi = snap with { Vehicles = [blocked with { HoldBlocker = new(1005, 3, WaitReason.LaneDirection, [1005, 1011, 1005]) },
+    moving, ahead with { HoldBlocker = null }], WaitEdges = [new(1009, 1005, 3, WaitReason.LaneDirection), new(1009, 1011, 3, WaitReason.LaneDirection)] };
+Check(Floor(multi).Blocks.Single().BlockerIds.SequenceEqual([1005, 1011]), "有多台车挡着时保留全部车号并去重");
 var isolated = snap with { Vehicles = [blocked with { HoldBlocker = new(null, 3, WaitReason.Quarantined) }] };
 Check(Floor(isolated).Blocks.Single() is { Reason: "Quarantined", BlockerIds.Count: 0 }, "禁入格无假想阻挡车");
 var parked = moving with { State = VehicleState.Idle, RouteId = null, OccupiedCells = [174] };

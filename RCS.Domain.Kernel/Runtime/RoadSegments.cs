@@ -85,6 +85,7 @@ internal sealed class RoadSegments
 /// <summary>按路段攒避让统计，派车层每分钟取走落库</summary>
 internal sealed class EvasionStats(RoadSegments segments)
 {
+    public RoadSegments Segments => segments;
     private readonly Dictionary<int, SegmentStat> _stats = new();
     private readonly Dictionary<int, (int Segment, int First, int Last)> _on = new();   // 车 → 正在走的路段、进来的格、最近的格
 

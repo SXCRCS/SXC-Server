@@ -131,10 +131,13 @@ namespace Kean.Domain.Device.Protocols
         /// <summary>这条命令（任务号）已完成、等应答</summary>
         public bool IsCompleted(int taskNo) => Completed && TaskNo == taskNo;
 
-        /// <summary>进车门控：空闲 + .0 无物 + .1 到位 + .2 允许进车</summary>
-        public bool EntryReady => Idle && !CabinOccupied && AtFloor && AllowEnter;
+        /// <summary>提升机已经收下这条命令：在执行，或已完成等应答</summary>
+        public bool HasTaken(int taskNo) => (Running || Completed) && TaskNo == taskNo;
 
-        /// <summary>出车门控：.1 到位 + .3 允许出车</summary>
-        public bool ExitReady => AtFloor && AllowExit;
+        /// <summary>进车门控：空闲 + 停在这一层 + .0 无物 + .1 到位 + .2 允许进车。.1 只说明停在某一层，不说明是哪层，所以要核对层号</summary>
+        public bool EntryReady(int layer) => Idle && Layer == layer && !CabinOccupied && AtFloor && AllowEnter;
+
+        /// <summary>出车门控：停在这一层 + .1 到位 + .3 允许出车</summary>
+        public bool ExitReady(int layer) => Layer == layer && AtFloor && AllowExit;
     }
 }

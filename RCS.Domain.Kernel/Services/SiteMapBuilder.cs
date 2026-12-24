@@ -37,7 +37,7 @@ public static class SiteMapBuilder
     /// ① 方向码有向出边指向越界或禁用格时自动剔除并记告警；② 提升机口不能是充电位；③ 提升机至少服务两层且各层出入口存在；④ 提升机编号不重复
     /// </summary>
     public static Built Build(IReadOnlyList<KernelWcsCellModel> cells, IReadOnlyList<KernelDictModel> dicts, SiteMapOptions opt, IVehicleAdapter model) =>
-        // shk：坐标任一为空的格不入图，类型为空按停用格，子轨标记保留 NULL；作用逻辑：与重构前仓储直读 SQL 的语义一致【内核集成开发规格§1】
+        // 坐标任一为空的格不入图，类型为空按停用格，子轨标记保留 NULL；
         BuildCore(
             cells.Where(c => c.FZ != null && c.FX != null && c.FY != null)
                 .Select(c => new WcsCellRowView(
@@ -265,7 +265,7 @@ public static class SiteMapBuilder
                 served.Add(new CellRef(z, (c.Y - 1) * w + (c.X - 1)));
             }
             if (served.Count < 2) throw new InvalidOperationException($"提升机 {lo.Code} 只在 {served.Count} 层有出入口，至少要两层");
-            // shk：层间线格（conveyor{层} 设备的取货 / 放货格）：格不存在或是墙就跳过（只少了一项释放判定，不阻止发布）
+            // 层间线格（conveyor{层} 设备的取货 / 放货格）：格不存在或是墙就跳过（只少了一项释放判定，不阻止发布）
             var approach = new List<CellRef>();
             foreach (var a in lo.Approach ?? [])
                 if (byPos.TryGetValue((a.Layer, a.X, a.Y), out var ac) && types[ac] != CellType.Wall)
@@ -296,7 +296,37 @@ public static class SiteMapBuilder
                 ParamsJson = null,
             });
 
-        // 巷道：每层每列连续的货位 / 纵向子轨 / 充电位竖段；两头都接横向主轨 = 普通巷道，只一头接 = 尽头巷道，都不接的不建
+        var lanes = BuildLanes(metas, layers, w, h);
+
+        var map = new SiteMap(
+            w,
+            h,
+            metas,
+            lanes.Select(l => l.Item1).ToList(),
+            opt.TickMs,
+            null,
+            0,
+            layers[0],
+            KeyCells: cells.Where(keyCells.Contains).Select(c => G(c.Z, c.X, c.Y)).OrderBy(x => x).ToList(),
+            Facilities: lifts,
+            Layers: layers);
+
+        string layersJson = JsonSerializer.Serialize(layers);
+        string rulesJson = JsonSerializer.Serialize(new
+        {
+            options = opt,
+            dicts = opt.NoStopDicts.Concat(opt.KeyCellDicts).Concat(opt.ChargerDicts).Concat(opt.LoadedNoEntryDicts).Concat(opt.LoadedNoStopDicts)
+                    .Concat(opt.EmptyNoEntryDicts).Concat(opt.PolicyDicts).Distinct().Where(dictByCode.ContainsKey).ToDictionary(n => n, n => dictByCode[n]),
+        });
+        var hash = HashOf(w, h, layers, opt, rulesJson, rows, lanes, resources);
+        var codes = cells.Where(c => c.Code.Length > 0).Select(c => (c.Code, G(c.Z, c.X, c.Y))).ToList();
+        return new Built(map, codes, rows, lanes, resources, layersJson, rulesJson, hash, warnings);
+    }
+
+    /// <summary>巷道：每层每列连续的货位 / 纵向子轨 / 充电位竖段；两头都接横向主轨 = 普通巷道，只一头接 = 尽头巷道，都不接的不建</summary>
+    private static List<(Lane, List<int>)> BuildLanes(CellMeta[] metas, List<int> layers, int w, int h)
+    {
+        int size = w * h;
         var lanes = new List<(Lane, List<int>)>();
         int laneId = 0;
         for (int k = 0; k < layers.Count; k++)
@@ -331,28 +361,12 @@ public static class SiteMapBuilder
                     y++;
                 }
             }
+        return lanes;
+    }
 
-        var map = new SiteMap(
-            w,
-            h,
-            metas,
-            lanes.Select(l => l.Item1).ToList(),
-            opt.TickMs,
-            null,
-            0,
-            layers[0],
-            KeyCells: cells.Where(keyCells.Contains).Select(c => G(c.Z, c.X, c.Y)).OrderBy(x => x).ToList(),
-            Facilities: lifts,
-            Layers: layers);
-
-        string layersJson = JsonSerializer.Serialize(layers);
-        string rulesJson = JsonSerializer.Serialize(new
-        {
-            options = opt,
-            dicts = opt.NoStopDicts.Concat(opt.KeyCellDicts).Concat(opt.ChargerDicts).Concat(opt.LoadedNoEntryDicts).Concat(opt.LoadedNoStopDicts)
-                    .Concat(opt.EmptyNoEntryDicts).Concat(opt.PolicyDicts).Distinct().Where(dictByCode.ContainsKey).ToDictionary(n => n, n => dictByCode[n]),
-        });
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+    /// <summary>地图内容摘要：内容没变就不重新发布。字段和顺序都算在摘要里，改了会当成新地图</summary>
+    private static byte[] HashOf(int w, int h, List<int> layers, SiteMapOptions opt, string rulesJson, List<SiteCellModel> rows, List<(Lane, List<int>)> lanes, List<SiteResourceModel> resources) =>
+        SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
         {
             w,
             h,
@@ -385,9 +399,6 @@ public static class SiteMapBuilder
                 params_json = r.ParamsJson,
             }),
         })));
-        var codes = cells.Where(c => c.Code.Length > 0).Select(c => (c.Code, G(c.Z, c.X, c.Y))).ToList();
-        return new Built(map, codes, rows, lanes, resources, layersJson, rulesJson, hash, warnings);
-    }
 
     private static EdgeMask ParseEdges(string dir)
     {
