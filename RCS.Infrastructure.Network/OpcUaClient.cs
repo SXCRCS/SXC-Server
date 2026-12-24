@@ -290,8 +290,10 @@ namespace Kean.Infrastructure.Network
                             {
                                 _session.KeepAlive -= KeepAlive;
                                 _session = _sessionReconnectHandler.Session;
-                                ////Update KUn 绑定回新事件 这个不对  要复用之前的 不能一人创建多个
-                                //_session.KeepAlive += KeepAlive;
+                                // 短断时 SDK 复用原会话，上面摘掉的就是它的保活处理，不挂回去下次断线就不报也不重连；
+                                // 新会话已自带一份，先摘再挂保证只有一个
+                                _session.KeepAlive -= KeepAlive;
+                                _session.KeepAlive += KeepAlive;
                                 _sessionReconnectHandler.Dispose();
                                 _sessionReconnectHandler = null;
                                 Reconnected?.Invoke(this, new() { Session = _session });
