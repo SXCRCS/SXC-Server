@@ -64,7 +64,7 @@ public static class RouteCorridorEvaluator
             var id = dev.Id.Trim();
             var param = parsedParams[id];
             bool isLaneway = IsLaneway(dev);
-            bool passThrough = param?.Value<bool?>("passThrough") ?? !isLaneway;
+            bool passThrough = ReadBoolParam(param, "passThrough") ?? !isLaneway;
             if (!passThrough) nonPassThrough.Add(id);
         }
 
@@ -101,6 +101,11 @@ public static class RouteCorridorEvaluator
             inDegree.TryAdd(r.Start, inDegree.GetValueOrDefault(r.Start));
         }
 
+        // 正常路段子图，以及派单能走的路段子图（派单只跳过禁用路段，故障路段仍会走，只是权重变大）
+        var graphs = new CorridorGraphs(
+            Usable: BuildSubgraph(routeByEdge.Values, devices, parsedParams, allowUnhealthy: false),
+            Passable: BuildSubgraph(routeByEdge.Values, devices, parsedParams, allowUnhealthy: true));
+
         // 巷道完全按 DEVICE_TYPE == "Laneway" 识别；层号仅从可选 DEVICE_PARAMS.layer 读取
         var laneways = devices.Values
             .Where(IsLaneway)
@@ -128,11 +133,11 @@ public static class RouteCorridorEvaluator
         foreach (var dev in devices.Values.Where(d => string.Equals(d.Type, "Scanner", StringComparison.OrdinalIgnoreCase)))
         {
             var param = parsedParams[dev.Id.Trim()];
-            var conveyor = param?.Value<string>("conveyor")?.Trim();
+            var conveyor = ReadStringParam(param, "conveyor");
             if (string.IsNullOrEmpty(conveyor)) continue;
             scannerByPort.TryAdd(conveyor, dev.Id.Trim());
-            if (param?.Value<bool?>("emptyPallet") == true ||
-                string.Equals(param?.Value<string>("role"), "emptyInbound", StringComparison.OrdinalIgnoreCase))
+            if (ReadBoolParam(param, "emptyPallet") == true ||
+                string.Equals(ReadStringParam(param, "role"), "emptyInbound", StringComparison.OrdinalIgnoreCase))
             {
                 roleOverrideByPort[conveyor] = "emptyInbound";
             }
@@ -143,13 +148,13 @@ public static class RouteCorridorEvaluator
         foreach (var dev in devices.Values)
         {
             var p = parsedParams[dev.Id.Trim()];
-            var dir = p?.Value<string>("corridorDirection")?.Trim().ToLowerInvariant();
+            var dir = ReadStringParam(p, "corridorDirection")?.ToLowerInvariant();
             if (dir is "inbound" or "outbound" or "none")
             {
                 dirOverride[dev.Id.Trim()] = dir;
             }
-            var r = p?.Value<string>("role")?.Trim();
-            if (string.Equals(r, "emptyInbound", StringComparison.OrdinalIgnoreCase) || p?.Value<bool?>("emptyPallet") == true)
+            var r = ReadStringParam(p, "role");
+            if (string.Equals(r, "emptyInbound", StringComparison.OrdinalIgnoreCase) || ReadBoolParam(p, "emptyPallet") == true)
             {
                 roleOverrideByPort[dev.Id.Trim()] = "emptyInbound";
             }
@@ -223,6 +228,7 @@ public static class RouteCorridorEvaluator
                 scannerId: scannerByPort.GetValueOrDefault(portId),
                 laneways: laneways,
                 adjOut: adjOut,
+                graphs: graphs,
                 nonPassThrough: nonPassThrough,
                 devices: devices,
                 parsedParams: parsedParams);
@@ -238,6 +244,7 @@ public static class RouteCorridorEvaluator
                 scannerId: null,
                 laneways: laneways,
                 adjOut: adjOut,
+                graphs: graphs,
                 nonPassThrough: nonPassThrough,
                 devices: devices,
                 parsedParams: parsedParams);
@@ -250,6 +257,7 @@ public static class RouteCorridorEvaluator
             OutboundPorts: portViews.Count(p => p.Direction == "outbound"),
             ClearPorts: portViews.Count(p => p.Status == "clear"),
             DegradedPorts: portViews.Count(p => p.Status == "degraded"),
+            UnhealthyPorts: portViews.Count(p => p.Status == "unhealthy"),
             BlockedPorts: portViews.Count(p => p.Status == "blocked"),
             ManualPorts: portViews.Count(p => p.HasManual));
 
@@ -259,6 +267,10 @@ public static class RouteCorridorEvaluator
             portViews);
     }
 
+    private sealed record CorridorGraphs(
+        Dictionary<string, List<CorridorRouteInput>> Usable,
+        Dictionary<string, List<CorridorRouteInput>> Passable);
+
     private static CorridorPortView? EvaluatePort(
         string portId,
         string direction,
@@ -266,6 +278,7 @@ public static class RouteCorridorEvaluator
         string? scannerId,
         IReadOnlyList<(string Id, int? Layer, string Label)> laneways,
         Dictionary<string, List<CorridorRouteInput>> adjOut,
+        CorridorGraphs graphs,
         HashSet<string> nonPassThrough,
         Dictionary<string, CorridorDeviceInput> devices,
         Dictionary<string, JObject?> parsedParams)
@@ -278,6 +291,8 @@ public static class RouteCorridorEvaluator
             var start = direction == "inbound" ? portId : lw.Id;
             var end = direction == "inbound" ? lw.Id : portId;
             var rawPaths = FindSimplePaths(start, end, adjOut, nonPassThrough);
+            if (!IncludePath(rawPaths, start, end, graphs.Usable, nonPassThrough))
+                IncludePath(rawPaths, start, end, graphs.Passable, nonPassThrough);
             if (rawPaths.Count == 0) continue;
             pathsByLaneway.Add((lw, rawPaths));
             allPaths.AddRange(rawPaths);
@@ -365,9 +380,9 @@ public static class RouteCorridorEvaluator
             int available = branchViews.Count(b => b.Status == "clear");
             string layerStatus = available == branchViews.Count
                 ? "clear"
-                : available == 0
-                    ? "blocked"
-                    : "degraded";
+                : available > 0
+                    ? "degraded"
+                    : branchViews.Any(b => b.Status == "unhealthy") ? "unhealthy" : "blocked";
             bool layerManual = branchViews.Any(b => b.HasManual);
 
             layerViews.Add(new CorridorLayerView(
@@ -384,15 +399,16 @@ public static class RouteCorridorEvaluator
 
         int clearLayers = layerViews.Count(l => l.Status == "clear");
         int degradedLayers = layerViews.Count(l => l.Status == "degraded");
+        int unhealthyLayers = layerViews.Count(l => l.Status == "unhealthy");
         int blockedLayers = layerViews.Count(l => l.Status == "blocked");
         int problemLayers = layerViews.Count(l => l.HasOwnIssue);
         int normalLayers = layerViews.Count - problemLayers;
 
         string portStatus = clearLayers == layerViews.Count
             ? "clear"
-            : blockedLayers == layerViews.Count
-                ? "blocked"
-                : "degraded";
+            : clearLayers + degradedLayers > 0
+                ? "degraded"
+                : unhealthyLayers > 0 ? "unhealthy" : "blocked";
         bool hasManual = trunkNodes.Any(n => n.Status == "manual") || layerViews.Any(l => l.HasManual);
 
         var portParams = parsedParams.GetValueOrDefault(portId);
@@ -408,6 +424,7 @@ public static class RouteCorridorEvaluator
             HasManual: hasManual,
             ClearLayers: clearLayers,
             DegradedLayers: degradedLayers,
+            UnhealthyLayers: unhealthyLayers,
             BlockedLayers: blockedLayers,
             ProblemLayers: problemLayers,
             NormalLayers: normalLayers,
@@ -729,6 +746,67 @@ public static class RouteCorridorEvaluator
         return results;
     }
 
+    /// <summary>
+    /// 备选路只列最短的几条。它们都不在给定子图里、但绕远或排在后面还有路时，把最短的那条补进来，避免误报。
+    /// 返回子图里是否有路。
+    /// </summary>
+    private static bool IncludePath(
+        List<List<CorridorRouteInput>> paths,
+        string start,
+        string end,
+        Dictionary<string, List<CorridorRouteInput>> graph,
+        HashSet<string> nonPassThrough)
+    {
+        if (paths.Any(p => p.All(e => graph.TryGetValue(e.Start, out var edges) && edges.Contains(e)))) return true;
+        var path = FindShortestPath(start, end, graph, nonPassThrough);
+        if (path == null) return false;
+        if (paths.Count >= MaxBranchesPerLayer) paths.RemoveAt(paths.Count - 1);
+        paths.Add(path);
+        return true;
+    }
+
+    /// <summary>去掉禁用的路段和设备；allowUnhealthy 为 false 时故障、离线的也去掉（手动状态仍算正常）</summary>
+    private static Dictionary<string, List<CorridorRouteInput>> BuildSubgraph(
+        IEnumerable<CorridorRouteInput> routes,
+        Dictionary<string, CorridorDeviceInput> devices,
+        Dictionary<string, JObject?> parsedParams,
+        bool allowUnhealthy)
+    {
+        bool Allowed(string status) => status != "disabled" && (allowUnhealthy || status != "unhealthy");
+        bool NodeAllowed(string id) => Allowed(BuildNode(id, devices, parsedParams, []).Status);
+        return routes
+            .Where(r => Allowed(BuildEdge(r, false, devices, []).Status) && NodeAllowed(r.Start) && NodeAllowed(r.End))
+            .OrderBy(r => r.RouteId)
+            .GroupBy(r => r.Start, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+    }
+
+    private static List<CorridorRouteInput>? FindShortestPath(
+        string start,
+        string end,
+        Dictionary<string, List<CorridorRouteInput>> adjOut,
+        HashSet<string> nonPassThrough)
+    {
+        var arrivedBy = new Dictionary<string, CorridorRouteInput>(StringComparer.Ordinal);
+        var queue = new Queue<string>();
+        queue.Enqueue(start);
+        while (queue.Count > 0 && !arrivedBy.ContainsKey(end))
+        {
+            if (!adjOut.TryGetValue(queue.Dequeue(), out var nextEdges)) continue;
+            foreach (var edge in nextEdges)
+            {
+                if (edge.End == start || (edge.End != end && nonPassThrough.Contains(edge.End))) continue;
+                if (arrivedBy.TryAdd(edge.End, edge)) queue.Enqueue(edge.End);
+            }
+        }
+        if (!arrivedBy.ContainsKey(end)) return null;
+
+        var path = new List<CorridorRouteInput>();
+        for (var node = end; node != start; node = arrivedBy[node].Start) path.Add(arrivedBy[node]);
+        path.Reverse();
+        return path;
+    }
+
     private static bool CanReachAnyLaneway(
         string start,
         Dictionary<string, List<CorridorRouteInput>> adjOut,
@@ -799,11 +877,23 @@ public static class RouteCorridorEvaluator
 
     private static string? ReadDisplayName(JObject? param)
     {
-        var name = param?.Value<string>("displayName")?.Trim();
-        if (!string.IsNullOrEmpty(name)) return name;
-        name = param?.Value<string>("name")?.Trim();
-        return string.IsNullOrEmpty(name) ? null : name;
+        return ReadStringParam(param, "displayName") ?? ReadStringParam(param, "name");
     }
+
+    // 设备参数是现场手工维护的 JSON：类型写错时当作没配，不能因为一台设备让整页读不出来
+    private static string? ReadStringParam(JObject? param, string key)
+    {
+        var text = (param?[key] as JValue)?.ToString(CultureInfo.InvariantCulture).Trim();
+        return string.IsNullOrEmpty(text) ? null : text;
+    }
+
+    // 派单读同一参数时 1 / 0 也算真假，保持一致
+    private static bool? ReadBoolParam(JObject? param, string key) => ReadStringParam(param, key)?.ToLowerInvariant() switch
+    {
+        "true" or "1" => true,
+        "false" or "0" => false,
+        _ => null
+    };
 
     private static int? ReadIntParam(JObject? param, string key)
     {

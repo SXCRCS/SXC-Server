@@ -63,7 +63,7 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
         "ElevatorPickup" or "ElevatorSend" or "ElevatorChangeLayer";
 
     private static bool IsVehicleSegment(TraceRow row) =>
-        row.TaskType == "LanewayVirtual" || row.JobId != null || row.Number is > 0;
+        row.TaskType == "LanewayVirtual" || row.JobId != null;
 
     // 实时 rms_tasks 仍在时按配置时区复核同代；已归档快照（rms_tasks 已按机制清理）核验 job_id/kind/claim 一致性。
     private static bool ValidJobLink(TraceRow row, TimeZoneInfo zone)
@@ -198,6 +198,7 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
         var scanDevice = duplicateActive ? null : Clean(first.PlcScanDevice, 40);
 
         var steps = new List<BusinessStep>();
+        var tasks = new List<BusinessFlowTask>();
         var events = new List<BusinessEvent>();
         var jobs = new List<TraceRow>();
         bool conflict = first.Copies > 1;
@@ -205,8 +206,15 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
 
         void Add(string key, string title, string state, string note, string evidence,
             DateTime? beginUtc = null, DateTime? endUtc = null,
-            string? beginLocal = null, string? endLocal = null, string? category = null) =>
-            steps.Add(new(key, title, state, Utc(beginUtc), Utc(endUtc), note, evidence, beginLocal, endLocal, category));
+            string? beginLocal = null, string? endLocal = null, string? category = null, int? taskId = null) =>
+            steps.Add(new(key, title, state, Utc(beginUtc), Utc(endUtc), note, evidence, beginLocal, endLocal, category, taskId));
+
+        // 四向车段的起止设备都是巷道，真正的取放货位在坐标里；快照没存坐标，留空
+        void AddTask(TraceRow row, string kind, string state, string? jobId = null, int? vehicle = null) =>
+            tasks.Add(new(row.DeviceId!.Value, kind, Code(row.TaskType), state,
+                Code(kind == BusinessFlowTask.Shuttle ? row.StartCell : row.StartDevice),
+                Code(kind == BusinessFlowTask.Shuttle ? row.EndCell : row.EndDevice),
+                jobId, vehicle is > 0 ? vehicle : null, Clean(row.DeviceError, 240), Local(row.StartTime), Local(row.EndTime)));
 
         // 1. 入库专属前置节点：PLC 扫码 / 申请条码时间
         if (!duplicateActive && kind == "Inbound")
@@ -279,18 +287,20 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
             // 3a. 输送线分段：独立展示“输送运行”及精确开始/结束时间，不生成虚假“派车与执行”
             if (IsConveyor(d.TaskType))
             {
+                AddTask(d, BusinessFlowTask.Device, state);
                 var title = conveyorCount > 1 ? $"输送运行 {++conveyorIndex}" : "输送运行";
                 if (state == "Unknown") partial = true;
                 Add("device:" + d.DeviceId, title, state,
                     DeviceReason(note, d.StartDevice, d.EndDevice, d.TaskTime, d.StartTime),
                     devEvidence,
-                    beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Conveyor");
+                    beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Conveyor", taskId: d.DeviceId);
                 continue;
             }
 
             // 3b. 提升机分段：独立展示提升机取/送/换层及起止时间
             if (IsElevator(d.TaskType))
             {
+                AddTask(d, BusinessFlowTask.Device, state);
                 var baseTitle = d.TaskType switch
                 {
                     "ElevatorPickup" => "提升机取货",
@@ -303,7 +313,7 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
                 Add("device:" + d.DeviceId, title, state,
                     DeviceReason(note, d.StartDevice, d.EndDevice, d.TaskTime, d.StartTime),
                     devEvidence,
-                    beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Elevator");
+                    beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Elevator", taskId: d.DeviceId);
                 continue;
             }
 
@@ -312,15 +322,16 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
             {
                 var key = "kernel:" + d.DeviceId;
                 var segTag = vehicleCount > 1 ? $" {++vehicleIndex}" : "";
-                string ends = Code(d.StartDevice) is string start && Code(d.EndDevice) is string end
+                string ends = Code(d.StartCell ?? d.StartDevice) is string start && Code(d.EndCell ?? d.EndDevice) is string end
                     ? $" · {start} → {end}" : "";
 
                 if (d.Bindings > 1 || (d.Number > 0 && d.SameNumber != 1) ||
                     (d.JobId != null && !ValidJobLink(d, zone)))
                 {
                     conflict = true;
+                    AddTask(d, BusinessFlowTask.Shuttle, "Unknown");
                     Add(key, "四向车执行" + segTag, "Unknown", "绑定重复或作业代次无法核实，不合并", "关联冲突",
-                        beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Vehicle");
+                        beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Vehicle", taskId: d.DeviceId);
                     continue;
                 }
 
@@ -331,17 +342,19 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
                         var waitNote = d.DeviceState == "Created"
                             ? "等待前序输送/提升机完成后派车"
                             : "已就绪，等待内核派车";
+                        AddTask(d, BusinessFlowTask.Shuttle, state);
                         Add(key, "四向车执行" + segTag, d.DeviceState == "Created" ? "Pending" : "Waiting",
                             waitNote + ends, devEvidence,
-                            beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Vehicle");
+                            beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Vehicle", taskId: d.DeviceId);
                     }
                     else
                     {
                         partial = true;
+                        AddTask(d, BusinessFlowTask.Shuttle, state);
                         Add("device:" + d.DeviceId, "四向车执行" + segTag, state,
                             DeviceReason(note, d.StartDevice, d.EndDevice, d.TaskTime, d.StartTime),
                             devEvidence,
-                            beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Vehicle");
+                            beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Vehicle", taskId: d.DeviceId);
                     }
                     continue;
                 }
@@ -349,10 +362,11 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
                 jobs.Add(d);
                 var (jobState, jobNote) = Kernel(d.JobState);
                 if (jobState == "Unknown") partial = true;
+                AddTask(d, BusinessFlowTask.Shuttle, jobState, d.JobId, d.ClaimedBy);
                 Add(key, "四向车派车" + segTag, jobState,
                     jobNote + (d.ClaimedBy is > 0 ? $" · {d.ClaimedBy} 号车" : "") + ends,
                     $"{d.JobId} · 认领 v{d.Claim}",
-                    beginUtc: d.CreatedUtc, category: "Vehicle");
+                    beginUtc: d.CreatedUtc, category: "Vehicle", taskId: d.DeviceId);
                 if (d.CreatedUtc is DateTime registered)
                     events.Add(new(Utc(registered)!.Value, "Created", $"{d.JobId} · 四向车作业登记"));
 
@@ -362,7 +376,7 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
                 {
                     partial = true;
                     Add(key + ":missing", "四向车行驶" + segTag, d.JobState is "New" or "Claimed" ? "Waiting" : "Unknown",
-                        "该认领版本暂无移动请求记录", "缺 move_request", category: "Vehicle");
+                        "该认领版本暂无移动请求记录", "缺 move_request", category: "Vehicle", taskId: d.DeviceId);
                 }
                 foreach (var m in moves.Take(BusinessFlowReadModel.MoveLimit))
                 {
@@ -379,24 +393,25 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
                         $"{m.Vehicle} 号车 · {moveNote}", "move_request · " + m.RequestId,
                         beginUtc: m.SubmittedUtc,
                         endUtc: m.MoveState is "Ended" or "Rejected" ? m.MoveUtc : null,
-                        category: "Vehicle");
+                        category: "Vehicle", taskId: d.DeviceId);
                     if (m.SubmittedUtc is DateTime submitted)
                         events.Add(new(Utc(submitted)!.Value, "MoveSubmitted", $"{m.Vehicle} 号车 · {(m.Segment == 1 ? "前往取货" : "运至目标")} ({m.RequestId})"));
                 }
                 if (moves.Length > BusinessFlowReadModel.MoveLimit || ids.Count < moves.Length)
                 {
                     partial = true;
-                    Add(key + ":gap", "执行记录不完整", "Unknown", "部分请求超限或校验不一致", "未拼接不可信记录", category: "Vehicle");
+                    Add(key + ":gap", "执行记录不完整", "Unknown", "部分请求超限或校验不一致", "未拼接不可信记录", category: "Vehicle", taskId: d.DeviceId);
                 }
                 continue;
             }
 
             // 3d. 其他自定义设备段
+            AddTask(d, BusinessFlowTask.Device, state);
             if (state == "Unknown") partial = true;
             Add("device:" + d.DeviceId, $"设备段 {++otherIndex}", state,
                 DeviceReason(note, d.StartDevice, d.EndDevice, d.TaskTime, d.StartTime),
                 devEvidence,
-                beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Device");
+                beginLocal: Local(d.StartTime), endLocal: Local(d.EndTime), category: "Device", taskId: d.DeviceId);
         }
 
         if (devices.Length > BusinessFlowReadModel.DeviceLimit)
@@ -434,7 +449,7 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
         return new(id, raw, table, link, done, effectiveKind, status,
             duplicateActive ? null : Point(first.Wh1, first.Point1), duplicateActive ? null : Point(first.Wh2, first.Point2),
             sole?.JobId, sole?.Claim?.ToString(CultureInfo.InvariantCulture), sole?.ClaimedBy is > 0 ? sole.ClaimedBy : null,
-            current?.RequestId, routeId, confirmed, granted, last, Utc(sole?.UpdatedUtc), steps,
+            current?.RequestId, routeId, confirmed, granted, last, Utc(sole?.UpdatedUtc), steps, tasks,
             events.OrderBy(e => e.AtUtc).ToArray(),
             duplicateActive ? null : Clean(first.Barcode, 80),
             duplicateActive ? null : Clean(first.ManageId, 100),

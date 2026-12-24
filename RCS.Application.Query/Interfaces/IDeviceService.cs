@@ -84,6 +84,7 @@ namespace Kean.Application.Query.Interfaces
         /// <param name="endDeviceCode"></param>
         /// <param name="preStatus"></param>
         /// <param name="status"></param>
+        /// <param name="open">只要未完结的（不含已取消、已完成）</param>
         /// <param name="error"></param>
         /// <param name="beginTimeFrom"></param>
         /// <param name="beginTimeTo"></param>
@@ -95,7 +96,7 @@ namespace Kean.Application.Query.Interfaces
         /// <param name="limit"></param>
         /// <returns></returns>
         Task<IEnumerable<VIOControl>> GetControlList(int? id,  string barcode, int? type,  
-             string startDeviceCode,  string endDeviceCode, int? status, string error, DateTime? beginTimeFrom, 
+             string startDeviceCode,  string endDeviceCode, int? status, bool open, string error, DateTime? beginTimeFrom, 
             DateTime? beginTimeTo, DateTime? endTimeFrom, DateTime? endTimeTo, string remark, string sort, int? offset, int? limit);
 
 
@@ -137,7 +138,7 @@ namespace Kean.Application.Query.Interfaces
         Task<bool?> GetLogicGoods(string id);
 
         Task<int> GetControlCount(int? id,  string barcode, int? type,  
-            string startDeviceCode,  string endDeviceCode, int? status, string error, 
+            string startDeviceCode,  string endDeviceCode, int? status, bool open, string error, 
             DateTime? beginTimeFrom, DateTime? beginTimeTo, DateTime? endTimeFrom, DateTime? endTimeTo, string remark, string sort, int? offset, int? limit);
 
         Task<int> GetControlHisCount(int? id, string barcode, int? type,
@@ -203,8 +204,9 @@ namespace Kean.Application.Query.Interfaces
         /// <param name="barcode">条码</param>
         /// <param name="generatedFrom">时间头</param>
         /// <param name="generatedTo">时间尾</param>
+        /// <param name="excludeVirtual">不要四向车虚段（LanewayVirtual）</param>
         /// <returns>结果</returns>
-        Task<int> GetInstructionCount(int? number, int? task, string device, string state, string barcode, DateTime? generatedFrom, DateTime? generatedTo);
+        Task<int> GetInstructionCount(int? number, int? task, string device, string state, string barcode, DateTime? generatedFrom, DateTime? generatedTo, bool excludeVirtual);
 
 
         /// <summary>
@@ -241,8 +243,9 @@ namespace Kean.Application.Query.Interfaces
         /// <param name="sort">排序</param>
         /// <param name="offset">偏移</param>
         /// <param name="limit">限制</param>
+        /// <param name="excludeVirtual">不要四向车虚段（LanewayVirtual）</param>
         /// <returns>结果视图</returns>
-        Task<IEnumerable<Instruction>> GetInstructionList(int? number, int? task, string device, string state, string barcode, DateTime? generatedFrom, DateTime? generatedTo, string sort, int? offset, int? limit);
+        Task<IEnumerable<Instruction>> GetInstructionList(int? number, int? task, string device, string state, string barcode, DateTime? generatedFrom, DateTime? generatedTo, string sort, int? offset, int? limit, bool excludeVirtual);
      
         
         

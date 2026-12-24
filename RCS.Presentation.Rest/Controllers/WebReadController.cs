@@ -122,8 +122,10 @@ public sealed class WebReadController(IWebReadSite scope, KernelOptions options,
             if (deviceArchive && (site != settings["AlarmAnalysis:HistorySiteId"] ||
                 string.IsNullOrWhiteSpace(archiveName) || archiveName.Length > 128))
                 throw new AlarmHistoryNotScopedException();
-            await scope.VerifyAsync(site, archiveName, timer.Token).WaitAsync(timer.Token);
-            return await load(site, timer.Token).WaitAsync(timer.Token);
+            // 必须等查询真正结束，不能用 WaitAsync(token) 提前返回：请求一结束连接就被释放回连接池，
+            // 上面还有 SQL 在跑时会卡住释放，或让下一个拿到这条连接的请求卡死。取消在两条 SQL 之间生效。
+            await scope.VerifyAsync(site, archiveName, timer.Token);
+            return await load(site, timer.Token);
         }
         catch (InvalidAlarmPeriodException) { return InvalidParameters(); }
         catch (ArgumentOutOfRangeException e) when (e.ParamName == "date") { return InvalidParameters(); }
@@ -135,7 +137,8 @@ public sealed class WebReadController(IWebReadSite scope, KernelOptions options,
         {
             return StatusCode(503, new { message = "请配置有效的仓库时区 RCS_TASK_TIME_ZONE。" });
         }
-        catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested) { throw; }
+        // 前端切页取消，没有人等结果，不算错误
+        catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested) { return new EmptyResult(); }
         catch (Exception e)
         {
             logger.LogWarning("只读查询未完成 {Path} {ExceptionType}", Request.Path, e.GetType().Name);

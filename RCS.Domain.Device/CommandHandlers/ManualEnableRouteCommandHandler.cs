@@ -34,11 +34,11 @@ namespace Kean.Domain.Device.CommandHandlers
                 {
                     if (Convert.ToInt32(command.Enabled) == 0)
                     {
-                        await deviceRepository.DisableRoutes([command.ID], "route", command.Operator, null);
+                        await deviceRepository.DisableRoutes([command.ID], RouteFlagSource.Route, command.Operator, null);
                     }
                     else if (Convert.ToInt32(command.Enabled) == 1)
                     {
-                        await deviceRepository.EnableRoutes([command.ID], "route", command.Operator, null);
+                        await deviceRepository.EnableRoutes([command.ID], command.Operator);
                     }
                     logger.LogInformation(1, "ManualEnableRouteCommandHandler****修改路径****{RouteID}*****路径状态{Enable}:", command.ID.ToString(),command.Enabled.ToString());
                 }

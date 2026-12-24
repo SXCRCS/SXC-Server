@@ -320,10 +320,11 @@
             指令服务
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.InstructionsController.GetList(System.Nullable{System.Int32},System.Nullable{System.Int32},System.String,System.String,System.String,System.Nullable{System.DateTime},System.Nullable{System.DateTime},System.String,System.Nullable{System.Int32},System.Nullable{System.Int32})">
+        <member name="M:Kean.Presentation.Rest.Controllers.InstructionsController.GetList(System.Nullable{System.Int32},System.Nullable{System.Int32},System.String,System.String,System.String,System.Nullable{System.DateTime},System.Nullable{System.DateTime},System.String,System.Nullable{System.Int32},System.Nullable{System.Int32},System.Boolean)">
             <summary>
             获取指令列表
             </summary>
+            <param name="excludeVirtual">true 不返回四向车虚段（LanewayVirtual）</param>
             <response code="200">成功</response>
         </member>
         <member name="M:Kean.Presentation.Rest.Controllers.InstructionsController.ManualCreate(System.String,System.String,System.Nullable{System.Int32},System.String,System.String,System.String,System.String,System.String)">
@@ -603,10 +604,11 @@
             指令服务
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.RmsIOControlController.GetcontrolList(System.Nullable{System.Int32},System.String,System.Nullable{System.Int32},System.String,System.String,System.Nullable{System.Int32},System.String,System.Nullable{System.DateTime},System.Nullable{System.DateTime},System.Nullable{System.DateTime},System.Nullable{System.DateTime},System.String,System.String,System.Nullable{System.Int32},System.Nullable{System.Int32})">
+        <member name="M:Kean.Presentation.Rest.Controllers.RmsIOControlController.GetcontrolList(System.Nullable{System.Int32},System.String,System.Nullable{System.Int32},System.String,System.String,System.Nullable{System.Int32},System.String,System.Nullable{System.DateTime},System.Nullable{System.DateTime},System.Nullable{System.DateTime},System.Nullable{System.DateTime},System.String,System.String,System.Nullable{System.Int32},System.Nullable{System.Int32},System.Boolean)">
             <summary>
             获取记录列表
             </summary>
+            <param name="open">true 只返回未完结的（不含已取消、已完成）</param>
             <response code="200">成功</response>
         </member>
         <member name="M:Kean.Presentation.Rest.Controllers.RmsIOControlController.UpdateErrorComplete(System.Int32,System.String)">
@@ -957,6 +959,16 @@
         </member>
         <member name="M:Kean.Presentation.Rest.Controllers.WebReadController.Range(System.String,System.String)">
             <summary>导出的起止日期（含首尾，最多 366 天）</summary>
+        </member>
+        <member name="T:Kean.Presentation.Rest.Controllers.WmsSimulationController">
+            <summary>
+            模拟出入库的选站台、选货位，只读。下单仍走 WMS 的接单接口
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.WmsSimulationController.#ctor(Kean.Application.Query.Interfaces.IWmsSimulationQuery)">
+            <summary>
+            模拟出入库的选站台、选货位，只读。下单仍走 WMS 的接单接口
+            </summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Hubs.IdentityHub">
             <summary>

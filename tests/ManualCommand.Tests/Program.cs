@@ -112,6 +112,7 @@ await PickupTests.LaneAsync(Check);
 await PickupTests.PortsAsync(Check);
 await PickupTests.SwitchTwiceAsync(Check);
 PortTests.Run(Check);
+await RouteRestoreTests.Run(Check);
 await LaneTests.RunAsync(Check);
 Console.WriteLine("人工命令检查通过。");
 

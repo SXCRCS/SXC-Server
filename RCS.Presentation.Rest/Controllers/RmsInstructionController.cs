@@ -65,7 +65,7 @@ namespace Kean.Presentation.Rest.Controllers
                 var numberTask = itemsRMS.FirstOrDefault()?.Task_no;
                 if (numberTask != null)
                 {
-                  var items =  await deviceQueryService.GetInstructionList(Convert.ToInt32(numberTask), null, null, null, null, null, null, null, null, null);
+                  var items =  await deviceQueryService.GetInstructionList(Convert.ToInt32(numberTask), null, null, null, null, null, null, null, null, null, false);
                     return StatusCode(200, new { items });
                 }
              

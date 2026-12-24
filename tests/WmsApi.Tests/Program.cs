@@ -403,6 +403,29 @@ async Task<(string, bool)> SiteRuntime(bool running, string runState, bool pause
 Check(await SiteRuntime(true, "Running", false) is ("Running", false), "恢复结束后显示 Running，不再停在 Recovering");
 Check(await SiteRuntime(true, "Running", true) is ("Running", true), "暂停派车后显示已暂停，页面能点恢复");
 Check(await SiteRuntime(false, null, false) is ("Stopped", false), "内核没运行时显示 Stopped");
+// ---------- 网页只读入口：前端切页取消时必须等 SQL 收尾再结束请求，否则连接带着未完成的查询回池，下一个请求会卡死 ----------
+{
+    var sql = new TaskCompletionSource();
+    var site = Fake<Kean.Application.Query.Interfaces.IWebReadSite>((m, a) => Task.CompletedTask);
+    var flows = Fake<Kean.Application.Query.Interfaces.IKernelFlowQuery>((m, a) => Flows((CancellationToken)a[2]));
+    async Task<Kean.Domain.Kernel.TaskFlow.FlowPage> Flows(CancellationToken stop)
+    {
+        await sql.Task;
+        stop.ThrowIfCancellationRequested();
+        return new("Off", DateTime.UtcNow, []);
+    }
+    using var client = new CancellationTokenSource();
+    var settings = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string> { ["Kernel:SiteId"] = "SXC" }).Build();
+    var web = new Kean.Presentation.Rest.Controllers.WebReadController(site, new Kean.Domain.Kernel.KernelOptions(), settings,
+        NullLogger<Kean.Presentation.Rest.Controllers.WebReadController>.Instance)
+    { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { RequestAborted = client.Token } } };
+    var read = web.KernelFlows(flows);
+    client.Cancel();
+    await Task.Delay(100);
+    Check(!read.IsCompleted, "前端取消后，SQL 没跑完请求不结束，连接不会提前回池");
+    sql.SetResult();
+    Check(await read is EmptyResult, "SQL 收尾后按已取消结束，不记错误日志");
+}
 Console.WriteLine("WMS 接口检查通过。");
 
 public class Proxy : DispatchProxy

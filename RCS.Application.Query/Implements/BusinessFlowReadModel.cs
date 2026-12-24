@@ -24,7 +24,7 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
         internal bool Done => State == 900 || (State == 999 && Ended != null);
     }
 
-    private sealed record Segment(int OrderId, int DeviceId, int Ord, string? TaskType, int Number, string? State, string? StartDevice, string? EndDevice,
+    private sealed record Segment(int OrderId, int DeviceId, int Ord, string? TaskType, int Number, string? State, string? Error, string? StartDevice, string? EndDevice, string? StartCell, string? EndCell,
         DateTime? TaskTime, DateTime? StartTime, DateTime? EndTime, string? SavedJobId, int FromSnapshot);
 
     private static Order Live(IO_CONTROL c) => new(c.CONTROL_ID, c.CONTROL_TASK_TYPE, c.CONTROL_STATUS, c.START_WAREHOUSE_CODE, c.START_DEVICE_CODE,
@@ -77,12 +77,12 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
         var liveIds = page.Where(p => p.Archive == 0).Select(p => p.Id).ToArray();
         var rows = (await QueryHelper.SelectIn(liveIds, part => database.From<T_DEVICE_TASK>().Lock(Infrastructure.Database.Lock.NoLock)
             .Where(t => part.Contains(t.TASK_GROUP)).Select()).ConfigureAwait(false))
-            .Select(a => new Segment(a.TASK_GROUP, a.TASK_ID, a.TASK_ORDER, a.TASK_TYPE, a.TASK_NUMBER, a.TASK_STATUS, a.TASK_START_DEVICE, a.TASK_END_DEVICE,
+            .Select(a => new Segment(a.TASK_GROUP, a.TASK_ID, a.TASK_ORDER, a.TASK_TYPE, a.TASK_NUMBER, a.TASK_STATUS, a.TASK_ERROR, a.TASK_START_DEVICE, a.TASK_END_DEVICE, a.TASK_START_COORD, a.TASK_END_COORD,
                 a.TASK_TIME, a.START_TIME, a.END_TIME, null, 0)).ToList();
         var split = rows.Select(r => r.OrderId).ToHashSet();
         rows.AddRange((await QueryHelper.SelectIn(page.Select(p => p.Id).Where(id => !split.Contains(id)), part => database.From<business_flow_segment>().Lock(Infrastructure.Database.Lock.NoLock)
             .Where(s => part.Contains(s.control_id)).Select()).ConfigureAwait(false))
-            .Select(s => new Segment(s.control_id, s.task_id, s.task_order, s.task_type, s.task_number, s.status, s.start_device, s.end_device,
+            .Select(s => new Segment(s.control_id, s.task_id, s.task_order, s.task_type, s.task_number, s.status, null, s.start_device, s.end_device, null, null,
                 s.created_at_local, s.started_at_local, s.ended_at_local, s.job_id, 1)));
         return rows;
     }
@@ -167,7 +167,7 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
                 Barcode = p.Barcode, ManageId = p.ManageId, MaterialName = p.MaterialName, ErrorText = p.ErrorText,
                 Began = p.Began, Ended = p.Ended, Archive = p.Archive, Copies = 1,
                 PlcScanAt = ft?.plc_scan_at_local, PlcScanDevice = ft?.plc_scan_device, WmsReceivedAt = ft?.wms_received_at_local,
-                DeviceId = d?.DeviceId, Ord = d?.Ord, TaskType = d?.TaskType, Number = d?.Number, DeviceState = d?.State,
+                DeviceId = d?.DeviceId, Ord = d?.Ord, TaskType = d?.TaskType, Number = d?.Number, DeviceState = d?.State, DeviceError = d?.Error, StartCell = d?.StartCell, EndCell = d?.EndCell,
                 StartDevice = d?.StartDevice, EndDevice = d?.EndDevice, TaskTime = d?.TaskTime, StartTime = d?.StartTime, EndTime = d?.EndTime,
                 SavedJobId = d?.SavedJobId, FromSnapshot = d?.FromSnapshot ?? 0, SameNumber = same,
                 Bindings = bound.Count, BoundId = bound.Count > 0 && bound.Max(b => b.Relative_task_no) == p.Id ? bound.Max(b => b.job_id) : null,
@@ -210,6 +210,9 @@ internal sealed class TraceRow
     public string? TaskType { get; set; }
     public int? Number { get; set; }
     public string? DeviceState { get; set; }
+    public string? DeviceError { get; set; }
+    public string? StartCell { get; set; }
+    public string? EndCell { get; set; }
     public string? StartDevice { get; set; }
     public string? EndDevice { get; set; }
     public DateTime? TaskTime { get; set; }

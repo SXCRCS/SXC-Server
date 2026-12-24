@@ -23,6 +23,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// <summary>
         /// 获取记录列表
         /// </summary>
+        /// <param name="open">true 只返回未完结的（不含已取消、已完成）</param>
         /// <response code="200">成功</response>
         [HttpGet]
         [ProducesResponseType(200)]
@@ -41,12 +42,13 @@ namespace Kean.Presentation.Rest.Controllers
             [FromQuery] string remark,
             [FromQuery] string sort,
             [FromQuery] int? offset,
-            [FromQuery] int? limit)
+            [FromQuery] int? limit,
+            [FromQuery] bool open = false)
         {
-            var items = await deviceQueryService.GetControlList(controlID, barcode, type, startCode, endCode, status, error, beginTimeFrom, beginTimeTo, endTimeFrom, endTimeTo, remark, sort, offset, limit);
+            var items = await deviceQueryService.GetControlList(controlID, barcode, type, startCode, endCode, status, open, error, beginTimeFrom, beginTimeTo, endTimeFrom, endTimeTo, remark, sort, offset, limit);
             if (offset.HasValue || limit.HasValue)
             {
-                var total = await deviceQueryService.GetControlCount(controlID, barcode, type, startCode, endCode, status, error, beginTimeFrom, beginTimeTo, endTimeFrom, endTimeTo, remark, sort, offset, limit);
+                var total = await deviceQueryService.GetControlCount(controlID, barcode, type, startCode, endCode, status, open, error, beginTimeFrom, beginTimeTo, endTimeFrom, endTimeTo, remark, sort, offset, limit);
                 return StatusCode(200, new { items, total });
             }
             else

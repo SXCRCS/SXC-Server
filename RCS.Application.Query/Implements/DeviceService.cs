@@ -90,9 +90,9 @@ namespace Kean.Application.Query.Implements
 
 
 
-        public async Task<IEnumerable<VIOControl>> GetControlList(int? id, string barcode, int? type, string startDeviceCode, string endDeviceCode, int? status, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo, DateTime? endTimeFrom, DateTime? endTimeTo, string remark, string sort, int? offset, int? limit)
+        public async Task<IEnumerable<VIOControl>> GetControlList(int? id, string barcode, int? type, string startDeviceCode, string endDeviceCode, int? status, bool open, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo, DateTime? endTimeFrom, DateTime? endTimeTo, string remark, string sort, int? offset, int? limit)
         {
-            return mapper.Map<IEnumerable<VIOControl>>(await GetControlSchema(id, barcode, type, startDeviceCode, endDeviceCode, status, error, beginTimeFrom, beginTimeTo, remark)
+            return mapper.Map<IEnumerable<VIOControl>>(await GetControlSchema(id, barcode, type, startDeviceCode, endDeviceCode, status, open, error, beginTimeFrom, beginTimeTo, remark)
                 .Sort<V_IO_CONTROL, VIOControl>(sort, mapper)
                 .Page(offset, limit)
                 .Select());
@@ -233,9 +233,9 @@ namespace Kean.Application.Query.Implements
             return schema;
         }
 
-        public async Task<int> GetControlCount(int? id,  string barcode, int? type,  string startDeviceCode,  string endDeviceCode,  int? status, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo, DateTime? endTimeFrom, DateTime? endTimeTo, string remark, string sort, int? offset, int? limit)
+        public async Task<int> GetControlCount(int? id,  string barcode, int? type,  string startDeviceCode,  string endDeviceCode,  int? status, bool open, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo, DateTime? endTimeFrom, DateTime? endTimeTo, string remark, string sort, int? offset, int? limit)
         {
-            return (int)(await GetControlSchema(id, barcode, type, startDeviceCode, endDeviceCode, status, error, beginTimeFrom, beginTimeTo, remark)
+            return (int)(await GetControlSchema(id, barcode, type, startDeviceCode, endDeviceCode, status, open, error, beginTimeFrom, beginTimeTo, remark)
                 .Single(g => new { Count = Function.Count(g.CONTROL_ID) }))
                 .Count;
         }
@@ -418,7 +418,7 @@ namespace Kean.Application.Query.Implements
         /// <returns></returns>
         private ISchema<V_IO_CONTROL> GetControlSchema(int? id,  string barcode, int? type,
            string startDeviceCode,  string endDeviceCode,
-           int? status, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo,
+           int? status, bool open, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo,
             string remark)
         {
             var schema = wmsDb.From<V_IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock);
@@ -449,6 +449,10 @@ namespace Kean.Application.Query.Implements
             if (status.HasValue)
             {
                 schema = schema.Where(g => g.CONTROL_STATUS == status.Value);
+            }
+            if (open)
+            {
+                schema = schema.Where(OpenOrder.Filter);
             }
             if (error != null)
             {
@@ -536,9 +540,9 @@ namespace Kean.Application.Query.Implements
         /*
          * 实现 Kean.Application.Query.Interfaces.IDeviceService.GetDeviceCount 方法
          */
-        public async Task<int> GetInstructionCount(int? number, int? task, string device, string state, string barcode, DateTime? generatedFrom, DateTime? generatedTo)
+        public async Task<int> GetInstructionCount(int? number, int? task, string device, string state, string barcode, DateTime? generatedFrom, DateTime? generatedTo, bool excludeVirtual)
         {
-            return (int)(await GetInstructionSchema(number, task, device, state, barcode, generatedFrom, generatedTo)
+            return (int)(await GetInstructionSchema(number, task, device, state, barcode, generatedFrom, generatedTo, excludeVirtual)
                 .Single(i => new { Count = Function.Count(i.TASK_ID) }))
                 .Count;
         }
@@ -576,9 +580,9 @@ namespace Kean.Application.Query.Implements
         /*
          * 实现 Kean.Application.Query.Interfaces.IDeviceService.GetDeviceList 方法
          */
-        public async Task<IEnumerable<Instruction>> GetInstructionList(int? number, int? task, string device, string state, string barcode, DateTime? generatedFrom, DateTime? generatedTo, string sort, int? offset, int? limit)
+        public async Task<IEnumerable<Instruction>> GetInstructionList(int? number, int? task, string device, string state, string barcode, DateTime? generatedFrom, DateTime? generatedTo, string sort, int? offset, int? limit, bool excludeVirtual)
         {
-            return mapper.Map<IEnumerable<Instruction>>(await GetInstructionSchema(number, task, device, state, barcode, generatedFrom, generatedTo)
+            return mapper.Map<IEnumerable<Instruction>>(await GetInstructionSchema(number, task, device, state, barcode, generatedFrom, generatedTo, excludeVirtual)
                 .Sort<T_DEVICE_TASK, Instruction>(sort, mapper)
                 .Page(offset, limit)
                 .Select());
@@ -623,7 +627,7 @@ namespace Kean.Application.Query.Implements
         /*
          * 组织 GetTask 相关方法的条件
          */
-        private ISchema<T_DEVICE_TASK> GetInstructionSchema(int? number, int? task, string device, string state, string barcode, DateTime? generatedFrom, DateTime? generatedTo)
+        private ISchema<T_DEVICE_TASK> GetInstructionSchema(int? number, int? task, string device, string state, string barcode, DateTime? generatedFrom, DateTime? generatedTo, bool excludeVirtual)
         {
             var schema = database.From<T_DEVICE_TASK>().Lock(Infrastructure.Database.Lock.NoLock);
             if (number.HasValue)
@@ -653,6 +657,10 @@ namespace Kean.Application.Query.Implements
             if (generatedTo.HasValue)
             {
                 schema = schema.Where(i => i.TASK_TIME <= generatedTo.Value);
+            }
+            if (excludeVirtual)
+            {
+                schema = schema.Where(i => i.TASK_TYPE != "LanewayVirtual");
             }
             return schema;
         }

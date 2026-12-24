@@ -15,6 +15,7 @@ public sealed record CorridorSummary(
     int OutboundPorts,
     int ClearPorts,
     int DegradedPorts,
+    int UnhealthyPorts,
     int BlockedPorts,
     int ManualPorts);
 
@@ -29,7 +30,10 @@ public sealed record CorridorEdgeHistoryView(
     string? HealthChangeState,
     int? HealthChangeError);
 
-/// <summary>单个入库口或出库口的整条通路评估</summary>
+/// <summary>
+/// 单个入库口或出库口的整条通路评估。出入口与楼层状态：
+/// clear 全部正常 / degraded 还有正常的路 / unhealthy 只剩故障或离线的路，派单仍会走 / blocked 全部禁用，派单走不了
+/// </summary>
 public sealed record CorridorPortView(
     string PortId,
     string? DisplayName,
@@ -42,6 +46,7 @@ public sealed record CorridorPortView(
     bool HasManual,
     int ClearLayers,
     int DegradedLayers,
+    int UnhealthyLayers,
     int BlockedLayers,
     int ProblemLayers,
     int NormalLayers,

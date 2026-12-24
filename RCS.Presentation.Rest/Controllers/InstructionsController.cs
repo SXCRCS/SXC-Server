@@ -24,6 +24,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// <summary>
         /// 获取指令列表
         /// </summary>
+        /// <param name="excludeVirtual">true 不返回四向车虚段（LanewayVirtual）</param>
         /// <response code="200">成功</response>
         [HttpGet]
         [ProducesResponseType(200)]
@@ -37,12 +38,13 @@ namespace Kean.Presentation.Rest.Controllers
             [FromQuery] DateTime? generatedTimeTo,
             [FromQuery] string sort,
             [FromQuery] int? offset,
-            [FromQuery] int? limit)
+            [FromQuery] int? limit,
+            [FromQuery] bool excludeVirtual = false)
         {
-            var items = await deviceQueryService.GetInstructionList(number, task, originalDevice, state, barcode, generatedTimeFrom, generatedTimeTo, sort, offset, limit);
+            var items = await deviceQueryService.GetInstructionList(number, task, originalDevice, state, barcode, generatedTimeFrom, generatedTimeTo, sort, offset, limit, excludeVirtual);
             if (offset.HasValue || limit.HasValue)
             {
-                var total = await deviceQueryService.GetInstructionCount(number, task, originalDevice, state, barcode, generatedTimeFrom, generatedTimeTo);
+                var total = await deviceQueryService.GetInstructionCount(number, task, originalDevice, state, barcode, generatedTimeFrom, generatedTimeTo, excludeVirtual);
                 return StatusCode(200, new { items, total });
             }
             else

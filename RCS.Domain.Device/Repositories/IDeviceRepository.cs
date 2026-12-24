@@ -123,33 +123,20 @@ namespace Kean.Domain.Device.Repositories
         Task LoadRoute(int id, int loading);
 
         /// <summary>
-        /// 更新路径健康状态
-        /// </summary>
-        /// <param name="id">路径</param>
-        /// <param name="healthy">是否健康</param>
-        Task UpdateRoute(int id, bool healthy);
-
-        /// <summary>
         /// 更新路径健康状态（仅在健康值真正变化时写入最近一次变化记录）
         /// </summary>
         Task UpdateRoute(int id, bool healthy, string triggerDevice, string healthState, int? errorCode);
 
         /// <summary>
-        /// 启用路径
+        /// 人工启用路径（仅在启停值真正变化时写入最近一次变化记录）
         /// </summary>
-        /// <param name="id">路径</param>
-        Task EnableRoutes(params int[] id);
+        Task EnableRoutes(int[] id, string changedBy);
 
         /// <summary>
-        /// 启用路径（仅在启停值真正变化时写入最近一次变化记录）
+        /// 设备重新启用时恢复路径：人工单独停用的保持停用，要由人工单独启用。
+        /// 没有来源记录的（记录功能上线前停用的）分不清是哪种，仍恢复
         /// </summary>
-        Task EnableRoutes(int[] id, string source, string changedBy, string triggerDevice);
-
-        /// <summary>
-        /// 停用路径
-        /// </summary>
-        /// <param name="id">路径</param>
-        Task DisableRoutes(params int[] id);
+        Task RestoreRoutes(int[] id, string changedBy, string triggerDevice);
 
         /// <summary>
         /// 停用路径（仅在启停值真正变化时写入最近一次变化记录）

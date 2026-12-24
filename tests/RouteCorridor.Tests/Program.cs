@@ -179,7 +179,7 @@ var now = DateTimeOffset.Parse("2026-12-21T00:00:00Z");
     Assert(p12013.ProblemLayers == 1 && p12013.NormalLayers == 10, "Only layer 2 should have own issue");
 }
 
-// Case 6: 单层双接驳口均坏 → 仅该层 blocked，端口 degraded
+// Case 6: 单层两个接驳口一个故障、一个停用 → 该层 unhealthy（派单仍会走故障路）；都停用 → blocked
 {
     var (devs, routes) = BuildSiteFixture();
     int i1 = devs.FindIndex(d => d.Id == "52033");
@@ -189,19 +189,28 @@ var now = DateTimeOffset.Parse("2026-12-21T00:00:00Z");
     var snap = RouteCorridorEvaluator.Evaluate(devs, routes, now);
     var p12015 = snap.Ports.Single(p => p.PortId == "12015");
     Assert(p12015.Status == "degraded", "12015 should stay degraded");
-    Assert(p12015.BlockedLayers == 1 && p12015.ClearLayers == 10, "Only layer 5 should be blocked");
+    Assert(p12015.UnhealthyLayers == 1 && p12015.BlockedLayers == 0 && p12015.ClearLayers == 10, "Layer 5 should be unhealthy, not blocked");
+
+    devs[i1] = devs[i1] with { Status = "Idle", ErrorCode = 0, Enabled = false };
+    p12015 = RouteCorridorEvaluator.Evaluate(devs, routes, now).Ports.Single(p => p.PortId == "12015");
+    Assert(p12015.BlockedLayers == 1 && p12015.UnhealthyLayers == 0, "Layer 5 should be blocked when both branches are disabled");
 }
 
-// Case 7: 共用段设备离线 → TrunkStatus=unhealthy、全层 blocked，但各层 HasOwnIssue == false（不触发各层展开）
+// Case 7: 共用段设备离线 → TrunkStatus 与端口都是 unhealthy；停用 → 都不通，但各层 HasOwnIssue == false（不触发各层展开）
 {
     var (devs, routes) = BuildSiteFixture();
     int idx = devs.FindIndex(d => d.Id == "11001");
     devs[idx] = devs[idx] with { Status = "Offline" };
     var snap = RouteCorridorEvaluator.Evaluate(devs, routes, now);
     var p12013 = snap.Ports.Single(p => p.PortId == "12013");
-    Assert(p12013.Status == "blocked" && p12013.TrunkStatus == "unhealthy", "12013 trunk should be unhealthy and port blocked");
+    Assert(p12013.Status == "unhealthy" && p12013.TrunkStatus == "unhealthy", "12013 trunk and port should be unhealthy");
+    Assert(snap.Summary.UnhealthyPorts == 4 && snap.Summary.BlockedPorts == 0, $"Expected 4 unhealthy ports, got {snap.Summary.UnhealthyPorts}");
     Assert(p12013.ProblemLayers == 0 && p12013.NormalLayers == 11, "Shared trunk fault must NOT mark individual layers as HasOwnIssue");
     Assert(snap.Ports.Single(p => p.PortId == "32015").Status == "clear", "32015 should remain clear");
+
+    devs[idx] = devs[idx] with { Enabled = false };
+    p12013 = RouteCorridorEvaluator.Evaluate(devs, routes, now).Ports.Single(p => p.PortId == "12013");
+    Assert(p12013.Status == "blocked" && p12013.TrunkStatus == "disabled", "Disabled trunk should block the port");
 }
 
 // Case 8: 手动 Hand 仅提醒不算不通
@@ -233,4 +242,71 @@ var now = DateTimeOffset.Parse("2026-12-21T00:00:00Z");
     Assert(p12010Fault.Layers.All(l => l.HasOwnIssue), "All layers routed through faulty non-trunk 12004 should have HasOwnIssue=true");
 }
 
-Console.WriteLine("RouteCorridor.Tests passed: 9/9 scenarios verified.");
+// Case 10: 等长备选路超过 4 条，前面的都停用、只剩最后一条可用 → degraded，不能误报 blocked
+{
+    var devs = new List<CorridorDeviceInput>
+    {
+        new("IN", "Conveyor", null, null, "Idle", 0, true),
+        new("L1", "Laneway", null, null, "Idle", 0, true)
+    };
+    var routes = new List<CorridorRouteInput>();
+    for (int i = 1; i <= 5; i++)
+    {
+        devs.Add(new($"M{i}", "Conveyor", null, null, "Idle", 0, Enabled: i == 5));
+        routes.Add(new(i * 2 - 1, "IN", $"M{i}", true, true, 10));
+        routes.Add(new(i * 2, $"M{i}", "L1", true, true, 10));
+    }
+    var layer = RouteCorridorEvaluator.Evaluate(devs, routes, now).Ports.Single().Layers.Single();
+    Assert(layer.Status == "degraded" && layer.AvailableBranches == 1, $"Fifth usable branch must be found, got {layer.Status}");
+    Assert(layer.TotalBranches == 4, "Branch list should stay capped at 4");
+    Assert(layer.Branches.Any(b => b.Status == "clear" && b.Nodes.Any(n => n.DeviceId == "M5")), "Usable branch should be listed");
+
+    devs[^1] = devs[^1] with { Status = "Offline" };
+    layer = RouteCorridorEvaluator.Evaluate(devs, routes, now).Ports.Single().Layers.Single();
+    Assert(layer.Status == "unhealthy" && layer.Branches.Any(b => b.Status == "unhealthy"), "Faulty fifth branch is still dispatchable, so it must be listed");
+
+    devs[^1] = devs[^1] with { Enabled = false };
+    Assert(RouteCorridorEvaluator.Evaluate(devs, routes, now).Ports.Single().Status == "blocked", "Blocked when every branch is disabled");
+}
+
+// Case 11: 短路停用、绕行多 2 跳可用 → degraded；绕行经过另一条巷道不算可用
+{
+    var devs = new List<CorridorDeviceInput>
+    {
+        new("IN", "Conveyor", null, null, "Idle", 0, true),
+        new("A", "Conveyor", null, null, "Idle", 0, false),
+        new("B", "Conveyor", null, null, "Idle", 0, true),
+        new("C", "Conveyor", null, null, "Idle", 0, true),
+        new("D", "Conveyor", null, null, "Idle", 0, true),
+        new("L1", "Laneway", null, null, "Idle", 0, true)
+    };
+    var routes = new List<CorridorRouteInput>
+    {
+        new(1, "IN", "A", true, true, 10),
+        new(2, "A", "L1", true, true, 10),
+        new(3, "IN", "B", true, true, 10),
+        new(4, "B", "C", true, true, 10),
+        new(5, "C", "D", true, true, 10),
+        new(6, "D", "L1", true, true, 10)
+    };
+    var layer = RouteCorridorEvaluator.Evaluate(devs, routes, now).Ports.Single().Layers.Single();
+    Assert(layer.Status == "degraded" && layer.AvailableBranches == 1, $"Longer usable detour must be found, got {layer.Status}");
+
+    devs[3] = devs[3] with { Type = "Laneway" };
+    var l1 = RouteCorridorEvaluator.Evaluate(devs, routes, now).Ports.Single(p => p.PortId == "IN").Layers.Single(l => l.LanewayId == "L1");
+    Assert(l1.Status == "blocked", "Detour must not pass through another laneway");
+}
+
+// Case 12: 一台设备参数类型写错 → 按没配处理，其余照常评估
+{
+    var devs = new List<CorridorDeviceInput>
+    {
+        new("IN", "Conveyor", null, "{\"passThrough\":\"yes\",\"displayName\":[1],\"role\":{}}", "Idle", 0, true),
+        new("S1", "Scanner", null, "{\"conveyor\":{},\"emptyPallet\":\"on\"}", "Idle", 0, true),
+        new("L1", "Laneway", null, null, "Idle", 0, true)
+    };
+    var snap = RouteCorridorEvaluator.Evaluate(devs, [new(1, "IN", "L1", true, true, 10)], now);
+    Assert(snap.Ports.Single().Status == "clear" && snap.Ports[0].DisplayName == null, "Malformed params should fall back to defaults");
+}
+
+Console.WriteLine("RouteCorridor.Tests passed: 12/12 scenarios verified.");

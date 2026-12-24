@@ -45,14 +45,9 @@ namespace Kean.Domain.Device.CommandHandlers
                     await deviceRepository.EnableDevice(device.Id);
                     if (device.Routes.Any())
                     {
+                        // 另一端设备还停用着的路径不恢复
                         var disabled = await deviceRepository.GetDevices(false);
-                        foreach (var item in device.Routes)
-                        {
-                            if (!disabled.Any(d => d.Routes.Contains(item)))
-                            {
-                                await deviceRepository.EnableRoutes([item], "device", command.Operator, device.Id);
-                            }
-                        }
+                        await deviceRepository.RestoreRoutes([.. device.Routes.Except(disabled.SelectMany(d => d.Routes))], command.Operator, device.Id);
                     }
                 }
                 else
@@ -60,7 +55,7 @@ namespace Kean.Domain.Device.CommandHandlers
                     await deviceRepository.DisableDevice(device.Id);
                     if (device.Routes.Any())
                     {
-                        await deviceRepository.DisableRoutes([.. device.Routes], "device", command.Operator, device.Id);
+                        await deviceRepository.DisableRoutes([.. device.Routes], RouteFlagSource.Device, command.Operator, device.Id);
                     }
                 }
                 // 读下位机
