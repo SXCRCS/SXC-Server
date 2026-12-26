@@ -19,6 +19,7 @@ internal sealed class LeaseService(RuntimeContext ctx, RequestTracker requests)
     private readonly SiteState _state = ctx.State;
     private readonly KernelIo _io = ctx.Io;
     private readonly KernelJournal _journal = ctx.Journal;
+    private readonly StepGuard _guard = ctx.Guard;
     private readonly RequestTracker _requests = requests;
     private readonly LiftZone _lifts = ctx.Lifts;
     private readonly SpotMap _spots = ctx.Spots;
@@ -125,12 +126,12 @@ internal sealed class LeaseService(RuntimeContext ctx, RequestTracker requests)
     /// </summary>
     public async Task ReconcileAllLeasesAsync() {
         foreach (int owner in _ledger.Owners.ToList()) {
-            if (_vehicles.TryGetValue(owner, out var v)) { ReconcileLeases(v); continue; }
-            foreach (var l in _ledger.OwnedBy(owner).ToList()) {
-                if (_ledger.Release(l.LeaseId) is not { } rel) continue;
+            if (_vehicles.TryGetValue(owner, out var v)) { _guard.Run("释放资源", owner, () => ReconcileLeases(v)); continue; }
+            foreach (var l in _ledger.OwnedBy(owner).ToList()) await _guard.RunAsync("释放无主资源", owner, async () => {
+                if (_ledger.Release(l.LeaseId) is not { } rel) return;
                 await _io.SaveLeaseAsync(rel).ConfigureAwait(false);
                 _journal.Raise(AlarmLevel.Warning, AlarmKind.KernelRecovery, owner, $"资源 {l.Resource} 的持有车{owner} 不存在，无主租约已释放（{l.Reason}）");
-            }
+            }).ConfigureAwait(false);
         }
     }
 

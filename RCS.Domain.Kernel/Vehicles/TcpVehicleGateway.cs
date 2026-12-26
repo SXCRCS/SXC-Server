@@ -152,6 +152,29 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
 
     public void Log(int rmsId, string message) { try { _log?.Invoke($"[车{rmsId}] {message}"); } catch { } }
 
+    /// <summary>格号 → 界面上的货位编号，日志里用</summary>
+    public Func<int, string?>? CodeOf { get; set; }
+
+    private const int BadCodeMisses = 5, ScanWindow = 200;
+    private readonly Dictionary<int, (int Passed, int Missed, HashSet<int> Cars)> _scans = new();   // 格 → 经过几次、漏了几次、哪些车漏的
+
+    /// <summary>按格统计漏扫：漏满 5 次、而且不少于经过次数的一半，提示检查这个码，然后重新数。车比状态上报快时偶尔漏一格是正常的，所以要看比例</summary>
+    void IExecutorHost.CountScan(int rmsId, int cell, bool missed) {
+        string? text = null;
+        lock (_scans) {
+            var (passed, count, cars) = _scans.TryGetValue(cell, out var s) ? s : (0, 0, []);
+            passed++;
+            if (missed) { count++; cars.Add(rmsId); }
+            if (count >= BadCodeMisses && count * 2 >= passed) {
+                text = $"格 {CodeOf?.Invoke(cell) ?? cell.ToString()} 经常收不到格码：最近经过 {passed} 次、漏了 {count} 次（车 {string.Join("、", cars.Order())}），请检查二维码有没有脏、破、贴偏";
+                _scans.Remove(cell);
+            }
+            else if (passed >= ScanWindow) _scans.Remove(cell);
+            else _scans[cell] = (passed, count, cars);
+        }
+        if (text is not null) WarnGateway(text);
+    }
+
     /// <summary>异常类日志（发帧 / 落库 / 乘梯失败、执行器异常、积压、故障等）：Warning 级，现场调高日志级别也看得到</summary>
     public void Warn(int rmsId, string message) { try { (_warn ?? _log)?.Invoke($"[车{rmsId}] {message}"); } catch { } }
 

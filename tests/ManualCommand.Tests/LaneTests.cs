@@ -51,6 +51,25 @@ static class LaneTests
         check(Out(c, [a, b, c, e]) == $"lane.blocked@{e}", "双通道：两头都挡着，提示要移走的货少的那一头");
         check(lane.Dropoff(At(0, 0), new HashSet<int>(), P(), P()) is null, "终点是主轨道、站台：不管先后");
 
+        // ---------- 互相等成一圈 ----------
+        // x=1 整条满 → 另一张图上整条空的，见 Pair；单子写成 起点→终点，通道里从 0 数
+        var pairMap = new SiteMap(W, H, Enumerable.Range(0, W * H).Select(i => new CellMeta(i, i % W, i / W, i / W is 0 or H - 1 ? CellType.Road : i % W is 1 or 3 ? CellType.Cell : CellType.Wall, i / W is 0 or H - 1 ? EdgeMask.All : EdgeMask.Vertical)).ToArray(),
+            Lanes: [new Lane(1, 0, Two, TravelAxis.Cross), new Lane(2, 0, [.. Enumerable.Range(1, 6).Select(y => At(3, y))], TravelAxis.Cross)]);
+        var pairs = new LaneOrder(pairMap);
+        int L(int i) => At(1, i + 1);
+        int R(int i) => At(3, i + 1);
+        string Loop(int[] goods, params (int From, int To)[] list)
+        {
+            var jobs = list.Select(x => new LaneJob($"{(x.From % W == 1 ? "L" : "R")}{x.From / W - 1}", x.From, x.To)).ToList();
+            return string.Join(" ", pairs.Loops(jobs, goods.ToHashSet(), P([.. list.Select(x => x.To)]), P([.. list.Select(x => x.From)])).OrderBy(x => x.Key, StringComparer.Ordinal).Select(x => string.Join(">", x.Value.Select(j => j.Id))));
+        }
+        int[] full = [.. Enumerable.Range(0, 6).Select(L)];
+        check(Loop(full, (L(0), R(0)), (L(1), R(1)), (L(3), R(2)), (L(4), R(3)), (L(5), R(4))) == "L3>L5 L5>L3", $"整条满的搬到整条空的、起终点配反：成圈的两张互相写着（{Loop(full, (L(0), R(0)), (L(1), R(1)), (L(3), R(2)), (L(4), R(3)), (L(5), R(4)))}）");
+        check(Loop(full, (L(5), R(2)), (L(0), R(3)), (L(4), R(1)), (L(1), R(4)), (L(3), R(0))) == "", "同样 5 托，按先外后里配先里后外：没有圈");
+        check(Loop([L(0), R(0)], (L(0), R(0)), (R(0), L(0))) == "L0>R0 R0>L0", "两托对调：成圈");
+        check(Loop([L(0), R(0)], (L(0), R(0)), (R(0), L(5))) == "", "终点上的货会先移走：不算圈");
+        check(Loop([L(0), L(1), L(2), R(2)], (L(1), R(1)), (R(2), L(1))) == "", "起点被没单的货挡死：不是互相等，照旧提示挡在哪");
+
         // ---------- 两台车不能挨着 ----------
         async Task<MoveResult> TryAsync(int parked, int goal)
         {

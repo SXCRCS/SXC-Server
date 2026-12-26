@@ -26,7 +26,8 @@ namespace Kean.Domain.Kernel.Strategies;
 public enum ChargingLevel { MustCharge, ShouldCharge, Unreachable, EnergyRisk, EnergyUnknown, EndCharging, LeaveCharger, SwapOut }
 
 /// <param name="FullCharge">本次必须充到 100%（强制充满，或配置为满电不离桩）</param>
-public sealed record ChargingAdvice(int RmsId, ChargingLevel Level, string? ChargerCode, double? EavailWh, double? EneedWh, string Reason, bool FullCharge = false);
+/// <param name="Hint">写在车上给界面看的原因（TaskWait 的代码），没有就不提示</param>
+public sealed record ChargingAdvice(int RmsId, ChargingLevel Level, string? ChargerCode, double? EavailWh, double? EneedWh, string Reason, bool FullCharge = false, string? Hint = null);
 
 /// <summary>业务侧去抖记忆（由执行器按采纳的建议更新），策略只读。</summary>
 /// <param name="IdleSinceUtc">各车从何时起空闲；整体不传 = 不计空闲时间（按已满足处理）</param>
@@ -55,12 +56,7 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
         {
             var e = EnergyEstimator.Of(v, snap, c);
             bool atCharger = chargerCells.Contains((v.Pose.Layer, v.Pose.CellIdx)) && v.RouteId is null;
-            // 告警类建议共用一个冷却，不每轮重复报
-            void Warn(ChargingLevel level, string? charger, double? need, string reason)
-            {
-                if (!Cooling(memory.LastUnreachableTick, v.RmsId, snap.NowTick, c.CooldownTicks))
-                    advices.Add(new ChargingAdvice(v.RmsId, level, charger, e.Wh, need, reason));
-            }
+            void Warn(ChargingLevel level, string? charger, double? need, string reason, string? hint = null) => advices.Add(new ChargingAdvice(v.RmsId, level, charger, e.Wh, need, reason, Hint: hint));
             // 在途抑制 + 迟滞：已有充电意图的车不再建议；在桩上充到本次目标才建议结束
             if (v.ActivePurpose == DispatchPurpose.Charging)
             {
@@ -115,11 +111,11 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
                 : null;
 
             // 枚举正常可用桩（可达性/电量安全优先于层偏好）；本车停在桩上时可原地充电
-            bool cross = _cfg.Layer.AllowChangeLayer && c.CrossLayerCharge && soc < c.EffectiveSameLayerOnlySoc;
+            bool cross = Cross(soc);
             var options = ChargerReach.Options(snap, planner, v, c, capacity, cross);
             if (options.Count == 0 && !low)
             {
-                if (why is not null) Warn(ChargingLevel.Unreachable, null, null, cross ? "无正常可达充电位（含别层车数已到上限的）" : "本层无正常可达充电位（当前不允许跨层充电）");
+                if (why is not null) Warn(ChargingLevel.Unreachable, null, null, cross ? "无正常可达充电位（含别层车数已到上限的）" : "本层无正常可达充电位（当前不允许跨层充电）", WhyNone(v, soc));
                 continue;
             }
             if (options.Count == 0)
@@ -132,7 +128,7 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
             double eneed = inPlace ? 0 : best.EtoWh + ChargerReach.QueueWh(best.Charger, c);
             if (avail < eneed)
             {
-                Warn(ChargingLevel.Unreachable, best.Charger.Code, eneed, "已无法保证到桩：安全停稳并人工");
+                Warn(ChargingLevel.Unreachable, best.Charger.Code, eneed, "已无法保证到桩：安全停稳并人工", TaskWait.ChargeTooFar);
                 continue;
             }
             bool risky = !inPlace && avail <= c.SafetyFactor * eneed + c.ReserveWh;
@@ -157,8 +153,8 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
             }
             if (pick is null)
             {
-                if (!Cooling(memory.LastUnreachableTick, p.V.RmsId, snap.NowTick, c.CooldownTicks))
-                    advices.Add(new ChargingAdvice(p.V.RmsId, ChargingLevel.Unreachable, null, p.Eavail, null, p.Options.Count > 0 ? "可用桩已满（有界排队）" : _cfg.Layer.AllowChangeLayer && c.CrossLayerCharge ? "无正常可达充电位（含别层车数已到上限的），桩上的车也还不能让" : "本层无正常可达充电位（当前不允许跨层充电），桩上的车也还不能让"));
+                advices.Add(new ChargingAdvice(p.V.RmsId, ChargingLevel.Unreachable, null, p.Eavail, null, Hint: p.Options.Count > 0 && p.Soc < c.WorkSoc ? TaskWait.ChargeFull : WhyNone(p.V, p.Soc),
+                    Reason: p.Options.Count > 0 ? "可用桩已满（有界排队）" : _cfg.Layer.AllowChangeLayer && c.CrossLayerCharge ? "无正常可达充电位（含别层车数已到上限的），桩上的车也还不能让" : "本层无正常可达充电位（当前不允许跨层充电），桩上的车也还不能让"));
                 continue;
             }
             load[pick.Charger.Code]++;
@@ -168,6 +164,11 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
         }
         return advices.OrderBy(a => a.RmsId).ToList();
 
+        bool Cross(double soc) => _cfg.Layer.AllowChangeLayer && c.CrossLayerCharge && soc < c.EffectiveSameLayerOnlySoc;
+
+        // 电量够干活的车（工作电量以上）不急着充，没有桩也不提示
+        string? WhyNone(StrategyVehicle v, double soc) => soc < c.WorkSoc ? ChargerReach.WhyNone(snap, v, c, capacity, Cross(soc)) : null;
+
         // 来车低于保护线：桩上的车到 SwapUrgentSoc 就让；低于低电量线：到 SwapSoc 又充够时间才让，免得两台车来回换，强制充满的不让。返回 null = 换不了；Out 为 null = 桩上的车正要走，等着就行
         (ChargingAdvice? Out, int Rms)? Swap(StrategyVehicle v, double soc)
         {
@@ -175,8 +176,10 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
             foreach (var ch in snap.Chargers.Where(ch => ch.Healthy && ch.Layer == v.Pose.Layer).OrderBy(ch => ch.Code, StringComparer.Ordinal))
             {
                 if (snap.Vehicles.FirstOrDefault(x => x.RmsId != v.RmsId && x.RmsId == ch.OccupiedByRmsId && (x.Pose.Layer, x.Pose.CellIdx) == (ch.Layer, ch.CellIdx)) is not { } on || swapped.Contains(on.RmsId)) continue;
+                // 它自己走不了，或刚试过、没有地方停：不等它，看别的桩、别的层
+                if (on.State is not (VehicleState.Idle or VehicleState.Working) || on.Blocks.HasFlag(VehicleBlock.ManualRequired) || Cooling(memory.LastUnreachableTick, on.RmsId, snap.NowTick, c.CooldownTicks)) continue;
                 if (on.ActiveClaimJobId is not null && on.ActivePurpose != DispatchPurpose.Charging) return (null, on.RmsId);
-                if (on.ActivePurpose != DispatchPurpose.Charging || on.RouteId is not null || on.State is not (VehicleState.Idle or VehicleState.Working) || EnergyEstimator.Of(on, snap, c).SocPercent is not double has) continue;
+                if (on.ActivePurpose != DispatchPurpose.Charging || on.RouteId is not null || EnergyEstimator.Of(on, snap, c).SocPercent is not double has) continue;
                 bool full = JobRules.IsFullChargeJob(on.ActiveClaimJobId);
                 double minutes = memory.ChargingSinceUtc?.TryGetValue(on.RmsId, out var since) == true ? (snap.NowUtc - since).TotalMinutes : 0;
                 if (urgent ? has < c.SwapUrgentSoc : full || has < c.SwapSoc || minutes < c.SwapMinMinutes) continue;

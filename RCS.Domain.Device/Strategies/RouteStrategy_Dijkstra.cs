@@ -10,6 +10,7 @@ namespace Kean.Domain.Device.Strategies
     /// <summary>
     /// 基于 Dijkstra 算法的路径策略 kkkkk
     /// 1.值判断健康得路径
+    /// 
     /// </summary>
     public sealed class RouteStrategy_Dijkstra(
         IDeviceRepository deviceRepository  // 设备仓库

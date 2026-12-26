@@ -43,11 +43,15 @@ public static class DispatchEligibility
     public static bool IsCandidate(StrategyVehicle v) =>
         v.State == VehicleState.Idle && v.RouteId is null && v.Blocks == VehicleBlock.None && v.ActiveClaimJobId is null;
 
-    /// <summary>能干活的车，手上正忙的也算：在线、没故障、不用人处理、不在充电（闲充可叫走的不算在充电）、电量够接单</summary>
+    /// <summary>能干活的车，手上正忙的、驮着货在等的也算：在线、没故障、不用人处理、不在充电（闲充可叫走的不算在充电）、电量够接单</summary>
     public static bool CanWork(StrategyVehicle v, double? soc, ChargingConfig charging) =>
         v.State is VehicleState.Idle or VehicleState.Working && v.ActivePurpose != DispatchPurpose.Charging
         && (v.Blocks & (VehicleBlock.ManualRequired | VehicleBlock.Frozen | VehicleBlock.DispatchUnknown)) == 0
         && (!charging.Enabled || soc >= charging.ChargeThreshold);
+
+    /// <summary>全场能干活的车</summary>
+    public static List<StrategyVehicle> Able(StrategySnapshot snap, ChargingConfig charging) =>
+        snap.Vehicles.Where(v => CanWork(v, EnergyEstimator.Of(v, snap, charging).SocPercent, charging)).ToList();
 
     /// <summary>车手上的事做完以后在哪一层：正在换层的算要去的那一层</summary>
     public static int FinalLayer(StrategyVehicle v) => v.HeadingLayers is { Count: > 0 } h ? h[^1] : v.Pose.Layer;

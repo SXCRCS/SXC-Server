@@ -23,7 +23,7 @@ public sealed record DispatchConfig(
     int RetryWaitingTicks = 60,        // 有单确定派不出且仍有空闲车时的兜底重试间隔
     bool YieldIdleBlockers = true,     // 空闲车占住任务起终点、停在轨道或站台上时，自动移走（挡住别的车时由内核叫它让）
     double YieldGainSeconds = 10,      // 驮着货等的车挡住别的任务：来车少等的秒数比它来回多跑的秒数多出这么多，才让它走开；排队等出口时，能近这么多秒才换地方等
-    (int In, int Out)? InOutRatio = null,   // 同层出入库都有活时按这个份额轮流派；null = 只按下单先后
+    (int In, int Out, int Move)? InOutRatio = null,   // 同层入库、出库、移库都有活时按这个份额轮流派；null = 只按下单先后
     int MaxOutboundPerPort = 0)        // 每个出口同时最多几台车在途（派车起到放完为止）；0 = 不限
 {
     public DispatchBudget EffectiveBudget => Budget ?? new DispatchBudget();
@@ -63,9 +63,8 @@ public sealed record ChargingConfig(
     double RechargeBelowSoc = 80,      // 离桩后电量低于它才再次闲充，防止在满电线附近来回跑
     double IdleWaitLowSec = 30,
     double IdleWaitHighSec = 60,
-    int ForceFullEvery = 10,           // 正常充完这么多次后，下一次强制充到 100% 才能工作；0 = 不强制
+    int ForceFullEvery = 10,           // 正常充完这么多次都没到 100%，下一次强制充到 100% 才能工作（只这一次，充到 100% 次数清零）；0 = 不强制
     double EvalPeriodSeconds = 5,      // 充电评估周期（独立于派车轮）
-    double StallAlarmMinutes = 15,     // 充电中电量这么久没变化就告警；0 = 不告警
     double SwapUrgentSoc = 45,         // 换桩：本层没有空桩，来车低于 ProtectSoc 时，桩上的车到这个电量就让出来
     double SwapSoc = 60,               // 换桩：来车低于 ChargeThreshold 时，桩上的车到这个电量、又充够 SwapMinMinutes 分钟才让；强制充满的不让
     double SwapMinMinutes = 10)
@@ -83,10 +82,9 @@ public sealed record LayerConfig(
     int MaxVehiclesPerLayer = 3,               // 旧字典 MaxVehiclesPerLayer：没有单独设上限的层，自动调车最多调到几台（派车 / 充电不受它限制）
     IReadOnlyList<int>? ReservedLayers = null, // 旧字典 reservedVehicleLayer：没任务也要留 1 台车的层；null / 空 = 第 1 层
     IReadOnlyDictionary<int, int>? MaxVehicles = null,   // 层号 → 该层车数上限，派车 / 跨层充电 / 自动调车都不许超；没写的层不限。口径见 LayerCapacity
-    int CrossLayerOrderDelaySec = 0,           // 派车排序：要别层的车过来做的单，按晚下单这么多秒排（同优先级内）；0 = 严格按下单时间
-    int CrossLayerWaitSec = 0,                 // 派车：单子那一层有车能干活，或者车一走本层就没车了，单等满这么多秒才跨层派；0 = 不限制
+    int NoCarWaitSeconds = 600,                // 一层有单没车连续这么久，就从有 2 台以上车的层叫一台，不管那边忙不忙
     int EvalPeriodSeconds = 20,                // 自动调车的评估周期
-    int DebounceSeconds = 60,                  // 防抖：某层连续缺车这么久才调车过去
+    int DebounceSeconds = 60,                  // 防抖：某层连续缺车这么久才从别的层叫车、调车过去
     int MinStaySeconds = 300,                  // 车到一层后至少停留这么久才会被自动调走
     int MaxConcurrentMoves = 2,                // 同时最多几台车在自动调车途中
     IReadOnlyDictionary<int, IReadOnlyList<int>>? FreeParkingCells = null)   // 层号 → 该层自由避让点（全局格号），由旧字典"X层自由避让点"解析
@@ -121,7 +119,7 @@ public sealed record StrategyConfig(
             Require(c.ShutdownSoc >= 0 && c.ShutdownSoc <= c.ProtectSoc && c.ProtectSoc <= c.ChargeThreshold && c.ChargeThreshold <= c.WorkSoc && c.WorkSoc <= c.ResumeThreshold,
                 "充电档位必须满足 关机 ≤ 保护 ≤ 低电量 ≤ 工作 ≤ 满电");
             Require(c.RechargeBelowSoc <= c.ResumeThreshold && c.EffectiveSameLayerOnlySoc is >= 0 and <= 100, "再充线须 ≤ 满电电量，同层充电线须在 0–100");
-            Require(c.IdleWaitLowSec >= 0 && c.IdleWaitHighSec >= 0 && c.ForceFullEvery >= 0 && c.EvalPeriodSeconds > 0 && c.StallAlarmMinutes >= 0, "充电等待 / 次数 / 周期非法");
+            Require(c.IdleWaitLowSec >= 0 && c.IdleWaitHighSec >= 0 && c.ForceFullEvery >= 0 && c.EvalPeriodSeconds > 0, "充电等待 / 次数 / 周期非法");
             Require(c.SwapUrgentSoc > c.ProtectSoc && c.SwapSoc > c.ChargeThreshold && c.SwapMinMinutes >= 0, "换桩电量须高于来车的电量线");
             Require(c.SafetyFactor > 1, "k安全 必须 >1");
             Require(c.EffectiveCapacityWh > 0 && c.ReserveWh >= 0, "容量/保底非法");
@@ -129,13 +127,12 @@ public sealed record StrategyConfig(
             Require(c.MaxQueueLength >= 0 && c.MaxQueueWaitSec >= 0, "排队上界非法");
         }
         var l = Layer;
-        Require(l.CrossLayerOrderDelaySec >= 0, "跨层派车延后秒数不能为负");
-        Require(l.CrossLayerWaitSec >= 0, "跨层派车之前等的秒数不能为负");
+        Require(l.DebounceSeconds >= 0 && l.NoCarWaitSeconds >= l.DebounceSeconds, "没车最多等的秒数不能小于防抖秒数，防抖不能为负");
         Require(l.MaxVehicles is null || l.MaxVehicles.Values.All(n => n >= 0), "每层车数上限不能为负");
         if (l.LayerRebalanceEnabled)
         {
             Require(l.MaxVehiclesPerLayer > 0 && l.MaxConcurrentMoves > 0, "自动调车的车数参数必须 >0");
-            Require(l.EvalPeriodSeconds >= 1 && l.DebounceSeconds >= 0 && l.MinStaySeconds >= 0, "自动调车的周期 / 防抖 / 停留时间非法");
+            Require(l.EvalPeriodSeconds >= 1 && l.MinStaySeconds >= 0, "自动调车的周期 / 停留时间非法");
         }
         return this;
     }

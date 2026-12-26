@@ -66,11 +66,10 @@ internal sealed partial class ExecutionTracker
         onResidual ? AdvanceResidualAsync(v, step, pose) : AdvanceAsync(v, step);
 
     /// <summary>
-    /// 越界（判据⑦）：车上报了已许可范围之外的位置 = 硬件失控信号。车转故障，占用冻结为"原范围 ∪ 上报格"，
+    /// 越界（判据⑦）：没开自动恢复时，车上报了已许可范围之外的位置就转故障（开了的见 ApplyWorkingAsync，不转故障），占用冻结为"原范围 ∪ 上报格"，
     /// 软预约删除（不留幽灵占用），CRITICAL 告警等人工。
     /// </summary>
     public async Task MarkOutOfRangeAsync(VehicleRuntime v, int cell) {
-        var r = v.Route!;
         v.ExtraCells.Add(cell);
         // 内存已加格（更保守）；落库失败不抛出，进 PersistFault 对账（对账会补写附加冻结格）
         await _flags.TryPersistSyncAsync(v, () => _io.SaveProgressAsync(v, sync: true, "附加冻结格"), "附加冻结格").ConfigureAwait(false);   // 越界上报格扩大占用，同步落库再转故障
@@ -79,6 +78,17 @@ internal sealed partial class ExecutionTracker
         await _life.EnterFaultAsync(v, VehicleStateCause.OutOfRange, $"越界上报 Cell{cell}").ConfigureAwait(false);
         _journal.Raise(AlarmLevel.Critical, AlarmKind.OutOfRange, v.RmsId,
             $"越界：车{v.RmsId} 上报 Cell{cell}，不在已许可范围（第 {v.ConfirmedStep}~{v.GrantedStep} 步）内，原范围与上报格均已封锁，需人工处理");
+    }
+
+    /// <summary>读到了路线上的格，刚才的是误读：放开多占的格，接着放行。返回有没有要放开的</summary>
+    private async Task<bool> PositionAgreesAsync(VehicleRuntime v, int cell) {
+        if (!v.PositionUnsure) return false;
+        string wrong = string.Join("、", v.ExtraCells.Order().Select(c => $"Cell{c}"));
+        v.StallMark = null;
+        await _life.ClearExtraCellsAsync(v).ConfigureAwait(false);
+        _state.ChangeVersion++;
+        _journal.Raise(AlarmLevel.Info, AlarmKind.OutOfRange, v.RmsId, $"车{v.RmsId} 又读到路线上的 Cell{cell}，刚才的 {wrong} 是误读，接着走。同一格常出现请检查二维码");
+        return true;
     }
 
     /// <summary>位置事件入口：过滤 → 定位 → 处置</summary>
@@ -281,15 +291,24 @@ internal sealed partial class ExecutionTracker
     public async Task<ApplyOutcome> ApplyWorkingAsync(VehicleRuntime v, PositionInput input, LocateResult r) {
         var e = input.E;
         int cell = e.Pose.CellIdx;
+        bool cleared = r.Kind is LocateKind.InPlace or LocateKind.Advance && await PositionAgreesAsync(v, cell).ConfigureAwait(false);
         switch (r.Kind) {
             case LocateKind.InPlace:
                 // 重复上报：不推进，也不刷新停滞计时（停滞看的是推进）
-                return ApplyOutcome.Seen;
+                return cleared ? ApplyOutcome.Changed : ApplyOutcome.Seen;
             case LocateKind.Advance:
                 await AdvanceToAsync(v, r.OnResidual, r.Step, e.Pose).ConfigureAwait(false);
                 return ApplyOutcome.Changed;
             case LocateKind.Stale:
                 return DropPosition(v, input, $"位置事件 Cell{cell} 已丢弃：{r.Why}", r.Why);
+            // 读到放行范围以外的格：不转故障，以车下次报的位置为准（用户 2026-12-25 定，同老程序）。读到的格先占住，不放行、不换路线：
+            // 又读到路线上的格 = 误读，放开接着走；一直在外面的，车停稳后按它报的格登记（OnIdleConfirmedAsync）
+            case var _ when _cfg.AutoRecoverOnReconnect:
+                if (v.ExtraCells.Contains(cell)) return ApplyOutcome.Seen;
+                await AddExtraCellAsync(v, cell).ConfigureAwait(false);
+                _journal.Raise(AlarmLevel.Info, AlarmKind.OutOfRange, v.RmsId, $"车{v.RmsId} 读到 Cell{cell}，不在已放行范围（第 {v.ConfirmedStep}~{v.GrantedStep} 步）内：先占住这一格、不再放行，以下次上报的位置为准");
+                AuditPosition(v, input, PositionEventOutcome.Inconsistent, $"作业中上报 Cell{cell}，不在 [{v.ConfirmedStep},{v.GrantedStep}] 与残余内：先占住、不放行，以下次上报的位置为准");
+                return ApplyOutcome.Changed;
             default:
                 await MarkOutOfRangeAsync(v, cell).ConfigureAwait(false);
                 AuditPosition(v, input, PositionEventOutcome.OutOfRange, $"作业中上报 Cell{cell}，不在 [{v.ConfirmedStep},{v.GrantedStep}] 与残余内");

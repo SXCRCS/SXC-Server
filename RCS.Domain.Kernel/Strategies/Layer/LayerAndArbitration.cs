@@ -38,16 +38,11 @@ public interface ILayerRebalancePolicy
 }
 
 /// <summary>
-/// 默认自动调车策略：先按各层未完成的任务数把全部可用车分一遍（应有几台），再让多车层的空闲车去缺车层。
-///   分车 = 保留车层先各 1 台；其余一台一台分，每次给"任务数 ÷（已分台数 + 1）"最大的层，一层的车不多于任务数，直到车分完。
-///          同时缺车时由此按任务数分，不会都涌向一层；车比层少时，任务少的层分不到车，等派车跨层叫车。
-/// 防止来回跑：缺车要连续满 DebounceSeconds；车到一层后至少停 MinStaySeconds；本层原有的车分车时按 1.5 倍任务数算，别层明显更忙才调走；
-///            同时在途不超过 MaxConcurrentMoves 台。
+/// 默认自动调车策略：缺车的层（和派车同一条账，见 LayerShortage）从让得起的层调一台空闲车过来，每台车摊的单最多的层先挑；保留车层没车时补 1 台，只剩 1 台时不调走。
+/// 防止来回跑：缺车要连续满 DebounceSeconds；车到一层后至少停 MinStaySeconds；同时在途不超过 MaxConcurrentMoves 台。
 /// </summary>
 public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap map) : ILayerRebalancePolicy
 {
-    private const double KeepFactor = 1.5;   // 本层原有的车分车时任务数按几倍算
-
     public LayerRebalanceResult Advise(StrategySnapshot snap, LayerRebalanceMemory memory, int inFlight)
     {
         var c = config.Layer;
@@ -69,50 +64,35 @@ public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap m
         }
 
         // ---------- 每层任务数、可用车 ----------
-        var demand = layers.ToDictionary(l => l, _ => 0);
-        foreach (var j in snap.Jobs.Where(j => j.Status is JobStatus.New or JobStatus.Claimed or JobStatus.Queued or JobStatus.Dispatched or JobStatus.PickedUp))
-        {
-            int at = j.Segment == 2 || j.Status == JobStatus.PickedUp ? j.Dropoff.Layer : j.Pickup.Layer;
-            if (demand.ContainsKey(at)) demand[at]++;
-        }
+        var orders = LayerCapacity.Orders(snap);
+        var demand = layers.ToDictionary(l => l, l => orders.GetValueOrDefault(l));
 
         double? SocOf(StrategyVehicle v) => EnergyEstimator.Of(v, snap, config.Charging).SocPercent;
         var usable = snap.Vehicles.Where(v => DispatchEligibility.CanWork(v, SocOf(v), config.Charging)).ToList();
         var have = layers.ToDictionary(l => l, l => usable.Count(v => DispatchEligibility.FinalLayer(v) == l));   // 在途的算到要去的层
 
-        // ---------- 分车：每层应有几台 ----------
+        // ---------- 缺车的层；连续满 DebounceSeconds 才调，中途不缺了就清掉重新计 ----------
         var capacity = new LayerCapacity(snap, c);
-        // 已有的 + 还能进的；没单独设上限的层，自动调车以 MaxVehiclesPerLayer 为限
-        var most = layers.ToDictionary(l => l, l => have[l] + (c.MaxVehicles?.ContainsKey(l) == true ? capacity.Room(l) : Math.Max(0, c.MaxVehiclesPerLayer - capacity.Count(l))));
-        var plan = layers.ToDictionary(l => l, _ => 0);
-        int left = have.Values.Sum();
-        foreach (int l in c.EffectiveReservedLayers.Where(l => plan.ContainsKey(l) && most[l] > 0).Distinct().Take(left).ToList()) { plan[l] = 1; left--; }
-        for (; left > 0; left--)
-        {
-            int best = layers.Where(l => plan[l] < most[l] && demand[l] > plan[l])
-                .OrderByDescending(l => (double)demand[l] / (plan[l] + 1) * (plan[l] < have[l] ? KeepFactor : 1)).ThenBy(l => l).FirstOrDefault(int.MinValue);
-            if (best == int.MinValue) break;
-            plan[best]++;
-        }
-
-        // ---------- 缺车层防抖：连续满 DebounceSeconds 才调，中途不缺了就清掉重新计 ----------
-        var lacking = layers.Where(l => plan[l] > have[l]).ToList();
+        // 还能进几台；没单独设上限的层，自动调车以 MaxVehiclesPerLayer 为限
+        int Room(int l) => c.MaxVehicles?.ContainsKey(l) == true ? capacity.Room(l) : Math.Max(0, c.MaxVehiclesPerLayer - capacity.Count(l));
+        var keep = c.EffectiveReservedLayers.ToHashSet();
+        var lacking = layers.Where(l => Room(l) > 0 && (LayerShortage.Short(demand[l], have[l]) || keep.Contains(l) && have[l] == 0)).ToList();
         foreach (int l in memory.ShortSince.Keys.Where(l => !lacking.Contains(l)).ToList()) memory.ShortSince.Remove(l);
         foreach (int l in lacking) memory.ShortSince.TryAdd(l, now);
 
-        // ---------- 选车：任务最多的缺车层先挑；从有多余车的层里挑最近的（乘梯时间按层数算），再看多余台数、电量 ----------
-        var spare = layers.ToDictionary(l => l, l => have[l] - plan[l]);
+        // ---------- 选车：每台车摊的单最多的层先挑；从让得起的层里挑最近的（乘梯时间按层数算），再看哪一层闲、电量 ----------
+        bool Gives(int from, int to) => from != to && !(keep.Contains(from) && have[from] == 1) && LayerShortage.Gives(demand[from], have[from], demand[to], have[to]);
         var advices = new List<LayerRebalanceAdvice>();
         foreach (int to in lacking.OrderByDescending(l => (double)demand[l] / (have[l] + 1)).ThenBy(l => l))
         {
             if (inFlight + advices.Count >= c.MaxConcurrentMoves) break;
             if ((now - memory.ShortSince[to]).TotalSeconds < c.DebounceSeconds) continue;
-            var v = usable.Where(v => DispatchEligibility.IsCandidate(v) && v.Context.Load == LoadState.Empty && spare.GetValueOrDefault(v.Pose.Layer) > 0
+            var v = usable.Where(v => DispatchEligibility.IsCandidate(v) && v.Context.Load == LoadState.Empty && Gives(v.Pose.Layer, to)
                     && advices.All(a => a.RmsId != v.RmsId) && SocOf(v) > minSoc
                     && (now - memory.OnLayer[v.RmsId].Since).TotalSeconds >= c.MinStaySeconds
                     && (!memory.AdvisedAt.TryGetValue(v.RmsId, out var t) || (now - t).TotalSeconds >= c.MinStaySeconds)
                     && (v.Capability.ReachableLayers is not { } rl || rl.Contains(to)))
-                .OrderBy(v => Math.Abs(v.Pose.Layer - to)).ThenByDescending(v => spare[v.Pose.Layer]).ThenByDescending(v => SocOf(v)).ThenBy(v => v.RmsId).FirstOrDefault();
+                .OrderBy(v => Math.Abs(v.Pose.Layer - to)).ThenBy(v => (double)demand[v.Pose.Layer] / have[v.Pose.Layer]).ThenByDescending(v => SocOf(v)).ThenBy(v => v.RmsId).FirstOrDefault();
             if (v is null) continue;
             if (!LayerParking.Configured(c, to))
             {
@@ -121,8 +101,8 @@ public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap m
             }
             if (LayerParking.Pick(snap, map, c, to) is not { } goal) continue;
             advices.Add(new LayerRebalanceAdvice(v.RmsId, v.Pose.Layer, to, goal,
-                $"第 {to} 层缺车（任务 {demand[to]} 个、现有 {have[to]} 台、应有 {plan[to]} 台），第 {v.Pose.Layer} 层多 {spare[v.Pose.Layer]} 台"));
-            spare[v.Pose.Layer]--;
+                $"第 {to} 层缺车（任务 {demand[to]} 个、现有 {have[to]} 台），第 {v.Pose.Layer} 层让得起（任务 {demand[v.Pose.Layer]} 个、现有 {have[v.Pose.Layer]} 台）"));
+            have[v.Pose.Layer]--; have[to]++;
             memory.AdvisedAt[v.RmsId] = now;
             memory.ShortSince.Remove(to);   // 这一层下一台重新计时
         }

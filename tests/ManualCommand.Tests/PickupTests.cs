@@ -1,3 +1,4 @@
+using Kean.Domain;
 using Kean.Domain.Device.Drivers;
 using Kean.Domain.Device.Vehicles.Galaxis;
 using Kean.Domain.Kernel;
@@ -7,11 +8,15 @@ using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Legacy;
 using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Repositories;
 using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Services;
 using Kean.Domain.Kernel.Strategies;
 using Kean.Domain.Kernel.Strategies.Dispatch;
 using Kean.Domain.Kernel.Strategies.Execution;
+using Kean.Domain.Kernel.Strategies.Rules;
 using Kean.Domain.Kernel.Strategies.Snapshot;
+using Kean.Domain.Kernel.Strategies.Trial;
 using Kean.Domain.Kernel.Vehicles;
 using Kean.Infrastructure.Connection.Kernel.FourWay;
 using Kean.Infrastructure.Connection.Kernel.Galaxis;
@@ -114,6 +119,357 @@ static class PickupTests
             check(s.Car.Goods.SetEquals([at, End]) && s.Car.Rejected == 0, "人工放下以后：车照常接单");
         }
         await StepTestsAsync(check);
+        await CrashAfterFinishAsync(check);
+    }
+
+    /// <summary>
+    /// 一台车搬一托货来回倒，同时随机出错：作业库、业务表、内核存储写不进，写成了但回复丢了，指令记录读不出来；随机取消、重启后端。
+    /// 出错停下来以后，每张单都要自己收尾，货只有一托、在该在的地方，车没有收到做不了的指令
+    /// </summary>
+    public static Task FaultsAsync(Action<bool, string> check, int from, int count, double rate) => RunCasesAsync([.. Enumerable.Range(from, count).Select(seed => (Func<Task>)(async () =>
+    {
+        var rnd = new Random(seed);
+        var log = new List<string>();
+        var f = new Faults(seed);
+        try
+        {
+            await using var s = new Site(faults: f);
+            await s.StartAsync();
+            await s.RunAsync(5);
+            int[] slots = [Start, End, Empty, Far];
+            int at = Start;
+            s.Car.Goods.Add(at);
+            await s.Runtime.SetInitialGoodsStateAsync([at]);
+            for (int n = 1; n <= 5; n++)
+            {
+                int to = slots.Where(x => x != at).ElementAt(rnd.Next(3)), cancelAt = rnd.Next(3) == 0 ? rnd.Next(4, 40) : -1, restartAt = rnd.Next(3) == 0 ? rnd.Next(4, 60) : -1, calmAt = rnd.Next(20, 80);
+                bool byHand = rnd.Next(2) == 0, wanted = false, restarted = false;
+                string id = $"RMS-{n}";
+                log.Add($"{n}：{at}→{to} 取消@{cancelAt}{(byHand ? "手" : "WMS")} 重启@{restartAt} 平静@{calmAt}");
+                f.Rate = rate;
+                s.Table.Add(n, at, to);
+                for (int step = 0; step < calmAt && s.Table.Has(n); step++)
+                {
+                    await s.RunAsync(1);
+                    if (step == restartAt) { f.Rate = 0; await s.RestartAsync(); f.Rate = rate; restarted = true; }
+                    if (step != cancelAt || s.Store.Get(id) is not { Segment: 1 } || !s.Table.Has(n)) continue;
+                    wanted = true;
+                    if (!byHand) s.Table.Set(n, r => r with { Status = 900 });
+                    else
+                    {
+                        var cancel = s.CancelByHandAsync(id);   // 和执行器、桥接同时跑
+                        await s.RunAsync(1);
+                        try { log.Add("  手工取消 " + await cancel); } catch (TimeoutException) { }
+                    }
+                }
+                f.Rate = 0;
+                await s.RunUntilAsync(() => !s.Table.Has(n) && s.Store.Get(id) is not { Status: not (JobStatus.Completed or JobStatus.Cancelled) } || (wanted || restarted) && s.Store.Get(id) is { Status: JobStatus.ManualRequired });
+                if (s.Store.Get(id) is { Status: JobStatus.ManualRequired }) break;   // 取到货以后才取消，或指令刚记下还没发出去就重启：按规则等人，货不会丢
+                await s.IdleAsync();
+                bool done = s.Table.Done.Contains(n);
+                if (!done && !wanted) throw new InvalidOperationException($"{id} 没人取消却没了");
+                if (done) at = to;
+                if (!s.Car.Goods.SetEquals([at]) || s.Car.Raised) throw new InvalidOperationException($"{id} 做完，货应在 {at}，实际在 {string.Join(",", s.Car.Goods)}，托板{(s.Car.Raised ? "升着" : "放下")}");
+                if (s.Car.Rejected > 0) throw new InvalidOperationException($"{id} 车收到做不了的指令");
+            }
+        }
+        catch (Exception ex) { throw new InvalidOperationException($"随机故障 种子 {seed}：{ex.Message}\n    {string.Join("\n    ", log)}"); }
+        check(true, $"随机故障 种子 {seed}：出错 {f.Count} 次，每张单都自己收尾，没有重复派、丢单、锁死");
+    }))]);
+
+    /// <summary>按概率出错：一半在写之前，一半在写成之后（回复丢了）</summary>
+    private sealed class Faults(int seed)
+    {
+        private readonly Random _rnd = new(seed * 7919);
+        public double Rate; public int Count;
+        public void Hit() { lock (_rnd) if (_rnd.NextDouble() < Rate / 2) { Count++; throw new TimeoutException("测试：库超时"); } }
+    }
+
+    /// <summary>内核自己的存储（车辆、路线、认领关闭记录），每次读写都可能出错</summary>
+    public class FlakyKernelStore : System.Reflection.DispatchProxy
+    {
+        private IKernelStore _inner = null!; private Action _hit = null!;
+        public static IKernelStore Of(IKernelStore inner, Action hit)
+        {
+            var p = Create<IKernelStore, FlakyKernelStore>();
+            (((FlakyKernelStore)(object)p)._inner, ((FlakyKernelStore)(object)p)._hit) = (inner, hit);
+            return p;
+        }
+        protected override object? Invoke(System.Reflection.MethodInfo? m, object?[]? args)
+        {
+            if (!typeof(Task).IsAssignableFrom(m!.ReturnType)) return m.Invoke(_inner, args);
+            try { _hit(); var r = m.Invoke(_inner, args); _hit(); return r; }
+            catch (TimeoutException ex)
+            {
+                if (m.ReturnType == typeof(Task)) return Task.FromException(ex);
+                return typeof(Task).GetMethods().Single(x => x is { Name: nameof(Task.FromException), IsGenericMethod: true }).MakeGenericMethod(m.ReturnType.GetGenericArguments()[0]).Invoke(null, [ex]);
+            }
+        }
+    }
+
+    /// <summary>作业表，每次读写都可能出错；重启后数据还在</summary>
+    private sealed class JobTable(Faults faults) : IBackgroundWorkUnit<IKernelJobRepository>
+    {
+        private readonly Dictionary<string, KernelJobModel> _rows = [];
+        private readonly SemaphoreSlim _one = new(1, 1);
+        private IKernelJobRepository? _repo;
+        private IKernelJobRepository Repo => _repo ??= Fake.Of<IKernelJobRepository>((name, a) =>
+        {
+            switch (name)
+            {
+                case nameof(IKernelJobRepository.GetActiveJobsAsync): return _rows.Values.Where(r => r.status is not ("Completed" or "Cancelled")).ToList();
+                case nameof(IKernelJobRepository.GetJobForUpdateAsync): return _rows.GetValueOrDefault((string)a[1]!);
+                case nameof(IKernelJobRepository.InsertJobAsync) or nameof(IKernelJobRepository.OverwriteFinishedJobAsync): _rows[((KernelJobModel)a[0]!).job_id] = (KernelJobModel)a[0]!; return null;
+                case nameof(IKernelJobRepository.TryUpdateJobVersionAsync):
+                    var row = (KernelJobModel)a[0]!;
+                    if (_rows[row.job_id].job_version != (long)a[1]!) return false;
+                    _rows[row.job_id] = row;
+                    return true;
+                default: return null;
+            }
+        });
+        public async Task<T> Execute<T>(Func<IKernelJobRepository, Task<T>> work, bool replayable = false, CancellationToken ct = default)
+        {
+            await _one.WaitAsync(ct);
+            try { faults.Hit(); var r = await work(Repo); faults.Hit(); return r; }
+            finally { _one.Release(); }
+        }
+        public Task Execute(Func<IKernelJobRepository, Task> work, bool replayable = false, CancellationToken ct = default) => Execute(async r => { await work(r); return 0; }, replayable, ct);
+        public T ExecuteSync<T>(Func<IKernelJobRepository, Task<T>> work, bool replayable = false) => Execute(work).GetAwaiter().GetResult();
+        public void ExecuteSync(Func<IKernelJobRepository, Task> work, bool replayable = false) => Execute(work).GetAwaiter().GetResult();
+    }
+
+    /// <summary>行走指令丢了、作废确认晚到：放行了的路要接着走完</summary>
+    public static Task WalkAsync(Action<bool, string> check) => RunCasesAsync(
+    [
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Car.LoseLoaded = 3;   // 首发和前两次重发都没送到
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1) || s.Job is { Status: JobStatus.ManualRequired });
+            bool reset = (await s.Runtime.QueryAsync()).Alarms.Any(a => a.Message.Contains("作废全部命令"));
+            check(s.Table.Done.Contains(1) && s.Car.Goods.SetEquals([End]) && !reset, $"送货途中指令丢了 3 次，还在重发：不当成空闲、不取消路线，第 4 次送到后接着送（{s.Job?.Status}，{(reset ? "被取消过" : "没被取消")}）");
+        },
+        // 走过的点没扫到码：报到后面的格时，中间的逐格补上，占格才能一格格让出来
+        async () =>
+        {
+            await using var g = await GatewayRig.StartAsync(2, 3, new GrantAll(""));
+            var seen = new List<int>();
+            g.Gateway.PositionChanged += e => { lock (seen) if (e.RouteId == "A") seen.Add(e.Pose.CellIdx % W); };
+            await g.Gateway.DispatchRouteAsync(1, g.Way("A", (2, 3), (3, 3), (4, 3), (5, 3), (6, 3)));   // 假车一下走到这段的终点，中间三格都没报
+            await g.UntilAsync(() => g.Has("A Completed"));
+            lock (seen) check(seen.SequenceEqual([3, 4, 5, 6]), $"走过的点没扫到码：中间的格补上（{string.Join(",", seen)}）");
+        },
+        // 一格一格走，路上有的格漏扫：漏的那一刻不知道，扫到后面的格时一起补上；停下的格漏扫，报完成时补上
+        async () =>
+        {
+            foreach (var (what, blank) in new (string, int[])[] { ("漏 1 格", [4]), ("连漏 3 格", [4, 5, 6]), ("漏停下的那格", [8]), ("路上和停下的都漏", [5, 7, 8]) })
+            {
+                await using var g = await GatewayRig.StartAsync(2, 3, new GrantAll(""));
+                g.Car.Walk = true;
+                g.Car.Blank.UnionWith(blank.Select(x => 3 * W + x));
+                var seen = new List<(int Cell, int Car)>();
+                g.Gateway.PositionChanged += e => { lock (seen) if (e.RouteId == "A") seen.Add((e.Pose.CellIdx % W, g.Car.Cell % W)); };
+                await g.Gateway.DispatchRouteAsync(1, g.Way("A", (2, 3), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3)));
+                await g.UntilAsync(() => g.Has("A Completed"));
+                lock (seen) check(seen.Select(x => x.Cell).SequenceEqual([3, 4, 5, 6, 7, 8]) && blank.All(b => g.Logs.Any(l => l.Contains("漏扫") && l.Contains($"{3 * W + b}"))),
+                    $"漏扫，{what}：逐格补上，记了日志（报的格@车当时在的格：{string.Join(" ", seen.Select(x => $"{x.Cell}@{x.Car}"))}）");
+            }
+        },
+        // 同一格老是扫不到：提示检查这个码，只提示一次；偶尔漏一次的不提示
+        async () =>
+        {
+            await using var g = await GatewayRig.StartAsync(2, 3, new GrantAll(""));
+            g.Gateway.CodeOf = c => $"码{c % W}";
+            g.Car.Walk = true;
+            for (int i = 0; i < 7; i++)
+            {
+                g.Car.Blank.Clear();
+                g.Car.Blank.Add(3 * W + 4);
+                if (i == 3) g.Car.Blank.Add(3 * W + 6);
+                var way = Enumerable.Range(2, 7).Select(x => (x, 3)).ToArray();
+                await g.Gateway.DispatchRouteAsync(1, g.Way($"R{i}", i % 2 == 0 ? way : [.. way.Reverse()]));
+                await g.UntilAsync(() => g.Has($"R{i} Completed"));
+            }
+            var told = g.Logs.Where(l => l.Contains("经常收不到格码")).ToList();
+            check(told is [var one] && one.Contains("码4") && one.Contains("漏了 5 次"), $"同一格连着漏扫 5 次：提示检查二维码，只提示一次，偶尔漏一次的不提示（{string.Join(" / ", told)}）");
+        },
+        // 停下的取货点没扫到码，车报了完成：取完货接着送，不能当成“起点不符”一直停着
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Car.Unread = Start;
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1) || s.Job is { Status: JobStatus.ManualRequired });
+            check(s.Table.Done.Contains(1) && s.Car.Goods.SetEquals([End]), $"停下的点没扫到码、车报了完成：接着送（{s.Job?.Status}）");
+        },
+        // 送货路上有一格读成别处的格，车在这一格上报几帧就错几帧：不转故障、不报警，接着送到
+        async () =>
+        {
+            foreach (int frames in new[] { 1, 2, 6 })
+            {
+                await using var s = new Site();
+                await s.StartAsync();
+                s.Car.Walk = true;
+                s.Car.Dwell = frames;
+                s.Car.Goods.Add(Start);
+                s.Table.Add(1, Start, End);
+                await s.RunUntilAsync(() => s.Job is { Segment: 2 });
+                s.Car.Wrong[Start + W] = Other;   // 起点和终点中间那一格
+                bool fault = false, unsure = false;
+                await s.RunUntilAsync(() =>
+                {
+                    var v = s.Runtime.QueryAsync().Result.Vehicles[0];
+                    (fault, unsure) = (fault | v.State == VehicleState.Fault, unsure | v.OffRouteCell == Other);
+                    return s.Table.Done.Contains(1) || s.Job is { Status: JobStatus.ManualRequired };
+                });
+                int bad = s.Runtime.QueryAsync().Result.Alarms.Count(a => a.Kind == AlarmKind.OutOfRange && a.Level != AlarmLevel.Info);
+                check(unsure && !fault && bad == 0 && s.Table.Done.Contains(1) && s.Car.Goods.SetEquals([End]), $"送货路上误读，错码连着报 {frames} 帧：不转故障、不报警，接着送到（{s.Job?.Status}，报警 {bad} 条）");
+            }
+        },
+        // 去取货的路上，车被人开到了路线外面：停稳后按它报的格登记，自动接着取、接着送
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Car.Hold = _ => true;
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Car.Holding);
+            s.Car.PowerCycle();
+            s.Car.Hold = null;
+            s.Car.PlaceEmpty(Far);
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1) || s.Job is { Status: JobStatus.ManualRequired });
+            int bad = s.Runtime.QueryAsync().Result.Alarms.Count(a => a.Kind == AlarmKind.OutOfRange && a.Level != AlarmLevel.Info);
+            check(s.Table.Done.Contains(1) && s.Car.Goods.SetEquals([End]) && bad == 0, $"车停在路线外面：按它报的格登记，自动接着做完（{s.Job?.Status}，报警 {bad} 条）");
+        },
+        // 送货途中，指令状态写库出错几秒就好：接着送，不转故障、不取消路线
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            int left = 4;
+            s.TaskWriteFails = t => t.Status != DeviceTaskStatus.Sent && s.Job?.Segment == 2 && left-- > 0;
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1) || s.Job is { Status: JobStatus.ManualRequired });
+            var bad = (await s.Runtime.QueryAsync()).Alarms.FirstOrDefault(a => a.Message.Contains("设备故障") || a.Message.Contains("作废全部命令"))?.Message;
+            check(left <= 0 && s.Table.Done.Contains(1) && s.Car.Goods.SetEquals([End]) && bad is null, $"送货途中指令状态写库短暂出错：写好了接着送（{s.Job?.Status}，{bad ?? "没报故障、没取消"}）");
+        },
+        // 取货、放货指令写库报超时、其实写进去了：不能当成已经发过一直等
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            int late = 0;
+            s.TaskWriteLate = t => t.Kind is DeviceTaskKind.PickUp or DeviceTaskKind.DropOff && t.Status == DeviceTaskStatus.Sent && late++ % 2 == 0;
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1) || s.Job is { Status: JobStatus.ManualRequired });
+            check(late == 4 && s.Table.Done.Contains(1) && s.Car.Goods.SetEquals([End]) && s.Car.Done.Count(x => x == Types.Lift) == 1, $"取放货指令写库报超时、其实写进了：按原任务号重写再发，只做一次（{s.Job?.Status}，写了 {late} 次）");
+        },
+        // 送货指令写库报超时、还没发给车，路线就被取消：这条不算上一条指令，自动接着送
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            bool late = false;
+            s.TaskWriteLate = t => late |= t.Kind == DeviceTaskKind.Straight && t.Status == DeviceTaskStatus.Sent && s.Job?.Segment == 2;
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => late);
+            await s.Runtime.ManualAsync(new ManualCommand.CancelRoute(1));
+            s.TaskWriteLate = null;
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1) || s.Job is { Status: JobStatus.ManualRequired });
+            check(s.Table.Done.Contains(1) && s.Car.Goods.SetEquals([End]), $"送货指令还没发给车路线就取消：自动接着送，不转人工（{s.Job?.Status}）");
+        },
+        // 一直写不进：先停着等，满 1 分钟报一次故障，库好了自己接着做完
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            bool broken = false;
+            s.TaskWriteFails = _ => broken;
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Job is { Segment: 2 });
+            broken = true;
+            int Faults() => s.Runtime.QueryAsync().Result.Alarms.Count(a => a.Message.Contains("设备故障 PersistFailed"));
+            await s.RunAsync(80);
+            int early = Faults();
+            await s.RunAsync(120);
+            int late = Faults();
+            broken = false;
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1) || s.Job is { Status: JobStatus.ManualRequired });
+            check(early == 0 && late == 1 && s.Table.Done.Contains(1), $"指令状态一直写不进：40 秒还没报，满 1 分钟报一次，库好了自己送完（{early} / {late}，{s.Job?.Status}）");
+        },
+        async () =>
+        {
+            // 指令写库报超时、其实写进去了，还没发出去路线就取消了：台账要补记取消，不能一直留着“已发出”
+            await using var g = await GatewayRig.StartAsync(2, 3, new GrantAll(""));
+            g.Tasks.Late = t => t.Status == DeviceTaskStatus.Sent;
+            await g.Gateway.DispatchRouteAsync(1, g.Way("A", (2, 3), (3, 3), (4, 3)));
+            await g.UntilAsync(() => g.Tasks.LoadActiveAsync().Result.Count == 1);
+            await g.Gateway.CancelRouteAsync(1, CancelMode.FinishCurrentSegment);
+            g.Tasks.Late = null;
+            await g.UntilAsync(() => g.Tasks.LoadActiveAsync().Result.Count == 0);
+            check(g.Has("A Cancelled") && g.Car.Done.Count == 0 && g.Tasks.LoadActiveAsync().Result.Count == 0, $"没发出去就取消的指令：台账补记取消（{g.Text}，还剩 {g.Tasks.LoadActiveAsync().Result.Count} 条）");
+        },
+        async () =>
+        {
+            // 人工登记等作废确认超时后，内核又派了新路线，执行器这时才确认作废：新路线不能跟着丢掉
+            await using var g = await GatewayRig.StartAsync(2, 3, new GrantAll(""));
+            g.Car.Hold = _ => true;
+            await g.Gateway.DispatchRouteAsync(1, g.Way("A", (2, 3), (3, 3), (4, 3)));
+            await g.UntilAsync(() => g.Car.Holding);
+            await g.Gateway.InvalidateCommandsAsync(1, "INV");
+            await g.Gateway.DispatchRouteAsync(1, g.Way("B", (4, 3), (5, 3), (6, 3)));
+            g.Car.Hold = null;
+            await g.UntilAsync(() => g.Has("B Completed"));
+            check(g.Has("B Completed") && g.Car.Cell == 3 * W + 6, $"作废确认晚到：之后派的新路线照常走完（{g.Text}）");
+        },
+    ]);
+
+    /// <summary>只有网关和假车：直接下发路线，看执行器怎么走</summary>
+    private sealed class GatewayRig : IAsyncDisposable
+    {
+        public TcpVehicleGateway Gateway = null!; public CarSim Car = null!; public readonly TaskStore Tasks = new(_ => null);
+        private readonly Clock _clock = new(); private readonly List<string> _seen = []; private GalaxisVehicleCodec _codec = null!;
+        public bool Has(string s) { lock (_seen) return _seen.Contains(s); }
+        public string Text { get { lock (_seen) return string.Join("、", _seen); } }
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> Logs = new();
+        public static async Task<GatewayRig> StartAsync(int x, int y, ISegmentPermitPort permits)
+        {
+            var map = new SiteMap(W, H, Enumerable.Range(0, W * H).Select(i => new CellMeta(i, i % W, i / W, CellType.Road)).ToArray(), Layers: [1]);
+            var options = new GalaxisOptions { SwapXY = true, DefaultSpacingMm = 1000 };
+            var wire = new GalaxisWireMap(map, options);
+            var driver = new FourWayVehicleGalaxisDriver(null, null);
+            var g = new GatewayRig { _codec = new GalaxisVehicleCodec(wire, options, _ => driver), Car = new CarSim(wire, y * W + x) };
+            g.Gateway = new TcpVehicleGateway(map, new FourWayModelAdapter("m"), g._codec, g.Car, g.Tasks, g._clock, new VehicleGatewayOptions { TimerMs = 2, MailboxWarnDepth = 0, AckTimeoutMs = 3000, OfflineMs = 60000 }, log: g.Logs.Enqueue);
+            g.Gateway.AttachPermitPort(permits);
+            g.Gateway.TaskProgress += e => { lock (g._seen) g._seen.Add($"{e.RouteId} {e.Status}"); };
+            g.Gateway.AddVehicle(1);
+            await g.Gateway.RecoverAsync();
+            await g.UntilAsync(() => g.Gateway.View(1)?.Cell is not null);
+            return g;
+        }
+        public async Task UntilAsync(Func<bool> done)
+        {
+            for (int i = 0; i < 200 && !done(); i++)
+            {
+                _clock.Advance(500);
+                Car.Step();
+                Gateway.PostStatus(1, _codec.Decode(GalaxisCodec.EncodeStatus(Car.Status()))!);
+                await Task.Delay(8);
+            }
+        }
+        public Route Way(string id, params (int X, int Y)[] at) => new(id, [.. at.Select(p => new Pose(1, p.Y * W + p.X, TravelAxis.Main))], [null, .. at.Skip(1).Select(_ => new MoveAction(MoveKind.MoveStraight))], [], [], 0, 0, true);
+        public ValueTask DisposeAsync() => Gateway.DisposeAsync();
     }
 
     /// <summary>任务号复用；取货途中、收尾途中要求取消</summary>
@@ -135,6 +491,32 @@ static class PickupTests
             check(!s.NoProgress, "车回了执行中却报空闲、不动：15 秒内先等");
             await s.RunAsync(20);
             check(s.NoProgress, "车回了执行中却报空闲、不动：过 20 秒报故障等人");
+        },
+        // 车刚到起点、桥接正要发取货指令时，人工点了取消
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, End);
+            CancelJobState? cancel = null;
+            s.Table.OnProgress = async status => { if (status == 2) cancel ??= (await s.CancelOnlyAsync()).State; };
+            await s.RunUntilAsync(() => cancel is not null);
+            await s.RunAsync(20);
+            check(cancel == CancelJobState.Cancelled && !s.Car.Done.Contains(Types.Lift) && s.Car.Goods.SetEquals([Start]), $"发取货指令前刚好取消成功：不再顶升，货留在起点（{cancel}，车做完 {string.Join(",", s.Car.Done)}，托板{(s.Car.Raised ? "升着" : "放下")}）");
+        },
+        async () =>
+        {
+            await using var s = new Site();
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, End);
+            CancelJobResult? cancel = null;
+            s.BeforeService = async () => cancel ??= await s.CancelOnlyAsync();   // 指令已经在发，还没记进台账
+            await s.RunUntilAsync(() => cancel is not null);
+            check(cancel!.State == CancelJobState.Rejected, $"取货指令正在发、还没记进台账：取消被拒（{cancel.State} {cancel.Reason}）");
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1));
+            check(s.Car.Goods.SetEquals([End]) && s.Car.Rejected == 0, "取消被拒后：照常取货送到");
         },
         // 断线时车把活干完了，连回来那一刻不能按“很久没动”报故障
         async () =>
@@ -261,6 +643,38 @@ static class PickupTests
     ]);
 
     /// <summary>每一步只认指令结果：车断电、传感器不准、后端重启时，已取货的作业停在当前步骤等人，不自动解绑</summary>
+    /// <summary>货放好、业务行已删，作业还没来得及结束后端就断电：重启后车一报上来自己收尾，之前不报“请人工核对货物”；没有放完记录的照样马上报</summary>
+    public static async Task CrashAfterFinishAsync(Action<bool, string> check)
+    {
+        await using (var s = new Site())
+        {
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, End);
+            s.Table.CrashAfterFinish = true;
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1));
+            var at = s.Job!.Status;
+            s.Silent = true;
+            await s.RestartAsync();
+            await s.RunAsync(6);
+            check(at == JobStatus.PickedUp && s.Events.All(e => !e.Contains("人工")), $"放完货刚好断电、重启后车还没报上来：先等车，不报人工（{at}；{string.Join("；", s.Events.TakeLast(2))}）");
+            s.Silent = false;
+            await s.RunUntilAsync(() => s.Job!.Status == JobStatus.Completed);
+            check(s.Events.All(e => !e.Contains("人工")) && s.Car.Goods.Contains(End), "车一报上来：自己收尾，全程没报人工");
+        }
+        await using (var s = new Site())
+        {
+            await s.StartAsync();
+            s.Car.Goods.Add(Start);
+            s.Table.Add(1, Start, End);
+            await s.RunUntilAsync(() => s.Job is { Status: JobStatus.PickedUp });
+            s.Car.Hold = t => t == Types.Lower;
+            await s.Table.CancelledAsync(new BusinessTask(1, 1, 3, 4, "", "", "C", 0, DateTime.Now, 1, "RMS-1"));
+            await s.RunAsync(3);
+            check(s.Events.Any(e => e.Contains("请人工核对货物")), "载着货、业务行被删：照样马上提示人工");
+        }
+    }
+
     private static async Task StepTestsAsync(Action<bool, string> check)
     {
         static async Task<Site> BeginAsync(int end = End) { var s = new Site(); await s.StartAsync(); s.Car.Goods.Add(Start); s.Table.Add(1, Start, end); return s; }
@@ -491,6 +905,23 @@ static class PickupTests
         cases.Add(async () =>
         {
             await using var s = await BeginAsync();
+            s.Car.Goods.Add(Dock);
+            s.Table.Controls.Add(new OpenControl(900, "里侧", "站台", s.Table.Code(Deep)));
+            s.Table.Add(1, Dock, Mid);
+            await s.RunUntilAsync(() => s.Job is { Status: JobStatus.PickedUp });
+            s.RecordsBroken = true;   // 取完货要去小黑屋等，但读不出指令记录
+            List<Alarm> Told() => s.Runtime.QueryAsync().Result.Alarms.Where(a => a.Kind == AlarmKind.ManualCheckRequired && a.Message.Contains("一直出错")).ToList();
+            await s.RunAsync(110);
+            check(Told().Count == 0 && s.Job is { Status: JobStatus.PickedUp }, "驮货等待一直出错不到 1 分钟：不报警");
+            await s.RunAsync(240);
+            check(Told() is [{ RmsId: 1 } a] && a.Message.Contains("RMS-1") && a.Message.Contains("驮货等待") && a.Message.EndsWith("测试：读指令记录超时"), "驮货等待一直出错：满 1 分钟报一次，写清步骤和原因");
+            s.RecordsBroken = false;
+            await s.RunUntilAsync(() => s.Car.Cell == Park && s.Car.Raised);
+            check(Told().Count == 1, "读得出来以后：马上去小黑屋等，不再报");
+        });
+        cases.Add(async () =>
+        {
+            await using var s = await BeginAsync();
             s.Car.Goods.UnionWith([Dock, Deep]);
             await s.Runtime.SetGoodsStateAsync(Deep, true);
             s.Table.Add(1, Dock, Mid);
@@ -506,6 +937,18 @@ static class PickupTests
             await s.Runtime.SetGoodsStateAsync(Deep, true);
             await s.RunUntilAsync(() => s.Table.Done.Contains(1));
             check(s.Car.Goods.SetEquals([Mid, Deep]) && s.Table.Dropped.Count == 1, "里侧放好后：车自动接着送完，只放一次货");
+        });
+        cases.Add(async () =>
+        {
+            await using var s = await BeginAsync();
+            s.Car.Goods.Add(Dock);
+            s.Table.Controls.Add(new OpenControl(900, "里侧", "站台", s.Table.Code(Deep)));
+            s.Table.Add(1, Dock, Mid);
+            await s.RunUntilAsync(() => s.Car.Cell == Park && s.Car.Raised);
+            s.Table.Controls.Clear(); s.Car.Goods.Add(Dock2); s.Table.Add(2, Dock2, Deep);   // 里侧那一单到了，场上只有这台驮着货的车，没人做
+            await s.RunUntilAsync(() => s.Policy.Last?.Jobs.Any(j => j is { JobId: "RMS-2", Priority: int.MaxValue }) == true);
+            var car = s.Policy.Last!.Vehicles.Single();
+            check(DispatchEligibility.CanWork(car, 80, StrategyConfig.Default().Charging) && !DispatchEligibility.IsCandidate(car), "驮着货等里侧的车：算本层有车，但不派新单；它等的那一单排到最前");
         });
         cases.Add(async () =>
         {
@@ -652,6 +1095,23 @@ static class PickupTests
         });
         cases.Add(async () =>
         {
+            var station = new Station { Pick = StationState.Empty };
+            await using var s = new Site(stations: station);
+            await s.StartAsync();
+            s.Table.Add(1, In, End);
+            await s.RunUntilAsync(() => s.Table.Remark(1)?.Contains("port.empty") == true);
+            s.Table.ScanFails = true;   // 重启后业务表一直读不到：这张单还能不能派，没有任何依据
+            await s.RestartAsync();
+            await s.RunAsync(40);
+            check(s.Job is { Status: JobStatus.New, ClaimedBy: null }, $"重启后业务表还没读到：不派新单（{s.Job?.Status} 车{s.Job?.ClaimedBy}，车在 {s.Car.Cell}；{string.Join(" / ", s.Coordinator.AlarmsSnapshot().TakeLast(4))}）");
+            s.Table.ScanFails = false;
+            s.Car.Goods.Add(In);
+            station.Pick = StationState.Ready;
+            await s.RunUntilAsync(() => s.Table.Done.Contains(1));
+            check(s.Car.Goods.SetEquals([End]) && s.Car.Rejected == 0, "业务表读到了：自动恢复派车");
+        });
+        cases.Add(async () =>
+        {
             await using var s = new Site(stations: new Station());
             await s.StartAsync();
             s.Car.Goods.Add(In);
@@ -674,40 +1134,15 @@ static class PickupTests
     /// </summary>
     public static async Task SwitchTwiceAsync(Action<bool, string> check)
     {
-        static int P(int x, int y) => y * W + x;
-        var map = new SiteMap(W, H, Enumerable.Range(0, W * H).Select(i => new CellMeta(i, i % W, i / W, CellType.Road)).ToArray(), Layers: [1]);
-        var options = new GalaxisOptions { SwapXY = true, DefaultSpacingMm = 1000 };
-        var wire = new GalaxisWireMap(map, options);
-        var driver = new FourWayVehicleGalaxisDriver(null, null);
-        var codec = new GalaxisVehicleCodec(wire, options, _ => driver);
-        var car = new CarSim(wire, P(2, 3));
-        var clock = new Clock();
-        await using var gateway = new TcpVehicleGateway(map, new FourWayModelAdapter("m"), codec, car, new TaskStore(_ => null), clock, new VehicleGatewayOptions { TimerMs = 2, MailboxWarnDepth = 0, AckTimeoutMs = 3000, OfflineMs = 60000 });
-        gateway.AttachPermitPort(new GrantAll("B"));   // B 已经被换掉，内核不再给它放行
-        var seen = new List<string>();
-        gateway.TaskProgress += e => { lock (seen) seen.Add($"{e.RouteId} {e.Status}"); };
-        gateway.AddVehicle(1);
-        await gateway.RecoverAsync();
-        async Task UntilAsync(Func<bool> done)
-        {
-            for (int i = 0; i < 200 && !done(); i++)
-            {
-                clock.Advance(500);
-                car.Step();
-                gateway.PostStatus(1, codec.Decode(GalaxisCodec.EncodeStatus(car.Status()))!);
-                await Task.Delay(8);
-            }
-        }
-        static Route Way(string id, params int[] cells) => new(id, [.. cells.Select(c => new Pose(1, c, TravelAxis.Main))], [null, .. cells.Skip(1).Select(_ => new MoveAction(MoveKind.MoveStraight))], [], [], 0, 0, true);
-        car.Hold = _ => true;
-        await UntilAsync(() => gateway.View(1)?.Cell == P(2, 3));
-        await gateway.DispatchRouteAsync(1, Way("A", P(2, 3), P(3, 3), P(4, 3)));
-        await UntilAsync(() => car.Holding);
-        await gateway.DispatchRouteAsync(1, Way("B", P(4, 3), P(5, 3), P(6, 3), P(7, 3), P(8, 3)));
-        await gateway.DispatchRouteAsync(1, Way("C", P(6, 3), P(7, 3)));
-        car.Hold = null;
-        await UntilAsync(() => { lock (seen) return seen.Contains("C Completed") || seen.Any(x => x.EndsWith("Rejected")); });
-        lock (seen) check(car.Cell == P(7, 3) && seen.Contains("C Completed") && !seen.Any(x => x.EndsWith("Rejected") || x.EndsWith("Cancelled")), $"连着换两次路线：先走完中间那条已放行的格，再走最后一条（车在 {car.Cell % W},{car.Cell / W}，{string.Join("、", seen)}）");
+        await using var g = await GatewayRig.StartAsync(2, 3, new GrantAll("B"));   // B 已经被换掉，内核不再给它放行
+        g.Car.Hold = _ => true;
+        await g.Gateway.DispatchRouteAsync(1, g.Way("A", (2, 3), (3, 3), (4, 3)));
+        await g.UntilAsync(() => g.Car.Holding);
+        await g.Gateway.DispatchRouteAsync(1, g.Way("B", (4, 3), (5, 3), (6, 3), (7, 3), (8, 3)));
+        await g.Gateway.DispatchRouteAsync(1, g.Way("C", (6, 3), (7, 3)));
+        g.Car.Hold = null;
+        await g.UntilAsync(() => g.Has("C Completed") || g.Text.Contains("Rejected"));
+        check(g.Car.Cell == 3 * W + 7 && g.Has("C Completed") && !g.Text.Contains("Rejected") && !g.Text.Contains("Cancelled"), $"连着换两次路线：先走完中间那条已放行的格，再走最后一条（车在 {g.Car.Cell % W},{g.Car.Cell / W}，{g.Text}）");
     }
 
     private sealed class GrantAll(string except) : ISegmentPermitPort
@@ -735,10 +1170,17 @@ static class PickupTests
         if (failed.Count > 0) throw new InvalidOperationException(string.Join("\n", failed));
     }
 
+    /// <summary>照常派车，另外记下最近一次派车看到的快照</summary>
+    private sealed class Recorder(IDispatchPolicy inner) : IDispatchPolicy
+    {
+        public volatile StrategySnapshot? Last;
+        public AssignmentResult Assign(StrategySnapshot snap, ITrialPlanner planner, DispatchBudget budget) { Last = snap; return inner.Assign(snap, planner, budget); }
+    }
+
     private sealed class Site : IAsyncDisposable
     {
         public readonly Table Table; public readonly CarSim Car; public readonly GalaxisVehicleCodec Codec;
-        public readonly InMemoryJobStore Store = new("s"); public DispatchCoordinator Coordinator = null!;
+        public IJobStore Store = new InMemoryJobStore("s"); public DispatchCoordinator Coordinator = null!; public Recorder Policy = null!;
         public readonly List<(int, bool)> GoodsChanged = [];
         private readonly Clock _clock = new();
         private readonly TaskStore _tasks; private readonly InMemoryKernelStore _kernel = new();
@@ -756,14 +1198,18 @@ static class PickupTests
             return _gateway.View(1)!.Moving;
         }
         public JobRecord? Job => Store.Get("RMS-1");
+        public IReadOnlyList<string> Events => _bridge.Events;
         public Task<(bool Done, string Message)> StepAsync(KernelManualAction action) => _bridge.ManualStepAsync(action, "RMS-1");
         /// <summary>界面上点取消作业</summary>
-        public async Task<CancelJobState> CancelByHandAsync()
+        public async Task<CancelJobState> CancelByHandAsync(string id = "RMS-1")
         {
-            var r = await Coordinator.CancelJobAsync("RMS-1", _now, false, "测试");
-            if (r.State != CancelJobState.Rejected) await _bridge.MarkCancelledAsync("RMS-1");
+            var r = await Coordinator.CancelJobAsync(id, _now, false, "测试");
+            if (r.State != CancelJobState.Rejected) await _bridge.MarkCancelledAsync(id);
             return r.State;
         }
+        /// <summary>只撤作业，还没来得及写业务行</summary>
+        public Task<CancelJobResult> CancelOnlyAsync() => Coordinator.CancelJobAsync("RMS-1", _now, false, "测试");
+        public Func<Task>? BeforeService;   // 取放货指令交给网关之前
         /// <summary>界面上点原地取货 / 放货；run = 顺带把时间往前走到做完</summary>
         public async Task<VehicleServiceResult> ServiceByHandAsync(MoveKind kind, bool run = false)
         {
@@ -777,11 +1223,18 @@ static class PickupTests
         private readonly IStationCheckPort? _stations;
 
         private readonly int _offlineMs;
+        public bool RecordsBroken;   // 读不出作业的指令记录
+        public Func<DeviceTask, bool>? TaskWriteFails { set => _tasks.Fails = value; }   // 哪些指令状态写不进库
+        public Func<DeviceTask, bool>? TaskWriteLate { set => _tasks.Late = value; }   // 哪些报了超时、其实写进去了
         public bool Silent;   // 断线：车的状态送不上来
         public bool NoProgress => _rt.QueryAsync().Result.Alarms.Any(a => a.Message.Contains("无进展"));
 
-        public Site(bool lane = false, bool shelf = false, IStationCheckPort? stations = null, int offlineMs = 60000)
+        private readonly Faults? _faults; private readonly JobTable? _jobTable;
+
+        public Site(bool lane = false, bool shelf = false, IStationCheckPort? stations = null, int offlineMs = 60000, Faults? faults = null)
         {
+            _faults = faults;
+            _jobTable = faults is null ? null : new JobTable(faults);
             _offlineMs = offlineMs;
             _lane = lane;
             _stations = stations;
@@ -797,7 +1250,7 @@ static class PickupTests
                 Lanes: lane ? [new Lane(1, 1, [Outer, Mid, Deep], TravelAxis.Cross, DeadEnd: true)] : null,
                 Layers: [1], Config: new KernelConfig(AutoRecoverOnReconnect: true));
             var codes = _codes = new CellCodeIndex(Enumerable.Range(0, W * H).Select(i => ($"01-{i % W + 1:D2}-{i / W + 1:D2}", i)));
-            Table = new Table(codes);
+            Table = new Table(codes) { Faults = faults };
             var options = new GalaxisOptions { SwapXY = true, DefaultSpacingMm = 1000 };
             var wire = new GalaxisWireMap(map, options);
             var driver = new FourWayVehicleGalaxisDriver(null, null);
@@ -813,8 +1266,15 @@ static class PickupTests
             var (map, codes) = (_map, _codes);
             var model = new FourWayModelAdapter("m");
             _gateway = new TcpVehicleGateway(map, model, Codec, Car, _tasks, _clock, new VehicleGatewayOptions { TimerMs = 2, MailboxWarnDepth = 0, AckTimeoutMs = 3000, OfflineMs = _offlineMs });
-            _rt = new SiteRuntime(map, [model], _gateway, _gateway, _clock, _kernel);
+            _rt = new SiteRuntime(map, [model], _gateway, _gateway, _clock, _faults is { } f ? FlakyKernelStore.Of(_kernel, f.Hit) : _kernel);
             _gateway.AttachPermitPort(_rt.PermitPort);
+            if (_jobTable is not null)
+            {
+                var jobs = new PersistentJobStore(_jobTable, new KernelOptions { SiteId = "s" });
+                jobs.Bind(map);
+                jobs.BindClock(_rt.UtcOfTick, _rt.TickOfUtc);
+                Store = jobs;
+            }
             var d = StrategyConfig.Default(map.ConfigVersion);
             var cfg = d with { Charging = d.Charging with { Enabled = false }, Layer = _lane ? d.Layer with { FreeParkingCells = new Dictionary<int, IReadOnlyList<int>> { [1] = [Park] } } : d.Layer };
             var telemetry = new TelemetryStore();
@@ -823,8 +1283,8 @@ static class PickupTests
             var builder = new StrategySnapshotBuilder("s", _rt, map, () => cfg, Store, telemetry, [new VehicleProfile(1)], [], () => _clock.UtcNow);
             var moves = new KernelMoveGateway(_rt);
             Coordinator = new DispatchCoordinator("s", cfg, map, new Dictionary<string, IVehicleAdapter> { ["m"] = model }, Store, moves, builder,
-                new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = _tasks.LoadByJobAsync, CheckStations = _stations is not null, OnManualCheck = _rt.RaiseManualCheckAsync, CodeOf = codes.CodeOf };
-            _bridge = new BusinessBridge(map, codes, Table, Store, Coordinator, moves, (r, k, c) => _gateway.ServiceAsync(r, k, c), async () => (await _rt.QueryAsync()).Vehicles,
+                Policy = new Recorder(new StrictOrderDispatchPolicy(cfg)), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = id => { _faults?.Hit(); if (RecordsBroken) throw new TimeoutException("测试：读指令记录超时"); return _tasks.LoadByJobAsync(id); }, CheckStations = _stations is not null, OnManualCheck = _rt.RaiseManualCheckAsync, CodeOf = codes.CodeOf };
+            _bridge = new BusinessBridge(map, codes, Table, Store, Coordinator, moves, async (r, k, c) => { if (BeforeService is { } b) await b(); return await _gateway.ServiceAsync(r, k, c); }, async () => (await _rt.QueryAsync()).Vehicles,
                 () => _now, () => _clock.UtcNow, new BridgeOptions(), onGoodsChanged: (c, g) => { GoodsChanged.Add((c, g)); return _rt.SetGoodsStateAsync(c, g); }, stations: _stations);
         }
 
@@ -842,6 +1302,8 @@ static class PickupTests
             Build();
             _gateway.AddVehicle(1);
             await _rt.RecoverAsync();
+            if (_faults is not null) await _rt.SetInitialGoodsStateAsync(Car.Goods);   // 同正式启动：货位有没有货从库里读
+            if (Store is PersistentJobStore jobs) await jobs.LoadAsync();
             await _gateway.RecoverAsync();
         }
 
@@ -859,9 +1321,9 @@ static class PickupTests
                 Car.Step();
                 if (!Silent) _gateway.PostStatus(1, Codec.Decode(GalaxisCodec.EncodeStatus(Car.Status()))!);
                 await Task.Delay(8);
-                await _rt.PumpAsync();
+                try { await _rt.PumpAsync(); } catch (Exception) when (_faults is not null) { }   // 正式宿主也是记日志后接着下一拍
                 _now = (await _rt.QueryAsync()).NowTick;
-                await Coordinator.TickAsync(_now);
+                try { await Coordinator.TickAsync(_now); } catch (Exception) when (_faults is not null) { }
                 await _bridge.TickAsync();
             }
             if (!ok && !done())
@@ -879,6 +1341,7 @@ static class PickupTests
         private GalaxisCodec.Command? _task;
         private int _seq, _no, _result, _cell = cell;
         private bool _cargo;
+        public int LoseLoaded;   // 接下来几帧送货途中的行走指令，车没收到
         public bool Raised, SensorBroken, Lazy; public int Rejected;   // Lazy = 手上有指令却报空闲
         public Func<int, bool>? BreakSensor;   // 载货走到这些格时，有货开关开始误报无货
         /// <summary>收到这类指令后先不做（已回"收到"），用来在执行中途断电或重启后端</summary>
@@ -891,6 +1354,8 @@ static class PickupTests
         public void SetCargo(bool on) { lock (_lock) Raised = _cargo = on; }
         /// <summary>人工把车开到某格并把货放下</summary>
         public void PlaceByHand(int cell) { lock (_lock) { _cell = cell; Raised = _cargo = false; Goods.Add(cell); } }
+        /// <summary>空车被人开到某格</summary>
+        public void PlaceEmpty(int cell) { lock (_lock) _cell = cell; }
         public void FinishHeld() { lock (_lock) Finish(); }
         public readonly HashSet<int> Goods = [];
         public readonly List<byte> Done = [];
@@ -903,6 +1368,7 @@ static class PickupTests
             lock (_lock)
             {
                 if (c.TaskNo == 0 || c.TaskNo == _no) return Task.CompletedTask;
+                if (_cargo && c.TaskType != Types.Lower && LoseLoaded > 0) { LoseLoaded--; return Task.CompletedTask; }
                 bool ok = c.TaskType switch
                 {
                     Types.Lift => !Raised && !_cargo && c.HasRack == 0,
@@ -927,6 +1393,13 @@ static class PickupTests
         {
             {
                 if (_task is not { } c) return;
+                if (Walk && c.TaskType is not (Types.Lift or Types.Lower) && wire.ToCell(c.Ex, c.Ey, c.Ez)!.Value is var end)
+                {
+                    if (++_dwelt < Dwell) return;
+                    _dwelt = 0;
+                    int step = Math.Sign(end - _cell) * (end / W == _cell / W ? 1 : W);
+                    if (_cell + step != end && end != _cell) { _cell += step; return; }
+                }
                 if (c.TaskType == Types.Lift) { Raised = true; _cargo = Goods.Remove(_cell); }
                 else if (c.TaskType == Types.Lower) { Raised = false; if (_cargo) Goods.Add(_cell); _cargo = false; }
                 else { _cell = wire.ToCell(c.Ex, c.Ey, c.Ez)!.Value; SensorBroken |= _cargo && BreakSensor?.Invoke(_cell) == true; }
@@ -935,13 +1408,20 @@ static class PickupTests
             }
         }
 
+        public bool Walk;         // 一格一格走，不一下跳到终点
+        public int Dwell = 1;     // Walk 时每格停几帧
+        private int _dwelt;
+        public readonly Dictionary<int, int> Wrong = [];   // 停在这一格时，条码读成另一格
+        public readonly HashSet<int> Blank = [];   // 这些格都扫不到码
+        public int Unread = -1;   // 停在这一格时没扫到码，条码报 0
+        private uint Seen(int cell) { var (x, y, z) = wire.ToCar(Wrong.GetValueOrDefault(cell, cell)); return GalaxisCodec.Barcode(0, x, y, z); }
         public GalaxisCodec.Status Status()
         {
             lock (_lock)
             {
                 var (x, y, z) = wire.ToCar(_cell);
                 _seq = _seq % 255 + 1;
-                return new(_seq, 1, 1, _no, _result, x, y, z, 0, GalaxisCodec.Barcode(0, x, y, z), _task == null || Lazy ? 1 : 2, Raised ? 1 : 0, 0x24, 0,
+                return new(_seq, 1, 1, _no, _result, x, y, z, 0, _cell == Unread || Blank.Contains(_cell) ? 0 : Seen(_cell), _task == null || Lazy ? 1 : 2, Raised ? 1 : 0, 0x24, 0,
                     !SensorBroken && (_cargo || (!Raised && Goods.Contains(_cell))) ? 0 : 1, 90, new byte[15], 0, 0);
             }
         }
@@ -953,6 +1433,9 @@ static class PickupTests
         private readonly Dictionary<long, BusinessTask> _rows = [];
         public readonly List<long> Picked = [], Dropped = [], Done = [];
         public readonly List<OpenControl> Controls = [];
+        public volatile bool ScanFails;   // 读业务表一直报错
+        public Faults? Faults { get; init; }
+        private Task Write(Action work) { Faults?.Hit(); work(); Faults?.Hit(); return Task.CompletedTask; }
         public string Code(int cell) => codes.CodeOf(cell)!;
         public string? Remark(long no) => _rows.TryGetValue(no, out var r) ? r.Remark : null;
         public string? End(long no) => _rows.TryGetValue(no, out var r) ? r.EndCell : null;
@@ -966,16 +1449,18 @@ static class PickupTests
         public bool Has(long no) => _rows.ContainsKey(no);
         public string? Job(long no) => _rows[no].JobId;
         public int Rms(long no) => _rows[no].RmsId;
-        public Task<IReadOnlyList<BusinessTask>> ScanAsync() => Task.FromResult<IReadOnlyList<BusinessTask>>(_rows.Values.ToList());
-        public Task<bool> BindJobAsync(long no, string jobId) { Set(no, r => r with { JobId = jobId }); return Task.FromResult(true); }
-        public Task UpdateProgressAsync(long no, int status, int rms) { Set(no, r => r.Status < 600 || status == 0 && r.Status == 600 ? r with { Status = status, RmsId = rms } : r); return Task.CompletedTask; }
+        public Task<IReadOnlyList<BusinessTask>> ScanAsync() => ScanFails ? throw new TimeoutException("业务表读不到") : Task.FromResult<IReadOnlyList<BusinessTask>>(_rows.Values.ToList());
+        public async Task<bool> BindJobAsync(long no, string jobId) { await Write(() => Set(no, r => r with { JobId = jobId })); return true; }
+        public Func<int, Task>? OnProgress;   // 回写进度时顺带做的事（参数：新状态）
+        public Task UpdateProgressAsync(long no, int status, int rms) { Faults?.Hit(); Set(no, r => r.Status < 600 || status == 0 && r.Status == 600 ? r with { Status = status, RmsId = rms } : r); return OnProgress?.Invoke(status) ?? Task.CompletedTask; }
         public Task StartedAsync(BusinessTask t) => Task.CompletedTask;
-        public Task PickedUpAsync(BusinessTask t) { Picked.Add(t.TaskNo); return Task.CompletedTask; }
-        public Task DroppedAsync(BusinessTask t) { Dropped.Add(t.TaskNo); return Task.CompletedTask; }
+        public Task PickedUpAsync(BusinessTask t) => Write(() => Picked.Add(t.TaskNo));
+        public Task DroppedAsync(BusinessTask t) => Write(() => Dropped.Add(t.TaskNo));
         public Task FailedAsync(BusinessTask t, string reason) { Failed[t.TaskNo] = reason; return Task.CompletedTask; }
         public Task SetCellLoadedAsync(string code, bool loaded) => Task.CompletedTask;
-        public Task FinishAsync(BusinessTask t, int rms) { _rows.Remove(t.TaskNo); Done.Add(t.TaskNo); return Task.CompletedTask; }
-        public Task CancelledAsync(BusinessTask t, string? by = null) { _rows.Remove(t.TaskNo); return Task.CompletedTask; }
+        public bool CrashAfterFinish;   // 业务收尾写完了，后面的没做成（同后端刚好这时断电）
+        public async Task FinishAsync(BusinessTask t, int rms) { await Write(() => { _rows.Remove(t.TaskNo); Done.Add(t.TaskNo); }); if (CrashAfterFinish) throw new TimeoutException("测试：收尾后断电"); }
+        public Task CancelledAsync(BusinessTask t, string? by = null) => Write(() => _rows.Remove(t.TaskNo));
     }
 
     private sealed class Clock : IClock
@@ -990,7 +1475,14 @@ static class PickupTests
     {
         private readonly Dictionary<long, DeviceTask> _rows = [];
         private readonly Dictionary<long, string?> _job = [];
-        public Task SaveAsync(DeviceTask t) { var job = jobOf(t.RmsId); lock (_rows) { _job.TryAdd(t.TaskId, job); _rows[t.TaskId] = t; } return Task.CompletedTask; }
+        public Func<DeviceTask, bool>? Fails, Late;   // Fails = 写不进库；Late = 报了超时，其实写进去了
+        public Task SaveAsync(DeviceTask t)
+        {
+            if (Fails?.Invoke(t) == true) return Task.FromException(new TimeoutException("测试：写指令台账超时"));
+            Put(t);
+            return Late?.Invoke(t) == true ? Task.FromException(new TimeoutException("测试：写指令台账超时")) : Task.CompletedTask;
+        }
+        private Task Put(DeviceTask t) { var job = jobOf(t.RmsId); lock (_rows) { _job.TryAdd(t.TaskId, job); _rows[t.TaskId] = t; } return Task.CompletedTask; }
         public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.RmsId == rmsId).ToList()); }
         public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.IsActive).ToList()); }
         public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => _job[t.TaskId] == jobId).OrderByDescending(t => t.TaskId).Take(20).ToList()); }

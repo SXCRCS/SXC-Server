@@ -84,6 +84,9 @@ internal sealed class RequestTracker(RuntimeContext ctx)
         v.ReqProgress = p with { BestDistance = d, Exhausted = false };   // 只改内存：调用方紧接着写整行（SaveProgressAsync），里面就有它
     }
 
+    /// <summary>换路、让路以后还留着的排队：同一个请求的（断线回来续跑）随新路线走了，不再留</summary>
+    public static PendingRecord? PendingAfterReroute(VehicleRuntime v) => v.Pending?.Job.RequestId == v.Route?.Job?.RequestId ? null : v.Pending;
+
     /// <summary>没有路线的车在等着去哪：排队目标，其次续程原终点；没有返回 null</summary>
     public static int? WaitingGoal(VehicleRuntime v) => v.Pending?.GoalCell ?? v.Continuation?.GoalCell;
 

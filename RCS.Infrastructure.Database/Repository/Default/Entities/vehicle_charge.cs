@@ -17,5 +17,7 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         public DateTime? end_utc { get; set; }
         public int? start_soc { get; set; }
         public int? end_soc { get; set; }
+        /// <summary>正常充完；被叫走、换桩、人工结束、取消、自己开走的是 false</summary>
+        public bool finished { get; set; }
     }
 }

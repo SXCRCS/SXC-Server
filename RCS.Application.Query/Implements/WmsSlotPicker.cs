@@ -8,10 +8,18 @@ using System.Linq;
 
 namespace Kean.Application.Query.Implements;
 
+/// <summary>一单对某条巷道来说是哪一种：入库、出库，移库分成移进（终点在这里）和移出（起点在这里）</summary>
+[Flags]
+public enum WmsLaneWork { None = 0, In = 1, Out = 2, MoveIn = 4, MoveOut = 8 }
+
+/// <summary>还没做完的单。起点、终点不是货位时为空，两头都是货位的就是移库</summary>
+/// <param name="Taken">货已从起点取走：起点那一格不再占用，但整单做完之前仍算巷道里有这一单</param>
+public sealed record WmsOpenOrder(int? From, int? To, bool Taken);
+
 /// <summary>
 /// 按 WMS 的规则一格一格选货位，选过的当作已经下单：
-/// 入库放下后，巷道里的空位都还要到得了，不留空洞；有货没出完的巷道不入库，取走后会空出一格。
-/// 出库只取到得了的；外侧的货没有出库任务时挡着里侧，所以先出外侧。
+/// 放货后，巷道里的空位都还要到得了，不留空洞。取货只取到得了的；外侧的货没有任务时挡着里侧，所以先取外侧。
+/// 同一条巷道里不能同时有的只有三对：出库和入库、出库和移进、入库和移出。
 /// 依赖快照已把单端尽头巷道归一化为 Cells[0] 在开口一侧。
 /// </summary>
 public sealed class WmsSlotPicker
@@ -21,10 +29,14 @@ public sealed class WmsSlotPicker
 
     /// <param name="snapshot">内核只读快照（巷道开口方向已归一化）</param>
     /// <param name="layer">楼层</param>
-    /// <param name="incoming">已有待入库任务的格</param>
-    /// <param name="leaving">已有待出库任务的格</param>
-    public WmsSlotPicker(WmsSimulationKernelSnapshot snapshot, int layer, IReadOnlySet<int> incoming, IReadOnlySet<int> leaving)
+    /// <param name="orders">还没做完的单</param>
+    public WmsSlotPicker(WmsSimulationKernelSnapshot snapshot, int layer, IReadOnlyCollection<WmsOpenOrder> orders)
     {
+        var incoming = orders.Select(o => o.To).OfType<int>().ToHashSet();
+        var leaving = orders.Where(o => !o.Taken).Select(o => o.From).OfType<int>().ToHashSet();
+        var work = orders.Where(o => o.From is not null).Select(o => (Cell: o.From!.Value, Work: o.To is null ? WmsLaneWork.Out : WmsLaneWork.MoveOut))
+            .Concat(orders.Where(o => o.To is not null).Select(o => (Cell: o.To!.Value, Work: o.From is null ? WmsLaneWork.In : WmsLaneWork.MoveIn)))
+            .ToLookup(x => x.Cell, x => x.Work);
         _lanes = [.. snapshot.Lanes.Where(l => l.Layer == layer).Select(lane =>
         {
             var full = ImmutableArray.CreateBuilder<bool>(lane.Cells.Count);
@@ -46,25 +58,33 @@ public sealed class WmsSlotPicker
             return new LaneState(
                 new LaneStock(lane.Cells, lane.Through, full.MoveToImmutable(), usable.MoveToImmutable()),
                 free,
-                lane.Cells.Any(leaving.Contains));
+                lane.Cells.SelectMany(c => work[c]).Aggregate(WmsLaneWork.None, (all, w) => all | w));
         })];
     }
 
+    /// <summary>有货位因为巷道里有不能同时做的单而没选</summary>
+    public bool Conflict { get; private set; }
+
     /// <returns>空 = 没有合规则的货位了</returns>
-    public int? Take(bool incoming, WmsPickStrategy strategy, Func<int, bool> allowed)
+    public int? Take(WmsLaneWork kind, WmsPickStrategy strategy, Func<int, bool> allowed)
     {
-        var open = _lanes
-            .Select(l => (Lane: l, Index: incoming ? l.FindEmpty(allowed) : l.FindGoods(allowed)))
+        var found = _lanes
+            .Select(l => (Lane: l, Index: l.Find(kind, allowed)))
             .Where(x => x.Index >= 0)
             .ToList();
-        if (open.Count == 0) return null;
+        var open = found.Where(x => x.Lane.Allows(kind)).ToList();
+        if (open.Count == 0)
+        {
+            Conflict |= found.Count > 0;
+            return null;
+        }
         var (lane, index) = strategy switch
         {
             WmsPickStrategy.Random => open[Random.Shared.Next(open.Count)],
             WmsPickStrategy.Spread => open.MinBy(x => x.Lane.Picks),
             _ => open.Find(x => x.Lane == _last) is { Lane: not null } same ? same : open[0]
         };
-        lane.Take(index, incoming);
+        lane.Take(index, kind);
         _last = lane;
         return lane.Stock.Cells[index];
     }
@@ -80,27 +100,39 @@ public sealed class WmsSlotPicker
 
     /// <param name="stock">已经下单的当作做完：要放的有货，要取的没货</param>
     /// <param name="free">有货、没有任务</param>
-    /// <param name="leaving">有货没出完</param>
-    private sealed class LaneState(LaneStock stock, bool[] free, bool leaving)
+    /// <param name="work">巷道里还没做完的单有哪几种</param>
+    private sealed class LaneState(LaneStock stock, bool[] free, WmsLaneWork work)
     {
-        private bool _leaving = leaving;
+        private WmsLaneWork _work = work;
+        private bool _source;   // 这一批刚从这里选过移库的起点
 
         public LaneStock Stock { get; private set; } = stock;
         public int Picks { get; private set; }
 
-        public int FindEmpty(Func<int, bool> allowed) => _leaving ? -1
-            : Best(i => !Stock.Full[i] && Stock.Usable[i] && Stock.IsOpen(i) && !HasHole(Stock.With(i, true)), Depth, allowed);
-
-        public int FindGoods(Func<int, bool> allowed) =>
-            Best(i => free[i] && Stock.Usable[i] && Stock.IsOpen(i), i => -Depth(i), allowed);
-
-        public void Take(int index, bool incoming)
+        /// <summary>已有的单允不允许再下这一种。同一批移库的起点巷道不当终点，免得移回自己刚腾出来的格，或两条巷道互相对调</summary>
+        public bool Allows(WmsLaneWork kind) => !(_source && kind == WmsLaneWork.MoveIn) && (_work & ~(kind switch
         {
-            Stock = Stock.With(index, incoming);
+            WmsLaneWork.In => WmsLaneWork.In | WmsLaneWork.MoveIn,
+            WmsLaneWork.Out => WmsLaneWork.Out | WmsLaneWork.MoveOut,
+            WmsLaneWork.MoveIn => WmsLaneWork.MoveIn | WmsLaneWork.MoveOut | WmsLaneWork.In,
+            _ => WmsLaneWork.MoveOut | WmsLaneWork.MoveIn | WmsLaneWork.Out
+        })) == 0;
+
+        /// <summary>只看位置选一格，不管巷道里有哪些单；没有返回 -1</summary>
+        public int Find(WmsLaneWork kind, Func<int, bool> allowed) => Puts(kind)
+            ? Best(i => !Stock.Full[i] && Stock.Usable[i] && Stock.IsOpen(i) && !HasHole(Stock.With(i, true)), Depth, allowed)
+            : Best(i => free[i] && Stock.Usable[i] && Stock.IsOpen(i), i => -Depth(i), allowed);
+
+        public void Take(int index, WmsLaneWork kind)
+        {
+            Stock = Stock.With(index, Puts(kind));
             free[index] = false;
-            _leaving |= !incoming;
+            _work |= kind;
+            _source |= kind == WmsLaneWork.MoveOut;
             Picks++;
         }
+
+        private static bool Puts(WmsLaneWork kind) => kind is WmsLaneWork.In or WmsLaneWork.MoveIn;
 
         private int Best(Func<int, bool> fits, Func<int, int> rank, Func<int, bool> allowed) =>
             Enumerable.Range(0, Stock.Full.Length)

@@ -28,6 +28,7 @@ namespace Kean.Infrastructure.Network
         private readonly IDictionary<MonitoredItem, MonitoredItemNotificationEventHandler> _notifications;
         private ISession _session;
         private SessionReconnectHandler _sessionReconnectHandler;
+        private readonly object _reconnectLock = new();   // 保证一条连接同时只有一个重连器
         private bool _connected;
 
         /// <summary>
@@ -276,32 +277,55 @@ namespace Kean.Infrastructure.Network
             //本项目订阅时写的是 PublishingInterval = 0、KeepAliveCount = uint.MaxValue，
             //OPC UA 规范允许服务端把这些值修订成合法范围，实际保活频率由服务端修订后的值决定
             //（通常几秒~几十秒一次）。这也意味着：这套检测依赖订阅存在（项目里在 ConnectSuccess 后做了 Subscribe，所以成立）。
-            if (ReferenceEquals(session, _session))
+            if (!ServiceResult.IsBad(e.Status))
             {
-                if (ServiceResult.IsBad(e.Status))
+                return;
+            }
+            // 断线时约 20 个线程同时进来，只让第一个启动重连：多建的重连器停不掉，会把 OPC 服务端占满，所有连接都恢复不了
+            SessionReconnectHandler handler = null;
+            lock (_reconnectLock)
+            {
+                if (!ReferenceEquals(session, _session) || _sessionReconnectHandler != null)
                 {
-                    Disconnected?.Invoke(this, new() { Session = _session, Exception = new Exception(e.Status.ToString()) });
-                    if (_reconnectPeriod > 0 && _sessionReconnectHandler == null)
-                    {
-                        _sessionReconnectHandler = new SessionReconnectHandler();
-                        _sessionReconnectHandler.BeginReconnect(_session, _reconnectPeriod, (sender, e) =>
-                        {
-                            if (ReferenceEquals(sender, _sessionReconnectHandler))
-                            {
-                                _session.KeepAlive -= KeepAlive;
-                                _session = _sessionReconnectHandler.Session;
-                                // 短断时 SDK 复用原会话，上面摘掉的就是它的保活处理，不挂回去下次断线就不报也不重连；
-                                // 新会话已自带一份，先摘再挂保证只有一个
-                                _session.KeepAlive -= KeepAlive;
-                                _session.KeepAlive += KeepAlive;
-                                _sessionReconnectHandler.Dispose();
-                                _sessionReconnectHandler = null;
-                                Reconnected?.Invoke(this, new() { Session = _session });
-                            }
-                        });
-                    }
+                    return;
+                }
+                if (_reconnectPeriod > 0)
+                {
+                    _sessionReconnectHandler = handler = new SessionReconnectHandler();
                 }
             }
+            try
+            {
+                Disconnected?.Invoke(this, new() { Session = session, Exception = new Exception(e.Status.ToString()) });
+            }
+            finally
+            {
+                handler?.BeginReconnect(session, _reconnectPeriod, OnReconnected);
+            }
+        }
+
+        /// <summary>
+        /// 重连完成：换成新会话
+        /// </summary>
+        private void OnReconnected(object sender, EventArgs e)
+        {
+            ISession session;
+            lock (_reconnectLock)
+            {
+                if (!ReferenceEquals(sender, _sessionReconnectHandler))
+                {
+                    return;
+                }
+                _session.KeepAlive -= KeepAlive;
+                _session = session = _sessionReconnectHandler.Session;
+                // 短断时 SDK 复用原会话，上面摘掉的就是它的保活处理，不挂回去下次断线就不报也不重连；
+                // 新会话已自带一份，先摘再挂保证只有一个
+                _session.KeepAlive -= KeepAlive;
+                _session.KeepAlive += KeepAlive;
+                _sessionReconnectHandler.Dispose();
+                _sessionReconnectHandler = null;
+            }
+            Reconnected?.Invoke(this, new() { Session = session });
         }
         /// <summary>
         /// 断开连接

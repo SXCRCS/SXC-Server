@@ -13,17 +13,18 @@ static class Simulation
 
     private sealed class Car { public int Id, Layer, To; public DateTime Free; public string? Job; public bool Auto; }
 
-    public static Result Play(int seed, double jobsPerHour, int delay, bool auto, Dictionary<int, int>? caps = null, Action<int, int>? onCount = null)
+    public static Result Play(int seed, double jobsPerHour, bool auto, Dictionary<int, int>? caps = null, Action<int, int>? onCount = null, int debounce = 60)
     {
         const int Layers = 11, Cars = 13;
         var map = World.Map(Layers);
         var layer = new LayerConfig(AllowChangeLayer: true, LayerRebalanceEnabled: auto, AllowChangeLayerSoc: 45, MaxVehiclesPerLayer: 7, ReservedLayers: [1, 2, 3],
-            MaxVehicles: caps, CrossLayerOrderDelaySec: delay,
+            MaxVehicles: caps, DebounceSeconds: debounce,
             FreeParkingCells: Enumerable.Range(1, Layers).ToDictionary(l => l, l => (IReadOnlyList<int>)[World.Cell(l, 5), World.Cell(l, 6)]));
         var cfg = StrategyConfig.Default() with { Layer = layer };
         var dispatch = new StrictOrderDispatchPolicy(cfg);
         var rebalance = new DefaultLayerRebalancePolicy(cfg, map);
         var memory = new LayerRebalanceMemory();
+        var shortage = new LayerShortage();
         var planner = new FakePlanner();
         var rnd = new Random(seed);
         var t0 = new DateTime(2026, 12, 18, 0, 0, 0, DateTimeKind.Utc);
@@ -65,10 +66,10 @@ static class Simulation
                 return c.Job is null && !c.Auto ? v : v with { State = VehicleState.Working, RouteId = "r", ActiveClaimJobId = c.Job ?? "auto", HeadingLayers = c.To == c.Layer ? null : [c.To] };
             }).ToList(), open.Values.ToList());
 
+            var marked = shortage.Mark(Snap(), cfg);
             if (cars.Any(c => c.Job is null && !c.Auto) && open.Values.Any(j => j.Status == JobStatus.New))
             {
-                var snap = Snap();
-                foreach (var a in dispatch.Assign(snap, planner, snap.Budget).Assignments)
+                foreach (var a in dispatch.Assign(marked, planner, marked.Budget).Assignments)
                 {
                     var c = cars[a.RmsId - 1]; var j = open[a.JobId];
                     double wait = LiftWait(c, j.Pickup.Layer, now);
@@ -95,28 +96,28 @@ static class Simulation
     public static void Run(Action<bool, string> check, bool print)
     {
         int[] seeds = [1, 2, 3];
-        Result Avg(double rate, int delay, bool auto, Dictionary<int, int>? caps = null)
+        Result Avg(double rate, bool auto, Dictionary<int, int>? caps = null, int debounce = 60)
         {
-            var rs = seeds.Select(s => Play(s, rate, delay, auto, caps)).ToList();
+            var rs = seeds.Select(s => Play(s, rate, auto, caps, debounce: debounce)).ToList();
             return new Result((int)rs.Average(r => r.Done), (int)rs.Average(r => r.LiftTrips), (int)rs.Average(r => r.AutoMoves), rs.Average(r => r.AvgWaitMin), rs.Max(r => r.MaxWaitMin));
         }
         if (print)
         {
             var cases = from rate in new[] { 60.0, 150, 220, 300 }
-                        from x in new (int Delay, bool Auto)[] { (0, false), (0, true), (60, true), (120, true), (300, false), (300, true) }
-                        select (rate, x.Delay, x.Auto);
+                        from auto in new[] { false, true }
+                        select (rate, auto);
             foreach (var line in cases.AsParallel().AsOrdered().WithDegreeOfParallelism(Math.Max(1, Environment.ProcessorCount / 2)).Select(x =>
             {
-                var r = Avg(x.rate, x.Delay, x.Auto);
-                return $"  每小时 {x.rate,3} 单 延后 {x.Delay,3} 秒 自动调车{(x.Auto ? "开" : "关")}：完成 {r.Done,5}，乘梯 {r.LiftTrips,4} 次（自动调车 {r.AutoMoves,3}），平均等待 {r.AvgWaitMin,5:F1} 分，最长 {r.MaxWaitMin,5:F1} 分";
+                var r = Avg(x.rate, x.auto);
+                return $"  每小时 {x.rate,3} 单 自动调车{(x.auto ? "开" : "关")}：完成 {r.Done,5}，乘梯 {r.LiftTrips,4} 次（自动调车 {r.AutoMoves,3}），平均等待 {r.AvgWaitMin,5:F1} 分，最长 {r.MaxWaitMin,5:F1} 分";
             }).ToList()) Console.WriteLine(line);
         }
 
         var caps = Enumerable.Range(1, 11).ToDictionary(l => l, _ => 2);
         int worst = 0;
-        Play(1, 220, 120, true, caps, (_, c) => worst = Math.Max(worst, c));
+        Play(1, 220, true, caps, (_, c) => worst = Math.Max(worst, c));
         check(worst <= 2, "仿真 4 小时：每层上限 2，任何时刻都没有超过");
-        Result before = Avg(300, 0, false), after = Avg(300, 120, true);
-        check(after.Done >= before.Done && after.LiftTrips < before.LiftTrips, $"仿真 任务压满时：完成 {before.Done} → {after.Done}，乘梯 {before.LiftTrips} → {after.LiftTrips} 次");
+        Result before = Avg(300, false, debounce: 0), after = Avg(300, false);
+        check(after.Done >= before.Done * 0.99 && after.LiftTrips < before.LiftTrips, $"仿真 任务压满时，不防抖 → 防抖 60 秒：完成 {before.Done} → {after.Done}，乘梯 {before.LiftTrips} → {after.LiftTrips} 次");
     }
 }

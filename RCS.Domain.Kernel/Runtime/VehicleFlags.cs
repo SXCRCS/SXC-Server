@@ -58,7 +58,12 @@ internal sealed class VehicleFlags(RuntimeContext ctx)
     /// 由 ServiceFreezes 按拍整组重写对账；记审计 PersistWriteFailed。staleRouteId = 库里残留、对账时要删除的路线号
     /// </summary>
     public async Task<bool> TryPersistSyncAsync(VehicleRuntime v, Func<Task> write, string what, string? staleRouteId = null) {
-        try { await write().ConfigureAwait(false); return true; }
+        try {
+            // 这台车的对账重写还卡在库里：再写多半也是等到超时，拖住全场。当作没写成，那次有了结果再整行重写
+            if (v.Rewrite is { Work.IsCompleted: false }) throw new TimeoutException("这台车上一次写库还没有结果");
+            await write().ConfigureAwait(false);
+            return true;
+        }
         catch (Exception ex) {
             EnterPersistFault(v, staleRouteId, ex, what);
             _journal.Audit((seq, tick, utc) => new PersistWriteFailed(seq, tick, utc, v.RmsId, what, true, ex.Message, "PersistFault 冻结，按拍整组重写对账"));

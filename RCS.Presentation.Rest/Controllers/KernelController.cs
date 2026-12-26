@@ -4,6 +4,8 @@ using Kean.Application.Query.Interfaces;
 using Kean.Domain;
 using Microsoft.AspNetCore.Mvc;
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -94,8 +96,14 @@ namespace Kean.Presentation.Rest.Controllers
         }
 
         [HttpGet("vehicles")]
-        public async Task<IActionResult> GetVehicles([FromQuery] string siteId = null, [FromQuery] int? rmsId = null) =>
-            Ok(await kernelQueryService.GetVehicles(siteId, rmsId));
+        public async Task<IActionResult> GetVehicles([FromQuery] string siteId = null, [FromQuery] int? rmsId = null)
+        {
+            var vehicles = (await kernelQueryService.GetVehicles(siteId, rmsId)).ToList();
+            // 车上的提示只在内核内存里，不落库
+            var live = (await kernelCommandService.Status()).Vehicles.ToDictionary(v => v.RmsId);
+            foreach (var v in vehicles) v.Wait = live.GetValueOrDefault(v.RmsId)?.Wait;
+            return Ok(vehicles);
+        }
 
         [HttpGet("route")]
         public async Task<IActionResult> GetCurrentRoute([FromQuery] string siteId = null, [FromQuery] int? rmsId = null) =>

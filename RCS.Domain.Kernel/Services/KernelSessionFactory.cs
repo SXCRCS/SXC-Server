@@ -134,6 +134,7 @@ public sealed class KernelSessionFactory(
         foreach (var rms in link.DeviceNos.Keys) gateway.AddVehicle(rms);
 
         audit.CodeOf = pub.Codes.CodeOf;
+        gateway.CodeOf = pub.Codes.CodeOf;
         var runtime = new SiteRuntime(map, new IVehicleAdapter[] { model }, gateway, gateway, clock, stores.Store, auditSink: audit);
         cleanup.Push(() => runtime.DisposeAsync());
         gateway.AttachPermitPort(runtime.PermitPort);
@@ -169,7 +170,7 @@ public sealed class KernelSessionFactory(
         int loaded = await sessionJobs.LoadAsync().ConfigureAwait(false);
         var telemetry = new TelemetryStore();
         long seq = 0;
-        gateway.Telemetry += e => telemetry.Report(e.RmsId, e.BatteryPercent, clock.UtcNow, Interlocked.Increment(ref seq));
+        gateway.Telemetry += e => telemetry.Report(e.RmsId, e.BatteryPercent, clock.UtcNow, Interlocked.Increment(ref seq), e.Charging);
 
         var baseCfg = StrategyConfig.Default(map.ConfigVersion);   // 与内核准入核对用的配置版本同源
         var charging = await legacyDictConfig.BuildChargingConfigAsync(baseCfg.Charging).ConfigureAwait(false);
@@ -184,7 +185,7 @@ public sealed class KernelSessionFactory(
             InOutRatio = InOutTurn.Parse(o.InOutRatio), MaxOutboundPerPort = options.Port.MaxOutboundPerPort,
         };
         if (dispatch.InOutRatio is null && !string.IsNullOrWhiteSpace(o.InOutRatio))
-            logger.LogWarning(DomainParameter.LogEventId, "Kernel:Dispatch:InOutRatio 的 {Value} 写法不对，应为 入库:出库，如 1:1；这次按下单先后派车。", o.InOutRatio);
+            logger.LogWarning(DomainParameter.LogEventId, "Kernel:Dispatch:InOutRatio 的 {Value} 写法不对，应为 入库:出库:移库，如 1:1:1；这次按下单先后派车。", o.InOutRatio);
         var cfg = (baseCfg with { Dispatch = dispatch, Charging = charging, Layer = layer }).Validate();
         var chargers = ChargersOf(map, session.Publication.Codes);
         if (cfg.Layer.MaxVehicles is { } caps && map.Layers is { Count: > 1 } ls && ls.All(caps.ContainsKey) && ls.Sum(l => caps[l]) <= session.Link.DeviceNos.Count)

@@ -30,18 +30,13 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<List<KernelJobModel>>(rows.AsUtc());
         }
 
-        public async Task<List<KernelJobModel>> GetCompletedChargingJobsAsync(string siteId, DateTime sinceUtc)
+        public async Task<List<Domain.Kernel.Repositories.ChargeEnd>> GetChargeEndsAsync(string siteId, DateTime sinceUtc)
         {
-            // 先实时表后历史表：两次读之间刚好被归档的会读到两次，不会漏；去重即可
-            var live = await database.From<kernel_job>()
-                .Where(j => j.site_id == siteId && j.kind == "Charging" && j.status == "Completed" && j.updated_at_utc >= sinceUtc)
+            var rows = await database.From<vehicle_charge>().Lock(Lock.NoLock)
+                .Where(c => c.site_id == siteId && c.end_utc != null && c.end_utc >= sinceUtc)
                 .Select()
                 .ConfigureAwait(false);
-            var archived = await database.From<kernel_job_his>()
-                .Where(j => j.site_id == siteId && j.kind == "Charging" && j.status == "Completed" && j.updated_at_utc >= sinceUtc)
-                .Select()
-                .ConfigureAwait(false);
-            return mapper.Map<List<KernelJobModel>>(live.Concat(archived).DistinctBy(j => (j.job_id, j.created_at_utc)).AsUtc());
+            return rows.Select(c => new Domain.Kernel.Repositories.ChargeEnd(c.rms_id, c.end_utc.Value, c.finished, c.end_soc)).ToList();
         }
 
         public Task InsertChargeAsync(string siteId, string jobId, int rmsId, string chargerCode, DateTime startUtc, int? soc) =>
@@ -56,11 +51,11 @@ namespace Kean.Infrastructure.Repository
                     start_soc = soc
                 });
 
-        public async Task EndChargeAsync(string siteId, string jobId, DateTime endUtc, int? soc)
+        public async Task EndChargeAsync(string siteId, string jobId, DateTime endUtc, int? soc, bool finished)
         {
             await database.From<vehicle_charge>()
                 .Where(c => c.site_id == siteId && c.job_id == jobId && c.end_utc == null)
-                .Update(new { end_utc = endUtc, end_soc = soc })
+                .Update(new { end_utc = endUtc, end_soc = soc, finished })
                 .ConfigureAwait(false);
         }
 

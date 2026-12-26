@@ -12,6 +12,9 @@ using static Kean.Domain.Kernel.Enums.VehicleStateCause;
 /// </summary>
 public static class VehicleStateRules {
 
+    /// <summary>离线多久才报警（用户 2026-12-25 定）：网络抖动几秒的不报，自动恢复了就接着做</summary>
+    public static readonly TimeSpan OfflineAlarmAfter = TimeSpan.FromMinutes(3);
+
     /// <summary>迁移总表：(来源, 目标) → 允许的原因。不在表内 = 实现缺陷（拒绝 + 严重告警 + 审计）</summary>
     private static readonly Dictionary<(VehicleLife From, VehicleLife To), VehicleStateCause[]> LegalEdges = new() {
         [(Locating, Locating)]       = new[] { ManualRegister },

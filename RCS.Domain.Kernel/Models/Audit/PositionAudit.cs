@@ -26,8 +26,8 @@ public enum PositionEventOutcome {
     OrderRegressionStreak,  // F1 连续回退达 阈值（疑似设备重启未加会话号 / 设备时钟回拨）→ Critical 一次
     EndedRoute,             // F3 已结束路线的事件 → 丢弃
     Stale,                  // 定位 = 迟到（只在已走区 / 歧义且不能证明更新）→ 丢弃
-    OutOfRange,             // 作业中 × 窗外 = 越界 → 故障
-    Inconsistent,           // 空闲 / 定位中 × 窗外 = 不自洽 → 维护
+    OutOfRange,             // 作业中 × 窗外 = 越界 → 故障（只在没开自动恢复时）
+    Inconsistent,           // 空闲 / 定位中 × 窗外 = 不自洽 → 维护；作业中 × 窗外 = 先占住那一格，等下次上报
     SelfConsistent,         // 定位中 / 离线 × 原地 / 推进 = 自洽 → 可调度
     MonitorOnly,            // 故障 / 维护车的有效确认：只进监控（窗外时另发 Warning：人工处置态车辆位置变化）
     CompletedStepAccepted,  // 已完成步通过校验，推进 c / rc

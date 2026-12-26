@@ -40,6 +40,8 @@ namespace Kean.Application.Query.ViewModels
         public string JobId { get; set; }
         public long Version { get; set; }
         public DateTime UpdatedAtUtc { get; set; }
+        /// <summary>写在车上的提示：code + cell，文字由前端翻译；只在内核内存里，由接口补上，没有为空</summary>
+        public object Wait { get; set; }
     }
 
     /// <summary>调度内核当前路线查询视图（格码已按发布地图还原）</summary>

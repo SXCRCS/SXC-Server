@@ -134,7 +134,12 @@ public sealed partial class DispatchCoordinator
         var at = snap.Vehicles.ToDictionary(v => v.RmsId, v => v.Pose.CellIdx);
         var pickLanes = result.Assignments.ToDictionary(a => a.JobId, a => snap.Jobs.First(j => j.JobId == a.JobId).Pickup.CellIdx is var c ? LaneCells(c).ToHashSet() : []);
         foreach (var a in result.Assignments.OrderBy(a => pickLanes.Any(l => l.Key != a.JobId && l.Value.Contains(at[a.RmsId])) ? 0 : 1).ToList())
-            if (!await LockedAsync(() => CommitAsync(a, chosen, rejected, submits, notes)).ConfigureAwait(false)) return (rejected, true);
+        {
+            bool go = true;   // 一单出错只跳过它自己，后面的单照派；已经认领了的由下一拍对账收尾
+            bool ok = await LockedAsync(() => GuardAsync(CarKeyPrefix + a.RmsId, a.RmsId, $"车 {a.RmsId}", " ", $"派单 {a.JobId} ", async () => go = await CommitAsync(a, chosen, rejected, submits, notes).ConfigureAwait(false))).ConfigureAwait(false);
+            if (!ok) IsDirty = true;
+            if (!go) return (rejected, true);
+        }
         return (rejected, false);
     }
 
@@ -224,18 +229,25 @@ public sealed partial class DispatchCoordinator
     private readonly HashSet<string> _gated = new(StringComparer.Ordinal);            // 现在不能派车的作业
     private readonly Dictionary<string, (int Priority, DateTime Order)> _lead = new(StringComparer.Ordinal);   // 别的单在等它先做完的作业 → 派车时按什么排：接过等它的那一单的先后；有车驮着货在等的排到最前
 
-    private readonly Dictionary<int, InOutTurn> _turns = new();   // 各层出入库轮到谁；只在内存，重启从头轮
+    private readonly HashSet<string> _ahead = new(StringComparer.Ordinal);            // 其中别的种类的单（直接或隔着几张）在等的：不受入库、出库、移库比例影响
+
+    private readonly Dictionary<int, InOutTurn> _turns = new();   // 各层入库、出库、移库轮到谁；只在内存，重启从头轮
+
+    private readonly LayerShortage _shortage = new();             // 哪些层缺车、没车等了多久
 
     /// <summary>快照 = 构造方快照 + 孤儿车冻结（孤儿请求车不派新单，等人工）。</summary>
     internal async Task<StrategySnapshot> BuildAsync()
     {
         var s = await _builder.BuildAsync().ConfigureAwait(false) with { InOut = new SortedDictionary<int, InOutTurn>(_turns) };
-        s = s with { Jobs = s.Jobs.Select(j => _gated.Contains(j.JobId) ? j with { PreconditionsMet = false } : _lead.TryGetValue(j.JobId, out var lead) ? j with { Priority = lead.Priority, OrderTimeUtc = lead.Order } : j)
+        s = s with { Jobs = s.Jobs.Select(j => _gated.Contains(j.JobId) ? j with { PreconditionsMet = false } : _lead.TryGetValue(j.JobId, out var lead) ? j with { Priority = lead.Priority, OrderTimeUtc = lead.Order, Awaited = _ahead.Contains(j.JobId) } : j)
             .Select(j => _putBack.Barred(j.JobId) is { } cars ? j with { Barred = cars } : j).ToList() };
         HashSet<int> held;
         lock (_diagLock) held = [.. _orphans, .. _byHand.Keys];
-        if (held.Count == 0) return s;
-        return s with { Vehicles = s.Vehicles.Select(v => held.Contains(v.RmsId) ? v with { Blocks = v.Blocks | VehicleBlock.ManualRequired } : v).ToList() };
+        held.UnionWith(_store.All().Where(j => j.Status == JobStatus.ManualRequired).Select(j => j.ClaimedBy).OfType<int>());   // 手上的单待人工：处理完之前干不了活，本层不能指望它
+        var holding = _holding.Keys.Select(id => _store.Get(id)?.ClaimedBy).OfType<int>().ToHashSet();   // 驮着货等终点的车：算本层有车（用户 2026-12-24 定）
+        if (held.Count + holding.Count > 0) s = s with { Vehicles = s.Vehicles.Select(v => held.Contains(v.RmsId) ? v with { Blocks = v.Blocks | VehicleBlock.ManualRequired }
+            : holding.Contains(v.RmsId) ? v with { Blocks = v.Blocks | VehicleBlock.Holding } : v).ToList() };
+        return _shortage.Mark(s, _cfg);
     }
 
     /// <summary>等太久还没派车的告警：只报警，不改优先级；同一作业离开 New 前只报一次。</summary>

@@ -213,6 +213,7 @@ internal sealed partial class VehicleExecutor
 
     // 第 4 步：车停稳在起始层梯格（换层段）→ 写 5 + 送车，然后等出车门控
     private async Task<bool> StartLiftAsync(DeviceTask task) {
+        if (_lift is { Phase: LiftPhase.ExitReady, Busy: false } done && done.RouteId == task.RouteId) return await SendSetPositionAsync(task).ConfigureAwait(false);   // 已到目标层，上次“设置坐标”没写进库：接着写
         if (_lift is not { } lr || lr.RouteId != task.RouteId || lr.Group is not { } g || lr.Phase != LiftPhase.EntryReady || lr.Busy) {
             if (_h.Lift == null || _h.LiftLog == null) return await FailNoLiftAsync(_route!).ConfigureAwait(false);
             return false;   // 换层还没走到"可进车"（建组 / 取车在途）：先等
@@ -263,10 +264,13 @@ internal sealed partial class VehicleExecutor
             }
             _h.Log(RmsId, $"提升机 {lr.LiftId} 已到 {lr.ToLayer} 层、允许出车，发设置坐标");
             _task = null;   // 发"设置坐标"沿用同一条设备任务（编码后带任务号 / 整帧覆盖保存）
-            await EncodeSaveSendAsync(task, new VehicleCommand(VehicleCommandKind.SetPosition, 0, task.FromCell, task.ToCell, task.Axis, Loaded)).ConfigureAwait(false);
+            await SendSetPositionAsync(task).ConfigureAwait(false);
             await AdvanceAsync().ConfigureAwait(false);
         });
     }
+
+    private Task<bool> SendSetPositionAsync(DeviceTask task) =>
+        EncodeSaveSendAsync(task, new VehicleCommand(VehicleCommandKind.SetPosition, 0, task.FromCell, task.ToCell, task.Axis, Loaded));
 
     // 第 6 步：车停稳在提升机格外——出过轿厢的要不在层间线格上（或路线已结束 = 终点就在层间线格）；没进轿厢的要路线已结束（取消 / 失败）→ 写 6 并收尾
     private void TryFinishLift(LiftRun lr) {

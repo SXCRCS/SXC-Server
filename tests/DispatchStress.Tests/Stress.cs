@@ -66,6 +66,14 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
     private readonly int _batch = extra.TryGetValue("batch", out var b) ? int.Parse(b!) : 0;   // 同一条通道连着下几单（最多）；0 = 同一条通道隔若干单才再用
 
     private readonly bool _dup = extra.ContainsKey("dup");
+    private readonly double _dbFail = extra.TryGetValue("dbfail", out var df) ? double.Parse(df!) : 0;   // 作业库每次写失败、指令记录每次读不出来的概率
+    private readonly int _soc = extra.TryGetValue("soc", out var so) ? int.Parse(so!) : 0;           // 开局最低电量，0 = 默认
+    private readonly int _offline = extra.TryGetValue("offline", out var of) ? int.Parse(of!) : 0;   // 每多少分钟断线一台
+    private readonly int _manual = extra.TryGetValue("manual", out var mn) ? int.Parse(mn!) : 0;     // 每多少秒人工操作一次
+    private readonly Random _hand = new(seed + 1000);
+    private readonly double _loss = extra.TryGetValue("loss", out var ls) ? double.Parse(ls!) : 0;   // 下行指令丢失、上行状态丢失、上行状态重复的概率
+    private readonly double _kfail = extra.TryGetValue("kfail", out var kf) ? double.Parse(kf!) : 0;  // 内核存储、指令台账每次写失败的概率
+    private readonly int _cancel = extra.TryGetValue("cancel", out var cc) ? int.Parse(cc!) : 0;     // 每多少秒取消或改车一次
 
     private readonly Queue<(DateTime At, int Rms, int Lift, string Text)> _trace = new();
     private readonly HashSet<string> _dumped = [];
@@ -152,7 +160,8 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         }
 
         // ---------- 车、提升机 ----------
-        _fleet = new Fleet(_map);
+        double Rate(string name) => extra.TryGetValue(name, out var r) ? double.Parse(r!) : 0;
+        _fleet = new Fleet(_map) { Loss = _loss, Dice = new Random(seed + 2000), Blank = Rate("blank"), Misread = Rate("misread") };
         foreach (var c in _map.Cells.Where(c => c.Type == CellType.Charger)) _fleet.Chargers.Add(c.CellIdx);
         var liftOf = new Dictionary<int, PlcSim>();
         var units = new Dictionary<string, LiftService.Unit>();
@@ -179,9 +188,9 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         // ---------- 网关、内核 ----------
         var store = new InMemoryJobStore("S");
         var tasks = new TaskStore(rms => store.All().FirstOrDefault(j => j.ClaimedBy == rms && JobRules.IsActive(j.Status))?.JobId);
-        var gateway = new TcpVehicleGateway(_map, model, new Codec(), _fleet, tasks, _clock,
+        var gateway = new TcpVehicleGateway(_map, model, new Codec(), _fleet, FlakyPort<IDeviceTaskStore>.Of(tasks, _kfail, seed + 1), _clock,
             new VehicleGatewayOptions { TimerMs = 3, MailboxWarnDepth = 0, AckTimeoutMs = 10000, OfflineMs = 10000 }, lift: binding, log: GatewayLog, warn: s => { GatewayLog("!" + s); Log("网关 " + s); });
-        var rt = new SiteRuntime(_map, [model], gateway, gateway, _clock, new InMemoryKernelStore());
+        var rt = new SiteRuntime(_map, [model], gateway, gateway, _clock, FlakyPort<IKernelStore>.Of(new InMemoryKernelStore(), _kfail, seed + 2));
         gateway.AttachPermitPort(rt.PermitPort);
         for (int i = 1; i <= 13; i++) gateway.AddVehicle(1000 + i);
         await rt.RecoverAsync();
@@ -189,7 +198,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         for (int i = 0; i < 13; i++)
             _fleet.Cars[1001 + i] = new Fleet.Car
             {
-                Id = 1001 + i, Battery = 55 + _rnd.Next(45), Axis = TravelAxis.Main,
+                Id = 1001 + i, Battery = _soc > 0 ? _soc + _rnd.Next(20) : 55 + _rnd.Next(45), Axis = TravelAxis.Main,
                 Cell = Cell(i < 11 ? $"{layers[i]:D2}-08-03" : $"{layers[i - 11]:D2}-05-25"),   // 先停在自由避让点
             };
         BuildTasks(layers);
@@ -214,18 +223,20 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                 InOutRatio = InOutTurn.Parse(o.InOutRatio), MaxOutboundPerPort = _stationSeconds > 0 ? options.Port.MaxOutboundPerPort : 0,
             },
         }).Validate();
-        var builder = new StrategySnapshotBuilder("S", rt, _map, () => cfg, store, telemetry, _fleet.Cars.Keys.Select(r => new VehicleProfile(r)),
+        IJobStore jobs = _dbFail > 0 ? FlakyJobs.Of(store, _dbFail, seed) : store;
+        var builder = new StrategySnapshotBuilder("S", rt, _map, () => cfg, jobs, telemetry, _fleet.Cars.Keys.Select(r => new VehicleProfile(r)),
             KernelSessionFactory.ChargersOf(_map, _codes), () => _clock.UtcNow);
         var moves = new KernelMoveGateway(rt);
-        var co = new DispatchCoordinator("S", cfg, _map, new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model }, store, moves, builder,
-            new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = tasks.LoadByJobAsync, CheckStations = _stationSeconds > 0, CodeOf = _codes.CodeOf };
+        var co = new DispatchCoordinator("S", cfg, _map, new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model }, jobs, moves, builder,
+            new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = id => _dbFail > 0 && Random.Shared.NextDouble() < _dbFail ? throw new TimeoutException("测试：指令记录读不出来") : tasks.LoadByJobAsync(id), CheckStations = _stationSeconds > 0, CodeOf = _codes.CodeOf };
         var stations = _stationSeconds > 0 ? new Stations(_map, _codes, _clock, _stationSeconds, new Random(seed)) : null;
         if (stations is not null) _fleet.OnStationDrop = (id, c) => stations.Dropped(id, c, t => _fleet.Bad(t, id));
         int now = 0;
-        var bridge = new BusinessBridge(_map, _codes, _table, store, co, moves, (r, k, c) => gateway.ServiceAsync(r, k, c), async () => (await rt.QueryAsync()).Vehicles,
+        var bridge = new BusinessBridge(_map, _codes, _table, jobs, co, moves, (r, k, c) => gateway.ServiceAsync(r, k, c), async () => (await rt.QueryAsync()).Vehicles,
             () => now, () => _clock.UtcNow, options.Bridge, warn: s => Log("桥接 " + s), onGoodsChanged: (c, g) => rt.SetGoodsStateAsync(c, g), stations: stations);
 
         // ---------- 跑 ----------
+        FlakyPort.On = true;
         int steps = (int)(hours * StepsPerHour), doneSeen = 0, doneStep = 0, alarms = 0, rounds = 0, s = 0;
         var peak = layers.ToDictionary(l => l, _ => 0);
         double maxRound = 0, sumRound = 0, maxTick = 0, sumTick = 0, maxBridge = 0;
@@ -235,7 +246,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         var blocked = new HashSet<string>();
         var evading = new HashSet<int>();
         var yields = new HashSet<string>();
-        long evadeSteps = 0, yieldSteps = 0, holdSteps = 0;
+        long overSteps = 0, evadeSteps = 0, yieldSteps = 0, holdSteps = 0;
         int evades = 0, stops = 0;
         bool stalled = false;
         Alarm? lastAlarm = null;
@@ -247,11 +258,16 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             _clock.Advance(500);
             AddDue();
             if (scenario == "fault") InjectFault(s, liftOf);
+            if (_offline > 0 && s % (_offline * 120) == 60 && _fleet.Cars.Values.ElementAt(_hand.Next(13)) is var lost) { lost.Lost = true; _back[lost.Id] = s + 30; }
+            foreach (var (id, until) in _back.Where(x => s >= x.Value).ToList()) { _fleet.Cars[id].Lost = false; _back.Remove(id); }
+            if (_cancel > 0 && s % (_cancel * 2) == 0 && s > 60 && store.All().Where(j => j.ClaimedBy is not null && JobRules.IsActive(j.Status)).ToList() is { Count: > 0 } live)
+                Log($"业务取消、改车 {(await co.CancelJobAsync(live[_hand.Next(live.Count)].JobId, now, _hand.Next(2) == 0, "测试")).State}");
+            if (_manual > 0 && s % (_manual * 2) == 0 && s > 60) await ByHandAsync(co, rt, builder, now);
             _fleet.Step();
             stations?.Watch(_fleet.Cars.Values, t => { if (!_fleet.Violations.Contains(t)) _fleet.Bad(t); });
             foreach (var p in _plcs) p.Step();
             foreach (var (id, st) in _fleet.Statuses()) gateway.PostStatus(id, st);
-            if (s % 2 == 0) await rt.PumpAsync();
+            if (s % 2 == 0) try { await rt.PumpAsync(); } catch (TimeoutException) when (_kfail > 0) { }
             var ks = await rt.QueryAsync();
             now = ks.NowTick;
             int fresh = ks.Alarms.Count;
@@ -264,12 +280,12 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             if (ks.Alarms.Count > 0) lastAlarm = ks.Alarms[^1];
 
             long t = Stopwatch.GetTimestamp();
-            await co.TickAsync(now);
+            try { await co.TickAsync(now); } catch (Exception) when (_dbFail > 0) { }   // 正式宿主也是记日志后接着下一拍
             double ms = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
             sumTick += ms; maxTick = Math.Max(maxTick, ms);
             if (co.CurrentRound is { IsCompleted: false } round)
             {
-                await round;
+                try { await round; } catch (Exception) when (_dbFail > 0) { }   // 下一拍 TickAsync 会再抛一次，由宿主记日志
                 ms = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
                 rounds++; sumRound += ms; maxRound = Math.Max(maxRound, ms);
                 if (ms > 1000 && slow.Count < 400 && co.ReportsSnapshot().LastOrDefault(r => r.Dispatch is not null)?.Dispatch is { } q)
@@ -281,15 +297,19 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             await Task.Delay(1);   // 让邮箱、提升机轮询这些后台任务跑一跑
 
             // ---------- 统计 ----------
+            WatchIdleGrants(ks, gateway);
+            WatchQueued(ks, rt);
+            WatchHints(ks, store, co, gateway);
             foreach (var v in ks.Vehicles)
             {
-                if (v.ContinuationGoal is not null) { evadeSteps++; if (evading.Add(v.RmsId)) evades++; } else evading.Remove(v.RmsId);
+                if (v.ContinuationGoal is not null) { evadeSteps++; if (evading.Add(v.RmsId)) { evades++; if (v.RequestId is string er) _evadesOf[er] = _evadesOf.GetValueOrDefault(er) + 1; } } else evading.Remove(v.RmsId);
                 if (v.HoldBlocker is { Blockers.Count: > 0 }) holdSteps++;
             }
             foreach (var j in store.All().Where(j => j.Kind == IntentKind.Relocation && j.JobId.StartsWith("YLD-") && JobRules.IsActive(j.Status))) { yieldSteps++; yields.Add(j.JobId); }
             foreach (var g in _fleet.Cars.Values.GroupBy(c => _map.LayerOf(c.Cell)))
             {
                 peak[g.Key] = Math.Max(peak[g.Key], g.Count());
+                if (cfg.Layer.MaxVehicles is { } mv0 && g.Count() > mv0[g.Key]) overSteps++;
                 if (cfg.Layer.MaxVehicles is { } mv && g.Count() > mv[g.Key] && over.Add((g.Key, g.Count())))
                 {
                     Console.WriteLine($"[{s / 120} 分] 第 {g.Key} 层有 {g.Count()} 台车，超过上限 {mv[g.Key]}：" + string.Join("；", g.Select(c => $"车{c.Id} {_codes.CodeOf(c.Cell)} {string.Join(",", store.All().Where(j => j.ClaimedBy == c.Id && JobRules.IsActive(j.Status)).Select(j => j.JobId))}")));
@@ -298,14 +318,19 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             }
             var al = co.AlarmsSnapshot();
             if (al.Count < alarms) alarms = 0;
-            for (; alarms < al.Count; alarms++) Log("执行器 " + al[alarms]);
+            for (; alarms < al.Count; alarms++)
+            {
+                Log("执行器 " + al[alarms]);
+                if (Regex.Match(al[alarms], @"^\[\d+\] (\S+) 放回待派（车(\d+)）") is { Success: true } pb) (_putBacks.TryGetValue(pb.Groups[1].Value, out var list) ? list : _putBacks[pb.Groups[1].Value] = []).Add(int.Parse(pb.Groups[2].Value));
+            }
             if (s % 20 == 0)
             {
                 var active = store.All().Where(j => j.ClaimedBy is not null && JobRules.IsActive(j.Status)).GroupBy(j => j.ClaimedBy!.Value).ToDictionary(g => g.Key, g => g.First());
                 if (_table.All().Any(r => r.Status == 0)) idleSteps += 20 * _fleet.Cars.Keys.Count(id => !active.ContainsKey(id));
                 foreach (var c in _fleet.Cars.Values)
                 {
-                    if (still[c.Id].Cell != c.Cell) { still[c.Id] = (c.Cell, s); continue; }
+                    // 在充电的不算停着：不然充够 10 分钟、刚接到离桩就会误报
+                    if (still[c.Id].Cell != c.Cell || active.TryGetValue(c.Id, out var now0) && now0.Kind == IntentKind.Charging) { still[c.Id] = (c.Cell, s); continue; }
                     if (s - still[c.Id].Step == 360 && active.TryGetValue(c.Id, out var js) && js.Kind != IntentKind.Charging && !liftOf.ContainsKey(c.Cell))
                         await DumpLayer(rt, c.Id, store, "停了 3 分钟");
                     if (s - still[c.Id].Step == 1200 && active.TryGetValue(c.Id, out var j) && j.Kind != IntentKind.Charging && ++stops > 0)
@@ -337,7 +362,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         Report(stalled ? "!!! 30 分钟没有完成任何任务，停止" : "结束");
         Console.WriteLine($"每层车数最高 {string.Join(" ", peak.Select(p => $"{p.Key}:{p.Value}"))}；有单待派时车空闲 {idleSteps * 100.0 / Math.Max(1, (long)s * 13):F1}%；"
             + $"电量 {_fleet.Cars.Values.Min(c => c.Battery):F0}~{_fleet.Cars.Values.Max(c => c.Battery):F0}%；提升机运行 {_plcs.Average(p => p.BusySteps * 100.0 / Math.Max(1, s)):F0}%；没结束的换层组 {repo.Groups}");
-        Console.WriteLine($"退让 {evades} 次共 {evadeSteps / 2} 秒；空闲让位 {yields.Count} 次共 {yieldSteps / 2} 秒；被别的车挡住共 {holdSteps / 2} 秒；停 10 分钟以上 {stops} 次；超层数上限 {over.Count} 种");
+        Console.WriteLine($"退让 {evades} 次共 {evadeSteps / 2} 秒；空闲让位 {yields.Count} 次共 {yieldSteps / 2} 秒；被别的车挡住共 {holdSteps / 2} 秒；停 10 分钟以上 {stops} 次；超层数上限 {over.Count} 种共 {overSteps / 2} 秒");
         Console.WriteLine($"派车轮 {rounds} 次，平均 {sumRound / Math.Max(1, rounds):F0} ms，最长 {maxRound:F0} ms；执行器拍平均 {sumTick / Math.Max(1, s):F1} ms，最长 {maxTick:F0} ms；桥接拍最长 {maxBridge:F0} ms；{wall.Elapsed.TotalSeconds:F0} 秒跑完 {s / (double)StepsPerHour:F2} 小时");
         if (slow.Count > 0) Console.WriteLine($"派车轮超过 1 秒 {slow.Count} 次，最慢几次：" + string.Concat(slow.OrderByDescending(x => x.Ms).Take(5).Select(x => "\n  " + x.Text)));
         var oldest = _table.All().Where(r => r.Status == 0).OrderBy(r => r.CreateTime).Take(3).ToList();
@@ -354,8 +379,14 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         bool Outbound(BusinessTask r) => _map.Cells[Cell(r.EndCell)].Type == CellType.Road;
         Console.WriteLine($"完成入库 {_table.Done.Count(x => !Outbound(x.Task))}，出库 {_table.Done.Count(x => Outbound(x.Task))}"
             + (stations is null ? "" : $"；出口放货 {stations.Drops} 次，货取走后平均 {stations.Gaps.DefaultIfEmpty().Average():F0} 秒放下一托"));
+        Console.WriteLine($"放行了车却停着满 {IdleGrantSteps / 2} 秒 {_idleGrants} 次，最长 {_idleGrantMax / 2} 秒");
+        Console.WriteLine($"排队等路、没有车挡着却停满 60 秒 {_queuedStuck} 次");
+        Console.WriteLine($"该走却停满 20 秒、任务上没有提示 {_silentStops} 次；没有任务号可提示的充电、移位 {_silentIdle} 次；提示里说不出是哪台车共 {_unnamedSteps / 2} 秒");
+        if (_fleet.Blanks + _fleet.Misreads > 0) Console.WriteLine($"漏扫 {_fleet.Blanks} 格，误读 {_fleet.Misreads} 次");
+        Console.WriteLine($"放回待派 {_putBacks.Sum(x => x.Value.Count)} 次，同一单最多 {_putBacks.Values.Select(x => x.Count).DefaultIfEmpty().Max()} 次，又派回同一台车再放回 {_putBacks.Values.Sum(x => x.Count - x.Distinct().Count())} 次；同一趟最多让路 {_evadesOf.Values.DefaultIfEmpty().Max()} 次");
+        Console.WriteLine($"没人管的充电、移位作业 {store.All().Count(j => j.Kind != IntentKind.Transport && j.Status == JobStatus.New)} 条");
         Console.WriteLine($"危险动作 {_fleet.Violations.Count} 条" + string.Concat(_fleet.Violations.Take(8).Select(v => "\n  " + v)));
-        Console.WriteLine("日志 / 告警：" + string.Concat(_logs.Values.OrderByDescending(x => x.Count).Take(16).Select(x => $"\n  {x.Count,6} 次 {(x.Sample.Length > 210 ? x.Sample[..210] : x.Sample)}")));
+        Console.WriteLine("日志 / 告警：" + string.Concat(_logs.Values.OrderByDescending(x => x.Count).Where((x, i) => i < 16 || Regex.IsMatch(x.Sample, "放回待派（|越界|转故障|经常收不到格码")).Select(x => $"\n  {x.Count,6} 次 {(x.Sample.Length > 210 ? x.Sample[..210] : x.Sample)}")));
         co.RequestStop();
         await gateway.DisposeAsync();
         await rt.DisposeAsync();
@@ -368,6 +399,104 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         if (s % 1200 == 600 && _fleet.Cars.Values.ElementAt(_rnd.Next(13)) is var c && !liftOf.ContainsKey(c.Cell)) { c.Faulty = true; _faultUntil[c.Id] = s + 240; }
         foreach (var (id, until) in _faultUntil.ToList())
             if (s >= until) { _fleet.Cars[id].Faulty = false; _faultUntil.Remove(id); }
+    }
+
+    private const int IdleGrantSteps = 30;
+    private readonly Dictionary<int, (string Mark, int Steps)> _idleGrant = [];
+    private int _idleGrants, _idleGrantMax;
+
+    /// <summary>内核放行了、车手上却没有指令（不算等提升机、故障、断线）：停满 15 秒记一次，打印内核和执行器各自的状态</summary>
+    private void WatchIdleGrants(SiteSnapshot ks, TcpVehicleGateway gateway)
+    {
+        foreach (var v in ks.Vehicles)
+        {
+            var car = _fleet.Cars[v.RmsId];
+            string mark = $"{v.RouteId} {v.ConfirmedStep}";
+            if (v.RouteId is null || v.GrantedStep <= v.ConfirmedStep || car.Cmd is not null || car.Lost || car.Faulty || gateway.View(v.RmsId)!.LiftId is not null) { _idleGrant.Remove(v.RmsId); continue; }
+            int n = _idleGrant.TryGetValue(v.RmsId, out var old) && old.Mark == mark ? old.Steps + 1 : 1;
+            _idleGrant[v.RmsId] = (mark, n);
+            _idleGrantMax = Math.Max(_idleGrantMax, n);
+            if (n != IdleGrantSteps || ++_idleGrants > 5) continue;
+            const BindingFlags all = BindingFlags.NonPublic | BindingFlags.Instance;
+            var exec = ((System.Collections.IDictionary)typeof(TcpVehicleGateway).GetField("_exec", all)!.GetValue(gateway)!)[v.RmsId]!;
+            string Field(string f) => $"{f}={exec.GetType().GetField(f, all)!.GetValue(exec) switch { Route r => $"{r.RouteId}/{r.LastStep}步", System.Collections.ICollection c => c.Count.ToString(), var x => x ?? "空" }}";
+            Console.WriteLine($"@放行不动 [{_clock.UtcNow:HH:mm:ss}] 车{v.RmsId} 在 {_codes.CodeOf(car.Cell)}，内核 {v}\n  执行器 "
+                + string.Join(" ", new[] { "_online", "_cell", "_route", "_done", "_pending", "_via", "_exec", "_permitted", "_cancelling", "_task", "_unsaved", "_asking", "_lastAskFull", "_stopping", "_recovered", "_service", "_invalidateRequestId", "_settleCell", "_settleCount", "_lift", "_liftResume", "_liftRiding", "_carFaulted" }.Select(Field)));
+            Dump(v.RmsId, -1, $"车{v.RmsId} 放行了不动", 3);
+        }
+    }
+
+    private readonly Dictionary<int, (string Mark, int Steps)> _queued = [];
+    private int _queuedStuck;
+
+    /// <summary>在排队等路、停着满 60 秒、又没有车挡着：打印内核里这台车排队的原因和重试情况</summary>
+    private void WatchQueued(SiteSnapshot ks, SiteRuntime rt)
+    {
+        foreach (var v in ks.Vehicles)
+        {
+            string mark = $"{v.PendingGoal} {v.LastConfirmed.CellIdx}";
+            if (v.PendingGoal is null || v.HoldBlocker is not null || _fleet.Cars[v.RmsId] is { Cmd: not null } or { Lost: true } or { Faulty: true }) { _queued.Remove(v.RmsId); continue; }
+            int n = _queued.TryGetValue(v.RmsId, out var old) && old.Mark == mark ? old.Steps + 1 : 1;
+            _queued[v.RmsId] = (mark, n);
+            if (n != 120 || ++_queuedStuck > 5) continue;
+            const BindingFlags all = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance;
+            var car = ((System.Collections.IDictionary)typeof(SiteRuntime).GetField("_vehicles", all)!.GetValue(rt)!)[v.RmsId]!;
+            string Get(string name) => $"{name}={(car.GetType().GetField(name, all)?.GetValue(car) ?? car.GetType().GetProperty(name, all)?.GetValue(car)) switch { Route r => $"{r.RouteId}/{r.LastStep}步", var x => x ?? "空" }}";
+            Console.WriteLine($"@排队不动 [{_clock.UtcNow:HH:mm:ss}] 车{v.RmsId} 在 {_codes.CodeOf(v.LastConfirmed.CellIdx)} 去 {_codes.CodeOf(v.PendingGoal.Value)}，第 {ks.NowTick} 拍 "
+                + string.Join(" ", new[] { "Pending", "NextRetryTick", "LastTrialTick", "RetryOwed", "Route", "ConfirmedStep", "GrantedStep", "Residual", "State", "Load", "Freeze", "IsClosing", "CancelRequested", "AwaitsIdle", "PendingReeval", "PendingCause", "PlanningInFlightCount", "Continuation" }.Select(Get)));
+            foreach (var u in ks.Vehicles.Where(u => u.RmsId != v.RmsId && u.LastConfirmed.Layer == v.LastConfirmed.Layer)) Console.WriteLine($"    同层 车{u.RmsId} 在 {_codes.CodeOf(u.LastConfirmed.CellIdx)} {u.State} 停滞{u.Stalled} 路线 {u.RouteId} {u.ConfirmedStep}/{u.GrantedStep} 占 {string.Join(" ", u.OccupiedCells.Select(c => _codes.CodeOf(c)))}");
+        }
+    }
+
+    private readonly Dictionary<int, (string Mark, int Steps)> _silent = [];
+    private int _silentStops, _silentIdle, _unnamedSteps;
+    private readonly Dictionary<string, List<int>> _putBacks = [];   // 作业 → 依次在哪些车上被放回
+    private readonly Dictionary<string, int> _evadesOf = [];         // 行走请求 → 临时让过几次路
+
+    /// <summary>车有地方要去、却停着满 20 秒（不算故障、断线、换层、取消中）：任务上应该写着在等什么</summary>
+    private void WatchHints(SiteSnapshot ks, InMemoryJobStore store, DispatchCoordinator co, TcpVehicleGateway gateway)
+    {
+        var waits = co.WaitsSnapshot();
+        var jobs = store.All().Where(j => j.ClaimedBy is not null && JobRules.IsActive(j.Status) && j.Status is not (JobStatus.ManualRequired or JobStatus.Closing)).ToLookup(j => j.ClaimedBy!.Value);
+        foreach (var v in ks.Vehicles)
+        {
+            var car = _fleet.Cars[v.RmsId];
+            var j = jobs[v.RmsId].FirstOrDefault();
+            string mark = $"{j?.JobId} {v.LastConfirmed.CellIdx}";
+            if (j is null || (v.RouteId ?? (object?)v.PendingGoal ?? v.ContinuationGoal) is null || v.State is not (VehicleState.Idle or VehicleState.Working) || v.Closing || v.CancelPending
+                || car.Cmd is not null || car.Lost || car.Faulty || gateway.View(v.RmsId)!.LiftId is not null) { _silent.Remove(v.RmsId); continue; }
+            int n = _silent.TryGetValue(v.RmsId, out var old) && old.Mark == mark ? old.Steps + 1 : 1;
+            _silent[v.RmsId] = (mark, n);
+            var w = waits.GetValueOrDefault(j.JobId) ?? co.CarWaitsSnapshot().GetValueOrDefault(v.RmsId);
+            if (w is { Code: TaskWait.TrafficQueue }) _unnamedSteps++;
+            if (n != 40 || w is not null) continue;
+            if (j.Kind != IntentKind.Transport) { _silentIdle++; continue; }
+            if (++_silentStops > 5) continue;
+            Console.WriteLine($"@停着没提示 [{_clock.UtcNow:HH:mm:ss}] 车{v.RmsId} 在 {_codes.CodeOf(car.Cell)}，{j.JobId} {j.Status} 段{j.Segment} {_codes.CodeOf(j.Pickup.CellIdx)}→{_codes.CodeOf(j.Dropoff.CellIdx)}：{v}");
+        }
+    }
+
+    private readonly Dictionary<int, int> _back = [];   // 断线的车 → 第几步连回来
+
+    /// <summary>随机一次人工操作：和派车、充电、调车抢同一台车。规则同 KernelManualCommandHandler：有作业的车不能人工换层</summary>
+    private async Task ByHandAsync(DispatchCoordinator co, SiteRuntime rt, StrategySnapshotBuilder builder, int now)
+    {
+        int rms = 1001 + _hand.Next(13);
+        var snap = await builder.BuildAsync();
+        switch (_hand.Next(5))
+        {
+            case 0: Log($"人工去充电 {(await co.GoChargeAsync(rms)).Done}"); break;
+            case 1: case 2: Log($"人工结束充电 {(await co.EndChargeAsync(snap.Vehicles.FirstOrDefault(v => v.ActivePurpose == DispatchPurpose.Charging)?.RmsId ?? rms, now)).Done}"); break;
+            case 3:
+                var ch = snap.Chargers[_hand.Next(snap.Chargers.Count)];
+                var res = Resource.ChargingPoint(ch.CellIdx);
+                if (!ch.Healthy) await rt.ManualAsync(new ManualCommand.ReleaseResourceQuarantine(res));
+                else if (snap.Chargers.Count(c => !c.Healthy) < 3) Log($"人工停用充电位 {(await co.DisableChargerAsync(new ChargerConfig(ch.Code, ch.Layer, ch.CellIdx, ch.EntryAxis), () => rt.ManualAsync(new ManualCommand.QuarantineResource(res, "测试")), now, "测试")).Result?.Accepted}");
+                break;
+            case 4:
+                if (snap.Vehicles.First(v => v.RmsId == rms).ActiveClaimJobId is null && await co.LayerParkingGoalAsync(1 + _hand.Next(11)) is { } goal) Log($"人工换层 {(await rt.SubmitMoveAsync(MoveAdmission.Manual, rms, goal.CellIdx)).Accepted}");
+                break;
+        }
     }
 
     private async Task<string> Why(SiteRuntime rt, int id)

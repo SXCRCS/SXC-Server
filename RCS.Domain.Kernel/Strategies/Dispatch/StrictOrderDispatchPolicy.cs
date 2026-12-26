@@ -53,10 +53,26 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         // ---------- ① 作业准入（按作业键：优先级降序 → OrderTimeUtc 升序 → JobId）----------
         var endpoints = new EndpointOccupancy(snap);
         var capacity = new LayerCapacity(snap, _cfg.Layer);
-        // 不频繁换层（用户 2026-12-23 定）：单子那一层有车能干活，或者车一走本层就没车了，单都先等满 CrossLayerWaitSec 秒再跨层派
-        var able = snap.Vehicles.Where(v => Rules.DispatchEligibility.CanWork(v, EnergyEstimator.Of(v, snap, _cfg.Charging).SocPercent, _cfg.Charging)).GroupBy(Rules.DispatchEligibility.FinalLayer).ToDictionary(g => g.Key, g => g.Count());
-        bool Stays(StrategyJob j, StrategyVehicle v, IReadOnlyDictionary<int, int> able) => _cfg.Layer.CrossLayerWaitSec > 0 && v.Pose.Layer != j.Pickup.Layer && (snap.NowUtc - j.OrderTimeUtc).TotalSeconds < _cfg.Layer.CrossLayerWaitSec
-            && (able.GetValueOrDefault(j.Pickup.Layer) > 0 || able.GetValueOrDefault(v.Pose.Layer) <= 1);
+        // 什么时候从别的层叫车（用户 2026-12-24 定）：
+        // ① 本层有车，但都做不了这张单，马上叫：驮着货在等的车做不了它正在等的那一单（优先级是最高的，见 PassLead）
+        // ② 本层缺车已经连续满防抖时间才叫，那一层也要让得起（怎么算见 LayerShortage）；那一层只数不比这张单低的单，急单才叫得到车
+        // ③ 本层没车已经等得太久（NoCarWaitSeconds），那一层有 2 台以上车就叫一台，不算账
+        var working = Rules.DispatchEligibility.Able(snap, _cfg.Charging);
+        var able = working.GroupBy(Rules.DispatchEligibility.FinalLayer).ToDictionary(g => g.Key, g => g.Count());
+        var orders = LayerCapacity.Orders(snap);
+        var loads = snap.Jobs.Select(j => j.Priority).Distinct().ToDictionary(p => p, p => LayerCapacity.Orders(snap, p));
+        bool Stays(StrategyJob j, StrategyVehicle v, IReadOnlyDictionary<int, int> able)
+        {
+            int to = j.Pickup.Layer, from = v.Pose.Layer, cars = able.GetValueOrDefault(to);
+            if (from == to) return false;
+            // 本层原有的车（这一轮刚派过来的不在里面）都做不了这张单
+            var own = working.Where(x => Rules.DispatchEligibility.FinalLayer(x) == to).ToList();
+            bool awaited = j.Priority == int.MaxValue;
+            if ((awaited || own.Count > 0) && own.All(x => j.Barred?.Contains(x.RmsId) == true || awaited && x.Blocks.HasFlag(VehicleBlock.Holding))) return false;
+            int wanted = orders.GetValueOrDefault(to), others = able.GetValueOrDefault(from);
+            if (cars == 0 && others >= 2 && snap.NoCarLayers?.Contains(to) == true) return false;
+            return snap.ShortLayers?.Contains(to) != true || !LayerShortage.Short(wanted, cars) || !LayerShortage.Gives(loads[j.Priority].GetValueOrDefault(from), others, wanted, cars);
+        }
         var (ordered, last) = OrderJobs(snap, vehicles, energy, endpoints);
         if (d.InOutRatio is { } ratio) ordered = InOutTurn.Order(ordered, ratio, snap.InOut, last);
         var skipped = new List<SkippedJob>();
@@ -200,13 +216,14 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         {
             var cap = new LayerCapacity(snap, _cfg.Layer);
             var kept = new HashSet<(int Row, int Col)>();
+            var held = new HashSet<(int Row, int Col)>();   // 先不换层的：后面又有车换进换出，按最后的车数可能又不算了，这一对也要去掉，不然下次还选它，一直循环
             var over = new HashSet<int>();
             var staff = new Dictionary<int, int>(able);
             foreach (var (r, c) in assignment.OrderBy(x => x.Key))
             {
                 var layers = LayersOf(rows[r].Job);
                 if (cap.FullLayer(vehicles[c].RmsId, layers) is int full) { over.Add(full); rows[r].FullText = cap.Text(full); continue; }
-                if (Stays(rows[r].Job, vehicles[c], staff)) continue;
+                if (Stays(rows[r].Job, vehicles[c], staff)) { held.Add((r, c)); continue; }
                 cap.Enter(vehicles[c].RmsId, layers);
                 kept.Add((r, c));
                 if (vehicles[c].Pose.Layer == rows[r].Job.Dropoff.Layer) continue;
@@ -214,7 +231,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                 staff[rows[r].Job.Dropoff.Layer] = staff.GetValueOrDefault(rows[r].Job.Dropoff.Layer) + 1;
             }
             if (kept.Count == assignment.Count) return false;
-            edges.RemoveAll(e => !kept.Contains((e.Row, e.Col)) && Stays(rows[e.Row].Job, vehicles[e.Col], staff));
+            edges.RemoveAll(e => held.Contains((e.Row, e.Col)) || !kept.Contains((e.Row, e.Col)) && Stays(rows[e.Row].Job, vehicles[e.Col], staff));
             edges.RemoveAll(e => !kept.Contains((e.Row, e.Col)) && LayersOf(rows[e.Row].Job).Any(l => over.Contains(l) && vehicles[e.Col].Pose.Layer != l));
             return true;
         }
@@ -272,9 +289,8 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         job.Pickup.Layer == job.Dropoff.Layer ? new[] { job.Pickup.Layer } : new[] { job.Pickup.Layer, job.Dropoff.Layer };
 
     /// <summary>
-    /// 新作业的排队顺序：优先级降序 → 通道里有车在忙的往后放 → 下单时间升序 → JobId；Last = 往后放的单。
-    /// 层多车少时，严格按下单时间会让车做一单换一层，时间都花在提升机上。所以同优先级内，本层正好有车能做的单按原时间排，
-    /// 要别层的车过来做的单按晚下单 CrossLayerOrderDelaySec 秒排：车先做完本层的活再走，而别层的单最多被晚这么久的单插到前面，不会一直等。
+    /// 新作业的排队顺序：优先级降序 → 通道里有车在忙的往后放 → 缺车的层各一单 → 下单时间升序 → JobId；Last = 往后放的单。
+    /// 缺车已满防抖时间、又没有空车能做的层，拿一单排到最前面叫一台车过去，不然别的层一直忙，车一空就接本层的单，永远轮不到它；从哪一层叫见 Stays。
     /// 一层有几台能接单的车，就有几单算"本层能做"，起点通道里已有车在忙的最后才算：后到的车只能停在口上等。
     /// 通道在忙、本层又没有多余的车的，等别的单都派完再派，不让车闲着
     /// </summary>
@@ -284,17 +300,22 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
             .Where(j => j.Status == JobStatus.New && j.Segment == 1)   // 段2续派不是新作业，不重新指派
             .OrderByDescending(j => j.Priority).ThenBy(j => j.OrderTimeUtc).ThenBy(j => j.JobId, StringComparer.Ordinal)
             .ToList();
-        int delay = _cfg.Layer.AllowChangeLayer ? _cfg.Layer.CrossLayerOrderDelaySec : 0;
         var free = vehicles.GroupBy(v => v.Pose.Layer).ToDictionary(g => g.Key, g => g.ToList());
         var busy = snap.Lanes.Where(l => l.Busy).Select(l => l.LaneId).ToHashSet();
-        var at = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        var calling = (snap.ShortLayers ?? new HashSet<int>()).ToHashSet();   // 缺车、还没拿出一单来叫车的层
+        var called = new HashSet<string>(StringComparer.Ordinal);   // 拿出来叫车的单，排最前
         var last = new HashSet<string>(StringComparer.Ordinal);
         bool Can(StrategyJob j, StrategyVehicle v) => EdgeFilter(j, v, energy[v.RmsId]) is null && endpoints.Of(j.Pickup, j.Dropoff) is { Quarantined: false } held && held.Vehicles.All(r => r == v.RmsId);
         bool Take(StrategyJob j)
         {
             var own = j.PreconditionsMet && free.TryGetValue(j.Pickup.Layer, out var here) ? here.FirstOrDefault(v => Can(j, v)) : null;
-            at[j.JobId] = own is null ? j.OrderTimeUtc.AddSeconds(delay) : j.OrderTimeUtc;
-            return own is not null && free[j.Pickup.Layer].Remove(own);
+            if (own is not null)
+            {
+                calling.Remove(j.Pickup.Layer);   // 本层有空车，不用叫
+                return free[j.Pickup.Layer].Remove(own);
+            }
+            if (j.PreconditionsMet && endpoints.Of(j.Pickup, j.Dropoff) is { Quarantined: false, Vehicles.Count: 0 } && calling.Remove(j.Pickup.Layer)) called.Add(j.JobId);
+            return false;
         }
         var later = new List<StrategyJob>();
         foreach (var j in ordered)
@@ -303,7 +324,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
             else if (Take(j) && j.PickupLane is int entered) busy.Add(entered);   // 这一轮前面已有一单要进去
         }
         foreach (var j in later) if (!Take(j)) last.Add(j.JobId);
-        return (ordered.OrderByDescending(j => j.Priority).ThenBy(j => last.Contains(j.JobId)).ThenBy(j => at[j.JobId]).ThenBy(j => j.JobId, StringComparer.Ordinal).ToList(), last);
+        return (ordered.OrderByDescending(j => j.Priority).ThenBy(j => last.Contains(j.JobId)).ThenByDescending(j => called.Contains(j.JobId)).ToList(), last);   // 稳定排序，其余保持下单先后
     }
 
     private SkipReason? EdgeFilter(StrategyJob job, StrategyVehicle v, EnergyEstimator.Available e)
@@ -407,6 +428,15 @@ public static class ChargerReach
             .ThenBy(o => o.EtoWh)
             .ThenBy(o => o.Charger.Code, StringComparer.Ordinal)
             .ToList();
+    }
+
+    /// <summary>Options 一个都没有时是为什么：桩都停用（或本层没有、又不能换层）→ 桩上都有车 → 空桩所在的层车满了 → 开不过去</summary>
+    public static string WhyNone(StrategySnapshot snap, StrategyVehicle v, ChargingConfig c, LayerCapacity capacity, bool cross)
+    {
+        bool Near(ChargerView ch) => cross || ch.Layer == v.Pose.Layer;
+        var free = Usable(snap, c, v.RmsId).Where(Near).ToList();
+        return free.Count == 0 ? snap.Chargers.Any(ch => ch.Healthy && Near(ch)) ? TaskWait.ChargeFull : TaskWait.ChargeNone
+            : free.All(ch => capacity.FullLayer(v.RmsId, ch.Layer) is not null) ? TaskWait.ChargeLayerFull : TaskWait.ChargeNoPath;
     }
 
     public static double QueueWh(ChargerView ch, ChargingConfig c) =>

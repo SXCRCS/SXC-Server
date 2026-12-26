@@ -33,11 +33,15 @@ internal sealed class KernelIo(IKernelStore store, KernelConfig cfg, IClock cloc
     /// </summary>
     public async Task WaitStoreAsync(Task t, string what) {
         try { await BoundedWait.StoreAsync(t, what, _cfg.StoreTimeoutMs).ConfigureAwait(false); }
-        catch (KernelWriterFencedException ex) {
-            EnterFenced(ex, what);
+        catch (Exception ex) {
+            StoreFaults++;
+            if (ex is KernelWriterFencedException fenced) EnterFenced(fenced, what);
             throw;
         }
     }
+
+    /// <summary>同步落库出错的次数：做一件事前后比一下，就知道没办成是不是因为库</summary>
+    public long StoreFaults { get; private set; }
 
     /// <summary>带返回值的限时落库等待（LoadAsync / NextRouteSeqAsync / GetCommitVersionAsync 用），语义同 WaitStoreAsync</summary>
     public async Task<T> WaitStoreAsync<T>(Task<T> t, string what) {

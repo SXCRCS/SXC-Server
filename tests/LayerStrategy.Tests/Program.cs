@@ -7,6 +7,7 @@ using Kean.Domain.Kernel.Strategies.Dispatch;
 using Kean.Domain.Kernel.Adapters;
 using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Runtime;
+using Kean.Domain.Kernel.Strategies.Rules;
 using Kean.Domain.Kernel.Strategies.Trial;
 using Kean.Infrastructure.Connection.Kernel.FourWay;
 
@@ -17,7 +18,15 @@ static void Check(bool ok, string what)
 }
 
 if (args is ["dispatch"]) { DispatchTests.Run(Check); return; }   // 只跑派车这一组
+if (args is ["canwork"]) { await KernelTests.CanWorkAsync(Check); return; }   // 只跑“本层有没有车能干活”
+if (args is ["fault"]) { foreach (var run in KernelTests.FaultAlarmCases(Check)) try { await run(); } catch (InvalidOperationException ex) { Console.WriteLine(ex.Message); } return; }   // 只跑“连续出错报警”
+if (args is ["retry"]) { try { await KernelTests.RetryAsync(Check); } catch (InvalidOperationException ex) { Console.WriteLine(ex.Message); } return; }   // 只跑“排队的行走请求会不会漏算”
 if (args is ["standoff"]) { await StandoffTests.RunAsync(Check); return; }   // 只跑提升机口这一组
+if (args is ["yield"]) { await EvasionTests.CannotYieldAsync(Check); return; }   // 只跑“空闲车让不开时怎么提示”
+if (args is ["charging"]) { foreach (var run in KernelTests.ChargingCases(Check).Append(() => EvasionTests.YieldFaultAsync(Check)).Append(() => { EvasionTests.Swap(Check); return Task.CompletedTask; })) try { await run(); } catch (InvalidOperationException ex) { Console.WriteLine(ex.Message); } return; }   // 只跑充电、让位、调车互相影响这一组
+if (args is ["jam"]) { foreach (var run in EvasionTests.JamCases(Check)) try { await run(); } catch (InvalidOperationException ex) { Console.WriteLine(ex.Message); } return; }   // 只跑“堵车时库出错、断线、没有路”这一组
+if (args is ["isolate"]) { foreach (var run in EvasionTests.IsolationCases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 异常冲出来了：" + ex.Message); } return; }   // 只跑“一台车、一张单出错不带累别的”这一组
+if (args is ["scan"]) { foreach (var run in EvasionTests.ScanCases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 异常冲出来了：" + ex); } return; }   // 只跑“漏扫、误读、短暂离线”这一组
 if (args is ["evasion"]) { await EvasionTests.RunAsync(Check); return; }   // 只跑避让这一组
 // 卡住测试：random 起始种子 结束种子 每层几台车 拍数 载货比例，数有几组卡住
 if (args is ["random", ..])
@@ -34,9 +43,10 @@ var t0 = new DateTime(2026, 12, 18, 0, 0, 0, DateTimeKind.Utc);
 // ---------- 每层车数口径 ----------
 {
     var snap = World.Snap(t0, [World.Car(1, 1), World.Car(2, 1) with { HeadingLayers = [2] }, World.Car(3, 2) with { State = VehicleState.Offline },
+        World.Car(5, 2) with { State = VehicleState.Fault }, World.Car(6, 2) with { State = VehicleState.Maintenance },
         World.Car(4, 3) with { State = VehicleState.Unregistered }], []);
-    var cap = new LayerCapacity(snap, new LayerConfig(MaxVehicles: new Dictionary<int, int> { [1] = 2, [2] = 3, [3] = 1 }));
-    Check(cap.Count(1) == 2 && cap.Count(2) == 2, "正在换层过来的车算进目标层，离开前仍算在原层，离线车也算");
+    var cap = new LayerCapacity(snap, new LayerConfig(MaxVehicles: new Dictionary<int, int> { [1] = 2, [2] = 4, [3] = 1 }));
+    Check(cap.Count(1) == 2 && cap.Count(2) == 3, "正在换层过来的车算进目标层，离开前仍算在原层；故障的、离线的也算，禁用的不算");
     Check(cap.Count(3) == 0 && cap.Room(3) == 1, "没登记的车不算");
     Check(cap.FullLayer(9, 1) == 1 && cap.FullLayer(9, 2) is null && cap.FullLayer(9, 4) is null, "到上限的层不能进；没写上限的层不限");
     Check(cap.FullLayer(1, 1) is null && cap.FullLayer(2, 2) is null, "已经算在该层里的车不重复要名额");
@@ -57,7 +67,7 @@ var t0 = new DateTime(2026, 12, 18, 0, 0, 0, DateTimeKind.Utc);
 }
 
 // ---------- 派车 ----------
-LayerConfig Layers(Dictionary<int, int>? caps = null, int delay = 0) => new(AllowChangeLayer: true, MaxVehicles: caps, CrossLayerOrderDelaySec: delay);
+LayerConfig Layers(Dictionary<int, int>? caps = null) => new(AllowChangeLayer: true, MaxVehicles: caps);
 AssignmentResult Assign(LayerConfig lc, IReadOnlyList<StrategyVehicle> cars, IReadOnlyList<StrategyJob> jobs)
 {
     var cfg = StrategyConfig.Default() with { Layer = lc };
@@ -66,12 +76,13 @@ AssignmentResult Assign(LayerConfig lc, IReadOnlyList<StrategyVehicle> cars, IRe
 }
 string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => a.JobId, StringComparer.Ordinal).Select(a => $"{a.JobId}:{a.RmsId}"));
 {
-    StrategyJob[] jobs = [World.Job("A", 2, t0), World.Job("B", 2, t0.AddSeconds(1)), World.Job("C", 2, t0.AddSeconds(2))];
+    // 10 张单：两台车做还太多，要叫第三台
+    StrategyJob[] jobs = [.. "ABCDEFGHIJ".Select((c, i) => World.Job(c.ToString(), 2, t0.AddSeconds(i)))];
     StrategyVehicle[] cars = [World.Car(1, 1), World.Car(2, 1), World.Car(3, 3)];
     Check(Assign(Layers(), cars, jobs).Assignments.Count == 3, "没设上限：三台车都去第 2 层");
     var r = Assign(Layers(new() { [2] = 2 }), cars, jobs);
     Check(r.Assignments.Count == 2 && r.Assignments.All(a => a.JobId is "A" or "B"), "上限 2：同一轮只放 2 台进去，先下单的先派");
-    Check(r.Skipped.Single() is { JobId: "C", Reason: SkipReason.LayerFull, Detail: { } d } && d.Contains("上限 2"), "没派的单写明该层已满");
+    Check(r.Skipped.Single(s => s.JobId == "C") is { Reason: SkipReason.LayerFull, Detail: { } d } && d.Contains("上限 2"), "没派的单写明该层已满");
 
     var busy = World.Car(4, 2) with { State = VehicleState.Working, RouteId = "r", ActiveClaimJobId = "X" };
     r = Assign(Layers(new() { [2] = 1 }), [.. cars, busy], jobs);
@@ -94,18 +105,16 @@ string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => 
 {
     // 车在第 3 层；最早的单在第 8 层，第 3 层还有晚 1 分钟的单
     StrategyJob[] jobs = [World.Job("far", 8, t0), World.Job("near1", 3, t0.AddSeconds(60)), World.Job("near2", 3, t0.AddSeconds(70))];
-    Check(Pairs(Assign(Layers(), [World.Car(1, 3)], jobs)) == "far:1", "延后 0：严格按下单时间，车跑去第 8 层");
-    Check(Pairs(Assign(Layers(delay: 300), [World.Car(1, 3)], jobs)) == "near1:1", "延后 300 秒：先做完本层的单");
-    Check(Pairs(Assign(Layers(delay: 30), [World.Car(1, 3)], jobs)) == "far:1", "别层的单早出延后时间以上：照样先做，不会一直等");
-    Check(Pairs(Assign(Layers(delay: 300), [World.Car(1, 3), World.Car(2, 5)], jobs)) == "far:2 near1:1",
+    Check(Pairs(Assign(Layers(), [World.Car(1, 3)], jobs)) == "near1:1", "本层只有 1 台车又有单：先做本层的单，不管别层的单早多少");
+    Check(Pairs(Assign(Layers(), [World.Car(1, 3), World.Car(2, 5)], jobs)) == "far:2 near1:1",
         "两台车：本层的车做本层，别层的车去最早的那单，不会都挤在第 3 层");
     StrategyJob[] urgent = [World.Job("near", 3, t0), World.Job("urgent", 8, t0.AddSeconds(60)) with { Priority = 5 }];
-    Check(Pairs(Assign(Layers(delay: 300), [World.Car(1, 3)], urgent)) == "urgent:1", "高优先级的单不受本层优先影响");
+    Check(Pairs(Assign(Layers(), [World.Car(1, 3)], urgent)) == "urgent:1", "高优先级的单不受本层优先影响");
 }
 
 {
     // 排在最前面的 300 单都在满了的第 2 层，后面一单在第 1 层：照样派得出去
-    var full = World.Car(9, 2) with { State = VehicleState.Offline };
+    var full = World.Car(9, 2) with { State = VehicleState.Fault };
     StrategyJob[] jobs = [.. Enumerable.Range(0, 300).Select(i => World.Job($"A{i:D3}", 2, t0.AddSeconds(i))), World.Job("Z", 1, t0.AddSeconds(600))];
     Check(Pairs(Assign(Layers(new() { [2] = 1 }), [World.Car(1, 1), full], jobs)) == "Z:1", "前面 300 单都派不了时，排在后面的单仍能派出");
 }
@@ -131,12 +140,20 @@ string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => 
         var cfg = StrategyConfig.Default() with { Layer = Layers(caps), Charging = charging };
         return new DefaultChargingPolicy(cfg).Advise(World.Snap(t0, cars, []) with { Chargers = chargers }, new FakePlanner(), ChargingMemory.Empty);
     }
-    var other = World.Car(2, 2) with { State = VehicleState.Offline };
+    var other = World.Car(2, 2) with { State = VehicleState.Fault };
     Check(Charge(null, low, other).Any(a => a is { RmsId: 1, ChargerCode: "C2", Level: ChargingLevel.MustCharge }), "没设上限：低电量车可跨层充电");
     StrategyVehicle Soc(double soc) => low with { Energy = new EnergySample(soc, t0, 1) };
     Check(Charge(null, Soc(15), other).Any(a => a is { RmsId: 1, ChargerCode: "C2", Level: ChargingLevel.MustCharge }), "电量低于 20%：照样自动派去充电");
     Check(Charge(null, Soc(4), other).Single(a => a.RmsId == 1) is { Level: ChargingLevel.EnergyRisk, ChargerCode: null }, "电量低于关机保护线：只告警，等人工");
     Check(Charge(new() { [2] = 1 }, low, other).Single(a => a.RmsId == 1).Level == ChargingLevel.Unreachable, "目标层已满：不跨层充电，告警");
+    // 没有能去的桩：写明是哪一种；电量够干活（60%）的车本来就不用急着充，不提示
+    string? Hint(ChargerView at, double soc, Dictionary<int, int>? caps = null) { chargers = [at]; return Charge(caps, Soc(soc), other).SingleOrDefault(a => a.RmsId == 1)?.Hint; }
+    ChargerView There(int layer = 2, bool healthy = true, int? by = null) => new("C2", layer, 0, TravelAxis.Cross, healthy, by, by is null ? 0 : 1);
+    Check(Hint(There(), 25, new() { [2] = 1 }) == TaskWait.ChargeLayerFull, "没有能去的充电位：提示那一层车满了");
+    Check(Hint(There(healthy: false), 25) == TaskWait.ChargeNone, "没有能去的充电位：提示充电位都停用了");
+    Check(Hint(There(by: 2), 25) == TaskWait.ChargeFull, "没有能去的充电位：提示充电位上都有车");
+    Check(Hint(There(by: 2), 59) == TaskWait.ChargeFull && Hint(There(1, by: 2), 61) is null, "电量到了 60%：能干活，不提示没有充电位");
+    Check(Hint(There(), 25) is null, "有能去的充电位：不提示");
 }
 
 // ---------- 自动调车 ----------
@@ -171,8 +188,20 @@ string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => 
     Check(At(120, four, three, 1).Advices.Count == 1, "途中 1 台时只再发 1 台");
 
     (p, m) = New(Auto(new() { [3] = 0, [4] = 1 }));
-    At(0, [.. four, C(9, 4, t0) with { State = VehicleState.Offline }], three);
-    Check(Moves(At(100, [.. four, C(9, 4, t0) with { State = VehicleState.Offline }], three)).EndsWith(">6"), "到上限的层不调车，只去还有名额的层");
+    At(0, [.. four, C(9, 4, t0) with { State = VehicleState.Fault }], three);
+    Check(Moves(At(100, [.. four, C(9, 4, t0) with { State = VehicleState.Fault }], three)).EndsWith(">6"), "到上限的层不调车，只去还有名额的层");
+    // 断线的车还停在那一层，占着名额（用户 2026-12-25 定）；要让出来就把它禁用
+    foreach (var (gone, takes) in new[] { (VehicleState.Offline, true), (VehicleState.Maintenance, false) })
+    {
+        (p, m) = New(Auto(new() { [3] = 0, [4] = 1 }));
+        At(0, [.. four, C(9, 4, t0) with { State = gone }], three);
+        Check(Moves(At(100, [.. four, C(9, 4, t0) with { State = gone }], three)).Contains(">4") != takes, $"{gone} 的车{(takes ? "照样占名额：不再调车过去" : "不占名额：照样能调一台过去")}");
+    }
+    // 本层 2 台车都堵在半路（有路线、走不动、暂时干不了活），单子再多也不超过上限 2
+    StrategyVehicle Jam(int id) => C(id, 4, t0) with { State = VehicleState.Working, RouteId = "R" + id, Blocks = VehicleBlock.ManualRequired };
+    (p, m) = New(Auto(new() { [3] = 0, [4] = 2 }));
+    At(0, [.. four, Jam(9), Jam(10)], three);
+    Check(Moves(At(100, [.. four, Jam(9), Jam(10)], three)).EndsWith(">6"), "本层的车都堵着：照样算本层的车，到了上限不再调车过去");
 
     (p, m) = New(Auto());
     StrategyVehicle[] one = [C(1, 1, t0)];
@@ -212,6 +241,24 @@ string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => 
         Check(Moves(At(200, gone, [])) == "2:4>1", "原来的车离开后再补车");
     }
 
+    // 和派车同一条账（LayerShortage）
+    string Called(int orders, params StrategyVehicle[] cars)
+    {
+        (p, m) = New(Auto());
+        StrategyJob[] jobs = [.. Enumerable.Range(0, orders).Select(i => Blocked($"x{i}", 5))];
+        At(0, cars, jobs);
+        return Moves(At(100, cars, jobs));
+    }
+    Check(Called(1, four).EndsWith(">5") && Called(2, four).Split(' ') is [var single] && single.EndsWith(">5"), "没车的层有 1 张或 2 张单：只调 1 台");
+    Check(Called(2, [.. four[..3], Moving(4, 1, 5)]) == "" && Called(2, [.. four[..3], C(4, 5, t0)]) == "", "没车的层有 2 张单，派车已经叫了 1 台（在路上或已经到了）：自动调车不再调第 2 台");
+    Check(Called(4, [.. four[..3], Moving(4, 1, 5)]).EndsWith(">5"), "有 4 张单、已经叫了 1 台：还缺，再调 1 台");
+    Check(Called(4, [.. four[..2], Moving(3, 1, 5), Moving(4, 1, 5)]) == "" && Called(9, [.. four[..2], Moving(3, 1, 5), Moving(4, 1, 5)]) == "", "4 张或 9 张单、已经有 2 台：不再调");
+    (p, m) = New(Auto());
+    StrategyVehicle[] shared = [C(1, 1, t0), C(2, 2, t0), C(3, 2, t0), C(4, 5, t0)];
+    StrategyJob[] uneven = [Blocked("a", 2), Blocked("b", 2), .. Enumerable.Range(0, 8).Select(i => Blocked($"y{i}", 5))];
+    At(0, shared, uneven);
+    Check(Moves(At(100, shared, uneven)) is "2:2>5" or "3:2>5", "都有单但差得多：从每台车摊的单少的层调 1 台去单多的层，保留车层只剩 1 台的不动");
+
     // 没有任务时只补保留车层，不乱调
     (p, m) = New(Auto());
     StrategyVehicle[] away = [C(1, 4, t0), C(2, 5, t0)];
@@ -230,8 +277,10 @@ string Pairs(AssignmentResult r) => string.Join(" ", r.Assignments.OrderBy(a => 
     Check(Moves(At(340, [C(1, 1, t0), C(2, 3, t0)], [Blocked("a", 6)])) == "2:3>6", "停够后可以调走");
 }
 
+if (args is ["lane"]) { await EvasionTests.TwoInLaneAsync(Check); await EvasionTests.OneByOneAsync(Check); return; }   // 只跑一条通道两台车这一组
 await ConfigTests.RunAsync(Check);
 DispatchTests.Run(Check);
+await KernelTests.CanWorkAsync(Check);
 await KernelTests.RunAsync(Check);
 await StandoffTests.RunAsync(Check);
 await EvasionTests.RunAsync(Check);

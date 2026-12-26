@@ -15,6 +15,13 @@ static void Check(bool ok, string what)
     Console.WriteLine("通过 " + what);
 }
 
+if (args is ["ports"]) { await PickupTests.PortsAsync(Check); return; }   // 只跑站台这一组
+if (args is ["walk"]) { await PickupTests.WalkAsync(Check); await PickupTests.SwitchTwiceAsync(Check); return; }   // 只跑行走指令丢失、换路线这一组
+if (args is ["lane"]) { await PickupTests.LaneAsync(Check); return; }   // 只跑通道这一组
+if (args is ["cancel"]) { await PickupTests.CancelAsync(Check); return; }   // 只跑取消这一组
+if (args is ["crash"]) { await PickupTests.CrashAfterFinishAsync(Check); return; }   // 只跑“放完货断电重启”
+if (args is ["faults", var first, var many, var rate]) { await PickupTests.FaultsAsync(Check, int.Parse(first), int.Parse(many), double.Parse(rate)); return; }   // 随机故障：起始种子 个数 出错概率
+
 // ---------- 取货 / 放货的货位判据 ----------
 VehicleView Car(LoadState load, bool idle, bool? carrying) =>
     new(1, "m", VehicleState.Idle, new Pose(0, 0, TravelAxis.Main), null, -1, -1, [0], null, 0, 0, Load: load, IdleConfirmed: idle, Carrying: carrying);
@@ -110,7 +117,9 @@ await PickupTests.CancelAsync(Check);
 await PickupTests.RunAsync(Check);
 await PickupTests.LaneAsync(Check);
 await PickupTests.PortsAsync(Check);
+await PickupTests.WalkAsync(Check);
 await PickupTests.SwitchTwiceAsync(Check);
+await PickupTests.FaultsAsync(Check, 1, 16, 0.3);
 PortTests.Run(Check);
 await RouteRestoreTests.Run(Check);
 await LaneTests.RunAsync(Check);

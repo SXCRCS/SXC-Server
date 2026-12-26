@@ -72,14 +72,11 @@ namespace Kean.Domain.Kernel
         /// <summary>电量达到工作电量时，空闲多少秒后去充</summary>
         public double IdleWaitHighSec { get; set; } = 60;
 
-        /// <summary>正常充完多少次后，下一次强制充到 100% 才能工作（被任务叫走的不计次）；0 = 不强制</summary>
+        /// <summary>正常充完多少次都没到 100%，下一次强制充到 100% 才能工作，只强制这一次，充到 100% 次数清零（被任务叫走的不计次）；0 = 不强制</summary>
         public int ForceFullEvery { get; set; } = 10;
 
         /// <summary>充电评估周期（秒），独立于派车</summary>
         public double EvalPeriodSeconds { get; set; } = 5;
-
-        /// <summary>充电中电量多少分钟没变化就告警；0 = 不告警</summary>
-        public double StallAlarmMinutes { get; set; } = 15;
 
         /// <summary>换桩（本层没有空桩时）：来车低于低电量保护线，桩上的车到这个电量（%）就让出来</summary>
         public double SwapUrgentSoc { get; set; } = 45;
@@ -107,7 +104,7 @@ namespace Kean.Domain.Kernel
         public int CooldownTicks { get; set; } = 60;
     }
 
-    /// <summary>换层参数（Kernel:Layer 节）：每层车数上限、派车时本层任务优先、自动调车。改完重启内核生效</summary>
+    /// <summary>换层参数（Kernel:Layer 节）：每层车数上限、什么时候从别的层叫车、自动调车。改完重启内核生效</summary>
     public sealed class LayerOptions
     {
         /// <summary>没单独写上限的层最多几台车；0 = 不限（不要用：单子先下的那一层会把车全叫过去，别的层没车干活）。调高只在单子集中在一两层时有好处，单子分散时反而少做，见 docs/审查/避让和路线评审.md 第 6 节第 8 条</summary>
@@ -116,16 +113,13 @@ namespace Kean.Domain.Kernel
         /// <summary>每层最多几台车：层号 → 台数，如 { "1": 3, "2": 2 }；没写的层按 DefaultMaxVehicles。派车、跨层充电、自动调车都不超过它，人工换层不受限</summary>
         public Dictionary<string, int> MaxVehicles { get; set; } = new();
 
-        /// <summary>要别层的车过来做的单，派车排序时按晚下单这么多秒算（只在同优先级内），让车先做完本层的活再换层；0 = 严格按下单时间</summary>
-        public int CrossLayerOrderDelaySec { get; set; } = 600;
-
-        /// <summary>不频繁换层：单子那一层有车能干活（含正在过去的），或者车一走本层就没车了，单都先等满这么多秒，还没派出去才跨层派。0 = 不限制，换层会很频繁</summary>
-        public int CrossLayerWaitSec { get; set; } = 300;
+        /// <summary>一层有单没车，连续这么久还没等到车，就从有 2 台以上车的层叫一台，不管那边忙不忙；不能小于 DebounceSeconds</summary>
+        public int NoCarWaitSeconds { get; set; } = 600;
 
         /// <summary>自动调车的评估周期（秒）</summary>
         public int EvalPeriodSeconds { get; set; } = 20;
 
-        /// <summary>防抖：某层连续缺车多少秒才调车过去</summary>
+        /// <summary>防抖：某层连续缺车这么久，才从别的层叫车（派车跨层叫车、自动调车共用）</summary>
         public int DebounceSeconds { get; set; } = 60;
 
         /// <summary>车到一层后至少停留多少秒才会被自动调走（派车不受限）</summary>
@@ -156,8 +150,8 @@ namespace Kean.Domain.Kernel
         /// <summary>驮着货等的车挡住别的任务时，来车少等的秒数比它来回多跑的秒数多出这么多，才让它走开</summary>
         public double YieldGainSeconds { get; set; } = 10;
 
-        /// <summary>同一层出入库都有活时按份额轮流派车，"入库:出库"，如 "1:1"、"2:1"；只有一边有活时全给它。空 = 只按下单先后</summary>
-        public string InOutRatio { get; set; } = "1:1";
+        /// <summary>同一层入库、出库、移库都有活时按份额轮流派车，"入库:出库:移库"，如 "1:1:1"、"2:1:1"；没活的那种不留车。只写两项 = 移库不参与。空 = 只按下单先后</summary>
+        public string InOutRatio { get; set; } = "1:1:1";
     }
 
     /// <summary>

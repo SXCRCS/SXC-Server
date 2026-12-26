@@ -100,4 +100,6 @@ public sealed class ChargeItem
     public string? EndAt { get; set; }
     public int? StartSoc { get; set; }
     public int? EndSoc { get; set; }
+    /// <summary>Finished 正常充完 / Interrupted 中途结束（被叫走、换桩、人工结束、取消、自己开走）/ Charging 还在充</summary>
+    public string? Result { get; set; }
 }

@@ -28,13 +28,14 @@ public sealed class TelemetryStore
     private readonly object _lock = new();
     private readonly Dictionary<int, EnergySample> _latest = new();
 
-    public bool Report(int rmsId, double socPercent, DateTime sampleUtc, long sequence)
+    /// <param name="charging">车自己报的是不是在充电，null = 没报</param>
+    public bool Report(int rmsId, double socPercent, DateTime sampleUtc, long sequence, bool? charging = null)
     {
         if (double.IsNaN(socPercent) || socPercent < 0 || socPercent > 100) return false;
         lock (_lock)
         {
             if (_latest.TryGetValue(rmsId, out var old) && (sequence <= old.Sequence || sampleUtc < old.SampleUtc)) return false;
-            _latest[rmsId] = new EnergySample(socPercent, sampleUtc, sequence);
+            _latest[rmsId] = new EnergySample(socPercent, sampleUtc, sequence, charging);
             return true;
         }
     }
@@ -83,7 +84,10 @@ public sealed class StrategySnapshotBuilder
     }
 
     /// <summary>该车最近一次上报的电量（%），没有上报为 null</summary>
-    public double? SocOf(int rmsId) => _telemetry.Latest(rmsId)?.SocPercent;
+    public double? SocOf(int rmsId) => EnergyOf(rmsId)?.SocPercent;
+
+    /// <summary>该车最近一次上报的电量和是不是在充电，没有上报为 null</summary>
+    public EnergySample? EnergyOf(int rmsId) => _telemetry.Latest(rmsId);
 
     /// <summary>对内核取一次只读快照（执行器每拍只取一次，置脏签名 / 对账 / 组合共用）</summary>
     public Task<SiteSnapshot> CaptureAsync() => _kernel.QueryAsync();
@@ -125,10 +129,11 @@ public sealed class StrategySnapshotBuilder
 
             // 不可派标记唯一映射（DispatchUnknown 取独立标志、CancelPending 置取消位、待终点确认单独成位）
             var blocks = DispatchEligibility.Blocks(v, ks.RunState);
-            // 车上有货，或托板升着却没检测到货（派去取货车会报异常）：不派新任务。刚取到货、还没重新报空闲时按载货状态算
-            if (v is { IdleConfirmed: true, Carrying: not false } or { UnknownGoods: true } or { State: VehicleState.Idle, IdleConfirmed: false, Load: LoadState.Loaded }) blocks |= VehicleBlock.ManualRequired;
-
             activeByVehicle.TryGetValue(v.RmsId, out var claim);
+            // 车上有货，或托板升着却没检测到货（派去取货车会报异常）：不派新任务。刚取到货、还没重新报空闲时按载货状态算。
+            // 载着自己那一单的货不算（刚停稳、马上要放）：有作业本来就不派新单，标了反而当成本层没车，会马上从别层叫车
+            bool ownGoods = claim is { Kind: IntentKind.Transport, Status: not JobStatus.ManualRequired };
+            if (v.UnknownGoods || !ownGoods && v is { IdleConfirmed: true, Carrying: not false } or { State: VehicleState.Idle, IdleConfirmed: false, Load: LoadState.Loaded }) blocks |= VehicleBlock.ManualRequired;
             DispatchPurpose? purpose = claim is null ? null : claim.Kind switch
             {
                 IntentKind.Charging => DispatchPurpose.Charging,
@@ -197,12 +202,15 @@ public sealed class StrategySnapshotBuilder
             }
         }
 
-        var blocked = ks.Leases.Where(l => l.Status == LeaseStatus.Quarantined && l.Resource.Kind == ResourceKind.Cell)
-            .Select(l => l.Resource.CellIdx).Distinct().OrderBy(c => c).ToList();
+        // 隔离的格，加上停用的提升机、充电位占的格：内核算路时都不让进，试算要一样，不然派出去才发现没有路
+        var closed = ks.Leases.Where(l => l.Status == LeaseStatus.Quarantined).Select(l => l.Resource).ToHashSet();
+        var blocked = closed.Where(r => r.Kind == ResourceKind.Cell).Select(r => r.CellIdx)
+            .Concat((_map.Facilities ?? []).Where(f => closed.Contains(new Resource(f.Kind, -1, -1, f.Id))).SelectMany(f => f.Cells).Where(c => _map.HasLayer(c.Layer)).Select(c => _map.GlobalOf(c.Layer, c.CellIdx)))
+            .Distinct().OrderBy(c => c).ToList();
 
         var strategyJobs = jobs.Where(j => j.Kind == IntentKind.Transport && j.Status != JobStatus.Completed && j.Status != JobStatus.Cancelled)
             .Select(j => new StrategyJob(j.JobId, j.Segment, j.Pickup, j.Dropoff, j.Priority, j.OrderTimeUtc, j.Version, j.Status,
-                j.PreconditionsMet, FlowOf(j), _laneOf.TryGetValue(j.Pickup.CellIdx, out int at) ? at : null))
+                j.PreconditionsMet, InOutTurn.FlowOf(_map, j.Pickup.CellIdx, j.Dropoff.CellIdx), _laneOf.TryGetValue(j.Pickup.CellIdx, out int at) ? at : null))
             .ToList();
 
         // ---- 充电位：物理占用者优先，其次按认领先后排队 ----
@@ -246,11 +254,4 @@ public sealed class StrategySnapshotBuilder
             if (!lane.Cells.Contains(rv.Route.Poses[s].CellIdx)) return true;
         return false;
     }
-
-    private JobFlow FlowOf(JobRecord j) => (PortGate.IsPort(_map, j.Pickup.CellIdx), PortGate.IsPort(_map, j.Dropoff.CellIdx)) switch
-    {
-        (true, false) => JobFlow.In,
-        (false, true) => JobFlow.Out,
-        _ => JobFlow.Other,
-    };
 }

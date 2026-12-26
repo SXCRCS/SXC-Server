@@ -31,6 +31,16 @@ static class RestartTests
             check(w.Plc.Text == "取车1,写5,送车2,写6", $"重启对照：PLC 命令顺序正确（{w.Plc.Text}）");
         }
 
+        // 换层途中每条指令写库都先失败一次（一半其实写进去了）：重试后做完，不停在轿厢里
+        foreach (bool late in new[] { false, true })
+            await using (var w = await World.NewAsync())
+            {
+                w.FailTasksOnce(late);
+                await w.SubmitAsync();
+                check(await w.Until(() => w.Arrived), $"换层途中指令写库先失败一次（{(late ? "其实写进了" : "没写进")}）：重试后换层做完，不停在轿厢里" + w.Why());
+                check(w.Plc.Text == "取车1,写5,送车2,写6", $"换层途中指令写库先失败一次：PLC 命令没有多写（{w.Plc.Text}）");
+            }
+
         // 等提升机很久：不算停滞、不报空闲（报了空闲内核会取消任务并放掉提升机），到位后接着做完
         await using (var w = await World.NewAsync())
         {
@@ -139,6 +149,12 @@ static class RestartTests
             await w.Steps(8);
             await w.SubmitAsync(requestId: "REQ-2");
             check(await w.Until(() => w.Arrived) && w.Plc.Text == "取车1,取车2,写5,送车3,写6", $"任务号：重启后不和提升机现在报的 1 重复（{w.Plc.Text}）" + w.Why());
+        }
+
+        await using (var w = await World.NewAsync())
+        {
+            string told = await w.ChargingReportsAsync(2, World.G(2, 6), VehicleRunState.Ready, VehicleRunState.Ready, VehicleRunState.Charging, VehicleRunState.Charging, VehicleRunState.Unknown, VehicleRunState.Ready);
+            check(told == "说不清 False True 说不清 False", $"车报的“充电中”随遥测马上传给内核（{told}）");
         }
 
         // 人删残留的换层组：提升机正给别的车用，不能写 6 解锁；也不能连累这台车正在走的别的路线
@@ -317,6 +333,8 @@ static class RestartTests
         public static async Task<World> NewAsync() { var w = new World(); await w.StartAsync(); await w.Steps(8); return w; }
 
         public IReadOnlyList<RepoFake.Row> Rows => Repo.Snapshot();
+        /// <summary>每条指令（按任务号 + 发没发过车）第一次写库报错；late = 其实写进去了</summary>
+        public void FailTasksOnce(bool late) => _tasks.Fail = (new(), late);
         public bool LiftHeld => _store.Leases.Values.ToList().Any(l => l.Resource.Kind == ResourceKind.Lift && l.Status == LeaseStatus.Held);
         public bool Arrived => Car.Cell == Goal && Rows.Count == 0 && !LiftHeld;
 
@@ -361,6 +379,17 @@ static class RestartTests
 
         public async Task<VehicleState> StateAsync() => (await _runtime!.QueryAsync()).Vehicles.Single().State;
         public async Task<IReadOnlyList<Alarm>> AlarmsAsync() => (await _runtime!.QueryAsync()).Alarms;
+
+        /// <summary>另一台停在 cell 的车先后报这些状态，返回遥测里“是不是在充电”的变化</summary>
+        public async Task<string> ChargingReportsAsync(int id, int cell, params VehicleRunState[] runs)
+        {
+            var seen = new List<bool?>();
+            _gateway!.Telemetry += e => { if (e.RmsId == id && (seen.Count == 0 || seen[^1] != e.Charging)) seen.Add(e.Charging); };
+            _gateway.AddVehicle(id);
+            int seq = 0;
+            foreach (var run in runs) { _gateway.PostStatus(id, new(++seq, 0, VehicleTaskResult.Success, cell, cell, run, false, LoadState.Empty, false, false, 80, [], 0, 1)); await StepAsync(); }
+            return string.Join(" ", seen.Select(x => x?.ToString() ?? "说不清"));
+        }
 
         /// <summary>另一台停在 cell 的车，人对它的换层组点删除</summary>
         public async Task<(bool Done, string Message)> EndLiftOfOtherAsync(int id, int cell)
@@ -430,7 +459,16 @@ static class RestartTests
     private sealed class TaskStore : IDeviceTaskStore
     {
         private readonly Dictionary<long, DeviceTask> _rows = [];
-        public Task SaveAsync(DeviceTask t) { lock (_rows) _rows[t.TaskId] = t; return Task.CompletedTask; }
+        public (HashSet<(long, bool)> Seen, bool Late)? Fail;
+        public Task SaveAsync(DeviceTask t)
+        {
+            lock (_rows)
+            {
+                bool bad = Fail is { } f && t.Status == DeviceTaskStatus.Sent && f.Seen.Add((t.TaskId, t.WireTaskNo is null));
+                if (!bad || Fail!.Value.Late) _rows[t.TaskId] = t;
+                return bad ? Task.FromException(new TimeoutException("测试：写指令台账超时")) : Task.CompletedTask;
+            }
+        }
         public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.RmsId == rmsId).ToList()); }
         public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.IsActive).ToList()); }
         public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.OrderByDescending(t => t.TaskId).Take(20).ToList()); }   // 只有一台车、一单一单做

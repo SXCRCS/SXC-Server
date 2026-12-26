@@ -27,7 +27,7 @@ public sealed record PoseGoal(int Layer, int CellIdx, IReadOnlyList<TravelAxis>?
 /// </summary>
 public enum DispatchPurpose { JobEmpty, JobLoaded, Charging, Relocation, LayerRebalance, Evasion, Manual }
 
-/// <summary>不可派标记（Vehicles 字段 /候选硬过滤）。由 Rules/DispatchEligibility.Blocks 唯一映射。</summary>
+/// <summary>不可派标记（Vehicles 字段 /候选硬过滤）。除 Holding 外由 Rules/DispatchEligibility.Blocks 唯一映射。</summary>
 [Flags]
 public enum VehicleBlock
 {
@@ -41,10 +41,11 @@ public enum VehicleBlock
     ManualRequired = 64,
     Frozen = 128,          // 持久化故障等冻结
     AwaitingConfirm = 256, // 待终点确认（原并入 Pending，语义不同，单独成位；映射见 Rules/DispatchEligibility）
+    Holding = 512,         // 驮着货在等终点能放（DispatchCoordinator 打上）：不派新单，但算本层有车
 }
 
 /// <summary>电量样本（至少 RmsId/SoC/SampleUtc/Sequence）。</summary>
-public sealed record EnergySample(double SocPercent, DateTime SampleUtc, long Sequence);
+public sealed record EnergySample(double SocPercent, DateTime SampleUtc, long Sequence, bool? Charging = null);
 
 /// <summary>车型能力：能去哪些层（null = 都能去）</summary>
 public sealed record VehicleCapability(IReadOnlyList<int>? ReachableLayers = null);
@@ -91,9 +92,10 @@ public sealed record StrategyJob(
     long Version,
     JobStatus Status,
     bool PreconditionsMet = true,     // 依赖/货物可用等业务前置条件
-    JobFlow Flow = JobFlow.Other,     // 入库 / 出库，按起终点是不是站台定
+    JobFlow Flow = JobFlow.Other,     // 入库 / 出库 / 移库，按起终点是不是站台定
     int? PickupLane = null,           // 起点在哪条通道里
-    IReadOnlySet<int>? Barred = null);   // 不能派的车：去取货的路刚被堵死，挡路的车还没动
+    IReadOnlySet<int>? Barred = null, // 不能派的车：去取货的路刚被堵死，挡路的车还没动
+    bool Awaited = false);            // 按通道深浅，别的种类的单在等它先做：不按入库、出库、移库的比例往后排
 
 /// <summary>充电位只读视图（Resources；一桩一 ChargingPoint，不用 Zone 计容量）。</summary>
 // ParkedBlocked = 物理占位车没有该桩的活动充电认领（只是停在桩上的空闲车），排队不会被它释放
@@ -132,7 +134,9 @@ public sealed record StrategySnapshot(
     DispatchBudget Budget,
     int MinFollowGapTicks = 1,
     int PlanHorizonTicks = 600,
-    IReadOnlyDictionary<int, InOutTurn>? InOut = null);   // 各层出入库轮到谁
+    IReadOnlyDictionary<int, InOutTurn>? InOut = null,   // 各层入库、出库、移库轮到谁
+    IReadOnlySet<int>? ShortLayers = null,               // 已经连续缺车满防抖时间的层（见 LayerShortage），派车时可以从别的层叫车
+    IReadOnlySet<int>? NoCarLayers = null);              // 有单没车已经满 NoCarWaitSeconds 的层，派车时别的层有 2 台车就叫一台，不算账
 
 #endregion
 
@@ -177,7 +181,7 @@ public enum SkipReason
     CapabilityMismatch,
     LayerChangeForbidden,
     LayerFull,             // 本层没有能接单的车，要去的层车数又已到上限（Kernel:Layer:MaxVehicles），别层的车不能进
-    LayerChangeHeld,       // 先不换层：那一层有车能干活，或者车一走本层就没车了，等满 Kernel:Layer:CrossLayerWaitSec 再跨层派
+    LayerChangeHeld,       // 先不换层：那一层车够用，或缺车还没连续满 Kernel:Layer:DebounceSeconds，或别的层也抽不出车
     EnergyInsufficient,
     EnergyUnknown,
     EndpointOccupied,      // 起点或终点被别的车占住（或被隔离），谁去都不可行：挂起等它离开，不试算

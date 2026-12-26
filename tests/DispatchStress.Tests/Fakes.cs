@@ -52,11 +52,13 @@ sealed class Fleet(SiteMap map) : IVehicleLink
 {
     public sealed class Car
     {
-        public int Id, Cell, Seq, TaskNo, Wait;
+        public int Id, Cell, Seq, TaskNo, Wait, SeenAt = -1;
+        public bool Blind;
+        public int? Wrong;            // 这一格读成了哪一格
         public VehicleTaskResult Result = VehicleTaskResult.Success;
         public VehicleCommand? Cmd;
         public TravelAxis Axis;
-        public bool Raised, Loaded, Faulty;
+        public bool Raised, Loaded, Faulty, Lost;   // Lost = 断线：不上报，也收不到指令，手上的指令照常走完
         public double Battery = 90;
         public long LiftRides;
     }
@@ -65,6 +67,8 @@ sealed class Fleet(SiteMap map) : IVehicleLink
     public readonly Dictionary<int, Car> Cars = [];
     public readonly HashSet<int> Goods = [];      // 有货的货位
     public readonly HashSet<int> Chargers = [];
+    public double Loss;                           // 每帧丢失、重复的概率
+    public Random Dice = new(1);
     public Func<int, PlcSim?> LiftAt = _ => null;
     public readonly List<string> Violations = [];
     public Action<int, string> Trace = (_, _) => { };      // 车号、做了什么
@@ -79,6 +83,7 @@ sealed class Fleet(SiteMap map) : IVehicleLink
         lock (_lock)
         {
             var car = Cars[rms];
+            if (car.Lost || Loss > 0 && Dice.NextDouble() < Loss) return Task.CompletedTask;
             Trace(rms, $"收到 {c.Kind} #{c.TaskNo} {c.FromCell}→{c.ToCell}（在 {car.Cell}）");
             if (c.TaskNo == car.TaskNo) return Task.CompletedTask;   // 重发
             if (car.Cmd is not null) Bad($"车{rms} 上一条指令没做完就收到新指令 {c.Kind}");
@@ -154,10 +159,33 @@ sealed class Fleet(SiteMap map) : IVehicleLink
         car.Cell = next;
     }
 
+    public double Blank, Misread;                 // 行驶中每到一格，这一格漏扫、读成同层别的格的概率
+    public int Blanks, Misreads;
+    /// <summary>车这一帧读到的格码。一格要么一直扫不到，要么一直读错，离开才好；停着的不受影响</summary>
+    private int? Scan(Car c)
+    {
+        if (Blank + Misread <= 0 || c.Cmd is not { Kind: VehicleCommandKind.Move }) { c.SeenAt = c.Cell; c.Blind = false; c.Wrong = null; return c.Cell; }
+        if (c.SeenAt != c.Cell)
+        {
+            c.SeenAt = c.Cell;
+            c.Wrong = null;
+            double d = Dice.NextDouble();
+            if (c.Blind = d < Blank) Blanks++;
+            else if (d < Blank + Misread)
+            {
+                Misreads++;
+                int layer = c.Cell - map.LocalOf(c.Cell), wrong;
+                do wrong = layer + Dice.Next(map.LayerSize); while (map.Cells[wrong].Type == CellType.Wall || wrong == c.Cell);
+                c.Wrong = wrong;
+            }
+        }
+        return c.Blind ? null : c.Wrong ?? c.Cell;
+    }
+
     public List<(int Id, VehicleStatus Status)> Statuses()
     {
         lock (_lock)
-            return Cars.Values.Select(c => (c.Id, new VehicleStatus(++c.Seq, c.TaskNo, c.Result, c.Cell, c.Cell,
+            return Cars.Values.Where(c => !c.Lost).SelectMany(c => Enumerable.Repeat(c, Loss <= 0 ? 1 : Dice.NextDouble() is var d && d < Loss ? 0 : d < Loss * 2 ? 2 : 1)).Select(c => (c.Id, new VehicleStatus(++c.Seq, c.TaskNo, c.Result, Scan(c), c.Cell,
                 c.Faulty ? VehicleRunState.Fault : c.Cmd is null ? VehicleRunState.Ready : VehicleRunState.Busy,
                 c.Cmd is { Kind: VehicleCommandKind.Move } && !c.Faulty, c.Loaded ? LoadState.Loaded : LoadState.Empty, c.Raised, false,
                 Math.Round(c.Battery), c.Faulty ? [7] : [], 0, 1))).ToList();
@@ -344,5 +372,51 @@ sealed class RepoFake : IBackgroundWorkUnit<IInstructionRepository>
                         throw new NotSupportedException(m.Name);
                 }
         }
+    }
+}
+
+/// <summary>登记完车以后才开始出错</summary>
+public static class FlakyPort { public static volatile bool On; }
+
+/// <summary>按概率出错的内核存储、指令台账：一半写之前错（没写成），一半写完才报错（其实写成了）</summary>
+public class FlakyPort<T> : System.Reflection.DispatchProxy where T : class
+{
+    private T _inner = null!; private double _rate; private Random _rnd = null!;
+    public static T Of(T inner, double rate, int seed)
+    {
+        if (rate <= 0) return inner;
+        var p = Create<T, FlakyPort<T>>();
+        var f = (FlakyPort<T>)(object)p;
+        (f._inner, f._rate, f._rnd) = (inner, rate, new Random(seed));
+        return p;
+    }
+    protected override object? Invoke(System.Reflection.MethodInfo? m, object?[]? args)
+    {
+        double dice; lock (_rnd) dice = _rnd.NextDouble();
+        if (!FlakyPort.On || dice >= _rate || !m!.Name.StartsWith("Save") && !m.Name.StartsWith("Commit") && !m.Name.StartsWith("Next")) return m!.Invoke(_inner, args);
+        if (dice < _rate / 2) m.Invoke(_inner, args);
+        var ex = new TimeoutException("测试：写库失败");
+        return m.ReturnType == typeof(Task) ? Task.FromException(ex) : typeof(Task).GetMethods().Single(x => x is { Name: nameof(Task.FromException), IsGenericMethod: true }).MakeGenericMethod(m.ReturnType.GetGenericArguments()[0]).Invoke(null, [ex]);
+    }
+}
+
+/// <summary>按概率写失败的作业库：返回没写成，数据不变</summary>
+public class FlakyJobs : System.Reflection.DispatchProxy
+{
+    private IJobStore _inner = null!; private double _rate; private Random _rnd = null!;
+    public static IJobStore Of(IJobStore inner, double rate, int seed)
+    {
+        var p = Create<IJobStore, FlakyJobs>();
+        var f = (FlakyJobs)(object)p;
+        (f._inner, f._rate, f._rnd) = (inner, rate, new Random(seed));
+        return p;
+    }
+    protected override object? Invoke(System.Reflection.MethodInfo? m, object?[]? args)
+    {
+        bool fail; lock (_rnd) fail = _rnd.NextDouble() < _rate;
+        if (fail && m!.Name == nameof(IJobStore.TryClaimAsync)) return Task.FromResult(new ClaimResult(false, "测试：写库失败"));
+        if (fail && m!.ReturnType == typeof(Task<bool>)) return Task.FromResult(false);
+        if (fail && m!.Name == nameof(IJobStore.AddAsync)) return Task.FromException(new TimeoutException("测试：写库失败"));   // 正式的作业库建作业写不进时抛错
+        return m!.Invoke(_inner, args);
     }
 }

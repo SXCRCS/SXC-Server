@@ -23,7 +23,7 @@ static class ConfigTests
             return (lc, log.Warnings);
         }
         var (normal, _) = await Load([]);
-        check(normal is { CrossLayerOrderDelaySec: 600, CrossLayerWaitSec: 300, EvalPeriodSeconds: 20, DebounceSeconds: 60, MinStaySeconds: 300, MaxConcurrentMoves: 2, MaxVehiclesPerLayer: 7, AllowChangeLayerSoc: 45 },
+        check(normal is { NoCarWaitSeconds: 600, EvalPeriodSeconds: 20, DebounceSeconds: 60, MinStaySeconds: 300, MaxConcurrentMoves: 2, MaxVehiclesPerLayer: 7, AllowChangeLayerSoc: 45 },
             "appsettings.json 的换层参数和旧字典能正确读入");
         var (caps, warnings) = await Load(new() { ["Kernel:Layer:MaxVehicles:1"] = "3", ["Kernel:Layer:MaxVehicles:3"] = "1", ["Kernel:Layer:MaxVehicles:99"] = "2", ["Kernel:Layer:MaxVehicles:2"] = "-1" });
         check(caps.MaxVehicles is { Count: 3 } m && m[1] == 3 && m[2] == 2 && m[3] == 1, "每层车数上限按层号读入，没写或写错的层按默认 2 台");

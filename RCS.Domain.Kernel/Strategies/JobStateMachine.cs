@@ -25,7 +25,7 @@ public static class JobRules
     /// <summary>已结束：完成或作废</summary>
     public static bool IsFinished(JobStatus s) => s is JobStatus.Completed or JobStatus.Cancelled;
 
-    // 充电作业号前缀：强制充满（充到 100% 才结束、期间不可被任务叫走）与普通充电按前缀区分，充电次数也据此从作业表统计
+    // 充电作业号前缀：强制充满（充到 100% 才结束、期间不可被任务叫走）与普通充电按前缀区分
     public const string ChargePrefix = "CHG-";
     public const string FullChargePrefix = "CHG-F-";
     public static bool IsFullChargeJob(string? jobId) => jobId?.StartsWith(FullChargePrefix, StringComparison.Ordinal) == true;

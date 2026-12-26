@@ -26,6 +26,7 @@ internal sealed class RuntimeContext
     public required SiteTicks Ticks { get; init; }
     public required KernelIo Io { get; init; }
     public required KernelJournal Journal { get; init; }
+    public required StepGuard Guard { get; init; }
     public required List<PermitPush> Pushes { get; init; }
     public required EvasionConfig EvasionCfg { get; init; }
     public required IReadOnlySet<int> KeyCells { get; init; }

@@ -16,8 +16,8 @@ public interface IJobStore
     Task AppendOutboxAsync(OutboxEvent e);
     /// <summary>记一次充电的开始（到桩）：起始时间与电量，供充电统计；不落库的实现不记</summary>
     Task ChargeStartedAsync(JobRecord job, double? soc) => Task.CompletedTask;
-    /// <summary>记一次充电的正常结束：结束时间与电量</summary>
-    Task ChargeEndedAsync(string jobId, double? soc) => Task.CompletedTask;
+    /// <summary>记一次充电的结束：结束时间与电量；finished = 正常充完，被叫走、换桩、取消等是 false</summary>
+    Task ChargeEndedAsync(string jobId, double? soc, bool finished) => Task.CompletedTask;
     /// <summary>把这一天新增的避让统计加到对应路段上</summary>
     Task AddEvasionStatsAsync(DateTime day, IReadOnlyList<SegmentDay> rows);
     /// <summary>更新这一天各路段的建议：不在 rows 里的清掉</summary>
@@ -31,6 +31,6 @@ public interface IPersistentJobStore : IJobStore
 {
     void BindClock(Func<int, DateTime> utcOfTick, Func<DateTime, int> tickOfUtc);
     Task<int> LoadAsync();
-    /// <summary>各车上次充到 100% 之后正常充完的次数（从作业表统计，重启不丢）；被任务叫走 / 取消的不计</summary>
+    /// <summary>各车上次充到 100% 之后正常充完的次数（从充电记录统计，重启不丢）；被任务叫走 / 取消的不计</summary>
     Task<IReadOnlyDictionary<int, int>> LoadChargeCountsAsync();
 }

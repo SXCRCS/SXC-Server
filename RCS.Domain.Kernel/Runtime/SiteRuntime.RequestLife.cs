@@ -16,7 +16,7 @@ public sealed partial class SiteRuntime {
         await DrainInboxAsync().ConfigureAwait(false);
         if (!query && !_disposed && _jams.AnyNewlyWaiting()) {
             _depth++;
-            try { await _jams.ResolveAsync().ConfigureAwait(false); }
+            try { await _guard.RunAsync("处理堵车", null, _jams.ResolveAsync).ConfigureAwait(false); }   // 多半是别的车的事，出错不算到这次操作头上，下一拍再试
             finally { _depth--; }
             await DrainInboxAsync().ConfigureAwait(false);
         }
@@ -90,8 +90,8 @@ public sealed partial class SiteRuntime {
     /// <summary>补做当时因为车在层间线、轿厢里没执行的取消：车开出来了，就取消它身上已经撤销的请求（重启后也接着做）</summary>
     private async Task RunHeldCancelsAsync() {
         foreach (var v in _vehicles.Values.Where(v => v.Route is not null && !v.CancelRequested && !v.AwaitsIdle && !_lifts.CancelWaits(v)).ToList())
-            if (v.Route!.Job is { RequestId: string rid } job && _requests.Revoked(rid, job) is string why)
-                await CancelSlotsAsync(v, j => j?.RequestId == rid, why).ConfigureAwait(false);
+            if (v.Route?.Job is { RequestId: string rid } job && _requests.Revoked(rid, job) is string why)
+                await _guard.RunAsync("补做取消", v.RmsId, () => CancelSlotsAsync(v, j => j?.RequestId == rid, why)).ConfigureAwait(false);
     }
 
     private IReadOnlyDictionary<string, KernelRequestStatus> BuildRequestStatus(IReadOnlyList<string> ids) {

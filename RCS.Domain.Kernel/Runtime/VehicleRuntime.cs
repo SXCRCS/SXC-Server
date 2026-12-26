@@ -203,6 +203,10 @@ internal sealed class VehicleRuntime {
     // 排队 / 续程定时重试的下一拍（场地没变化时也按节拍重试），以及每拍"同一请求最多试一次"的去重
     public int NextRetryTick;
     public int LastTrialTick = int.MinValue / 2;
+    /// <summary>上次重试没得出结论（这一拍已经试过、库出错、算的时候跨了拍）：场地没再变化也接着试，不受定时重试次数限制</summary>
+    public bool RetryOwed;
+    /// <summary>上次重试没算出路时的场地变化版本号；场地没再变，就是现在也没有路</summary>
+    public long NoWayVersion = -1;
 
     public double BatteryPercent = 100;
 
@@ -248,9 +252,14 @@ internal sealed class VehicleRuntime {
     public void UnfreezeDispatch() => DispatchUnknown = false;
     /// <summary>落库待对账：到 retryTick 整组重写。没给新的残留路线号时保留原来的，不丢待删记录</summary>
     public void FreezePersist(int retryTick, string? staleRouteId) {
+        PersistFaults++;
         PersistFaulted = true; PersistRetryTick = retryTick; PersistStaleRouteId = staleRouteId ?? PersistStaleRouteId;
     }
     public void RetryPersistAt(int tick) => PersistRetryTick = tick;
+    /// <summary>这台车落库失败过几次</summary>
+    public long PersistFaults { get; private set; }
+    /// <summary>正在写的整车对账（不占着循环线程）；没有为空</summary>
+    public PersistRewrite? Rewrite;
     public void UnfreezePersist() { PersistFaulted = false; PersistStaleRouteId = null; }
 
     // ==================== 收尾 ====================
@@ -290,6 +299,13 @@ internal sealed class VehicleRuntime {
     public (string RouteId, int Confirmed, int Granted)? ProgressMark =>
         Residual is { } rs ? (rs.Route.RouteId, rs.Confirmed, rs.Granted) : Route is { } rt ? (rt.RouteId, ConfirmedStep, GrantedStep) : null;
     public bool IsStalled => StallMark is { } m && m == ProgressMark;
+
+    /// <summary>车最近一次报“正在行驶”的拍</summary>
+    public int MovingAtTick = int.MinValue / 2;
+    /// <summary>读到过已放行范围以外的格（在 ExtraCells 里先占着）、还没又读到路线上的：不放行、不换路线，以车下次报的位置为准</summary>
+    public bool PositionUnsure => Life == VehicleLife.Schedulable && ExtraCells.Count > 0;
+    /// <summary>断线了、还没满 3 分钟，没报过警</summary>
+    public bool OfflineUntold;
 
     /// <summary>最近一次空闲证据的拍与当时带货情况（null = 说不清）</summary>
     public int IdleAtTick = int.MinValue / 2;

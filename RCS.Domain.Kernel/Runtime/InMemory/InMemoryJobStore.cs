@@ -58,6 +58,10 @@ public sealed class InMemoryJobStore(string siteId) : IJobStore
         lock (_tx) { bool ok = _machine.Complete(jobId, claimVersion, nowTick); if (ok) _machine.PublishSnapshot(); return Task.FromResult(ok); }
     }
 
+    /// <summary>充电结束的记录，先后顺序同发生顺序</summary>
+    public List<(string JobId, double? Soc, bool Finished)> ChargeEnds { get; } = [];
+    public Task ChargeEndedAsync(string jobId, double? soc, bool finished) { lock (_tx) ChargeEnds.Add((jobId, soc, finished)); return Task.CompletedTask; }
+
     private readonly List<SegmentDay> _evasions = new();
     public Task AddEvasionStatsAsync(DateTime day, IReadOnlyList<SegmentDay> rows) { lock (_tx) _evasions.AddRange(rows); return Task.CompletedTask; }
     public Task SetEvasionAdviceAsync(DateTime day, IReadOnlyList<SegmentDay> rows)

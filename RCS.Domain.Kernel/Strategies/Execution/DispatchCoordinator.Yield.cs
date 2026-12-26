@@ -11,7 +11,7 @@ public sealed partial class DispatchCoordinator
 {
     private long _parkSeq;
     private readonly Dictionary<(int RmsId, string Why), int?> _yielded = new();   // 空闲车为这个原因让过位：null = 让过了，不重复让；有值 = 当时没让成，场上变了再试
-    private readonly Dictionary<int, int> _yieldAlarmedAt = new();            // 车号 → 已报过"无法自动让位"的停车格
+    private readonly Dictionary<int, (int Cell, string Code, string? JobId)> _cannotYield = new();   // 该让位却让不开的车：停在哪格、为什么（TaskWait 代码）、挡着哪一单
 
     // 层均衡：策略 + 防抖记忆（内存）+ 作业号序号 + 下次评估时刻（评估周期 EvalPeriodSeconds，按壁钟 UTC，与快照取数时钟同源）
     private readonly ILayerRebalancePolicy _layer;
@@ -34,7 +34,7 @@ public sealed partial class DispatchCoordinator
     {
         if (InterruptibleMoves().FirstOrDefault(x => x.ClaimedBy == rms) is not { } move) return await _charging.YieldAsync(rms, now, forJob, notes).ConfigureAwait(false);
         if (!await _store.ReleaseToPoolAsync(move.JobId, move.ClaimVersion, now, $"被 {forJob} 叫走").ConfigureAwait(false)) return false;
-        _closeLater.Add((move.JobId, move.ClaimVersion, move.RequestId!));
+        _closeLater.Add((rms, move.JobId, move.ClaimVersion, move.RequestId!));
         notes.Add($"车{rms} 不再去停点（{move.JobId}），直接去做 {forJob}");
         return true;
     }
@@ -86,23 +86,24 @@ public sealed partial class DispatchCoordinator
                 && (_map.Cells[v.LastConfirmed.CellIdx].Type is not (CellType.Cell or CellType.Charger) || _map.Cells[v.LastConfirmed.CellIdx].NoStop)))
                 if (want.TryAdd(v.RmsId, OnTrack)) leaving.Add(v.RmsId);
 
+        if (!IsDirty || had is not null) foreach (int r in _cannotYield.Keys.Where(r => want.GetValueOrDefault(r) is null or OnTrack).ToList()) _cannotYield.Remove(r);   // 不挡着了
         foreach (var k in _yielded.Keys.Where(k => k.Why != OnTrack && _store.Get(k.Why.Split(' ')[0]) is not { Status: JobStatus.New }).ToList()) _yielded.Remove(k);
         foreach (var (r, why) in want.ToList())
             if (_yielded.TryGetValue((r, why), out var at) && (at is null || at == LayerScene(ks, r))) want.Remove(r);
         if (want.Count == 0) return;
 
         var snap = await BuildAsync().ConfigureAwait(false);
-        foreach (var (r, why) in want.OrderBy(x => x.Key))
+        foreach (var (r, why) in want.OrderBy(x => x.Key)) await GuardCarAsync(r, "让位", async () =>
         {
             var v = snap.Vehicles.FirstOrDefault(x => x.RmsId == r);
-            if (v is null || !DispatchEligibility.IsCandidate(v) || _map.Cells[v.Pose.CellIdx].Type == CellType.Charger) continue;   // 已有任务 / 去充电的车自己会离开；桩上的车归充电管
-            if (!CanMoveAside(v)) { AlarmCannotYield(v, why, "电量太低不能动", now); continue; }
+            if (v is null || !DispatchEligibility.IsCandidate(v) || _map.Cells[v.Pose.CellIdx].Type == CellType.Charger) return;   // 已有任务 / 去充电的车自己会离开；桩上的车归充电管
+            if (!CanMoveAside(v)) { NoteCannotYield(v, why, TaskWait.LowPower, now); return; }
             // 低电量又挡路：先去充电；充电评估说现在没有桩，才短距离挪开
-            if (_cfg.Charging.Enabled && _builder.SocOf(r) < _cfg.Charging.ProtectSoc && !_charging.RecentlyUnreachable(r, now)) continue;
+            if (_cfg.Charging.Enabled && _builder.SocOf(r) < _cfg.Charging.ProtectSoc && !_charging.RecentlyUnreachable(r, now)) return;
             // 停在通道里的要让出整条通道
             bool gone = await MoveAsideAsync(snap, v, why, leaving.Contains(r) ? null : LaneCells(v.Pose.CellIdx).ToHashSet(), now).ConfigureAwait(false);
             _yielded[(r, why)] = gone && why != OnTrack ? null : LayerScene(ks, r);
-        }
+        }).ConfigureAwait(false);
     }
 
     private const string OnTrack = "停在轨道 / 站台上";
@@ -129,7 +130,7 @@ public sealed partial class DispatchCoordinator
         var cars = snap.Vehicles.Where(v => !chosen.Contains(v.RmsId) && lane.Contains(v.Pose.CellIdx) && CanMoveAside(v)).OrderBy(v => Math.Min(lane.IndexOf(v.Pose.CellIdx), lane.Count - 1 - lane.IndexOf(v.Pose.CellIdx))).ToList();
         if (cars.Count == 0) return;
         await SendTrafficPlanAsync().ConfigureAwait(false);   // 刚认领的单也算进去，停点不会又选到它的通道里
-        foreach (var v in cars) await MoveAsideAsync(snap, v, $"停在 {jobId} 的通道里", lane.ToHashSet(), now).ConfigureAwait(false);
+        foreach (var v in cars) await GuardCarAsync(v.RmsId, "让位", () => MoveAsideAsync(snap, v, $"停在 {jobId} 的通道里", lane.ToHashSet(), now)).ConfigureAwait(false);
     }
 
     /// <summary>让空闲车离开：请内核选停点并提交，返回走没走成。avoid = 要让出来的格，null = 主动离开（选不出点不告警）</summary>
@@ -137,7 +138,7 @@ public sealed partial class DispatchCoordinator
     {
         if (await ParkingGoalAsync(v.RmsId, avoid: avoid).ConfigureAwait(false) is not { } goal)
         {
-            if (avoid is not null) AlarmCannotYield(v, why, "没有能停的点", now);
+            if (avoid is not null) NoteCannotYield(v, why, TaskWait.NoSpot, now);
             return false;
         }
         string id = $"{YieldJobPrefix}{v.RmsId}-{JobStamp}-{++_parkSeq}";
@@ -147,19 +148,30 @@ public sealed partial class DispatchCoordinator
             // 内核暂时规划不出来（还有别的车挡着）：立即撤回，不占着认领
             await _gateway.CancelRequestAsync(q.RequestId!).ConfigureAwait(false);
             await CloseAndReleaseAsync(q.JobId, q.ClaimVersion, now, "让位路线暂不可行，撤回").ConfigureAwait(false);
-            if (avoid is not null) AlarmCannotYield(v, why, "当前规划不出让位路线", now);
+            if (avoid is not null) NoteCannotYield(v, why, TaskWait.NoPath, now);
             return false;
         }
         AddAlarm($"[{now}] 让位：车{v.RmsId} {why}，移到格 {goal.CellIdx}：{o.Status}{(o.Status == SubmitStatus.Rejected ? " " + o.Reason : "")}");
         return o.Status != SubmitStatus.Rejected;
     }
 
-    /// <summary>空闲车该让位却让不了：同一辆车停在同一格只告警一次（换了位置再算新的）</summary>
-    private void AlarmCannotYield(StrategyVehicle v, string why, string reason, int now)
+    /// <summary>空闲车该让位却让不开：记下原因，任务上提示（HintCannotYield），场上变了会再试。同一格、同一个原因日志只记一条</summary>
+    private void NoteCannotYield(StrategyVehicle v, string why, string code, int now)
     {
-        if (_yieldAlarmedAt.TryGetValue(v.RmsId, out int cell) && cell == v.Pose.CellIdx) return;
-        _yieldAlarmedAt[v.RmsId] = v.Pose.CellIdx;
-        AddAlarm($"[{now}] 车{v.RmsId} {why}，但{reason}（第 {v.Pose.Layer} 层），无法自动让位，请人工移车");
+        bool known = _cannotYield.TryGetValue(v.RmsId, out var old) && (old.Cell, old.Code) == (v.Pose.CellIdx, code);
+        _cannotYield[v.RmsId] = (v.Pose.CellIdx, code, _store.Get(why.Split(' ')[0])?.JobId);
+        if (!known) AddAlarm($"[{now}] {why}：{Describe(new TaskWait(code, RmsId: v.RmsId))}");
+    }
+
+    /// <summary>挡着任务的空闲车让不开：任务上直接写是哪台车、为什么让不开，只提示不报警</summary>
+    private void HintCannotYield(Dictionary<string, TaskWait> waits, SiteSnapshot ks)
+    {
+        foreach (var (r, x) in _cannotYield)
+        {
+            if (!ks.Vehicles.Any(v => v.RmsId == r && v.LastConfirmed.CellIdx == x.Cell)) continue;
+            foreach (var (id, w) in waits.Where(w => w.Value.RmsId == r && w.Value.Code is TaskWait.Endpoint or TaskWait.Traffic).ToList()) waits[id] = w with { Code = x.Code };
+            if (x.JobId is { } job && _store.Get(job) is { Status: JobStatus.New }) waits.TryAdd(job, new TaskWait(x.Code, RmsId: r));
+        }
     }
 
     /// <summary>请内核选停点（空闲让位、主动离开、驮货等待、满电离桩共用）；选不出返回 null</summary>
@@ -201,7 +213,7 @@ public sealed partial class DispatchCoordinator
             .Select(v => v.RmsId).ToHashSet();
         var byVehicle = res.Advices.ToDictionary(a => a.RmsId);
         foreach (var w in IntentArbiter.Arbitrate(res.Advices.Select(a => new IntentCandidate(a.RmsId, IntentSource.LayerRebalance, $"{a.FromLayer}>{a.ToLayer}")), locked))
-            await StartLayerRebalanceAsync(snap, byVehicle[w.RmsId]).ConfigureAwait(false);
+            await GuardCarAsync(w.RmsId, "调车", () => StartLayerRebalanceAsync(snap, byVehicle[w.RmsId])).ConfigureAwait(false);
     }
 
     /// <summary>发出层均衡移动：建意图作业 → 条件认领 → 经 KernelMoveGateway 提交（Purpose = LayerRebalance，跨层路线由内核运行时规划经提升机完成）；被拒则关闭认领作废</summary>
@@ -225,7 +237,6 @@ public sealed partial class DispatchCoordinator
         var claim = await _store.TryClaimAsync(jobId, 1, v.RmsId, snap.NowTick).ConfigureAwait(false);
         if (!claim.Success)
         {
-            await _store.TransitionAsync(jobId, 0, JobStatus.New, JobStatus.Cancelled, snap.NowTick).ConfigureAwait(false);   // 认领失败：把刚建的意图作废，不留 New 状态的孤儿记录
             AddAlarm($"[{snap.NowTick}] {what}：车{v.RmsId} 认领失败：{claim.Reason}");
             return null;
         }
@@ -241,16 +252,18 @@ public sealed partial class DispatchCoordinator
     private async Task FinishIdleMovesAsync(int now)
     {
         await CloseReplacedClaimsAsync().ConfigureAwait(false);
+        foreach (var j in _store.All().Where(j => j.Kind != IntentKind.Transport && j.Status == JobStatus.New))   // 建好了没认领成的充电、移位作业：作废；写库失败的下一拍再来
+            await GuardAsync(j, "作废没认领成的移动", () => _store.TransitionAsync(j.JobId, j.ClaimVersion, JobStatus.New, JobStatus.Cancelled, now)).ConfigureAwait(false);
         var moving = _store.All().Where(j => (IsLayerJob(j) || IsParkJob(j) || IsYieldJob(j)) && j.Status == JobStatus.Dispatched && j.RequestId is not null).ToList();
         if (moving.Count == 0) return;
         var states = await _gateway.QueryRequestsAsync(moving.Select(j => j.RequestId!)).ConfigureAwait(false);
-        foreach (var j in moving)
+        foreach (var j in moving) await GuardAsync(j, "到位收尾", async () =>
         {
-            if (!states.TryGetValue(j.RequestId!, out var st) || st != RequestState.Completed) continue;
-            if (!await _store.CompleteAsync(j.JobId, j.ClaimVersion, now).ConfigureAwait(false)) continue;
+            if (!states.TryGetValue(j.RequestId!, out var st) || st != RequestState.Completed) return;
+            if (!await _store.CompleteAsync(j.JobId, j.ClaimVersion, now).ConfigureAwait(false)) return;
             await _gateway.CloseClaimAsync(_siteId, j.JobId, j.ClaimVersion).ConfigureAwait(false);
             AddAlarm($"[{now}] {(IsParkJob(j) ? "离桩" : IsYieldJob(j) ? "让位" : "层均衡")}：车{j.ClaimedBy} 已到位（{j.JobId}，停车格 {j.Pickup.CellIdx}）");
             IsDirty = true;
-        }
+        }).ConfigureAwait(false);
     }
 }

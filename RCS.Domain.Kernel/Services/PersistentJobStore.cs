@@ -80,9 +80,8 @@ namespace Kean.Domain.Kernel.Services
         public async Task<IReadOnlyDictionary<int, int>> LoadChargeCountsAsync()
         {
             var since = DateTime.UtcNow.AddDays(-90);
-            var rows = await uow.Execute(repo => repo.GetCompletedChargingJobsAsync(_site, since)).ConfigureAwait(false);
-            return rows.Where(r => r.claimed_by != null).GroupBy(r => r.claimed_by!.Value).ToDictionary(g => g.Key,
-                g => g.OrderByDescending(r => r.updated_at_utc).TakeWhile(r => !JobRules.IsFullChargeJob(r.job_id)).Count());
+            var ends = await uow.Execute(repo => repo.GetChargeEndsAsync(_site, since)).ConfigureAwait(false);
+            return ends.GroupBy(e => e.RmsId).ToDictionary(g => g.Key, g => g.OrderByDescending(e => e.EndUtc).TakeWhile(e => !(e.Soc >= 100)).Count(e => e.Finished));
         }
 
         // ==================== 读（已发布的快照） ====================
@@ -164,8 +163,8 @@ namespace Kean.Domain.Kernel.Services
         public Task ChargeStartedAsync(JobRecord job, double? soc) =>
             uow.Execute(repo => repo.InsertChargeAsync(_site, job.JobId, job.ClaimedBy ?? 0, job.ChargerCode, DateTime.UtcNow, Percent(soc)));
 
-        public Task ChargeEndedAsync(string jobId, double? soc) =>
-            uow.Execute(repo => repo.EndChargeAsync(_site, jobId, DateTime.UtcNow, Percent(soc)));
+        public Task ChargeEndedAsync(string jobId, double? soc, bool finished) =>
+            uow.Execute(repo => repo.EndChargeAsync(_site, jobId, DateTime.UtcNow, Percent(soc), finished));
 
         public Task AddEvasionStatsAsync(DateTime day, IReadOnlyList<SegmentDay> rows) => uow.Execute(repo => repo.AddEvasionStatsAsync(_site, day, rows));
 

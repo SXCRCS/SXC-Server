@@ -187,19 +187,22 @@ internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms, IMapper mapp
             .OrderBy(c => c.charge_id, Order.Descending)
             .Select().ConfigureAwait(false)).ToList();
         var last = (await database.From<vehicle_charge>().Lock(Infrastructure.Database.Lock.NoLock)
-            .Where(c => c.site_id == site && c.end_utc != null)
+            .Where(c => c.site_id == site && c.finished == true)
             .GroupBy(c => c.rms_id)
             .Select(c => new { c.rms_id, At = Function.Max(c.end_utc) }).ConfigureAwait(false))
             .ToDictionary(c => (int)c.rms_id, c => (DateTime?)c.At);
         var lastFull = (await database.From<vehicle_charge>().Lock(Infrastructure.Database.Lock.NoLock)
-            .Where(c => c.site_id == site && c.end_utc != null && c.end_soc >= 100)
+            .Where(c => c.site_id == site && c.finished == true && c.end_soc >= 100)
             .GroupBy(c => c.rms_id)
             .Select(c => new { c.rms_id, At = Function.Max(c.end_utc) }).ConfigureAwait(false))
             .ToDictionary(c => (int)c.rms_id, c => (DateTime?)c.At);
+        var charging = (await database.From<kernel_job>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(j => j.site_id == site && j.kind == "Charging" && j.status == "InService")
+            .Select(j => new { j.job_id }).ConfigureAwait(false)).Select(j => (string)j.job_id).ToHashSet();
         stop.ThrowIfCancellationRequested();
 
-        // 只有正常结束的（有结束时间）计入次数；结束电量 100% 的算满充
-        var finished = charges.Where(c => c.end_utc.HasValue).ToLookup(c => c.rms_id);
+        // 只有正常充完的计入次数和时长；结束电量 100% 的算满充
+        var finished = charges.Where(c => c.finished && c.end_utc.HasValue).ToLookup(c => c.rms_id);
         var vehicles = cars.Select(v => new VehicleCharge
         {
             RmsId = v.rms_id,
@@ -219,7 +222,8 @@ internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms, IMapper mapp
             StartSoc = c.start_soc,
             EndSoc = c.end_soc,
             StartAt = Local(c.start_utc),
-            EndAt = Local(c.end_utc)
+            EndAt = Local(c.end_utc),
+            Result = c.finished ? "Finished" : c.end_utc is null && charging.Contains(c.job_id) ? "Charging" : "Interrupted"
         }).ToArray();
         return new(period, site, today.ToString("yyyy-MM-dd"), from.ToString("yyyy-MM-dd"), until.ToString("yyyy-MM-dd"),
             vehicles, items, charges.Count > recent);

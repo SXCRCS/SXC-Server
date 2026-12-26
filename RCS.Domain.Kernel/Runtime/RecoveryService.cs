@@ -171,7 +171,6 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
         }
         foreach (var v in _vehicles.Values) v.RestoredOfflineSinceUtc = null;   // 只在恢复期结束这一刻用一次
         _state.RunState = SiteRunState.Running;
-        foreach (var v in _vehicles.Values) await _life.QueueReplanIfNoReservationsAsync(v).ConfigureAwait(false);
         // 重启前已请求取消的路线（取消属性随位置组落库）——不续跑，恢复结束时按原方式再发一次取消（幂等），
         // 要停稳证据；调用失败只告警，之后由"等停稳证据滞留"再要
         foreach (var v in _vehicles.Values.Where(x => x.CancelPending && x.PendingRegistration == null).ToList()) {

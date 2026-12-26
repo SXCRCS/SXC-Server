@@ -135,13 +135,15 @@ public sealed partial class SiteRuntime {
             finally {
                 _depth--;
                 try { await FinishOperationAsync(kind == KernelMessageKind.Query).ConfigureAwait(false); }   // 处理内部收件箱 + 请求清扫（唯一出口）
-                catch (Exception ex) { error ??= ex; }
+                // 操作本身已经有结果了，收尾出错不改它的成败：不然已经做成的会被当成失败重做
+                catch (Exception ex) { Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, null, $"操作 {name} 做完后的收尾出错（已隔离，不影响操作结果）：{ex.Message}"); }
             }
+            // 许可签发时已经落库生效，操作后来出错也照样推送，不然车拿不到、白等。同步模式出错时等待方收不到结果，留给下一次操作带出去
+            if (error != null && !_cfg.HostedAsyncMode) return;
             pushes = TakePushes();
             // 宿主异步模式：推送在循环上按处理顺序写进有序外发通道，不再交给各自的等待方发布——
             // 多个任务谁先醒谁先发会让适配层先收到新许可、后收到旧许可；同步模式由等待方发布。
-            // 操作抛异常时本次推送丢弃，只有成功的操作才把推送交给外发通道
-            if (error == null && RoutePushesToHost(pushes)) pushes = null;
+            if (RoutePushesToHost(pushes)) pushes = null;
         }
         void Complete() {
             if (error != null) tcs.TrySetException(error);   // 异常抛回调用方

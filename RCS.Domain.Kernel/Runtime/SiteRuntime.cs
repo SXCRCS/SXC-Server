@@ -31,6 +31,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
     private readonly IReadOnlySet<int> _keyCells;
     private readonly Dictionary<int, VehicleRuntime> _vehicles = new();
     private readonly KernelJournal _journal;   // 告警 / 审计缓冲
+    private readonly StepGuard _guard;         // 一步、一台车出错不带累别的
     private readonly SiteTicks _ticks;   // 拍号换算
     private readonly KernelIo _io;   // 设备端口与落库
     private readonly SiteState _state = new();   // 运行状态 / 场地变化版本号
@@ -86,13 +87,14 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         _dist = new DistanceCache(_cfg.DistanceCacheSize);
         _ticks = new SiteTicks(clock, map);
         _io = new KernelIo(_store, _cfg, clock, _fence, _ticks, _journal);
+        _guard = new StepGuard(clock, _journal);
         var spots = new SpotMap(map);
         _lifts = new LiftZone(map, spots, _catalog, _ledger, _vehicles);
         var ctx = new RuntimeContext
         {
             Map = map, Cfg = _cfg, Clock = clock, Cmd = _cmd, Store = _store, Models = _models,
             Vehicles = _vehicles, Table = _table, Catalog = _catalog, Ledger = _ledger, Lanes = _lanes,
-            Dist = _dist, Planner = _planner, State = _state, Ticks = _ticks, Io = _io, Journal = _journal,
+            Dist = _dist, Planner = _planner, State = _state, Ticks = _ticks, Io = _io, Journal = _journal, Guard = _guard,
             Pushes = _pushes, EvasionCfg = _evasionCfg, KeyCells = _keyCells, Spots = spots, Lifts = _lifts,
         };
         _requests = new RequestTracker(ctx);
@@ -142,11 +144,12 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
     private async Task OnTelemetryAsync(VehicleTelemetry e) {
         if (!_vehicles.TryGetValue(e.RmsId, out var v)) return;
         v.BatteryPercent = e.BatteryPercent;
+        if (e.Moving) v.MovingAtTick = Now;
         var load = v.Delivering ? LoadState.Loaded : e.Load ?? v.Load;
         var height = e.Height ?? v.Height;
         if (load == v.Load && height == v.Height) return;
         bool loadChanged = load != v.Load;
-        // 内存跟随物理事实——车上的货是真实发生的，写库失败也必须按新载货规划 / 签发。写库失败转落库待对账冻结，由 PersistVehicleAll 重写载货状态
+        // 内存跟随物理事实——车上的货是真实发生的，写库失败也必须按新载货规划 / 签发。写库失败转落库待对账冻结，由对账整行重写载货状态
         Exception? saveError = null;
         try { await _io.WaitStoreAsync(_io.SaveVehicleTask(v, s => s with { Height = height, Load = load }), "SaveLoadStateAsync").ConfigureAwait(false); }
         catch (Exception ex) { saveError = ex; }
@@ -190,7 +193,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         _state.ChangeVersion++;
         if (!hasGoods) { await _permits.ReevaluateAsync().ConfigureAwait(false); return; }
         foreach (var v in _vehicles.Values.Where(x => x.Load == LoadState.Loaded).ToList())
-            await CheckRouteAsync(v, $"货位 Cell{cellIdx} 变为有货", loadChanged: false).ConfigureAwait(false);
+            await _guard.RunAsync("货位变化后核对路线", v.RmsId, () => CheckRouteAsync(v, $"货位 Cell{cellIdx} 变为有货", loadChanged: false)).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -589,7 +592,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         if (!_cfg.AllowResetAll)
             throw new InvalidOperationException("KernelConfig.AllowResetAll=false：生产模式禁止 ResetAll（它只清内存不清库）");
         return RunAsync(() => {
-            _vehicles.Clear(); _table.Clear(); _ledger.Clear(); _dist.Clear(); _journal.ClearAlarms(); _jams.Clear();
+            _vehicles.Clear(); _table.Clear(); _ledger.Clear(); _dist.Clear(); _journal.ClearAlarms(); _jams.Clear(); _guard.Clear();
             _requests.RestoreLedger(new KernelStoreSnapshot(Array.Empty<VehicleSnapshot>(), Array.Empty<Lease>()));   // 请求账本与 fence 随场地重置清空（只清内存，同 ResetAll 其它状态）
             _goods.Reset();
             _journal.ClearAudit();   // 审计事件随场地重置清空
@@ -629,5 +632,6 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
                 v.LastEndedRequestId, v.LastEndedOutcome,
                 IdleConfirmed(v), v.IdleCarrying,
                 // 只看货位：通道、站台口不记有货状态，货放在那里等车是正常的
-                IdleConfirmed(v) && v.IdleCarrying == false && v.IdleGoodsAbove && _map.Cells[v.LastConfirmed.CellIdx].Type == CellType.Cell && !_goods.GetCell(v.LastConfirmed.CellIdx), v.IsStalled, _lifts.Inside(v));   // 最近一个已结束请求的号与结局（墓碑）
+                IdleConfirmed(v) && v.IdleCarrying == false && v.IdleGoodsAbove && _map.Cells[v.LastConfirmed.CellIdx].Type == CellType.Cell && !_goods.GetCell(v.LastConfirmed.CellIdx), v.IsStalled, _lifts.Inside(v),
+                v.PositionUnsure ? v.LastReportedCell : null);   // 最近一个已结束请求的号与结局（墓碑）
 }

@@ -184,21 +184,29 @@ public sealed partial class DispatchCoordinator
     {
         // 先重启对账 → 常规对账 → 等太久的告警
         if (!_recovered) await RecoverCoreAsync(nowTick).ConfigureAwait(false);
-        await ReconcileAsync(nowTick).ConfigureAwait(false);
+        // 以下各步互相隔开：一步出错只跳过它自己，后面的照做
+        await StepAsync("核对作业", () => ReconcileAsync(nowTick)).ConfigureAwait(false);
         AlarmAdmissionWait(nowTick);
-        await FinishIdleMovesAsync(nowTick).ConfigureAwait(false);   // 移位到位收尾：暂停派车时也要做，否则车一直被到位的作业占着
+        await StepAsync("移位收尾", () => FinishIdleMovesAsync(nowTick)).ConfigureAwait(false);   // 移位到位收尾：暂停派车时也要做，否则车一直被到位的作业占着
         // 可派的作业或空闲的车有变化就要重新算一轮；两轮之间至少隔 DispatchEveryTicks
         var ks = await _builder.CaptureAsync().ConfigureAwait(false);
         _charging.TrackIdle(ks);
-        await ReleaseIdleVehiclesAsync(ks, nowTick).ConfigureAwait(false);
-        await ReleaseJamsAsync(ks, nowTick).ConfigureAwait(false);
-        await SendTrafficPlanAsync(ks).ConfigureAwait(false);
-        await RefreshWaitsAsync(ks, nowTick).ConfigureAwait(false);
+        await StepAsync("与空闲车解绑", () => ReleaseIdleVehiclesAsync(ks, nowTick)).ConfigureAwait(false);
+        await StepAsync("放回堵死的单", () => ReleaseJamsAsync(ks, nowTick)).ConfigureAwait(false);
+        await StepAsync("告诉内核任务占用", () => SendTrafficPlanAsync(ks)).ConfigureAwait(false);
+        bool known = await StepAsync("核对先后", () => RefreshWaitsAsync(ks, nowTick)).ConfigureAwait(false);
         string sig = WorkSignature(ks);   // 对账之后取一次数（对账可能已改变内核状态）
         if (sig != _lastWorkSig) { _lastWorkSig = sig; IsDirty = true; }
         if (nowTick >= _retryAtTick) IsDirty = true;   // 有单还没派出：到兜底间隔再算一轮，平时只在车 / 任务 / 占位有变化时才算
         bool paused;
         lock (_diagLock) paused = _paused;
+        await StepAsync("检查充电", async () =>
+        {
+            var onCars = await _charging.WatchAsync(ks, paused).ConfigureAwait(false);
+            foreach (var (rms, w) in _carHalts) onCars[rms] = w;
+            Volatile.Write(ref _carWaits, onCars);
+        }).ConfigureAwait(false);
+        if (!known) return;   // 哪些单现在不能派没算出来，这一拍不派新单
         if (paused) return;   // 暂停派新作业：不跑派车轮（脏标记保留，恢复后立即补一轮）
         if (_roundRunning) return;
         if (IsDirty && nowTick - _lastRoundTick >= _cfg.Dispatch.DispatchEveryTicks && await BeginRoundAsync(nowTick).ConfigureAwait(false))
@@ -217,11 +225,11 @@ public sealed partial class DispatchCoordinator
             if (_postponed) IsDirty = true;
         }
         if (_postponed) return;
-        await SendTrafficPlanAsync(ks).ConfigureAwait(false);   // 刚派出的单也要算进去
-        await _charging.RoundAsync().ConfigureAwait(false);   // 充电独立周期，放在派车轮之后：真实作业先挑车
-        await YieldIdleBlockersAsync(ks, nowTick, round).ConfigureAwait(false);
+        await StepAsync("告诉内核任务占用", () => SendTrafficPlanAsync(ks)).ConfigureAwait(false);   // 刚派出的单也要算进去
+        await StepAsync("充电", _charging.RoundAsync).ConfigureAwait(false);   // 充电独立周期，放在派车轮之后：真实作业先挑车
+        await StepAsync("空闲车让位", () => YieldIdleBlockersAsync(ks, nowTick, round)).ConfigureAwait(false);
         _evasion.Start();
-        await RebalanceLayersAsync(nowTick, round is not null).ConfigureAwait(false);   // 层均衡放在派车轮之后：真实作业先挑车，层均衡只用本拍之后仍然空闲的车
+        await StepAsync("调车", () => RebalanceLayersAsync(nowTick, round is not null)).ConfigureAwait(false);   // 层均衡放在派车轮之后：真实作业先挑车，层均衡只用本拍之后仍然空闲的车
     }
 
     // ==================== 充电的对外入口（排队进执行器锁，逻辑见 ChargingService） ====================

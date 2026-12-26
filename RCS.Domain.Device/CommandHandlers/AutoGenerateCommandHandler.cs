@@ -150,7 +150,7 @@ namespace Kean.Domain.Device.CommandHandlers
                     {
                         await deviceRepository.LoadRoute(loaded, -1);
                     }
-                    //if (IOControlMessage?.Value<string>("Error") == reason) return;   // 每几秒重试一次，原因没变就不重复写
+                    if (task?.Value<string>("Error") == reason) return;   // 每几秒重试一次，原因没变就不重复写
                     await interfaceService.SyncOutput("WMS", "Fail", id.ToString(), null, reason);
                     logger.LogWarning(DomainParameter.LogEventId, "WMS 任务 {Id} 没有生成指令：{Reason}", id, reason);
                 }
@@ -173,9 +173,11 @@ namespace Kean.Domain.Device.CommandHandlers
 
                 // 拆分指令
                 var instructions = new List<Instruction>();
+
                 // shk：路径上的上一台设备（穿梭车取货要知道货从哪台输送机来）
                 Models.Device backward = null;
                 Route backwardRoute = null;
+
                 // shk：按动作配方（ROUTE_ACTION）生成了取货、还没生成送货的穿梭车（下一条边从它出发且没配方时自动补 S3）
                 string pickupWithoutSend = null;
 
@@ -184,18 +186,25 @@ namespace Kean.Domain.Device.CommandHandlers
                     var device = await deviceRepository.GetDevice(item.Start.TrimEnd('*'));
                     var driver = Factory.CreateDriverInstance(device.Driver, serviceProvider);
 
-                    // shk：动作配方。边上配了 ROUTE_ACTION 就按配方生成，不走驱动；
-                    // 上一条边按配方给这台穿梭车生成了取货、还没送货，而这条边从这台车出发又没配，就只补一条送货，避免驱动再生成一次取货。
-                    // （上一边只配了运动 7 或 0 时不补）
+                    // shk：本条边用哪套动作配方。
+                    // 1) 边上配了 ROUTE_ACTION（item.Action）→ 用配的，后面按配方拆，不走驱动。
+                    // 2) 没配，但上一条边已经按配方让这台穿梭车取了货、还没送货，且本条边从这台车出发
+                    //    → 自动补 "S3"（起点设备送货，命令字 3）。例：12011→11001 配了 E2，下一条 11001→12008 没配，
+                    //    这里补 S3，只生成 11001 送货 @12008；若不补、改走穿梭车驱动，驱动会再生成一次取货。
+                    // 3) 其余 → action 为 null，后面按驱动默认拆。
+                    // 上一条边只配了运动 7 或 0、没有取货时，pickupWithoutSend 仍为空，不会补 S3。
                     var action = !string.IsNullOrWhiteSpace(item.Action) ? item.Action
                         : device.Type == DeviceType.Rgv && pickupWithoutSend == device.Id ? "S3" : null;
+
                     if (action != null)
                     {
+                        // 按配方拆本条边：要终点设备，用来判断谁执行、指令目标是谁（写法见 Checks/RouteAction）
                         var end = await deviceRepository.GetDevice(item.End.TrimEnd('*'));
                         string actionError = null;
                         var built = end == null
                             ? null
                             : Checks.RouteAction.Build(item, device, end, action, out actionError);
+                        // 终点不存在，或配方写错（动作码、S/E 前缀不对）→ 整单不拆，原因写回任务，已占用的路由负载退回
                         if (built == null)
                         {
                             var reason = end == null
@@ -205,7 +214,8 @@ namespace Kean.Domain.Device.CommandHandlers
                             return;
                         }
                         instructions.AddRange(built);
-                        // 记下"已取货、待送货"的穿梭车：取货置位，同一台车送货清掉
+                        // 跟踪「已取货、待送货」：本边生成了穿梭车取货 → 记下这台车；同一台车随后生成了送货 → 清掉。
+                        // 下一条边若从这台车出发且没配 ROUTE_ACTION，上面就会自动补 S3。
                         foreach (var b in built)
                         {
                             if (b.Type == InstructionType.RgvPickup)
@@ -217,14 +227,16 @@ namespace Kean.Domain.Device.CommandHandlers
                                 pickupWithoutSend = null;
                             }
                         }
+                        // 本边占用负载 +1；整单生成失败时 FailAsync 按 loadedRoutes 退回
                         if (item.Id > 0)
                         {
                             await deviceRepository.LoadRoute(item.Id, 1);
                             loadedRoutes.Add(item.Id);
                         }
+                        // 记下本边起点，下一条边（尤其穿梭车）要知道货从哪台设备来
                         backward = device;
                         backwardRoute = item;
-                        continue;
+                        continue;   // 已按配方生成，跳过下面的驱动拆分
                     }
                     pickupWithoutSend = null;
 
@@ -279,7 +291,6 @@ namespace Kean.Domain.Device.CommandHandlers
                 }
 
                 // 持久指令
-
                 for (var i = 0; i < instructions.Count; i++)
                 {
                     //10.TASK_GROUP  IO_Control 那来的
@@ -304,10 +315,8 @@ namespace Kean.Domain.Device.CommandHandlers
                     instructions[i].Id = await instructionRepository.CreateInstruction(instructions[i]);
                 }
 
-
                 // 任务状态获取7
                 await interfaceService.SyncOutput("WMS", "Accept", id.ToString(), null, null);
-
 
                 // 触发事件
                 await commandBus.Trigger(new AutoGenerateSuccessEvent
@@ -319,7 +328,6 @@ namespace Kean.Domain.Device.CommandHandlers
                     Instructions = instructions,
                     Timestamp = timestamp
                 }, cancellationToken);
-
 
                 // 日志
                 if (notification.Count == 0)

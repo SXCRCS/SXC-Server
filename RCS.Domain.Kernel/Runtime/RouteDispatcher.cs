@@ -7,7 +7,7 @@ namespace Kean.Domain.Kernel.Runtime;
 /// 规划 → 提交 → 下发：
 /// 规划依据 MakePlanBasis（不可变 PlanningView 快照）→ 规划 PlanRoute → 提交复查 CheckCommit（代次 / 起点 / 拍 / 跨车冲突）→
 /// 原子写组 CommitAndDispatch（软预约 + 路线 + 续程 / 排队新值一次落库，失败回滚内存）→ 下发（返回标 Dispatched，抛异常进下发结果未知）；
-/// 覆盖式重发 ReplaceRoute（旧路线已许可未走完的部分转残余占用）；冻结服务 ServiceFreezes（落库待对账整车重写 PersistVehicleAll、下发结果未知同号重发）。
+/// 覆盖式重发 ReplaceRoute（旧路线已许可未走完的部分转残余占用）；冻结服务 ServiceFreezes（落库待对账整车重写 StartRewrite / FinishRewriteAsync、下发结果未知同号重发）。
 /// 失败只丢规划结果，不碰任何执行期占用；已许可不可撤回。
 /// 只在循环线程上调用（PlanRoute 也可在线程池上对不可变快照执行）；只依赖执行跟踪、车辆 / 路线状态机、段许可、请求记账、资源租约、
 /// 货位有货判据、冻结与等待标记、内核 IO / 日志 / 拍号，不回调上层领域服务。
@@ -28,6 +28,7 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
     private readonly SiteTicks _ticks = ctx.Ticks;
     private readonly KernelIo _io = ctx.Io;
     private readonly KernelJournal _journal = ctx.Journal;
+    private readonly StepGuard _guard = ctx.Guard;
     private readonly VehicleFlags _flags = flags;
     private readonly GoodsState _goods = goods;
     private readonly PermitService _permits = permits;
@@ -72,7 +73,7 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
 
     /// <summary>沿用当前路线用途、续程与排队不变的提交意图（重规划 / 晚点重排 / 死锁解除用）</summary>
     public static CommitIntent KeepIntent(VehicleRuntime v, string label) =>
-        new(v.Route?.Purpose ?? RoutePurpose.BusinessMove, v.Continuation, v.Pending, label);
+        new(v.Route?.Purpose ?? RoutePurpose.BusinessMove, v.Continuation, RequestTracker.PendingAfterReroute(v), label);
 
     /// <summary>
     /// 规划 → 提交软预约 → 落库 Route → 下发。失败只丢规划结果，不碰任何执行期占用。
@@ -86,7 +87,7 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
         if (!dryRun && CommitBlockedReason(v) is string blocked) return MoveResult.Refuse(blocked);
         var basis = MakePlanBasis(v, obstacles, excludeSoft, goalCell);
         if (await NewRouteIdAsync(v).ConfigureAwait(false) is not string routeId)
-            return MoveResult.Refuse("路线号序列不可用（存储异常），本次不规划");
+            return MoveResult.Refuse("路线号序列不可用（存储异常），本次不规划", outcome: CommitOutcome.PersistFailed);
         var route = PlanRoute(v, basis, goalCell, routeId) with { Job = job };
         MoveResult res;
         if (!route.Success) res = new MoveResult(false, null, route.FailReason, $"规划失败：{route.FailReason}");
@@ -109,7 +110,7 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
         }
         bool home = closed is not null && v.Continuation is not null;
         var res = await PlanAndDispatchAsync(v, home ? v.Continuation!.GoalCell : r.Poses[r.LastStep].CellIdx, job, false, closed, isReplan: true, ignore,
-                                             home ? new CommitIntent(RoutePurpose.BusinessMove, null, v.Pending, why) : KeepIntent(v, why)).ConfigureAwait(false);
+                                             home ? new CommitIntent(RoutePurpose.BusinessMove, null, RequestTracker.PendingAfterReroute(v), why) : KeepIntent(v, why)).ConfigureAwait(false);
         if (res.Accepted) v.ReplanCount++;
         _journal.Raise(AlarmLevel.Info, AlarmKind.ReplanFailed, v.RmsId, $"车{v.RmsId} {why}：{res.Message}");
         return res.Accepted;
@@ -126,6 +127,7 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
         if (v.Freeze is { } f) return f == StoreFreeze.DispatchUnknown ? "上一条路线下发结果未知，正在按同一路线号重发" : "落库状态待对账，新增许可已冻结";
         if (v.IsClosing) return "当前路线收尾中，等待停稳证据";
         if (v.AwaitsIdle) return "重启前的路线不续跑，等车空闲后按实际位置恢复";
+        if (v.PositionUnsure) return $"车报的位置 Cell{v.LastReportedCell} 不在放行范围内，等它下次上报";
         return null;
     }
 
@@ -329,7 +331,9 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
                           $"车{v.RmsId} 路线 {route.RouteId} 下发调用抛异常（{ex.Message}），但已收到本路线的接收证据，按已送达处理，不重发");
                 else if (v.RouteRunning) {
                     _flags.EnterDispatchUnknown(v, ex);
-                    await _exec.SetCommandStatusAsync(v, route.RouteId, DispatchStatus.Unknown, sync: true).ConfigureAwait(false);   // Unknown 持久化，重启后先对账
+                    // Unknown 持久化，重启后先对账。写不进也不抛：路线已经提交了，先记在内存里，由落库对账整行重写
+                    if (!await _flags.TryPersistSyncAsync(v, () => _exec.SetCommandStatusAsync(v, route.RouteId, DispatchStatus.Unknown, sync: true), "待发命令").ConfigureAwait(false)
+                        && v.Command is { } cmd && cmd.RouteId == route.RouteId && RouteStateRules.CommandCanAdvance(cmd.Status, DispatchStatus.Unknown)) v.Command = cmd with { Status = DispatchStatus.Unknown };
                 }
             }
             return new MoveResult(true, route.RouteId, RouteFailReason.None,
@@ -380,36 +384,42 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
     /// 已请求取消的路线不重发，等停稳证据；超过 DispatchRetryTimeoutTicks 仍无结论 → 转收尾（意图：取消中 = 已取消，否则失败），占用保持，等停稳证据 / 人工
     /// </summary>
     public async Task ServiceFreezesAsync(int now) {
-        foreach (var v in _vehicles.Values.Where(x => x.PersistFaulted || x.DispatchUnknown).ToList()) {
-            if (v.PersistFaulted && now >= v.PersistRetryTick) {
-                try { await PersistVehicleAllAsync(v, v.PersistStaleRouteId, "落库对账").ConfigureAwait(false); _flags.ClearPersistFault(v, "落库对账成功"); }
-                catch { v.RetryPersistAt(now + _cfg.PersistRetryIntervalTicks); }
+        var started = new List<Task>();
+        foreach (var v in _vehicles.Values.Where(x => x.PersistFaulted && x.Rewrite is null && now >= x.PersistRetryTick).ToList())
+            if (_guard.Run("开始落库对账", v.RmsId, () => StartRewrite(v))) started.Add(v.Rewrite!.Work);
+        // 写得快的当拍就有结果；慢的不等，以后每拍看一眼，免得一台车的行写不动，全场跟着停
+        if (started.Any(t => !t.IsCompleted)) await Task.WhenAny(Task.WhenAll(started), Task.Delay(RewriteGraceMs)).ConfigureAwait(false);
+        foreach (var v in _vehicles.Values.Where(x => x.Rewrite is { } w && (w.Work.IsCompleted || RewriteTimedOut(w, now))).ToList())
+            await _guard.RunAsync("落库对账", v.RmsId, () => FinishRewriteAsync(v, now)).ConfigureAwait(false);
+        foreach (var v in _vehicles.Values.Where(x => x.DispatchUnknown).ToList())
+            await _guard.RunAsync("重发路线", v.RmsId, () => ServiceDispatchUnknownAsync(v, now)).ConfigureAwait(false);
+    }
+
+    private async Task ServiceDispatchUnknownAsync(VehicleRuntime v, int now) {
+        if (!v.DispatchUnknown || now < v.DispatchRetryTick) return;
+        if (v.Route is not { } r) { _flags.ClearDispatchUnknown(v, "路线已结束，无需重发，解除下发结果未知冻结"); return; }
+        if (v.AwaitsIdle) return;   // 重启前的路线不再重发，等空闲证据收尾
+        if (v.IsClosing) { _flags.ClearDispatchUnknown(v, $"路线 {r.RouteId} 已进收尾中，停止同号重发"); return; }
+        bool cancel = v.CancelPending;
+        if (now - v.DispatchUnknownSinceTick >= _cfg.DispatchRetryTimeoutTicks) {
+            await _exec.EnterClosingAsync(v, RouteStateCause.DispatchTimeout, null,
+                         cancel ? $"路线 {r.RouteId} 已请求取消、下发结果 {_cfg.DispatchRetryTimeoutTicks} 拍仍无结论"
+                                : $"路线 {r.RouteId} 重发 {_cfg.DispatchRetryTimeoutTicks} 拍仍未成功").ConfigureAwait(false);
+            return;
+        }
+        if (!v.RouteRunning) {   // 已请求取消：不重发，只等停稳证据或超时
+            v.RetryDispatchAt(now + _cfg.DispatchRetryIntervalTicks);
+            return;
+        }
+        try {
+            await _io.WaitDeviceAsync(ct => _cmd.DispatchRouteAsync(v.RmsId, r, ct), "下发路线").ConfigureAwait(false);
+            // 重发期间重入的进度事件可能已结束或替换了路线；仍是同一路线且仍冻结才解冻
+            if (v.DispatchUnknown && v.Route?.RouteId == r.RouteId) {
+                await _exec.SetCommandStatusAsync(v, r.RouteId, DispatchStatus.Sent, sync: true).ConfigureAwait(false);   // 同号重发返回，命令记为已发送
+                _flags.ClearDispatchUnknown(v, $"路线 {r.RouteId} 同号重发成功，解除下发结果未知冻结");
             }
-            if (!v.DispatchUnknown || now < v.DispatchRetryTick) continue;
-            if (v.Route is not { } r) { _flags.ClearDispatchUnknown(v, "路线已结束，无需重发，解除下发结果未知冻结"); continue; }
-            if (v.AwaitsIdle) continue;   // 重启前的路线不再重发，等空闲证据收尾
-            if (v.IsClosing) { _flags.ClearDispatchUnknown(v, $"路线 {r.RouteId} 已进收尾中，停止同号重发"); continue; }
-            bool cancel = v.CancelPending;
-            if (now - v.DispatchUnknownSinceTick >= _cfg.DispatchRetryTimeoutTicks) {
-                await _exec.EnterClosingAsync(v, RouteStateCause.DispatchTimeout, null,
-                             cancel ? $"路线 {r.RouteId} 已请求取消、下发结果 {_cfg.DispatchRetryTimeoutTicks} 拍仍无结论"
-                                    : $"路线 {r.RouteId} 重发 {_cfg.DispatchRetryTimeoutTicks} 拍仍未成功").ConfigureAwait(false);
-                continue;
-            }
-            if (!v.RouteRunning) {   // 已请求取消：不重发，只等停稳证据或超时
-                v.RetryDispatchAt(now + _cfg.DispatchRetryIntervalTicks);
-                continue;
-            }
-            try {
-                await _io.WaitDeviceAsync(ct => _cmd.DispatchRouteAsync(v.RmsId, r, ct), "下发路线").ConfigureAwait(false);
-                // 重发期间重入的进度事件可能已结束或替换了路线；仍是同一路线且仍冻结才解冻
-                if (v.DispatchUnknown && v.Route?.RouteId == r.RouteId) {
-                    await _exec.SetCommandStatusAsync(v, r.RouteId, DispatchStatus.Sent, sync: true).ConfigureAwait(false);   // 同号重发返回，命令记为已发送
-                    _flags.ClearDispatchUnknown(v, $"路线 {r.RouteId} 同号重发成功，解除下发结果未知冻结");
-                }
-            } catch {
-                v.RetryDispatchAt(now + _cfg.DispatchRetryIntervalTicks);
-            }
+        } catch {
+            v.RetryDispatchAt(now + _cfg.DispatchRetryIntervalTicks);
         }
     }
 
@@ -427,29 +437,62 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
         // 这里只改内存：残余、新路线、旧路线删除随路线提交的原子写组一起落库
     }
 
+    private const int RewriteGraceMs = 200;   // 一拍里最多等对账重写多久
+
     /// <summary>
-    /// 把一台车当前的内存状态整组重写到库（落库失败后的补偿、冻结期间的对账）。任何一步抛异常即上抛，由调用方冻结 / 重试。
-    /// staleRouteId = 库里可能已写入、内存里已不存在的新路线号：内存仍有旧路线时先写回旧路线（覆盖），再删掉这条残留记录
-    /// 一次整行快照写（Kind=Reconcile，一个事务），状态列用内存当前状态写组；随后把待写的释放墓碑写成 Released
+    /// 开始把一台车当前的内存状态整组重写到库（落库失败后的对账）。这里只取快照，写库不占着循环线程，结果由 FinishRewriteAsync 看。
+    /// 内存仍有旧路线时先写回旧路线（覆盖），再删掉库里可能残留、内存里已不存在的新路线（PersistStaleRouteId）；
+    /// 一次整行快照写（一个事务），状态列用内存当前状态写组；随后把待写的释放墓碑写成 Released
     /// </summary>
-    public async Task PersistVehicleAllAsync(VehicleRuntime v, string? staleRouteId, string reason) {
+    private void StartRewrite(VehicleRuntime v) {
         // 写组核对不了时内存已回滚到旧命令（旧提交版本），而库里可能已是新版本命令；库按版本条件更新会把旧命令当晚到写丢弃，
         // 留下那条不存在的新路线的命令（重启误报）。对账写回时把旧命令的版本抬到当前提交版本，保证覆盖成功
         if (v.Command is { } pc && pc.CommitVersion < v.CommitVersion) v.Command = pc with { CommitVersion = v.CommitVersion };
         // 对账重写当前状态写组（不删软预约）；带上写失败暂存的被删路线号，写成即清
         var stateRecord = _life.CurrentStateRecord(v);
-        var stale = staleRouteId != null && staleRouteId != v.Route?.RouteId ? new[] { staleRouteId } : null;
-        await _io.WaitStoreAsync(_io.SaveVehicleTask(v, s => s with { StateRecord = stateRecord, State = stateRecord.State }, deleteRouteIds: stale),
-                  "整车对账重写").ConfigureAwait(false);
-        v.PersistedStateRecord = stateRecord;
-        VehicleLifecycle.OnStateRecordReconciled(v);
-        // 许可落库失败时内存已回退的租约——水位已写回之后才把它们写成"已释放"（不盲删：水位未知时多占的资源要留着）
-        foreach (var rel in v.PendingLeaseReleases.ToList()) {
-            await _io.SaveLeaseAsync(rel).ConfigureAwait(false);
-            v.PendingLeaseReleases.Remove(rel);
+        var stale = v.PersistStaleRouteId is { } id && id != v.Route?.RouteId ? new[] { id } : null;
+        var releases = v.PendingLeaseReleases.ToList();
+        var save = _io.SaveVehicleTask(v, s => s with { StateRecord = stateRecord, State = stateRecord.State }, deleteRouteIds: stale);
+        v.Rewrite = new PersistRewrite(WriteAsync(), stateRecord, v.PersistedStateRecord, releases, v.PersistFaults, _ticks.Now);
+
+        // 只碰上面取好的值，不读不改内核状态
+        async Task WriteAsync() {
+            await save.ConfigureAwait(false);
+            // 许可落库失败时内存已回退的租约——水位已写回之后才把它们写成"已释放"（不盲删：水位未知时多占的资源要留着）
+            foreach (var rel in releases) await _store.SaveLeaseAsync(rel).ConfigureAwait(false);
         }
     }
+
+    private bool RewriteTimedOut(PersistRewrite w, int now) => _cfg.StoreTimeoutMs > 0 && (now - w.StartTick) * _map.TickMs >= _cfg.StoreTimeoutMs;
+
+    /// <summary>
+    /// 对账重写有结果了，或等太久了。写成就解冻；失败、超时的隔几拍重来（迟到写成的旧快照，库按版本丢弃）；
+    /// 写的期间这台车又落库失败过的，写进去的内容已经不全，马上再重写一次
+    /// </summary>
+    private async Task FinishRewriteAsync(VehicleRuntime v, int now) {
+        var w = v.Rewrite!;
+        v.Rewrite = null;
+        try {
+            if (!w.Work.IsCompleted) {
+                _ = w.Work.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                throw new TimeoutException($"整车对账重写超过 {_cfg.StoreTimeoutMs}ms 未完成");
+            }
+            await _io.WaitStoreAsync(w.Work, "整车对账重写").ConfigureAwait(false);   // 已经有结果，不会等；写权被接管在这里识别
+        }
+        catch { v.RetryPersistAt(now + _cfg.PersistRetryIntervalTicks); throw; }
+        foreach (var rel in w.Releases) v.PendingLeaseReleases.Remove(rel);
+        if (v.PersistFaults != w.Faults) { v.RetryPersistAt(now); return; }
+        // 写的期间状态又变过、而且那次写成了的，以那次为准
+        if (ReferenceEquals(v.PersistedStateRecord, w.Replaces)) { v.PersistedStateRecord = w.State; VehicleLifecycle.OnStateRecordReconciled(v); }
+        _flags.ClearPersistFault(v, "落库对账成功");
+    }
 }
+
+/// <summary>
+/// 正在写的一次整车对账。State = 写进去的状态写组，Replaces = 开始写时最近写成的状态写组，Releases = 一起写的释放墓碑，
+/// Faults = 开始写时这台车落库失败过几次（写完对不上 = 期间又失败过）
+/// </summary>
+internal sealed record PersistRewrite(Task Work, VehicleStateRecord State, VehicleStateRecord? Replaces, IReadOnlyList<Lease> Releases, long Faults, int StartTick);
 
 /// <summary>
 /// 一次提交的意图——路线用途，以及提交后该车续程 / 排队请求的完整新值（不是增量：保持原样就把当前值传进来）。

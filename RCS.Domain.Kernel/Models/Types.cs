@@ -429,8 +429,9 @@ public record VehicleOnline(int RmsId);   // 新增：重新上线，随后应�
 // Success = 该车全部路线、许可、推送已作废且车已停稳；false = 作废失败（Detail 说明），内核拒绝登记
 // Cell = 确认时车停稳的格（不知道为 null）：自动恢复据此复核登记格，车在等待期间又走了就按新位置重来
 public record VehicleCommandsInvalidated(int RmsId, string RequestId, bool Success, string? Detail = null, int? Cell = null);
-// 遥测带上载货 / 顶升高度（为 null 表示不变），内核据此更新本车 Height/Load——规划与避让候选都用真实值
-public record VehicleTelemetry(int RmsId, double BatteryPercent, LoadState? Load = null, HeightState? Height = null);
+// 遥测带上载货 / 顶升高度（为 null 表示不变），内核据此更新本车 Height/Load——规划与避让候选都用真实值；Charging = 车自己报的是不是在充电（null = 说不清）
+// Moving = 车正在行驶（变化时立即报，行驶中每隔几秒再报）；没扫到格码时靠它知道车没停
+public record VehicleTelemetry(int RmsId, double BatteryPercent, LoadState? Load = null, HeightState? Height = null, bool? Charging = null, bool Moving = false);
 
 // ==================== 能力位 ====================
 

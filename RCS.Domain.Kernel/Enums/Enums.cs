@@ -161,7 +161,7 @@ public enum RouteStateCause {
     DeviceFailed,         // 适配层报失败：带有效停稳步 → 失败；否则 → 收尾中（意图 = 失败）
     DeviceRejected,       // 适配层报拒绝：带有效停稳步 / 从未执行 → 拒绝；否则 → 收尾中（意图 = 拒绝）
     DeviceCancelled,      // 适配层报已取消：带有效停稳步 → 已取消；否则 → 收尾中（意图 = 已取消）
-    OutOfRange,           // 位置越界（窗外）→ 收尾中，车转故障
+    OutOfRange,           // 位置越界（窗外）→ 收尾中，车转故障（只在没开自动恢复时）
     StopStepOutOfRange,   // 停稳步越界→ 收尾中，车转故障
     DispatchTimeout,      // 下发结果未知超时→ 收尾中
     SupersededStop,       // 采信残余 / 已替换旧路线的停稳步→ 当前路线直接结束（失败，取消中则已取消），不经收尾

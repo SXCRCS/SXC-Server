@@ -106,17 +106,17 @@ var (map, codes, freeParking, quarantined) = BuildTestSite();
 // 2. 高端开口单端巷道：入库从死头(y=4)往开口(y=7)放，出库从开口(y=7)往死头(y=4)取
 {
     var snap = WmsSimulationSnapshot.BuildFrom(map, codes, new HashSet<int>(), quarantined, freeParking);
-    var picker = new WmsSlotPicker(snap, 1, new HashSet<int>(), new HashSet<int>());
+    var picker = new WmsSlotPicker(snap, 1, []);
     var inOrder = new List<int>();
-    while (picker.Take(true, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 4) is int cell)
+    while (picker.Take(WmsLaneWork.In, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 4) is int cell)
         inOrder.Add(cell);
     Check(inOrder.SequenceEqual([At(3, 4), At(3, 5), At(3, 6), At(3, 7)]),
         $"高端开口单端巷道入库从死头放起，实际：{string.Join(",", inOrder.Select(c => codes.CodeOf(c)))}");
 
     var fullSnap = WmsSimulationSnapshot.BuildFrom(map, codes, inOrder.ToHashSet(), quarantined, freeParking);
-    var outPicker = new WmsSlotPicker(fullSnap, 1, new HashSet<int>(), new HashSet<int>());
+    var outPicker = new WmsSlotPicker(fullSnap, 1, []);
     var outOrder = new List<int>();
-    while (outPicker.Take(false, WmsPickStrategy.Lane, c => fullSnap.Cells[c].Bay == 4) is int cell)
+    while (outPicker.Take(WmsLaneWork.Out, WmsPickStrategy.Lane, c => fullSnap.Cells[c].Bay == 4) is int cell)
         outOrder.Add(cell);
     Check(outOrder.SequenceEqual([At(3, 7), At(3, 6), At(3, 5), At(3, 4)]),
         $"高端开口单端巷道出库从开口取起，实际：{string.Join(",", outOrder.Select(c => codes.CodeOf(c)))}");
@@ -125,17 +125,17 @@ var (map, codes, freeParking, quarantined) = BuildTestSite();
 // 3. 低端开口单端巷道：入库从死头(y=4)往开口(y=1)放，出库从开口(y=1)往死头(y=4)取
 {
     var snap = WmsSimulationSnapshot.BuildFrom(map, codes, new HashSet<int>(), quarantined, freeParking);
-    var picker = new WmsSlotPicker(snap, 1, new HashSet<int>(), new HashSet<int>());
+    var picker = new WmsSlotPicker(snap, 1, []);
     var inOrder = new List<int>();
-    while (picker.Take(true, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 2) is int cell)
+    while (picker.Take(WmsLaneWork.In, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 2) is int cell)
         inOrder.Add(cell);
     Check(inOrder.SequenceEqual([At(1, 4), At(1, 3), At(1, 2), At(1, 1)]),
         $"低端开口单端巷道入库从死头放起，实际：{string.Join(",", inOrder.Select(c => codes.CodeOf(c)))}");
 
     var fullSnap = WmsSimulationSnapshot.BuildFrom(map, codes, inOrder.ToHashSet(), quarantined, freeParking);
-    var outPicker = new WmsSlotPicker(fullSnap, 1, new HashSet<int>(), new HashSet<int>());
+    var outPicker = new WmsSlotPicker(fullSnap, 1, []);
     var outOrder = new List<int>();
-    while (outPicker.Take(false, WmsPickStrategy.Lane, c => fullSnap.Cells[c].Bay == 2) is int cell)
+    while (outPicker.Take(WmsLaneWork.Out, WmsPickStrategy.Lane, c => fullSnap.Cells[c].Bay == 2) is int cell)
         outOrder.Add(cell);
     Check(outOrder.SequenceEqual([At(1, 1), At(1, 2), At(1, 3), At(1, 4)]),
         $"低端开口单端巷道出库从开口取起，实际：{string.Join(",", outOrder.Select(c => codes.CodeOf(c)))}");
@@ -144,32 +144,31 @@ var (map, codes, freeParking, quarantined) = BuildTestSite();
 // 4. 双端巷道：从中间(y=4)往两头放，有待出库单时禁止再入库
 {
     var snap = WmsSimulationSnapshot.BuildFrom(map, codes, new HashSet<int>(), quarantined, freeParking);
-    var picker = new WmsSlotPicker(snap, 1, new HashSet<int>(), new HashSet<int>());
-    var first = picker.Take(true, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 6);
+    var picker = new WmsSlotPicker(snap, 1, []);
+    var first = picker.Take(WmsLaneWork.In, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 6);
     Check(first == At(5, 4), $"双端巷道全空时先放正中 y=4，实际：{first}");
 
     var leavingPicker = new WmsSlotPicker(
         WmsSimulationSnapshot.BuildFrom(map, codes, new HashSet<int> { At(5, 4) }, quarantined, freeParking),
         1,
-        new HashSet<int>(),
-        new HashSet<int> { At(5, 4) });
-    Check(leavingPicker.Take(true, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 6) is null,
+        [new WmsOpenOrder(At(5, 4), null, false)]);
+    Check(leavingPicker.Take(WmsLaneWork.In, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 6) is null,
         "双端巷道存在未完成出库任务时禁止入库");
 }
 
 // 5. 混合巷道（含充电位、纵向子轨）与限制巷道（自由避让点、LoadedNoEntry、隔离格）
 {
     var snap = WmsSimulationSnapshot.BuildFrom(map, codes, new HashSet<int>(), quarantined, freeParking);
-    var mixedPicker = new WmsSlotPicker(snap, 1, new HashSet<int>(), new HashSet<int>());
+    var mixedPicker = new WmsSlotPicker(snap, 1, []);
     var mixedIn = new List<int>();
-    while (mixedPicker.Take(true, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 8) is int cell)
+    while (mixedPicker.Take(WmsLaneWork.In, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 8) is int cell)
         mixedIn.Add(cell);
     Check(mixedIn.SequenceEqual([At(7, 4), At(7, 7)]),
         $"混合巷道穿过充电位和纵向子轨，先放死头 y=4 再放 y=7，不选非货位格，实际：{string.Join(",", mixedIn.Select(c => codes.CodeOf(c)))}");
 
-    var restrictedPicker = new WmsSlotPicker(snap, 1, new HashSet<int>(), new HashSet<int>());
+    var restrictedPicker = new WmsSlotPicker(snap, 1, []);
     var restrictedIn = new List<int>();
-    while (restrictedPicker.Take(true, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 10) is int cell)
+    while (restrictedPicker.Take(WmsLaneWork.In, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 10) is int cell)
         restrictedIn.Add(cell);
     Check(restrictedIn.SequenceEqual([At(9, 1)]),
         $"限制巷道仅选开口端 y=1，跳过隔离格、LoadedNoEntry 与自由避让点，实际：{string.Join(",", restrictedIn.Select(c => codes.CodeOf(c)))}");
@@ -178,10 +177,10 @@ var (map, codes, freeParking, quarantined) = BuildTestSite();
 // 6. Spread 策略分散多巷道
 {
     var snap = WmsSimulationSnapshot.BuildFrom(map, codes, new HashSet<int>(), quarantined, freeParking);
-    var picker = new WmsSlotPicker(snap, 1, new HashSet<int>(), new HashSet<int>());
+    var picker = new WmsSlotPicker(snap, 1, []);
     var bays = new List<int>();
     for (int i = 0; i < 3; i++)
-        if (picker.Take(true, WmsPickStrategy.Spread, c => snap.Cells[c].Bay is 2 or 4 or 6) is int cell)
+        if (picker.Take(WmsLaneWork.In, WmsPickStrategy.Spread, c => snap.Cells[c].Bay is 2 or 4 or 6) is int cell)
             bays.Add(snap.Cells[cell].Bay);
     Check(bays.Distinct().Count() == 3, $"Spread 策略前 3 单分散到 3 条不同巷道，实际：{string.Join(",", bays)}");
 }
@@ -204,18 +203,15 @@ var (map, codes, freeParking, quarantined) = BuildTestSite();
         foreach (var c in candidateCells)
             if (rng.NextDouble() < 0.35) goods.Add(c);
 
-        // 构造无冲突计划：只选已确认符合当前状态的入/出库
-        var incoming = new HashSet<int>();
-        var leaving = new HashSet<int>();
         var snap = WmsSimulationSnapshot.BuildFrom(map, codes, goods, new HashSet<int>(), freeParking);
-        var picker = new WmsSlotPicker(snap, 1, incoming, leaving);
+        var picker = new WmsSlotPicker(snap, 1, []);
 
         // 连选最多 6 单入库，每单用 LaneOrder.Dropoff 校验
         var inPicked = new List<int>();
         for (int k = 0; k < 6; k++)
         {
             var strat = (WmsPickStrategy)(k % 3);
-            if (picker.Take(true, strat, c => snap.Cells[c].Bay is 2 or 4 or 6) is not int cell) break;
+            if (picker.Take(WmsLaneWork.In, strat, c => snap.Cells[c].Bay is 2 or 4 or 6) is not int cell) break;
             inPicked.Add(cell);
         }
         var inPlan = new Dictionary<int, PlannedCargo>();
@@ -233,12 +229,12 @@ var (map, codes, freeParking, quarantined) = BuildTestSite();
         }
 
         // 连选最多 6 单出库，每单用 LaneOrder.Pickup 校验
-        var outPicker = new WmsSlotPicker(snap, 1, new HashSet<int>(), new HashSet<int>());
+        var outPicker = new WmsSlotPicker(snap, 1, []);
         var outPicked = new List<int>();
         for (int k = 0; k < 6; k++)
         {
             var strat = (WmsPickStrategy)((trial + k) % 3);
-            if (outPicker.Take(false, strat, c => snap.Cells[c].Bay is 2 or 4 or 6) is not int cell) break;
+            if (outPicker.Take(WmsLaneWork.Out, strat, c => snap.Cells[c].Bay is 2 or 4 or 6) is not int cell) break;
             outPicked.Add(cell);
         }
         inPlan.Clear();
@@ -256,6 +252,112 @@ var (map, codes, freeParking, quarantined) = BuildTestSite();
         }
     }
     Check(checkedIn > 500 && checkedOut > 500, $"LaneOrder 随机对拍 350 组全部一致（入库 {checkedIn} 次，出库 {checkedOut} 次）");
+}
+
+// 8. 同一条巷道里哪些单能同时有（双端巷道 y = 1..7，货在 3、4、5）
+{
+    const WmsLaneWork In = WmsLaneWork.In, Out = WmsLaneWork.Out, MoveIn = WmsLaneWork.MoveIn, MoveOut = WmsLaneWork.MoveOut;
+    var snap = WmsSimulationSnapshot.BuildFrom(map, codes, new HashSet<int> { At(5, 3), At(5, 4), At(5, 5) }, quarantined, freeParking);
+    int far = At(1, 4);   // 移库的另一头，在别的巷道
+    WmsOpenOrder Open(WmsLaneWork kind, bool taken = false) => kind switch
+    {
+        In => new(null, At(5, 6), taken),
+        MoveIn => new(far, At(5, 6), taken),
+        Out => new(At(5, 5), null, taken),
+        _ => new(At(5, 5), far, taken)
+    };
+    (int? Cell, bool Conflict) Pick(WmsLaneWork kind, params WmsOpenOrder[] orders)
+    {
+        var picker = new WmsSlotPicker(snap, 1, orders);
+        return (picker.Take(kind, WmsPickStrategy.Lane, c => snap.Cells[c].Bay == 6), picker.Conflict);
+    }
+
+    var rules = new Dictionary<WmsLaneWork, WmsLaneWork[]>
+    {
+        [Out] = [Out, MoveOut],
+        [In] = [In, MoveIn],
+        [MoveIn] = [MoveIn, MoveOut, In],
+        [MoveOut] = [MoveOut, MoveIn, Out]
+    };
+    foreach (var (has, may) in rules)
+        foreach (var next in new[] { In, Out, MoveIn, MoveOut })
+        {
+            bool ok = may.Contains(next);
+            var (cell, conflict) = Pick(next, Open(has));
+            Check(cell is not null == ok && conflict == !ok, $"巷道里有 {has} 没做完时{(ok ? "可以" : "不能")}再选 {next}");
+        }
+    Check(Pick(MoveOut, Open(In), Open(MoveIn) with { To = At(5, 7) }) is (null, true), "入库和移进都在时不能再选移出");
+    Check(Pick(In, Open(MoveIn), Open(MoveOut) with { From = At(5, 3) }) is (null, true), "移进和移出都在时不能再选入库");
+    Check(Pick(MoveIn, Open(Out), Open(MoveOut) with { From = At(5, 3) }) is (null, true), "出库和移出都在时不能再选移进");
+    Check(Pick(Out, Open(MoveOut), Open(MoveIn)) is (null, true), "移出和移进都在时不能再选出库");
+    Check(Pick(In, Open(Out, taken: true)) is (null, true), "出库的货已取走、整单没做完，仍不能选入库");
+    Check(Pick(In, new WmsOpenOrder(At(1, 1), null, false)) is (not null, false), "别的巷道有出库不影响这条巷道");
+
+    var batch = new WmsSlotPicker(snap, 1, []);
+    bool Here(int c) => snap.Cells[c].Bay == 6;
+    Check(batch.Take(Out, WmsPickStrategy.Lane, Here) is not null && batch.Take(In, WmsPickStrategy.Lane, Here) is null, "同一批刚选过出库的巷道不再选入库");
+    batch = new WmsSlotPicker(snap, 1, []);
+    Check(batch.Take(MoveOut, WmsPickStrategy.Lane, Here) is not null && batch.Take(MoveIn, WmsPickStrategy.Lane, Here) is null, "同一批移库的起点巷道不当终点");
+
+    var hole = WmsSimulationSnapshot.BuildFrom(map, codes, new HashSet<int> { At(1, 4), At(1, 3) }, quarantined, freeParking);
+    Check(new WmsSlotPicker(hole, 1, [new WmsOpenOrder(At(1, 3), At(5, 4), false)]).Take(MoveIn, WmsPickStrategy.Lane, c => hole.Cells[c].Bay == 2) == At(1, 3),
+        "有移出时，移进先补最里面空出来的那一格");
+    var full = WmsSimulationSnapshot.BuildFrom(map, codes, Enumerable.Range(1, 7).Select(y => At(5, y)).ToHashSet(), quarantined, freeParking);
+    var none = new WmsSlotPicker(full, 1, []);
+    Check(none.Take(In, WmsPickStrategy.Lane, Here) is null && !none.Conflict, "只是没有空位时，不提示有别的任务");
+}
+
+// 9. 随机混下四种单，再按 LaneOrder 一单一单做完：不能有做不了、互相等死的
+{
+    var laneOrder = new LaneOrder(map, freeParking);
+    var rng = new Random(20261224);
+    var cells = map.Lanes!.Where(l => l.LaneId <= 3).SelectMany(l => l.Cells).ToArray();
+    int mixed = 0, total = 0;
+    for (int trial = 0; trial < 3000; trial++)
+    {
+        var goods = cells.Where(_ => rng.NextDouble() < 0.4).ToHashSet();
+        var snap = WmsSimulationSnapshot.BuildFrom(map, codes, goods, new HashSet<int>(), freeParking);
+        var orders = new List<WmsOpenOrder>();
+        bool Allowed(int c) => snap.Cells[c].Bay is 2 or 4 or 6;
+        for (int batch = 0; batch < 6; batch++)
+        {
+            var picker = new WmsSlotPicker(snap, 1, orders);
+            var strategy = (WmsPickStrategy)rng.Next(3);
+            int type = rng.Next(4), count = rng.Next(1, 4);
+            List<int> Take(WmsLaneWork kind, int n)
+            {
+                var list = new List<int>();
+                while (list.Count < n && picker.Take(kind, strategy, Allowed) is int c) list.Add(c);
+                return list;
+            }
+            if (type == 0) orders.AddRange(Take(WmsLaneWork.In, count).Select(c => new WmsOpenOrder(null, c, false)));
+            else if (type == 1) orders.AddRange(Take(WmsLaneWork.Out, count).Select(c => new WmsOpenOrder(c, null, false)));
+            else
+            {
+                var starts = Take(WmsLaneWork.MoveOut, count);
+                orders.AddRange(starts.Zip(Take(WmsLaneWork.MoveIn, starts.Count), (s, e) => new WmsOpenOrder(s, e, false)));
+            }
+        }
+        foreach (var lane in map.Lanes!)
+            if (orders.Any(o => o.From is int f && o.To is not null && lane.Cells.Contains(f)) && orders.Any(o => o.From is not null && o.To is int t && lane.Cells.Contains(t))) mixed++;
+
+        var left = orders.ToList();
+        var now = goods.ToHashSet();
+        while (left.Count > 0)
+        {
+            var incoming = left.Where(o => o.To is not null).ToDictionary(o => o.To!.Value, _ => new PlannedCargo("货"));
+            var outgoing = left.Where(o => o.From is not null).ToDictionary(o => o.From!.Value, _ => new PlannedCargo("货"));
+            var ready = left.Where(o => (o.From is not int f || laneOrder.Pickup(f, now, incoming, outgoing) is null) && (o.To is not int t || laneOrder.Dropoff(t, now, incoming, outgoing) is null)).ToList();
+            if (ready.Count == 0)
+                throw new InvalidOperationException($"第 {trial} 组剩 {left.Count} 单互相等：货 {string.Join(",", now.Order().Select(c => codes.CodeOf(c)))}；单 {string.Join("，", left.Select(o => $"{(o.From is int a ? codes.CodeOf(a) : "站台")}→{(o.To is int b ? codes.CodeOf(b) : "站台")}"))}");
+            var next = ready[rng.Next(ready.Count)];
+            left.Remove(next);
+            if (next.From is int from) now.Remove(from);
+            if (next.To is int to) now.Add(to);
+            total++;
+        }
+    }
+    Check(mixed > 100, $"随机混下 3000 组、{total} 单全部能做完（其中 {mixed} 条巷道同时有移进和移出）");
 }
 
 Console.WriteLine("模拟出入库选位与对齐测试全部通过。");

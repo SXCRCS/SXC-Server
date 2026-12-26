@@ -119,7 +119,9 @@ public record VehicleView(
     // 有路可走却没往前走（停滞）：任务上提示，接着走就没了
     bool Stalled = false,
     // 进了层间线或轿厢还没出来：不换路、不取消、不叫它让
-    bool InLift = false);
+    bool InLift = false,
+    // 车报的格不在放行范围内、还没对上：车报的那一格（全局格号）；对上了为 null
+    int? OffRouteCell = null);
 
 /// <summary>人工处置指令的结果（处置界面据此提示操作员）</summary>
 public enum ManualOutcome {

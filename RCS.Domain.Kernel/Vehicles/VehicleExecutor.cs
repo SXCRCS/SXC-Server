@@ -37,6 +37,8 @@ internal interface IExecutorHost {
     void RaiseLiftReleased(VehicleLiftReleased e);
     void RaiseLiftResume(VehicleLiftResume e);
     void Log(int rmsId, string message);
+    /// <summary>车经过一格：有没有收到格码。按格统计，找出脏了、坏了的码</summary>
+    void CountScan(int rmsId, int cell, bool missed);
     /// <summary>异常类日志（Warning 级）</summary>
     void Warn(int rmsId, string message);
 }
@@ -78,6 +80,9 @@ internal sealed partial class VehicleExecutor {
     private TravelAxis _axis = TravelAxis.Main;
     private LoadState? _load;                 // 车报的载货状态（托板上位却报无货时沿用上一次）；null = 还说不清，不往内核报
     private double _battery = 100;
+    private bool? _charging, _sentCharging;   // 车报的是不是充电中，null = 说不清
+    private const int MovingPeriodMs = 2000;  // 行驶中至少隔这么久报一次还在动
+    private bool _sentMoving;
     private LoadState? _sentLoad;
     private double _sentBattery = -1;
     private DateTime _lastTelemetryAt = DateTime.MinValue;
@@ -118,6 +123,8 @@ internal sealed partial class VehicleExecutor {
     private DateTime? _recoverSince;          // 重启对账等待起点：车在动 / 任务中时顺延，超时仍无结论才报故障
     private DeviceTask? _retryNew;            // 落库失败（提交结果不明）的新任务；同一段重试沿用原 TaskId，不换号盲插
     private readonly Dictionary<long, DeviceTask> _unsaved = new();   // 状态落库失败的设备任务（按 TaskId 只留最新状态），补写成功前不发新任务
+    private DateTime? _dbBadSince;            // 指令台账从什么时候开始一直写不进；写进一次就清
+    private bool _dbTold;                     // 这一轮写不进报过故障了
     private bool _fenced;                     // 写权已被新会话接管（台账拒写），本实例不再补写、不再发新任务
 
     // ---------- 许可 ----------
@@ -201,6 +208,7 @@ internal sealed partial class VehicleExecutor {
         _cancelling = false;
         _askRoute = null;
         await DropWaitTaskAsync().ConfigureAwait(false);
+        if (_task == null && _service is { } unsent) EndService(unsent.Task.TaskId, false, "作废全部命令");   // 还没写进库、没发给车的取放货
         if (_task is { Kind: not DeviceTaskKind.Wait } && _stopping == null)
             BeginStop("Invalidate", "作废全部命令（车不支持急停，等走完当前段）");
         await AdvanceAsync().ConfigureAwait(false);
@@ -262,11 +270,19 @@ internal sealed partial class VehicleExecutor {
             return;
         }
         var t = task with { WireTaskNo = no, Payload = Convert.ToHexString(enc.Frame) };
-        if (!await TrySaveNewAsync(t).ConfigureAwait(false)) { tcs.TrySetResult(new VehicleServiceResult(false, "设备任务落库失败，未下发")); return; }
         _service = (kind, t, tcs);
-        NoteSent(no);
-        _h.Log(RmsId, $"原地{(kind == MoveKind.PickUp ? "取货（顶升）" : "放货（放下）")}：任务 {no}，格 {cell}");
-        await SendFrameAsync(enc.Frame).ConfigureAwait(false);
+        await SendServiceAsync().ConfigureAwait(false);
+        // 人工点的没写进就直接告诉人；作业的由定时器接着写（库里可能已经写进去了，另起一条会被当成发过两次）
+        if (_task == null && (claim is null || _fenced)) { _service = null; tcs.TrySetResult(new VehicleServiceResult(false, "设备任务落库失败，未下发")); }
+    }
+
+    /// <summary>原地服务的指令：写进库再发</summary>
+    private async Task SendServiceAsync() {
+        var (kind, t, _) = _service!.Value;
+        if (!await TrySaveNewAsync(t).ConfigureAwait(false)) return;
+        NoteSent(t.WireTaskNo!.Value);
+        _h.Log(RmsId, $"原地{(kind == MoveKind.PickUp ? "取货（顶升）" : "放货（放下）")}：任务 {t.WireTaskNo}，格 {t.ToCell}");
+        await SendFrameAsync(Convert.FromHexString(t.Payload!)).ConfigureAwait(false);
     }
 
     /// <summary>结束原地服务（成功 / 失败）并清状态；当前活动任务不是它时忽略</summary>
@@ -328,6 +344,7 @@ internal sealed partial class VehicleExecutor {
         }
         if (s.Load is { } l) _load = l;
         if (s.Battery is { } b) _battery = b;
+        _charging = s.Run == VehicleRunState.Unknown ? null : s.Run == VehicleRunState.Charging;
         SendTelemetry(force: false);
         CheckFaults(s);
         CheckNotices(s);
@@ -381,7 +398,9 @@ internal sealed partial class VehicleExecutor {
         // 换层没结束（等提升机、乘梯、正在写 6）或重启前的换层还没接上：不报空闲——
         // 内核收到空闲会登记位置、取消任务并放掉提升机租约，而车只是在等提升机，PLC 还锁着给本车。
         // 例外：等提升机时车自己故障过，内核已冻结它、这次换层接不下去，好了就照常报空闲，按"没进轿厢"收尾后重派
-        if (_liftResume != null || (_lift != null && !_carFaulted) || !IdleEvidence(s)) { _idleReportAt = DateTime.MinValue; return; }
+        // 指令发了没回执、还会重发的，指令台账写不进、正在重试的也不报：报了内核会取消路线，载货的车就转人工了。一直不好会按故障报
+        bool retrying = _task is { Status: DeviceTaskStatus.Sent } && _stopping == null || _unsaved.Count > 0 || (RouteActive || _service != null) && _dbBadSince != null;
+        if (_liftResume != null || (_lift != null && !_carFaulted) || retrying || !IdleEvidence(s)) { _idleReportAt = DateTime.MinValue; return; }
         var now = Now;
         if (now - _idleReportAt < TimeSpan.FromSeconds(1)) return;
         _idleReportAt = now;
@@ -454,6 +473,12 @@ internal sealed partial class VehicleExecutor {
         // 限频补写落库失败的设备任务状态
         if (_unsaved.Count > 0 && now >= _retryAt) await FlushUnsavedAsync().ConfigureAwait(false);
 
+        if (_retryNew is { } unsent && now >= _retryAt) {
+            if (_service?.Task.TaskId == unsent.TaskId) await SendServiceAsync().ConfigureAwait(false);
+            // 路线换了、取消了，这条不发了：库里可能其实写进去了，补记取消（不带任务号 = 没发给过车），免得一直当成已发出
+            else if (!RouteActive || _route!.RouteId != unsent.RouteId) { _retryNew = null; await EndTaskAsync(unsent with { WireTaskNo = null }, DeviceTaskStatus.Cancelled).ConfigureAwait(false); }
+        }
+
         // 写权被接管 / 网关正在关闭：不再重发、不再判无进展 / 停稳超时（旧实例不产生误导性故障，交新会话对账）
         if (SendBlocked) return;
 
@@ -518,7 +543,7 @@ internal sealed partial class VehicleExecutor {
                 continue;
             }
             if (FinishCancelIfStopped()) continue;
-            if (_stopping != null || _recovered != null) return;
+            if (_stopping != null || _recovered != null || _service != null) return;
             if (TrySwitchPending()) continue;
             MaybeAskPermit();
             if (!RouteActive || _task != null || _cancelling || !_online) return;
@@ -533,7 +558,7 @@ internal sealed partial class VehicleExecutor {
     private void TryAckInvalidate() {
         var req = _invalidateRequestId!;
         _invalidateRequestId = null;
-        _done = true; _cancelling = false; _pending = null; _via.Clear(); _askRoute = null;
+        _done = true; _cancelling = false; _askRoute = null;   // _pending 不清：收到作废时已清过，现在有的是之后新派的
         _h.RaiseInvalidated(new VehicleCommandsInvalidated(RmsId, req, true, Cell: _settleCell ?? _cell));
     }
 
@@ -741,18 +766,19 @@ internal sealed partial class VehicleExecutor {
         catch (KernelWriterFencedException ex) { OnFenced(ex); return false; }
         catch (Exception ex) {
             _retryNew = t;
-            RetryLater();
+            DbFailed(ex);
             _h.Warn(RmsId, $"设备任务落库失败，不下发，稍后按原任务号 {t.TaskId} 重试：{ex.Message}");
             return false;
         }
         if (_retryNew?.TaskId == t.TaskId) _retryNew = null;
+        DbWritten();
         _task = t;
         _taskSeq = t.Seq;
         return true;
     }
 
     /// <summary>
-    /// 状态落库。失败按 TaskId 记下补写义务（同一任务只留最新状态，旧状态不会覆盖终态），限频补写、首次报故障；
+    /// 状态落库。失败按 TaskId 记下补写义务（同一任务只留最新状态，旧状态不会覆盖终态），限频补写；
     /// 补写成功前不发新任务（AdvanceAsync 门控）。内存照改；进程重启时以库里的旧状态取回，按第一帧对账
     /// </summary>
     private async Task SaveTaskAsync(DeviceTask t) {
@@ -760,14 +786,13 @@ internal sealed partial class VehicleExecutor {
             await _h.Store.SaveAsync(t).ConfigureAwait(false);
             // 待补写的是终态而本次写的是非终态时保留补写义务（之后补写终态覆盖回来），其余清掉
             if (!UnsavedIsFinal(t)) _unsaved.Remove(t.TaskId);
+            DbWritten();
         } catch (KernelWriterFencedException ex) {
             OnFenced(ex);
         } catch (Exception ex) {
-            bool first = _unsaved.Count == 0;
             if (!UnsavedIsFinal(t)) _unsaved[t.TaskId] = t;
-            RetryLater();
+            DbFailed(ex);
             _h.Warn(RmsId, $"设备任务 {t.TaskId} 状态 {t.Status} 落库失败，稍后补写，补写成功前不发新任务：{ex.Message}");
-            if (first) Fault("PersistFailed", $"设备任务 {t.TaskId} 状态 {t.Status} 落库失败，正在补写；补写成功前本车不发新任务");
         }
         if (_task?.TaskId == t.TaskId) _task = t;
     }
@@ -781,6 +806,17 @@ internal sealed partial class VehicleExecutor {
 
     private void RetryLater() => _retryAt = Now + TimeSpan.FromMilliseconds(Opt.PermitRetryMs);
 
+    /// <summary>指令台账没写进：稍后重试，车先不发新指令；连续满 1 分钟都写不进才报故障（用户定的口径：短暂出错自己会好，不报）</summary>
+    private void DbFailed(Exception ex) {
+        if (_dbBadSince == null || Now - _retryAt > TimeSpan.FromMinutes(1)) { _dbBadSince = Now; _dbTold = false; }   // 离上次出错太久，不算连续
+        RetryLater();
+        if (_dbTold || Now - _dbBadSince.Value < TimeSpan.FromMinutes(1)) return;
+        _dbTold = true;
+        Fault("PersistFailed", $"指令台账一直写不进库，已持续 1 分钟，车先停着等，写进后自动接着做：{ex.Message}");
+    }
+
+    private void DbWritten() { if (_unsaved.Count == 0) { _dbBadSince = null; _dbTold = false; } }
+
     /// <summary>网关关闭前最后一项：未被接管时把落库失败的设备任务状态再补写一次（失败只记日志，交重启对账兜底）</summary>
     public Task FlushOnShutdownAsync() => _fenced || _unsaved.Count == 0 ? Task.CompletedTask : FlushUnsavedAsync();
 
@@ -789,14 +825,16 @@ internal sealed partial class VehicleExecutor {
         foreach (var t in _unsaved.Values.ToList()) {
             try { await _h.Store.SaveAsync(t).ConfigureAwait(false); _unsaved.Remove(t.TaskId); }
             catch (KernelWriterFencedException ex) { OnFenced(ex); return; }
-            catch (Exception ex) { RetryLater(); _h.Warn(RmsId, $"补写设备任务 {t.TaskId} 仍失败：{ex.Message}"); return; }
+            catch (Exception ex) { DbFailed(ex); _h.Warn(RmsId, $"补写设备任务 {t.TaskId} 仍失败：{ex.Message}"); return; }
         }
+        DbWritten();
         _h.Log(RmsId, "落库失败的设备任务状态已补写完成");
     }
 
     // 台账按写权令牌拒写 = 新会话已接管，重试永远不会成功：丢掉补写义务和待重试任务，只记一次日志，之后不再发新任务
     private void OnFenced(KernelWriterFencedException ex) {
         _unsaved.Clear();
+        _dbBadSince = null;
         _retryNew = null;
         if (_fenced) return;
         _fenced = true;
@@ -822,6 +860,7 @@ internal sealed partial class VehicleExecutor {
         await EndTaskAsync(t, DeviceTaskStatus.Completed).ConfigureAwait(false);
         EndService(t.TaskId, true, "完成");   // 原地服务完成交回调用方（不涉及路线）
         if (route == null || route.RouteId != t.RouteId || _done) return;
+        _cell = t.ToCell;   // 停下的这一格可能没扫到码（按逻辑坐标认的完成），下一段要从这一格起步
         if (t.Kind == DeviceTaskKind.Straight) ReportAlong(t.ToStep);   // 段内还没确认到的格逐格补报（已确认的步已推进，不重复）
         _exec = Math.Max(_exec, t.ToStep);
         _axis = route.Poses[_exec].Axis;
@@ -864,6 +903,7 @@ internal sealed partial class VehicleExecutor {
                 EndService(t.TaskId, doneOnCar, doneOnCar ? "完成" : reason ?? "停车");   // 原地服务被停车流程终止（车报异常等）→ 失败交回
                 if (doneOnCar && _route is { } r && r.RouteId == t.RouteId && !_done) {
                     stopStep = t.ToStep;
+                    _cell = t.ToCell;
                     if (t.IsInPlace) ReportInPlace(r, t.ToStep);
                 }
             }
@@ -959,9 +999,13 @@ internal sealed partial class VehicleExecutor {
         Position(new Pose(layer, cell, _axis), RouteActive && _task != null ? _route!.RouteId : null);
     }
 
-    // 把已执行步推进到 k，途经的每一格各报一条 Confirmed
+    // 把已执行步推进到 k，途经的每一格各报一条 Confirmed。车扫到后面的格、或报了完成才知道前面漏扫了，漏的格在这里一起补上
     private void ReportAlong(int k) {
         var route = _route!;
+        var passed = Enumerable.Range(_exec + 1, Math.Max(0, k - _exec)).Select(s => route.Poses[s].CellIdx).Where(c => c != route.Poses[_exec].CellIdx).Distinct().ToList();
+        var missed = passed.Where(c => c != _last?.Cell).ToList();
+        foreach (int c in passed) _h.CountScan(RmsId, c, missed.Contains(c));
+        if (missed.Count > 0) _h.Log(RmsId, $"漏扫：格 {string.Join("、", missed)} 没收到格码，已补报（路线 {route.RouteId}）");
         for (int s = _exec + 1; s <= k; s++)
             if (route.Poses[s].CellIdx != route.Poses[s - 1].CellIdx) Position(route.Poses[s], route.RouteId);
         if (k > _exec) { _exec = k; _axis = route.Poses[k].Axis; }
@@ -1036,9 +1080,10 @@ internal sealed partial class VehicleExecutor {
     private void SendTelemetry(bool force) {
         if (!_online) return;
         var now = Now;
-        bool changed = _sentLoad != _load || Math.Abs(_sentBattery - _battery) >= 1;
-        if (!force && !changed && now - _lastTelemetryAt < TimeSpan.FromMilliseconds(Opt.TelemetryPeriodMs)) return;
-        _sentLoad = _load; _sentBattery = _battery; _lastTelemetryAt = now;
-        _h.RaiseTelemetry(new VehicleTelemetry(RmsId, _battery, _load));
+        bool moving = _last?.Moving == true;
+        bool changed = _sentLoad != _load || _sentCharging != _charging || _sentMoving != moving || Math.Abs(_sentBattery - _battery) >= 1;
+        if (!force && !changed && now - _lastTelemetryAt < TimeSpan.FromMilliseconds(moving ? Math.Min(MovingPeriodMs, Opt.TelemetryPeriodMs) : Opt.TelemetryPeriodMs)) return;
+        _sentLoad = _load; _sentBattery = _battery; _sentCharging = _charging; _sentMoving = moving; _lastTelemetryAt = now;
+        _h.RaiseTelemetry(new VehicleTelemetry(RmsId, _battery, _load, Charging: _charging, Moving: moving));
     }
 }

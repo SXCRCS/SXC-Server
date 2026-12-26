@@ -21,8 +21,9 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
     private DateTime _chargeNextEvalUtc = DateTime.MinValue;                  // 下次充电评估时刻（周期 EvalPeriodSeconds）
     private readonly Dictionary<int, DateTime> _idleSince = new();            // 车号 → 从何时起空闲（无路线、无认领、可派），充电等待时间用
     private readonly Dictionary<int, int> _chargeCounts = chargeCounts?.ToDictionary(x => x.Key, x => x.Value) ?? [];   // 车号 → 上次充到 100% 之后正常充完的次数
-    private readonly Dictionary<int, (string JobId, double Soc, DateTime SinceUtc, bool Alarmed)> _chargeProgress = new();   // 充电中电量停滞检查
-    private readonly Dictionary<string, DateTime> _chargeSince = new(StringComparer.Ordinal);   // 充电作业 → 开始充的时刻（换桩要看充了多久；重启后从头计）
+    private readonly Dictionary<int, TaskWait> _noCharger = new();   // 最近一次评估里没有能去的桩的车 → 为什么
+    private readonly Dictionary<string, long> _arrivedAt = new();    // 充电中的作业 → 刚到桩时车最近一次上报的序号，之后再报的才算到桩以后的
+    private readonly HashSet<int> _lowAlarmed = new();               // 电量低于关机保护线、已报警的车
 
     /// <summary>
     /// 停用充电位：先停用（disable，经内核落库），再取消正在去该桩的充电作业，车停稳后由充电评估重新选桩。整个过程在执行器锁内，不会和选桩交错。
@@ -110,6 +111,28 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
             await RecordChargeAsync(store.ChargeStartedAsync(j, builder.SocOf(rms)), jobId, now).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 充电中的作业结束了（不管怎么结束的都走这里）：写充电记录，算充电次数。finished = 正常充完；被叫走、换桩、人工结束、取消、自己开走都是 false。
+    /// 次数：正常充完加一，充到 100% 就清零；重启后按充电记录重数，见 LoadChargeCountsAsync
+    /// </summary>
+    public async Task EndedAsync(JobRecord j, bool finished, int now)
+    {
+        if (j is not { Kind: IntentKind.Charging, Status: JobStatus.InService, ClaimedBy: int rms }) return;
+        var soc = builder.SocOf(rms);
+        if (soc >= 100) _chargeCounts[rms] = 0;
+        else if (finished) _chargeCounts[rms] = _chargeCounts.GetValueOrDefault(rms) + 1;
+        await RecordChargeAsync(store.ChargeEndedAsync(j.JobId, soc, finished), j.JobId, now).ConfigureAwait(false);
+    }
+
+    /// <summary>中途结束充电：作业作废，关闭认领</summary>
+    private async Task<bool> InterruptAsync(JobRecord j, int now, string reason)
+    {
+        if (!await store.ReleaseToPoolAsync(j.JobId, j.ClaimVersion, now, reason).ConfigureAwait(false)) return false;
+        await gateway.CloseClaimAsync(siteId, j.JobId, j.ClaimVersion).ConfigureAwait(false);
+        await EndedAsync(j, false, now).ConfigureAwait(false);
+        return true;
+    }
+
     /// <summary>充电记录只供统计：写失败只告警，不影响充电与调度</summary>
     private async Task RecordChargeAsync(Task write, string jobId, int now)
     {
@@ -125,6 +148,36 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
         foreach (var r in _idleSince.Keys.Where(r => !idle.Contains(r)).ToList()) _idleSince.Remove(r);
         var now = nowUtc();
         foreach (var r in idle) _idleSince.TryAdd(r, now);
+    }
+
+    /// <summary>
+    /// 每拍看一遍（在 TrackIdle 之后）：电量低于关机保护线的写进报警记录，充到低电量保护线以上才算恢复、以后能再报；
+    /// 返回要写在车上的提示：想去充电却没有能去的桩、停在桩上车却没报在充电。暂停派车时本来就不去充电，前一种不提示
+    /// </summary>
+    public async Task<Dictionary<int, TaskWait>> WatchAsync(SiteSnapshot ks, bool paused)
+    {
+        var c = cfg.Charging;
+        var hints = new Dictionary<int, TaskWait>();
+        if (!c.Enabled) return hints;
+        var charging = store.All().Where(j => j.Kind == IntentKind.Charging && j.Status == JobStatus.InService && j.ClaimedBy is not null).ToLookup(j => j.ClaimedBy!.Value);
+        foreach (var id in _arrivedAt.Keys.Except(charging.SelectMany(g => g).Select(j => j.JobId)).ToList()) _arrivedAt.Remove(id);
+        foreach (var v in ks.Vehicles.Where(v => v.State != VehicleState.Maintenance))
+        {
+            if (builder.EnergyOf(v.RmsId) is not { } last) continue;
+            int cell = v.LastConfirmed.CellIdx;
+            if (last.SocPercent >= c.ProtectSoc) _lowAlarmed.Remove(v.RmsId);
+            else if (last.SocPercent < c.ShutdownSoc && builder.Map.Cells[cell].Type != CellType.Charger && _lowAlarmed.Add(v.RmsId))
+                await co.ManualCheckAsync(v.RmsId, $"车 {v.RmsId} 在 {co.CodeOf(cell)}，电量只剩 {last.SocPercent:F0}%，低于关机保护线 {c.ShutdownSoc:F0}%，随时会关机，请到现场处理（遥控开到充电位）").ConfigureAwait(false);
+            if (charging[v.RmsId].FirstOrDefault() is { } j)
+            {
+                _arrivedAt.TryAdd(j.JobId, last.Sequence);
+                if (last is not { Charging: false, SocPercent: < 100 } || last.Sequence <= _arrivedAt[j.JobId] || v.State is not (VehicleState.Idle or VehicleState.Working)) continue;
+                hints[v.RmsId] = new TaskWait(TaskWait.NotCharging, cell);
+                if (co.CarWaitsSnapshot().GetValueOrDefault(v.RmsId)?.Code != TaskWait.NotCharging) co.AddAlarm($"[{ks.NowTick}] 车{v.RmsId} 停在充电位 {j.ChargerCode} 上（{last.SocPercent:F0}%），没报在充电，请检查充电桩和车");
+            }
+            else if (!paused && _idleSince.ContainsKey(v.RmsId) && _noCharger.TryGetValue(v.RmsId, out var none)) hints[v.RmsId] = none;
+        }
+        return hints;
     }
 
     /// <summary>可让出的充电作业：已到桩充电中、不是强制充满、电量已达工作电量</summary>
@@ -144,13 +197,11 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
     {
         var j = store.All().FirstOrDefault(x => x.ClaimedBy == rms && x.Kind == IntentKind.Charging && JobRules.IsActive(x.Status));
         if (j is null) return true;
-        if (!Interruptible().Any(x => x.JobId == j.JobId)
-            || !await store.ReleaseToPoolAsync(j.JobId, j.ClaimVersion, now, $"被 {forJob} 叫走").ConfigureAwait(false))
+        if (!Interruptible().Any(x => x.JobId == j.JobId) || !await InterruptAsync(j, now, $"被 {forJob} 叫走").ConfigureAwait(false))
         {
             notes.Add($"{forJob}→车{rms} 充电作业 {j.JobId} 不能让出，本行作废");
             return false;
         }
-        await gateway.CloseClaimAsync(siteId, j.JobId, j.ClaimVersion).ConfigureAwait(false);
         notes.Add($"车{rms} 结束闲时充电（{j.JobId}），去做 {forJob}");
         return true;
     }
@@ -167,6 +218,7 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
         if (utc < _chargeNextEvalUtc) return;
         _chargeNextEvalUtc = utc.AddSeconds(c.EvalPeriodSeconds);
         var snap = await co.BuildAsync().ConfigureAwait(false);
+        _noCharger.Clear();
         if (snap.RunState != SiteRunState.Running) return;
 
         var notes = new List<string>();
@@ -174,34 +226,33 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
         var planner = co.PlannerFor(snap);
         var forceFull = _chargeCounts.Where(x => c.ForceFullEvery > 0 && x.Value >= c.ForceFullEvery).Select(x => x.Key).ToHashSet();
         var charging = store.All().Where(j => j.Kind == IntentKind.Charging && j.Status == JobStatus.InService && j.ClaimedBy is not null).ToList();
-        foreach (var id in _chargeSince.Keys.Except(charging.Select(j => j.JobId)).ToList()) _chargeSince.Remove(id);
-        foreach (var j in charging) _chargeSince.TryAdd(j.JobId, utc);
         // 充电中的车被遥控开走：车停稳、位置已确认，却不在桩上，电量充不满就永远不会结束，这里作废；下一次评估再按电量决定去不去充
-        foreach (var j in charging)
+        foreach (var j in charging) await co.GuardAsync(j, "结束充电", async () =>
         {
             if (snap.Vehicles.FirstOrDefault(x => x.RmsId == j.ClaimedBy) is not { RouteId: null, State: VehicleState.Idle or VehicleState.Working } v
-                || (v.Pose.Layer, v.Pose.CellIdx) == (j.Pickup.Layer, j.Pickup.CellIdx)) continue;
+                || (v.Pose.Layer, v.Pose.CellIdx) == (j.Pickup.Layer, j.Pickup.CellIdx)) return;
             string why = $"车{v.RmsId} 没充完就离开了充电位 {j.ChargerCode}";
             await co.CloseAndReleaseAsync(j.JobId, j.ClaimVersion, snap.NowTick, why).ConfigureAwait(false);
             co.AddAlarm($"[{snap.NowTick}] {why}，充电作业 {j.JobId} 已自动作废");
-        }
+        }).ConfigureAwait(false);
         // 人工结束充电的车一直按"刚建议过"算：只压闲时充电，低电量照样去充。没能离桩、还停在桩上的不算，接着充
         var chargers = snap.Chargers.Select(ch => ch.CellIdx).ToHashSet();
         var lastAdvice = new Dictionary<int, int>(_lastAdvice);
         foreach (var v in snap.Vehicles.Where(v => _noIdleCharge.Contains(v.RmsId) && !chargers.Contains(v.Pose.CellIdx))) lastAdvice[v.RmsId] = snap.NowTick;
         var advices = policy.Advise(snap, planner, new ChargingMemory(lastAdvice, _lastUnreachable, _idleSince, forceFull,
-            charging.GroupBy(j => j.ClaimedBy!.Value).ToDictionary(g => g.Key, g => _chargeSince[g.First().JobId])));
-        CheckChargeStall(utc, snap.NowTick);
+            charging.GroupBy(j => j.ClaimedBy!.Value).ToDictionary(g => g.Key, g => utc.AddMilliseconds((g.First().StatusSinceTick - (double)snap.NowTick) * snap.TickMs))));   // 进入充电中的时刻存在作业里，重启不丢
         foreach (var a in advices)
         {
             switch (a.Level)
             {
                 case ChargingLevel.EndCharging:
-                    await EndChargingAsync(a.RmsId, snap.NowTick, notes).ConfigureAwait(false);
+                    await co.GuardCarAsync(a.RmsId, "结束充电", () => EndChargingAsync(a.RmsId, snap.NowTick, notes)).ConfigureAwait(false);
                     break;
                 case ChargingLevel.EnergyRisk:
                 case ChargingLevel.Unreachable:
                 case ChargingLevel.EnergyUnknown:
+                    if (a.Hint is { } hint) _noCharger[a.RmsId] = new TaskWait(hint, snap.Chargers.FirstOrDefault(ch => ch.Code == a.ChargerCode)?.CellIdx);
+                    if (RecentlyUnreachable(a.RmsId, snap.NowTick)) break;   // 日志隔一段时间才重复记
                     _lastUnreachable[a.RmsId] = snap.NowTick;
                     co.AddAlarm($"[{snap.NowTick}] 车{a.RmsId} {a.Level}：{a.Reason}");
                     break;
@@ -212,30 +263,12 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
         var go = advices.Where(a => a.Level is ChargingLevel.MustCharge or ChargingLevel.ShouldCharge && a.ChargerCode is not null).ToDictionary(a => a.RmsId);
         foreach (var m in IntentArbiter.Arbitrate(go.Values.Select(a => new IntentCandidate(a.RmsId,
                      a.Level == ChargingLevel.MustCharge ? IntentSource.MustCharge : IntentSource.ShouldCharge, a.ChargerCode!)), locked))
-            await StartChargingAsync(snap, m.RmsId, m.Key, m.Source == IntentSource.MustCharge, go[m.RmsId].FullCharge, submits, notes).ConfigureAwait(false);
+            await co.GuardCarAsync(m.RmsId, "去充电", () => StartChargingAsync(snap, m.RmsId, m.Key, m.Source == IntentSource.MustCharge, go[m.RmsId].FullCharge, submits, notes)).ConfigureAwait(false);
 
         foreach (var a in advices.Where(a => a.Level == ChargingLevel.SwapOut && !co.JammedIdle(a.RmsId) || a.Level == ChargingLevel.LeaveCharger && !locked.Contains(a.RmsId)))
-            await LeaveChargerAsync(snap, a.RmsId, a.Level == ChargingLevel.SwapOut ? "换桩让位" : "满电离桩", a.Reason, submits, notes).ConfigureAwait(false);
+            await co.GuardCarAsync(a.RmsId, "离开充电位", () => LeaveChargerAsync(snap, a.RmsId, a.Level == ChargingLevel.SwapOut ? "换桩让位" : "满电离桩", a.Reason, submits, notes)).ConfigureAwait(false);
         if (submits.Count > 0 || notes.Count > 0)
             co.AddReport(new RoundReport(snap.NowTick, null, null, advices, submits, notes));
-    }
-
-    /// <summary>充电中电量长时间没变化：告警一次（电量变化后重新计时）</summary>
-    private void CheckChargeStall(DateTime utc, int nowTick)
-    {
-        double limit = cfg.Charging.StallAlarmMinutes;
-        if (limit <= 0) return;
-        var active = store.All().Where(j => j.Kind == IntentKind.Charging && j.Status == JobStatus.InService && j.ClaimedBy is not null)
-            .GroupBy(j => j.ClaimedBy!.Value).ToDictionary(g => g.Key, g => g.First().JobId);
-        foreach (var r in _chargeProgress.Keys.Where(r => !active.ContainsKey(r)).ToList()) _chargeProgress.Remove(r);
-        foreach (var (rms, jobId) in active)
-        {
-            if (builder.SocOf(rms) is not double soc) continue;
-            if (!_chargeProgress.TryGetValue(rms, out var p) || p.JobId != jobId || p.Soc != soc) { _chargeProgress[rms] = (jobId, soc, utc, false); continue; }
-            if (p.Alarmed || (utc - p.SinceUtc).TotalMinutes < limit) continue;
-            _chargeProgress[rms] = p with { Alarmed = true };
-            co.AddAlarm($"[{nowTick}] 车{rms} 充电异常：电量停在 {soc:F0}% 已 {(utc - p.SinceUtc).TotalMinutes:F0} 分钟（{jobId}），请检查充电桩与车辆");
-        }
     }
 
     /// <summary>刚评估过没有能去的桩，还在冷却时间里</summary>
@@ -262,8 +295,7 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
         }
         if (store.All().FirstOrDefault(j => j.ClaimedBy == v.RmsId && j.Kind == IntentKind.Charging && j.Status == JobStatus.InService) is { } j)
         {
-            if (!await store.ReleaseToPoolAsync(j.JobId, j.ClaimVersion, snap.NowTick, reason).ConfigureAwait(false)) return "充电作业状态刚变化，请再试一次";
-            await gateway.CloseClaimAsync(siteId, j.JobId, j.ClaimVersion).ConfigureAwait(false);
+            if (!await InterruptAsync(j, snap.NowTick, reason).ConfigureAwait(false)) return "充电作业状态刚变化，请再试一次";
             snap = await co.BuildAsync().ConfigureAwait(false);
             v = snap.Vehicles.First(x => x.RmsId == rms);
             co.AddAlarm($"[{snap.NowTick}] {what}：车{v.RmsId} {reason}");
@@ -289,8 +321,6 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
         var claim = await store.TryClaimAsync(jobId, 1, rms, snap.NowTick).ConfigureAwait(false);
         if (!claim.Success)
         {
-            // 认领失败时把刚建的充电意图作废，不留 New 状态的孤儿记录
-            await store.TransitionAsync(jobId, 0, JobStatus.New, JobStatus.Cancelled, snap.NowTick).ConfigureAwait(false);
             notes.Add($"充电认领失败 车{rms}：{claim.Reason}");
             return;
         }
@@ -321,9 +351,7 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
         if (await store.CompleteAsync(j.JobId, j.ClaimVersion, now).ConfigureAwait(false))
         {
             await gateway.CloseClaimAsync(siteId, j.JobId, j.ClaimVersion).ConfigureAwait(false);
-            // 充电次数：正常充完 +1；充到 100% 清零（重启后由作业表按同一口径重新统计，见 LoadChargeCountsAsync）
-            _chargeCounts[rms] = JobRules.IsFullChargeJob(j.JobId) ? 0 : _chargeCounts.GetValueOrDefault(rms) + 1;
-            await RecordChargeAsync(store.ChargeEndedAsync(j.JobId, builder.SocOf(rms)), j.JobId, now).ConfigureAwait(false);
+            await EndedAsync(j, true, now).ConfigureAwait(false);
         }
         notes.Add($"车{rms} 充电结束（{j.JobId}，上次充满后已充 {_chargeCounts.GetValueOrDefault(rms)} 次）");
         co.MarkDirty();

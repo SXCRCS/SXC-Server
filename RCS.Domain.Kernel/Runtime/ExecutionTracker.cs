@@ -15,11 +15,14 @@ internal sealed partial class ExecutionTracker(RuntimeContext ctx, VehicleFlags 
 {
     private readonly KernelConfig _cfg = ctx.Cfg;
     private readonly IVehicleCommandPort _cmd = ctx.Cmd;
+    private readonly IClock _clock = ctx.Clock;
+    private readonly SiteMap _map = ctx.Map;
     private readonly Dictionary<int, VehicleRuntime> _vehicles = ctx.Vehicles;
     private readonly SiteState _state = ctx.State;
     private readonly SiteTicks _ticks = ctx.Ticks;
     private readonly KernelIo _io = ctx.Io;
     private readonly KernelJournal _journal = ctx.Journal;
+    private readonly StepGuard _guard = ctx.Guard;
     private readonly VehicleFlags _flags = flags;
     private readonly LeaseService _leases = leases;
     private readonly PermitService _permits = permits;
@@ -213,10 +216,22 @@ internal sealed partial class ExecutionTracker(RuntimeContext ctx, VehicleFlags 
     public async Task OnOfflineAsync(int rmsId) {
         if (!_vehicles.TryGetValue(rmsId, out var v)) return;
         if (!await _life.SetOnlineAsync(v, false, VehicleStateCause.WentOffline, "失联").ConfigureAwait(false)) return;
-        _journal.Raise(AlarmLevel.Warning, AlarmKind.VehicleOffline, rmsId,
+        v.OfflineUntold = true;   // 网络抖一下自己会好：先只记日志，满 3 分钟还没连回来才报警（ScanOfflineAlarms）
+        _journal.Raise(AlarmLevel.Info, AlarmKind.VehicleOffline, rmsId,
               v.Life is VehicleLife.Fault or VehicleLife.Maintenance
                   ? $"车{rmsId} 失联：保持{v.State}（人工处置态不变），只置不在线标志，占用冻结不释放"
                   : $"车{rmsId} 失联：占用冻结在第 {v.ConfirmedStep}~{v.GrantedStep} 步，不释放");
+    }
+
+    /// <summary>断线满 3 分钟还没连回来的报警，每次断线报一次；中途连回来的不报，车接着做</summary>
+    public void ScanOfflineAlarms() {
+        foreach (var v in _vehicles.Values.Where(v => v.OfflineUntold)) {
+            if (v.Online) { v.OfflineUntold = false; continue; }
+            var gone = _clock.UtcNow - v.OnlineSinceUtc;
+            if (gone < VehicleStateRules.OfflineAlarmAfter) continue;
+            v.OfflineUntold = false;
+            _journal.Raise(AlarmLevel.Warning, AlarmKind.VehicleOffline, v.RmsId, $"车{v.RmsId} 失联已 {(int)gone.TotalMinutes} 分钟，请检查车和网络；连回来后自动接着做");
+        }
     }
 
     /// <summary>重新上线：只置在线；定位中的车等第一条确认判自洽，故障 / 维护车仍等人工</summary>
@@ -350,8 +365,8 @@ internal sealed partial class ExecutionTracker(RuntimeContext ctx, VehicleFlags 
     /// 仍有未走完的许可 / 残余的，由停滞检测（DetectStalls）负责；待确认人工登记的车由登记超时处理，这里跳过
     /// </summary>
     public async Task ScanClosingAsync(int now) {
-        foreach (var v in _vehicles.Values.Where(x => x.AwaitsStopEvidence && !x.IsFrozen && x.PendingRegistration == null).ToList()) {
-            if (v.HasUnwalkedGrant || v.HasUnwalkedResidual) continue;   // 按 c* 算：许可末端是原地步时也计收尾滞留
+        foreach (var v in _vehicles.Values.Where(x => x.AwaitsStopEvidence && !x.IsFrozen && x.PendingRegistration == null).ToList()) await _guard.RunAsync("检查收尾", v.RmsId, async () => {
+            if (v.HasUnwalkedGrant || v.HasUnwalkedResidual) return;   // 按 c* 算：许可末端是原地步时也计收尾滞留
             int since = Math.Max(v.ClosingSinceTick, v.ConfirmedAtTick);
             var r = v.Route!;
             string what = v.IsClosing ? "收尾" : "取消";
@@ -361,20 +376,20 @@ internal sealed partial class ExecutionTracker(RuntimeContext ctx, VehicleFlags 
                       $"车{v.RmsId} {what}滞留：路线 {r.RouteId} {what}中已 {now - since} 拍没有停稳证据（阈值 {_cfg.ClosingStallTicks}），占用保持，要求适配层补报停稳步");
                 _journal.Audit((seq, tick, utc) => new ClosingStalled(seq, tick, utc, v.RmsId, r.RouteId, since, OccSnapshot(v), false, $"{what}中：要求适配层补报停稳步"));
                 await _io.TryDeviceAsync(ct => _cmd.CancelRouteAsync(v.RmsId, v.RouteState?.CancelMode ?? CancelMode.FinishCurrentSegment, ct), "取消路线", AlarmKind.ReplanFailed, v.RmsId, ex => $"车{v.RmsId} {what}要证据的取消调用失败：{ex.Message}").ConfigureAwait(false);
-                continue;   // 取消调用里同线程重入的停稳证据可能已经结束了路线，下一拍再看
+                return;   // 取消调用里同线程重入的停稳证据可能已经结束了路线，下一拍再看
             }
-            if (now - since <= _cfg.ClosingStallTicks + _cfg.ClosingFaultTicks) continue;
+            if (now - since <= _cfg.ClosingStallTicks + _cfg.ClosingFaultTicks) return;
             await _life.EnterFaultAsync(v, VehicleStateCause.ClosingTimeout, $"{what}滞留超时").ConfigureAwait(false);
             var occ = OccSnapshot(v);
             _journal.Raise(AlarmLevel.Critical, AlarmKind.VehicleStalled, v.RmsId,
                   $"车{v.RmsId} {what}滞留超时：路线 {r.RouteId} {what} {now - since} 拍仍无停稳证据（阈值 {_cfg.ClosingStallTicks}+{_cfg.ClosingFaultTicks}），" +
                   $"转故障，占用冻结在 {occ.Count} 格不释放，需人工到现场确认后登记位置");
             _journal.Audit((seq, tick, utc) => new ClosingStalled(seq, tick, utc, v.RmsId, r.RouteId, since, occ, true, $"{what}中：转故障，待人工登记位置"));
-        }
+        }).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// 空闲证据（KernelConfig.AutoRecoverOnReconnect 打开时）：车已证明空闲停稳，内核却还卡在故障 / 收尾 / 重启待续 / 停滞 / 待人工等状态 →
+    /// 空闲证据（KernelConfig.AutoRecoverOnReconnect 打开时）：车已证明空闲停稳，内核却还卡在故障 / 收尾 / 重启待续 / 停滞 / 位置对不上 / 待人工等状态 →
     /// 走人工登记位置的同一条路径（校验格不在他车占用内、作废设备命令、结束旧路线、占用收成脚下一格），随后报位自洽即可派。
     /// 人工转的维护不动；落库待对账的先等对账；做作业连续出问题、恢复 IdleRecoverLimit 次都没走完一段 → 停止自动恢复，等人工
     /// </summary>
@@ -386,7 +401,7 @@ internal sealed partial class ExecutionTracker(RuntimeContext ctx, VehicleFlags 
         v.LastReportedCell = e.Cell;
         if (!_cfg.AutoRecoverOnReconnect || v.PendingRegistration != null || v.PersistFaulted || !NeedsIdleRecovery(v, e)) return;
         string state = v.Life is VehicleLife.Fault or VehicleLife.Maintenance ? $"{v.State}（{v.StateDetail}）"
-            : v.AwaitsIdle ? "重启待续" : v.IsClosing ? "收尾中" : v.CancelPending ? "取消中" : v.IsStalled ? "停滞" : v.State.ToString();
+            : v.AwaitsIdle ? "重启待续" : v.IsClosing ? "收尾中" : v.CancelPending ? "取消中" : v.PositionUnsure ? "位置对不上" : v.IsStalled ? "停滞" : v.State.ToString();
         // 只是排队 / 续程等过了期限、车上带着货（或说不清）：车没毛病，保留原请求继续等目标腾空；空车则往下走，作业回池、车去接别的单
         if (v.State == VehicleState.Idle && RequestTracker.IsManualRequired(v) && e.Carrying != false) {
             await _requests.ResumeRequestAsync(v).ConfigureAwait(false);
@@ -399,8 +414,10 @@ internal sealed partial class ExecutionTracker(RuntimeContext ctx, VehicleFlags 
             return;
         }
         if (_life.ValidateRegisterCell(v, e.Cell) is { } bad) {
+            // 位置对不上、停着又登记不了：自己走不了，按停滞算，别的车不等它；只在车上提示（用户定），那一格空出来就登记
+            if (v.PositionUnsure && !v.IsStalled) { v.StallMark = v.ProgressMark; _state.ChangeVersion++; }
             if (v.ViolationAlarmed.Add($"idle-cell:{e.Cell}"))
-                _journal.Raise(AlarmLevel.Warning, AlarmKind.PositionInconsistent, v.RmsId, $"车{v.RmsId} {state}，已报空闲但{bad}，暂不自动恢复，占用不变");
+                _journal.Raise(v.PositionUnsure ? AlarmLevel.Info : AlarmLevel.Warning, AlarmKind.PositionInconsistent, v.RmsId, $"车{v.RmsId} {state}，已报空闲但{bad}，暂不自动恢复，占用不变");
             return;
         }
         await _life.SetOnlineAsync(v, true, VehicleStateCause.CameOnline, "上报空闲证据").ConfigureAwait(false);
@@ -410,12 +427,12 @@ internal sealed partial class ExecutionTracker(RuntimeContext ctx, VehicleFlags 
 
     private const int IdleRecoverLimit = 3;
 
-    /// <summary>空闲的车是否需要自动恢复。执行器侧还有活动路线 / 任务（Clean = false）时，只处理已判故障或停滞的，正常收尾、取消让它自己走完</summary>
+    /// <summary>空闲的车是否需要自动恢复。执行器侧还有活动路线 / 任务（Clean = false）时，只处理已判故障、停滞或位置对不上的，正常收尾、取消让它自己走完</summary>
     private static bool NeedsIdleRecovery(VehicleRuntime v, VehicleIdleConfirmed e) => v.Life switch {
         VehicleLife.Fault => true,
         VehicleLife.Maintenance => v.StateCause is VehicleStateCause.OfflineTimeout or VehicleStateCause.PositionInconsistent,
         VehicleLife.Locating => true,   // 车停着不动不会再报位置，空闲证据就是位置确认（如人工退出维护之后）
-        _ => v.AwaitsIdle || v.IsStalled || (e.Clean && (v.AwaitsStopEvidence || RequestTracker.IsManualRequired(v))),
+        _ => v.AwaitsIdle || v.IsStalled || v.PositionUnsure || (e.Clean && (v.AwaitsStopEvidence || RequestTracker.IsManualRequired(v))),
     };
 
     /// <summary>更新待发命令状态（只更新当前路线的命令；Unknown 同步写，其余可异步）</summary>

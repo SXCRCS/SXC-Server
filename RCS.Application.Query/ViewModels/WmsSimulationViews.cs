@@ -20,7 +20,8 @@ public sealed record WmsPlanRequest(int Layer, [EnumDataType(typeof(WmsOrderType
 /// <param name="Starts">选中的取货货位，按下单顺序；移库时可能比 <paramref name="Ends"/> 多</param>
 /// <param name="Ends">选中的放货货位，按下单顺序</param>
 /// <param name="Skipped">手动指定、但不符合规则的货位</param>
-public sealed record WmsPlanView(IReadOnlyList<WmsPlanTask> Tasks, IReadOnlyList<string> Starts, IReadOnlyList<string> Ends, IReadOnlyList<string> Skipped);
+/// <param name="Conflict">有货位因为巷道里有不能同时做的单而没选</param>
+public sealed record WmsPlanView(IReadOnlyList<WmsPlanTask> Tasks, IReadOnlyList<string> Starts, IReadOnlyList<string> Ends, IReadOnlyList<string> Skipped, bool Conflict);
 
 public sealed record WmsPlanTask(string Start, string End);
 

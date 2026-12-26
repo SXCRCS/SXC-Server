@@ -51,6 +51,15 @@ static class JobRecordTests
         claim = await store2.TryClaimAsync("RMS-1001", 1, 1, 0);
         check(inserted?.claim_version == 6 && claim is { Success: true, ClaimVersion: 7 }, "旧作业已转历史再复用任务号：认领版本接着历史里的往上加");
 
+        // 重启后重数每台车“上次充到 100% 之后正常充完几次”，和运行中同一口径：看结束电量，不看作业号
+        DateTime Hour(int h) => new(2026, 12, 25, h, 0, 0, DateTimeKind.Utc);
+        ChargeEnd[] ends = [new(1, Hour(1), true, 95), new(1, Hour(2), true, 100), new(1, Hour(3), true, 95), new(1, Hour(4), false, 70), new(1, Hour(5), true, 96),
+            new(2, Hour(1), true, 95), new(2, Hour(2), false, 100), new(3, Hour(1), true, 95), new(3, Hour(2), true, null)];
+        var counting = new PersistentJobStore(new WorkUnit<IKernelJobRepository>(Fake.Of<IKernelJobRepository>((name, _) => name == nameof(IKernelJobRepository.GetChargeEndsAsync) ? ends.Reverse().ToList() : null)), new KernelOptions());
+        var counts = await counting.LoadChargeCountsAsync();
+        check(counts.GetValueOrDefault(1) == 2 && counts.GetValueOrDefault(2) == 0 && counts.GetValueOrDefault(3) == 2,
+            "重启后的充电次数：充到 100% 以后重新数，被打断的不算次数、但充到了 100% 也清零：" + string.Join("，", counts.Select(x => $"车{x.Key} {x.Value} 次")));
+
         // 写库其实成功、回复丢了：以库里的为准接着走
         foreach (bool blind in new[] { false, true })   // blind = 当时连重读也失败，等下一次写才发现
         {

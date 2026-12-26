@@ -20,7 +20,7 @@ static class World
         0, order, 1, JobStatus.New);
 
     public static StrategySnapshot Snap(DateTime now, IReadOnlyList<StrategyVehicle> cars, IReadOnlyList<StrategyJob> jobs) =>
-        new("s", 1, 1, 100, now, 1000, SiteRunState.Running, cars, jobs, [], [], [], [], new DispatchBudget());
+        new("s", 1, 1, 100, now, 1000, SiteRunState.Running, cars, jobs, [], [], [], [], new DispatchBudget(), ShortLayers: Enumerable.Range(1, 20).ToHashSet());   // 防抖都算满了；测防抖的自己改 ShortLayers
 }
 
 /// <summary>固定耗时的试算：本层到取货点 30 秒，跨层 = 到梯 30 + 乘梯 10 + 5 × 层差 + 出梯到取货点 30；送货 60 秒。</summary>

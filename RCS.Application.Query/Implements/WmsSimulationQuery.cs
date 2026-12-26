@@ -25,11 +25,10 @@ public sealed class WmsSimulationQuery(
         if (await kernelSnapshot.ReadAsync(stop).ConfigureAwait(false) is not { } snap) return null;
         if (!snap.Layers.Contains(layer)) layer = snap.Layers[0];
 
-        var (incoming, leaving) = await LoadPlannedAsync(snap).ConfigureAwait(false);
+        var orders = await LoadOrdersAsync(snap).ConfigureAwait(false);
         stop.ThrowIfCancellationRequested();
 
-        var busy = new HashSet<int>(incoming);
-        busy.UnionWith(leaving);
+        var busy = orders.SelectMany(o => new[] { o.To, o.Taken ? null : o.From }).OfType<int>().ToHashSet();
 
         var slots = snap.Lanes
             .Where(l => l.Layer == layer)
@@ -48,18 +47,18 @@ public sealed class WmsSimulationQuery(
     public async Task<WmsPlanView?> PlanAsync(WmsPlanRequest request, CancellationToken stop)
     {
         if (await kernelSnapshot.ReadAsync(stop).ConfigureAwait(false) is not { } snap) return null;
-        var (incoming, leaving) = await LoadPlannedAsync(snap).ConfigureAwait(false);
+        var orders = await LoadOrdersAsync(snap).ConfigureAwait(false);
         stop.ThrowIfCancellationRequested();
 
-        var picker = new WmsSlotPicker(snap, request.Layer, incoming, leaving);
+        var picker = new WmsSlotPicker(snap, request.Layer, orders);
         string[] stations = request.Stations ?? [];
         var starts = new List<WmsSimulationCell>();
         var ends = new List<WmsSimulationCell>();
 
         if (request.Type != WmsOrderType.Inbound)
-            Pick(starts, false, request.Starts, cell => request.Manual || request.Bay is not int bay || cell.Bay == bay);
+            Pick(starts, request.Type == WmsOrderType.Move ? WmsLaneWork.MoveOut : WmsLaneWork.Out, request.Starts, cell => request.Manual || request.Bay is not int bay || cell.Bay == bay);
         if (request.Type != WmsOrderType.Outbound)
-            Pick(ends, true, request.Ends, cell => request.Type == WmsOrderType.Inbound
+            Pick(ends, request.Type == WmsOrderType.Move ? WmsLaneWork.MoveIn : WmsLaneWork.In, request.Ends, cell => request.Type == WmsOrderType.Inbound
                 ? request.Manual || request.Bay is not int bay || cell.Bay == bay
                 : ends.Count >= starts.Count || !IsCrossZoneMove(starts[ends.Count].Row, cell.Row));
 
@@ -75,14 +74,14 @@ public sealed class WmsSimulationQuery(
         string[] skipped = request.Manual
             ? [.. (request.Starts ?? []).Concat(request.Ends ?? []).Where(c => !taken.Contains(c))]
             : [];
-        return new([.. planned], [.. starts.Select(c => c.Code)], [.. ends.Select(c => c.Code)], skipped);
+        return new([.. planned], [.. starts.Select(c => c.Code)], [.. ends.Select(c => c.Code)], skipped, picker.Conflict);
 
-        void Pick(List<WmsSimulationCell> picked, bool isIncoming, string[]? chosen, Func<WmsSimulationCell, bool> allowed)
+        void Pick(List<WmsSimulationCell> picked, WmsLaneWork kind, string[]? chosen, Func<WmsSimulationCell, bool> allowed)
         {
             var codes = request.Manual ? (chosen ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
-            int count = codes?.Count ?? (request.Type == WmsOrderType.Move && isIncoming ? starts.Count : request.Count);
+            int count = codes?.Count ?? (kind == WmsLaneWork.MoveIn ? starts.Count : request.Count);
             var strategy = request.Manual ? WmsPickStrategy.Lane : request.Strategy;
-            while (picked.Count < count && picker.Take(isIncoming, strategy,
+            while (picked.Count < count && picker.Take(kind, strategy,
                 c => snap.Cells.TryGetValue(c, out var cell)
                     && (codes == null || codes.Contains(cell.Code))
                     && allowed(cell)) is int cellId)
@@ -96,12 +95,12 @@ public sealed class WmsSimulationQuery(
     private static bool IsCrossZoneMove(int startRow, int endRow) =>
         (startRow > 19 && endRow < 19) || (startRow < 19 && endRow > 19);
 
-    // 与 BusinessBridge.UpdatePlannedAsync 保持同一口径：IO_CONTROL 未完成单 ∪ rms_tasks 未结束行
-    private async Task<(HashSet<int> Incoming, HashSet<int> Leaving)> LoadPlannedAsync(WmsSimulationKernelSnapshot snap)
+    // IO_CONTROL 没完成也没取消的单 ∪ rms_tasks 未结束行。货取走以后（rms_tasks 3、4，或 IO_CONTROL 12 车辆环节完成）单还在，只是不再占起点那一格
+    private async Task<List<WmsOpenOrder>> LoadOrdersAsync(WmsSimulationKernelSnapshot snap)
     {
         var controlsTask = wms.From<IO_CONTROL>()
             .Lock(Infrastructure.Database.Lock.NoLock)
-            .Where(c => c.CONTROL_STATUS < 12)
+            .Where(c => c.CONTROL_STATUS < 900)
             .Select();
         var tasksTask = database.From<rms_tasks>()
             .Lock(Infrastructure.Database.Lock.NoLock)
@@ -114,27 +113,14 @@ public sealed class WmsSimulationQuery(
             .ToList();
         var picked = active.Where(r => r.status is 3 or 4).Select(r => r.Relative_task_no).ToHashSet();
 
-        var incoming = new HashSet<int>();
-        var leaving = new HashSet<int>();
+        int? Slot(string? code) =>
+            !string.IsNullOrWhiteSpace(code) && snap.CodeToCell.TryGetValue(code.Trim(), out int id) && snap.Cells[id].IsStorage ? id : null;
 
-        void Add(HashSet<int> set, string? code)
-        {
-            if (string.IsNullOrWhiteSpace(code)) return;
-            if (snap.CodeToCell.TryGetValue(code.Trim(), out int id) && snap.Cells[id].IsStorage)
-                set.Add(id);
-        }
-
-        foreach (var c in controls)
-        {
-            Add(incoming, c.END_DEVICE_CODE);
-            if (!picked.Contains(c.CONTROL_ID)) Add(leaving, c.START_DEVICE_CODE);
-        }
-        foreach (var r in active)
-        {
-            Add(incoming, r.End_Cell);
-            if (r.status is not (3 or 4)) Add(leaving, r.Start_cell);
-        }
-        return (incoming, leaving);
+        return
+        [
+            .. controls.Select(c => new WmsOpenOrder(Slot(c.START_DEVICE_CODE), Slot(c.END_DEVICE_CODE), c.CONTROL_STATUS >= 12 || picked.Contains(c.CONTROL_ID))),
+            .. active.Select(r => new WmsOpenOrder(Slot(r.Start_cell), Slot(r.End_Cell), r.status is 3 or 4))
+        ];
     }
 
     /// <summary>直接连着这一层的口，加上有路能到这一层的输送线出入口</summary>

@@ -598,8 +598,9 @@ public sealed class BusinessBridge
         if (loadedSeg && !(j.Status == JobStatus.ManualRequired && j.ClaimedBy is null))
         {
             var v = j.ClaimedBy is int rms ? await vehicleAsync(rms).ConfigureAwait(false) : null;
-            if (v is { IdleConfirmed: true, Carrying: false }
-                && (await ServiceTasksAsync(j, DeviceTaskKind.DropOff).ConfigureAwait(false)).Any(t => t.Status == DeviceTaskStatus.Completed))
+            bool put = (await ServiceTasksAsync(j, DeviceTaskKind.DropOff).ConfigureAwait(false)).Any(t => t.Status == DeviceTaskStatus.Completed);
+            if (put && v is not { IdleConfirmed: true }) return;   // 已经放完，只是车还没报空闲（刚重启）：等它报上来再收尾，不报人工
+            if (put && v is { Carrying: false })
             {
                 await _coordinator.ConfirmDropoffAsync(j.JobId, now).ConfigureAwait(false);
                 Event($"补确认放货 {j.JobId}：业务已收尾（行已删），车 {j.ClaimedBy} 已放下");
@@ -638,7 +639,7 @@ public sealed class BusinessBridge
             return v is not { IdleConfirmed: true } ? null   // 车还没报空闲：托板和货物状态不作数
                 : v.Carrying == false == (kind == MoveKind.DropOff) ? new VehicleServiceResult(true, "台账已记完成", Empty: kind == MoveKind.PickUp && v.Carrying is null)
                 : new VehicleServiceResult(false, $"指令已完成，但车的托板{(kind == MoveKind.DropOff ? "不在低位" : "在低位")}", NeedManual: true);
-        _svc[key] = (kind, _service(rms, kind, j.ClaimVersion));
+        _svc[key] = (kind, _coordinator.ServeJobAsync(j, () => _service(rms, kind, j.ClaimVersion)));
         Event($"原地{(kind == MoveKind.PickUp ? "取货（顶升）" : "放货（放下）")} {key}：车 {rms}");
         return null;
     }

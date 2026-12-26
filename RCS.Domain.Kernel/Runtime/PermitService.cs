@@ -22,6 +22,7 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     private readonly SiteTicks _ticks = ctx.Ticks;
     private readonly KernelIo _io = ctx.Io;
     private readonly KernelJournal _journal = ctx.Journal;
+    private readonly StepGuard _guard = ctx.Guard;
     private readonly VehicleFlags _flags = flags;
     private readonly LeaseService _leases = leases;
     private readonly LiftZone _lifts = ctx.Lifts;
@@ -125,7 +126,7 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
 
     /// <summary>此刻能不能给这台车新增许可：场地在运行、车在作业、路线正常执行、没有冻结。已获许可不撤销</summary>
     private bool CanGrant(VehicleRuntime v) => _state.RunState == SiteRunState.Running && v.State == VehicleState.Working
-        && v.RouteRunning && !v.CancelRequested && v.Freeze == null && !v.AwaitsIdle;
+        && v.RouteRunning && !v.CancelRequested && v.Freeze == null && !v.AwaitsIdle && !v.PositionUnsure;
 
     /// <summary>
     /// B. 算评估区间：from 永远 = g+1（不信任 fromStep）；
@@ -431,7 +432,7 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     /// </summary>
     public async Task ReevaluateAsync() {
         foreach (var v in _vehicles.Values.Where(v => v.State == VehicleState.Working && v.Route != null).OrderBy(KeyOf).ToList())
-            await ReevaluateAsync(v).ConfigureAwait(false);
+            await _guard.RunAsync("放行", v.RmsId, () => ReevaluateAsync(v)).ConfigureAwait(false);
     }
 
     /// <summary>只重评估这一台车。返回有没有拿到新许可</summary>

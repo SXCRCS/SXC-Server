@@ -200,7 +200,7 @@ public sealed class LegacyDictConfigAdapter(
             ShutdownSoc = c.ShutdownSoc, ProtectSoc = c.ProtectSoc, WorkSoc = c.WorkSoc, SameLayerOnlySoc = c.SameLayerOnlySoc,
             CrossLayerCharge = c.CrossLayerCharge, LeaveWhenFull = c.LeaveWhenFull, RechargeBelowSoc = c.RechargeBelowSoc,
             IdleWaitLowSec = c.IdleWaitLowSec, IdleWaitHighSec = c.IdleWaitHighSec, ForceFullEvery = c.ForceFullEvery,
-            EvalPeriodSeconds = c.EvalPeriodSeconds, StallAlarmMinutes = c.StallAlarmMinutes,
+            EvalPeriodSeconds = c.EvalPeriodSeconds,
             SwapUrgentSoc = c.SwapUrgentSoc, SwapSoc = c.SwapSoc, SwapMinMinutes = c.SwapMinMinutes,
         };
     }
@@ -266,7 +266,7 @@ public sealed class LegacyDictConfigAdapter(
             logger.LogWarning(DomainParameter.LogEventId, "第 {Layer} 层车数上限设成了 0：系统不会派车去这一层，这一层的任务要等本层的车做。", ly);
         logger.LogInformation(DomainParameter.LogEventId, "每层车数上限：{Caps}。",
             caps.Count == 0 ? "没有设置" : string.Join("，", caps.OrderBy(x => x.Key).Select(x => $"第 {x.Key} 层 {x.Value} 台")));
-        baseline = baseline with { MaxVehicles = caps.Count > 0 ? caps : null, CrossLayerOrderDelaySec = o.CrossLayerOrderDelaySec, CrossLayerWaitSec = o.CrossLayerWaitSec };
+        baseline = baseline with { MaxVehicles = caps.Count > 0 ? caps : null, NoCarWaitSeconds = o.NoCarWaitSeconds, DebounceSeconds = o.DebounceSeconds };
         // 自由避让点不只给层均衡用：满电离桩也停到这里，没有提升机时同样要读
         if (!baseline.LayerRebalanceEnabled) return baseline with { FreeParkingCells = Parking() };
         double? soc = null;
@@ -279,7 +279,7 @@ public sealed class LegacyDictConfigAdapter(
         {
             AllowChangeLayerSoc = soc,
             MaxVehiclesPerLayer = PosInt("MaxVehiclesPerLayer", baseline.MaxVehiclesPerLayer),
-            EvalPeriodSeconds = o.EvalPeriodSeconds, DebounceSeconds = o.DebounceSeconds, MinStaySeconds = o.MinStaySeconds,
+            EvalPeriodSeconds = o.EvalPeriodSeconds, MinStaySeconds = o.MinStaySeconds,
             MaxConcurrentMoves = o.MaxConcurrentMoves,
             ReservedLayers = reserved.Count > 0 ? reserved : null,
             FreeParkingCells = Parking(),

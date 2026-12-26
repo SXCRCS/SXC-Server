@@ -589,10 +589,11 @@ namespace Kean.Infrastructure.Interface.Wms
 
         }
 
+        // 已取消（900 起）的不改回执行中：车刚起步时取消，“开始执行”会比取消晚到
         public async Task VehicleExecuteTask(int id)
         {
             await database.From<IO_CONTROL>()
-                    .Where(c => c.CONTROL_ID == id)
+                    .Where(c => c.CONTROL_ID == id && c.CONTROL_STATUS < 900)
                     .Update(new { CONTROL_STATUS = 11 });
 
         }

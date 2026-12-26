@@ -25,6 +25,7 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
     private readonly SiteTicks _ticks = ctx.Ticks;
     private readonly KernelIo _io = ctx.Io;
     private readonly KernelJournal _journal = ctx.Journal;
+    private readonly StepGuard _guard = ctx.Guard;
     private readonly VehicleFlags _flags = flags;
     private readonly LeaseService _leases = leases;
     private readonly PermitService _permits = permits;
@@ -102,7 +103,7 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
     /// ② 改内存（生命周期 / 在线性 / 原因 / 进入时刻 / 说明；自环与纯在线性变化不改原因、进入时刻与说明）；
     /// ③ 冻结（可调度且在线 → 其它）：出待重评估清单、清挂起记录（冻结车不是等待者）、删除该车全部软预约——不变量"冻结 ⇒ 无窗口"；
     /// ④ 规划代次 +1、场地变化版本 +1、VehicleStateChanged 审计；
-    /// ⑤ 解冻（其它 → 可调度且在线）：非收尾中、还有未许可步 → 排重规划（与重启恢复同一路径）
+    /// ⑤ 解冻（其它 → 可调度且在线）：收尾 / 取消滞留重新计时；还有未许可步的，下一拍排重规划（QueueReplanIfNoReservationsAsync）
     /// </summary>
     public async Task ApplyStateChangeAsync(VehicleRuntime v, VehicleLife toLife, bool toOnline, VehicleStateCause cause, string detail,
                                   bool init = false, VehicleStateCause? keepCause = null, DateTime? sinceUtc = null, string? keepDetail = null,
@@ -160,7 +161,6 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
         if (!wasLive && isLive && !init) {
             // 解冻重置收尾 / 取消滞留的计时：只计可调度且在线的时间，避免解冻同拍就超时转故障
             if (v.AwaitsStopEvidence) v.RestartStopTimer(_ticks.Now);
-            await QueueReplanIfNoReservationsAsync(v).ConfigureAwait(false);
         }
     }
 
@@ -398,12 +398,12 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
     public async Task ScanOfflineTimeoutAsync() {
         var utc = _clock.UtcNow;
         foreach (var v in _vehicles.Values.Where(x => VehicleStateRules.OfflineTimedOut(x.Life, x.Online, x.OnlineSinceUtc, utc,
-                                                         _cfg.OfflineMaintenanceTicks, _map.TickMs)).ToList()) {
+                                                         _cfg.OfflineMaintenanceTicks, _map.TickMs)).ToList()) await _guard.RunAsync("检查离线", v.RmsId, async () => {
             int ticks = (int)((utc - v.OnlineSinceUtc).TotalMilliseconds / _map.TickMs);
             if (await TransitAsync(v, Maintenance, VehicleStateCause.OfflineTimeout, $"失联 {ticks} 拍（阈值 {_cfg.OfflineMaintenanceTicks}）").ConfigureAwait(false))
                 _journal.Raise(AlarmLevel.Warning, AlarmKind.VehicleOffline, v.RmsId,
                       $"车{v.RmsId} 失联 {ticks} 拍超过阈值 {_cfg.OfflineMaintenanceTicks}，转维护：上线后不自动恢复，需人工确认（退出维护或登记位置）");
-        }
+        }).ConfigureAwait(false);
     }
 
     /// <summary>清空附加冻结格（定位自洽、人工登记位置）；原来就没有则不写库</summary>
@@ -416,10 +416,10 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
     /// <summary>
     /// 作业中的车，其 Route 在预约表里没有窗口（重启后软预约为空）且还有未许可的步 → 排队从 GrantedStep 重规划到原终点。
     /// 已许可到终点的车不必重规划：它的剩余格按永久占用投影（PlanningView 规则②），到达后自然结束。
-    /// 恢复期内只登记不执行，转 Running 后由 RetryPendingMoves 按统一优先序执行；车被覆盖重发时残余段照常生成并同步落库。
+    /// 场地运行时每拍看一遍（LivenessMonitor.RetryPendingMovesAsync）：库写不进，下一拍再来，不会漏掉；车被覆盖重发时残余段照常生成并同步落库。
     /// </summary>
     public async Task QueueReplanIfNoReservationsAsync(VehicleRuntime v) {
-        if (v.State != VehicleState.Working || v.Route is not { } r || v.Pending != null) return;
+        if (v.State != VehicleState.Working || v.Route is not { } r || v.Pending != null || v.PersistFaulted) return;   // 等库对账的，对完再排
         // 收尾中只等停稳证据，不续跑（重启还原的收尾中路线已在设备上作废）；
         // 已请求取消同理
         if (v.AwaitsStopEvidence || v.CancelRequested || v.AwaitsIdle) return;

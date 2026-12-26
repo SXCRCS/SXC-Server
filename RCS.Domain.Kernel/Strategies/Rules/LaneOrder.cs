@@ -12,12 +12,21 @@ public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = n
         Blocked = "lane.blocked",            // 路被货挡住：Cell = 从车能进来的那头数、最先挡住的货位
         Outbound = "lane.wait_outbound",     // 等货位先出库
         Inbound = "lane.wait_inbound",       // 起点的货还没入库
+        Loop = "lane.wait_loop",             // 几张单互相等成一圈，谁都做不了：Barcode = 圈里别的单；只提示，不报警
         NoGoods = "lane.no_goods",           // 起点货位没有货，也没有要放进来的单
         Duplicate = "start.duplicate",       // 同一起点（货位、站台）有 2 张以上还没取的单，分不清货是哪一单的；只提示，不报警
         Endpoint = "endpoint.occupied",      // 起点或终点停着别的车
-        Vehicle = "vehicle.blocking",        // 故障、离线、手动的车挡住了任务，或者等的那单在它手上
+        NoSpot = "endpoint.no_spot",         // 空闲车挡着起点或终点、想让但让不开：没有能停的地方
+        NoPath = "endpoint.no_path",         //   … 有地方停，但开不过去
+        LowPower = "endpoint.low_power",     //   … 电量太低，开不动
+        Vehicle = "vehicle.blocking",        // 自己走不了的车挡住了任务，或者等的那单在它手上；给人看时换成下面四种，写明为什么走不了
+        CarFault = "vehicle.fault",          //   故障
+        CarOffline = "vehicle.offline",      //   离线
+        CarMaintenance = "vehicle.maintenance", // 停用（维护）
+        CarManual = "vehicle.manual",        //   手上的单或车上的货在等人处理
         Traffic = "traffic.blocked",         // 路上被别的车挡住，等它让开；RmsId = 挡路的车
         TrafficQueue = "traffic.queued",     // 停着等路空出来（排队，或让完路等着回去），说不清是哪台车挡着
+        NoWay = "traffic.no_way",            // 没有车挡着，就是没有路：格被隔离、有货挡着，或提升机、充电位停用；只提示，不报警
         Stalled = "traffic.stalled",         // 车有路可走却没往前走；只提示，不报警
         LiftLeaving = "lift.leaving",        // 要取消，但车还在层间线或轿厢里，等它开出来再取消
         NoRoute = "route.none",              // 地图上没有路到终点，等人改终点
@@ -28,7 +37,16 @@ public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = n
         PortBusy = "port.busy",              // 站台设备没准备好
         PortError = "port.error",            // 站台读不到
         PortCar = "port.car",                // 口里有别的车，或前面的车还没做完
-        PortFull = "port.full";              // 去这个出口的车够多了
+        PortFull = "port.full",              // 去这个出口的车够多了
+        // 以下写在车上，不写在任务上（CarWaitsSnapshot）；都只提示，不报警。没有任务号可写的车在路上被挡住，也用上面的 Traffic、TrafficQueue、NoWay 写在车上
+        OffRoute = "vehicle.off_route",      // 车报的位置 Cell 不在它的路线上，等它下次上报；对上了就没了
+        OffRouteTaken = "vehicle.off_route_taken", // … 那一格现在是车 RmsId 占着
+        ChargeNone = "charge.none",          // 想去充电，充电位都停用了，或本层没有又不能换层去充
+        ChargeFull = "charge.full",          //   … 充电位上都有车
+        ChargeLayerFull = "charge.layer_full", // … 空充电位所在的层车数满了
+        ChargeNoPath = "charge.no_path",     //   … 开不过去
+        ChargeTooFar = "charge.too_far",     //   … 电量不够开到充电位 Cell
+        NotCharging = "charge.not_charging"; // 停在充电位 Cell 上、系统按充电中算，车却没报在充电
 
     /// <summary>等站台口：排队、等人取货都是正常的，不算异常</summary>
     public bool IsPort => Code.StartsWith("port.", StringComparison.Ordinal);
@@ -36,6 +54,9 @@ public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = n
 
 /// <summary>还没做完的货：入库 = 正要放到这一格，出库 = 正要从这一格取走</summary>
 public sealed record PlannedCargo(string? Barcode);
+
+/// <summary>查互相等用的单：From = 起点，已取走的为空</summary>
+public sealed record LaneJob(string Id, int? From, int To);
 
 /// <summary>
 /// 同一通道（巷道）的出入库先后，适配任何深度：单通道（一头进）从最里侧放起、从最外侧取起；双通道（两头进）从中间放起，有一头通就能取放。
@@ -72,7 +93,10 @@ public sealed class LaneOrder
     }
 
     /// <summary>别的车要让开哪些格才进得了 cell 这条通道：单通道是整条；双通道能从另一头出去，只要让开这一格和前后各一格。不在通道里返回空</summary>
-    public IEnumerable<int> ToClear(int cell) => !_at.TryGetValue(cell, out var l) ? [] : l is { Low: true, High: true } ? l.Cells.Skip(Math.Max(0, l.Index - 1)).Take(l.Index == 0 ? 2 : 3) : l.Cells;
+    public IEnumerable<int> ToClear(int cell) => !_at.TryGetValue(cell, out var l) ? [] : l is { Low: true, High: true } ? Beside(cell) : l.Cells;
+
+    /// <summary>cell 和通道里前后相邻的格：车停在这几格，别的车就停不进 cell。不在通道里返回空</summary>
+    public IEnumerable<int> Beside(int cell) => !_at.TryGetValue(cell, out var l) ? [] : l.Cells.Skip(Math.Max(0, l.Index - 1)).Take(l.Index == 0 ? 2 : 3);
 
     /// <summary>走 way 要经过双通道的哪一头：那一头的格 → 整条通道。里面的车要从这一头出来，就是迎面开过来的</summary>
     public IReadOnlyList<(int Mouth, IReadOnlyList<int> Lane)> Mouths(IEnumerable<int> way) =>
@@ -120,6 +144,42 @@ public sealed class LaneOrder
             if (c != from && incoming.TryGetValue(c, out var i) && outgoing.ContainsKey(c) && Blocker(l, from, l.Cells.Where(x => x == c || goods.Contains(x)).ToHashSet()) is not null
                 && Dropoff(c, goods, incoming, outgoing) is null) return new TaskWait(TaskWait.Inbound, c, i.Barcode);
         return null;
+    }
+
+    /// <summary>
+    /// 互相等成一圈、谁都做不了的单 → 圈里的单，按谁等谁排，从它自己开始。
+    /// 先把能做的单（包括做完一张才轮到的）都当成做完，剩下的还绕成圈才算：双通道一头被圈住、另一头能让开的不算
+    /// </summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<LaneJob>> Loops(IEnumerable<LaneJob> jobs, IReadOnlySet<int> goods, IReadOnlyDictionary<int, PlannedCargo> incoming, IReadOnlyDictionary<int, PlannedCargo> outgoing)
+    {
+        var left = jobs.ToList();
+        var (now, inc, outg) = (goods.ToHashSet(), incoming.ToDictionary(), outgoing.ToDictionary());
+        TaskWait? Wait(LaneJob j) => (j.From is int f ? Pickup(f, now, inc, outg) : null) ?? Dropoff(j.To, now, inc, outg);
+        Dictionary<string, IReadOnlyList<LaneJob>> Rings()
+        {
+            var next = new Dictionary<LaneJob, LaneJob>();
+            foreach (var j in left)
+                if (Wait(j) is { Code: TaskWait.Inner or TaskWait.Outbound or TaskWait.Inbound, Cell: int c } w && left.Find(x => x != j && (w.Code == TaskWait.Outbound ? x.From : x.To) == c) is { } to) next[j] = to;
+            var rings = new Dictionary<string, IReadOnlyList<LaneJob>>(StringComparer.Ordinal);
+            foreach (var j in left)
+            {
+                var ring = new List<LaneJob> { j };
+                while (next.TryGetValue(ring[^1], out var to) && !ring.Contains(to)) ring.Add(to);
+                if (next.GetValueOrDefault(ring[^1]) == j) rings[j.Id] = ring;
+            }
+            return rings;
+        }
+        if (Rings().Count == 0) return Rings();   // 平时没有圈，到这里就完
+        // 还没变成任务的 WMS 出库单，当成会取走
+        foreach (int c in outg.Keys.Where(c => !left.Any(j => j.From == c)).ToList()) { now.Remove(c); outg.Remove(c); }
+        while (left.RemoveAll(j =>
+               {
+                   if (Wait(j) is not null) return false;
+                   if (j.From is int f) { now.Remove(f); outg.Remove(f); }
+                   if (_map.Cells[j.To].Type == CellType.Cell) { inc.Remove(j.To); now.Add(j.To); }
+                   return true;
+               }) > 0) { }
+        return Rings();
     }
 
     /// <summary>通道里这些格不能过时，要去 cell 最先碰到哪一格；去得了为 null。不在通道里的格只看它自己</summary>
