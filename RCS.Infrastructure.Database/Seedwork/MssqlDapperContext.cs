@@ -16,8 +16,7 @@ namespace Kean.Infrastructure.Database
     /// </summary>
     internal sealed class MssqlDapperContext : IDbContext
     {
-        private sealed record TypeMeta(bool HasDateTime, (PropertyInfo Prop, bool IsDateTime)[] Props);
-        private static readonly ConcurrentDictionary<Type, TypeMeta> _metaCache = new();
+        private static readonly ConcurrentDictionary<Type, PropertyInfo[]> _metaCache = new();
 
         private readonly Hashtable _cache = [];
         
@@ -83,54 +82,24 @@ namespace Kean.Infrastructure.Database
             {
                 return null;
             }
-            if (param is Parameters ps)
+            if (param is IEnumerable<KeyValuePair<string, object>> kvs)   // 含框架自己的 Parameters
             {
-                bool hasDateTime = false;
-                foreach (var kv in ps)
-                {
-                    if (kv.Value is DateTime)
-                    {
-                        hasDateTime = true;
-                        break;
-                    }
-                }
-                if (!hasDateTime)
-                {
-                    return ps;
-                }
                 var dp = new DynamicParameters();
-                foreach (var kv in ps)
+                foreach (var kv in kvs)
                 {
-                    if (kv.Value is DateTime dt)
+                    // 字符串列表（IN）和单个的同一条规则：全是纯英文数字才按 varchar 传，有一个不是就整个按 nvarchar
+                    if (kv.Value is IEnumerable<string> texts && texts.All(IsAnsi))
                     {
-                        dp.Add(kv.Key, dt, DbType.DateTime2);
+                        dp.Add(kv.Key, texts.Select(text => new DbString { Value = text, IsAnsi = true }).ToList());
+                        continue;
                     }
-                    else
-                    {
-                        dp.Add(kv.Key, kv.Value);
-                    }
+                    dp.Add(kv.Key, kv.Value, TypeOf(kv.Value));
                 }
                 return dp;
             }
             if (param is DynamicParameters)
             {
                 return param;
-            }
-            if (param is IEnumerable<KeyValuePair<string, object>> kvs)
-            {
-                var dp = new DynamicParameters();
-                foreach (var kv in kvs)
-                {
-                    if (kv.Value is DateTime dt)
-                    {
-                        dp.Add(kv.Key, dt, DbType.DateTime2);
-                    }
-                    else
-                    {
-                        dp.Add(kv.Key, kv.Value);
-                    }
-                }
-                return dp;
             }
             if (param is IEnumerable seq && param is not string && param is not byte[])
             {
@@ -144,36 +113,31 @@ namespace Kean.Infrastructure.Database
             return NormalizeSingleObject(param);
         }
 
+        // 纯英文数字的按 varchar 传。按 nvarchar 传时，varchar 列（site_id、route_id、job_id……）用不上索引的后几列，
+        // 改一行要把整个场地的行都扫一遍、逐行加锁，一台车的行被锁住，别的车都得等；nvarchar 列用 varchar 参数照样走索引
+        private static bool IsAnsi(string text) => text != null && text.All(char.IsAscii);
+
+        private static DbType? TypeOf(object value) => value switch
+        {
+            DateTime => DbType.DateTime2,
+            string text when IsAnsi(text) => DbType.AnsiString,
+            _ => null
+        };
+
+        // 查询、更新、插入的参数类型是同一条规则
         private static object NormalizeSingleObject(object obj)
         {
             if (obj == null || obj is DynamicParameters)
             {
                 return obj;
             }
-            var meta = _metaCache.GetOrAdd(obj.GetType(), static t =>
-            {
-                var props = t.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-                    .Where(p => p.CanRead && p.GetCustomAttribute<ComputedAttribute>() == null)
-                    .Select(p => (Prop: p, IsDateTime: (Nullable.GetUnderlyingType(p.PropertyType) ?? p.PropertyType) == typeof(DateTime)))
-                    .ToArray();
-                return new TypeMeta(props.Any(p => p.IsDateTime), props);
-            });
-            if (!meta.HasDateTime)
-            {
-                return obj;
-            }
+            var props = _metaCache.GetOrAdd(obj.GetType(), static t => t.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(p => p.CanRead && p.GetCustomAttribute<ComputedAttribute>() == null).ToArray());
             var dp = new DynamicParameters();
-            foreach (var (prop, isDateTime) in meta.Props)
+            foreach (var prop in props)
             {
-                var val = prop.GetValue(obj);
-                if (isDateTime)
-                {
-                    dp.Add(prop.Name, val, DbType.DateTime2);
-                }
-                else
-                {
-                    dp.Add(prop.Name, val);
-                }
+                var value = prop.GetValue(obj);
+                dp.Add(prop.Name, value, value == null && prop.PropertyType == typeof(byte[]) ? DbType.Binary : TypeOf(value));   // 空的二进制不写明类型会按字符传，库不收
             }
             return dp;
         }

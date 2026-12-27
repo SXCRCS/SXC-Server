@@ -1,6 +1,7 @@
 ﻿using AutoMapper;
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
+using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Kean.Infrastructure.Database.Repository.Wms.Entities;
@@ -74,9 +75,6 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<Instruction>(await schema.Single());
         }
 
-
-
-
         public async Task<Instruction> GetInstructionByDeviceID(string device)
         {
 
@@ -118,17 +116,20 @@ namespace Kean.Infrastructure.Repository
         {
             if (id == null || id.Length == 0) return;
             await SnapshotBusinessFlowSegmentsAsync(id);
-            await database.From<T_DEVICE_TASK>()
-                .Where(t => id.Contains(t.TASK_ID))
-                .Delete();
+            foreach (int one in id)   // 一条一条按主键删，不扫别的单的行
+            {
+                await database.From<T_DEVICE_TASK>().Where(t => t.TASK_ID == one).Delete();
+            }
         }
 
         private async Task SnapshotBusinessFlowSegmentsAsync(int[] ids)
         {
             try
             {
-                foreach (var task in (await database.From<T_DEVICE_TASK>().Where(t => ids.Contains(t.TASK_ID) && t.TASK_GROUP > 0).Select()).ToList())
+                foreach (int id in ids)
                 {
+                    var task = await database.From<T_DEVICE_TASK>().Where(t => t.TASK_ID == id && t.TASK_GROUP > 0).Single();
+                    if (task == null) continue;
                     string jobId = null;
                     if (task.TASK_NUMBER > 0)
                     {

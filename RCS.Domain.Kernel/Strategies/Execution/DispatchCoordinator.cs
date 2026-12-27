@@ -49,14 +49,19 @@ public sealed partial class DispatchCoordinator
     internal long JobStamp => new DateTimeOffset(DateTime.SpecifyKind(_nowUtc(), DateTimeKind.Utc)).ToUnixTimeSeconds();
     private bool _recovered;            // 重启对账完成前暂停新派车
     private readonly HashSet<int> _orphans = new();                                            // 孤儿请求车：冻结新派车，人工处置
+    private bool _staleClaims = true;   // 要补关一次旧认领：启动后做一次，孤儿车放开后再做一次
 
     public List<string> Alarms { get; } = new();
     /// <summary>每条告警同时交给宿主写日志，日志里能看到任务为什么没派</summary>
     public Action<string>? OnAlarm { get; init; }
-    /// <summary>作业下发过的设备指令，新的在前。已取货的作业能不能自动接着做只认它：没接或查不到记录时一律等人工</summary>
+    /// <summary>作业下发过的设备指令，新的在前。已取货的作业能不能自动接着做只认它：没接或查不到记录时一律等人工。锁里读用 TasksAsync</summary>
     public Func<string, Task<IReadOnlyList<DeviceTask>>> TasksOfJob { get; init; } = _ => Task.FromResult<IReadOnlyList<DeviceTask>>([]);
     /// <summary>需要人到现场核对的事（车号、说明）：宿主写进报警记录</summary>
     public Func<int?, string, Task>? OnManualCheck { get; init; }
+    /// <summary>这台车要乘的提升机还有没完成的换层任务组、在等它结束：返回提升机编号，没有返回 null（任务上提示用）</summary>
+    public Func<int, int?>? LiftBlockedOf { get; init; }
+    /// <summary>人工取消了这台车手上的作业：还没叫过提升机、停在口外等的，不用等它开出来就能取消（车号、作业号）</summary>
+    public Action<int, string>? DropLiftWait { get; set; }
     /// <summary>接了站台检测：车进出站台口要按检测结果放行（SetStations）</summary>
     public bool CheckStations { get; init; }
     /// <summary>人工确认启用的软单向（起点格 → 终点格，要在同一路段里），配置 Kernel:Evasion:OneWay</summary>
@@ -75,6 +80,7 @@ public sealed partial class DispatchCoordinator
         ILayerRebalancePolicy? layerRebalance = null,
         IReadOnlyDictionary<int, int>? chargeCounts = null)   // chargeCounts：启动时从作业表统计的充电次数；layerRebalance：不传就用 DefaultLayerRebalancePolicy
     {
+        _later = new FollowUps(body => LockedAsync(async () => { await body().ConfigureAwait(false); return true; }), ex => AddAlarm($"等库以后接着做时出错：{ex.GetBaseException().Message}"));
         _siteId = siteId; _cfg = cfg.Validate(); _map = map; _models = models; _store = store; _gateway = gateway;
         _builder = builder; _dispatch = dispatch; _nowUtc = nowUtc;
         _reach = new StaticReachTable(map, _cfg.Charging.EffectivePower, _cfg.Layer.AllowChangeLayer);
@@ -111,6 +117,9 @@ public sealed partial class DispatchCoordinator
     /// <summary>最近一轮派车（含提交和随后的充电 / 让位 / 层均衡）；没有在算的轮时为已完成。异常由下一拍 TickAsync 抛出</summary>
     public Task CurrentRound => Volatile.Read(ref _round);
 
+    /// <summary>正在停机</summary>
+    public bool Stopping => _stop.IsCancellationRequested;
+
     /// <summary>通知停机：中断正在算的轮、不再开新轮、不再提交；立即返回</summary>
     public void RequestStop() => _stop.Cancel();
 
@@ -120,9 +129,59 @@ public sealed partial class DispatchCoordinator
         _stop.Cancel();
         await LockedAsync(() => Task.FromResult(true)).ConfigureAwait(false);   // 在途的一拍已结束，之后不会再开新轮
         try { await CurrentRound.ConfigureAwait(false); } catch { /* 停机时该轮结果已不需要 */ }
-        await _evasion.Running.ConfigureAwait(false);
         await LockedAsync(() => Task.FromResult(true)).ConfigureAwait(false);   // 排在前面的人工命令已做完
     }
+
+    /// <summary>停机：等避让统计写完</summary>
+    public Task StatsWritten => _evasion.Running;
+
+    // ==================== 锁里不等库 ====================
+    // 写作业库、读指令记录都不拿着执行器锁等：当场有结果的（内存库）当场接着做，没有的先放开锁，有了结果重新拿锁马上接着做。
+    // 停机以后不再接着做，重启时按库里的对账
+
+    private readonly FollowUps _later;
+
+    /// <summary>这张单上一次改动还在写库，或还在等结果接着做：别的步骤先不碰它</summary>
+    internal bool Busy(string jobId) => _store.IsSaving(jobId) || _later.Busy(jobId);
+
+    /// <summary>等这张单手上的事（写库、接着提交行走）都有结果；不能拿着执行器锁等</summary>
+    public async Task WhenDoneAsync(string jobId)
+    {
+        await _later.WhenDoneAsync(jobId).ConfigureAwait(false);
+        await _store.WhenSavedAsync(jobId).ConfigureAwait(false);
+        await _later.WhenDoneAsync(_store.Get(jobId)?.RequestId).ConfigureAwait(false);
+    }
+
+    /// <summary>wait 有结果了接着做 then：当场有结果的当场做，返回 true；没有的放开锁，有了结果重新拿锁再做，返回 false。key 不给就是作业号</summary>
+    internal async Task<bool> AfterAsync(string jobId, string step, Task wait, Func<Task> then, string? key = null)
+    {
+        if (wait.IsCompleted) { await then().ConfigureAwait(false); return true; }
+        _later.Add(key ?? jobId, wait, () => _stop.IsCancellationRequested ? Task.CompletedTask : GuardAsync(jobId, _store.Get(jobId)?.ClaimedBy, $"作业 {jobId}", "，", step, then));
+        return false;
+    }
+
+    /// <summary>改作业：写成了接着做 then，没写成不做（由每拍对账重来）。返回当场写成没有</summary>
+    internal async Task<bool> SavedAsync(string jobId, string step, Task<bool> save, Func<Task>? then = null)
+    {
+        if (then is null) return save.IsCompleted && await save.ConfigureAwait(false);
+        bool ok = false;
+        return await AfterAsync(jobId, step, save, async () => { if (ok = await save.ConfigureAwait(false)) await then().ConfigureAwait(false); }).ConfigureAwait(false) && ok;
+    }
+
+    private readonly Dictionary<string, Task<IReadOnlyList<DeviceTask>>> _reading = new(StringComparer.Ordinal);   // 在读、刚读完的指令记录
+
+    /// <summary>作业下发过的设备指令，新的在前。还没读完抛 NotReadYetException：这一步先不做，读完从头再来，那时直接用读到的；这一步做完用 ForgetTasks 清掉，下次重新读</summary>
+    internal Task<IReadOnlyList<DeviceTask>> TasksAsync(string jobId)
+    {
+        lock (_reading)
+        {
+            if (!_reading.TryGetValue(jobId, out var read)) _reading[jobId] = read = TasksOfJob(jobId);
+            return read.IsCompleted ? read : throw new NotReadYetException(read);
+        }
+    }
+
+    /// <summary>用完的指令记录清掉：以后可能又发过指令</summary>
+    internal void ForgetTasks(string jobId) { lock (_reading) if (_reading.TryGetValue(jobId, out var read) && read.IsCompleted) _reading.Remove(jobId); }
 
     private async Task<T> LockedAsync<T>(Func<Task<T>> body)
     {
@@ -192,8 +251,11 @@ public sealed partial class DispatchCoordinator
         var ks = await _builder.CaptureAsync().ConfigureAwait(false);
         _charging.TrackIdle(ks);
         await StepAsync("与空闲车解绑", () => ReleaseIdleVehiclesAsync(ks, nowTick)).ConfigureAwait(false);
+        if (_staleClaims) _staleClaims = !await StepAsync("补关旧认领", () => CloseStaleClaimsAsync(nowTick)).ConfigureAwait(false);
+        await StepAsync("取消去停用的充电位", () => _charging.CancelToDisabledAsync(ks, nowTick)).ConfigureAwait(false);
         await StepAsync("放回堵死的单", () => ReleaseJamsAsync(ks, nowTick)).ConfigureAwait(false);
         await StepAsync("告诉内核任务占用", () => SendTrafficPlanAsync(ks)).ConfigureAwait(false);
+        await StepAsync("告诉内核站台", SendPortsAsync).ConfigureAwait(false);
         bool known = await StepAsync("核对先后", () => RefreshWaitsAsync(ks, nowTick)).ConfigureAwait(false);
         string sig = WorkSignature(ks);   // 对账之后取一次数（对账可能已改变内核状态）
         if (sig != _lastWorkSig) { _lastWorkSig = sig; IsDirty = true; }
@@ -241,10 +303,18 @@ public sealed partial class DispatchCoordinator
         ChargerConfig charger, Func<Task<ManualResult>> disable, int now, string reason) => LockedAsync(() => _charging.DisableAsync(charger, disable, now, reason));
 
     /// <summary>人工去充电</summary>
-    public Task<(bool Done, string Message)> GoChargeAsync(int rms) => LockedAsync(() => _charging.GoAsync(rms));
+    public Task<(bool Done, string Message)> GoChargeAsync(int rms) => ChargeByHandAsync(() => _charging.GoAsync(rms));
 
     /// <summary>人工结束充电</summary>
-    public Task<(bool Done, string Message)> EndChargeAsync(int rms, int now) => LockedAsync(() => _charging.EndAsync(rms, now));
+    public Task<(bool Done, string Message)> EndChargeAsync(int rms, int now) => ChargeByHandAsync(() => _charging.EndAsync(rms, now));
+
+    /// <summary>人工充电：拿锁开始做，放开锁等相关的作业都有结果，再说做成没有</summary>
+    private async Task<(bool Done, string Message)> ChargeByHandAsync(Func<Task<(List<string> Jobs, Func<(bool Done, string Message)> Result)>> start)
+    {
+        var (jobs, result) = await LockedAsync(start).ConfigureAwait(false);
+        for (int i = 0; i < jobs.Count; i++) await WhenDoneAsync(jobs[i]).ConfigureAwait(false);   // 等的时候可能又加进来
+        return await LockedAsync(() => Task.FromResult(result())).ConfigureAwait(false);
+    }
 
     /// <summary>该格所在巷道的全部格；不在巷道里返回空</summary>
     internal IEnumerable<int> LaneCells(int cell) => _laneOf.TryGetValue(cell, out var lane) ? lane : Enumerable.Empty<int>();

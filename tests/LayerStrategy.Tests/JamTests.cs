@@ -52,8 +52,8 @@ static partial class EvasionTests
     private static async Task NoWayBackAsync(Action<bool, string> check)
     {
         await using var s = await HeadOnAsync();
-        bool away = await s.UntilAsync(() => s.Away(1) && s.Completed(2, "OUT") || s.Away(1) && s.Cell(2) == At(6, 4), 60);
-        await s.Runtime.ManualAsync(new ManualCommand.QuarantineCell(Line[1], "测试"));   // 车 2 出来了，车 1 还没回去
+        bool away = await s.UntilAsync(() => s.Away(1) && Storage.Contains(s.Cell(1)), 60);
+        await s.Runtime.ManualAsync(new ManualCommand.QuarantineCell(Line[1], "测试"));   // 车 1 让到了位，还没回去
         await s.UntilAsync(() => s.Completed(2, "OUT") && s.Idle(1), 30);
         await s.Runtime.TakeJamsAsync();
         var jams = new List<JamReport>();
@@ -68,7 +68,7 @@ static partial class EvasionTests
     {
         var store = KernelTests.FlakyStore.Create(out var port);
         await using var s = await HeadOnAsync(port);
-        await s.UntilAsync(() => s.Cell(1) == At(5, 4), 20);
+        await s.UntilAsync(() => s.Cell(1) == At(3, 4), 20);   // 口对着的格不能停，再走一格就停在 x=4 等
         store.NoCommit = true;
         await s.UntilAsync(() => false, 15);
         bool stuck = !s.Completed(1, "IN") && !s.Completed(2, "OUT");
@@ -145,7 +145,7 @@ static partial class EvasionTests
     {
         var store = KernelTests.FlakyStore.Create(out var port);
         await using var s = await HeadOnAsync(port);
-        await s.UntilAsync(() => s.Away(1) && s.Cell(2) == At(6, 4), 60);
+        await s.UntilAsync(() => s.Away(1) && Storage.Contains(s.Cell(1)), 60);
         await s.Runtime.ManualAsync(new ManualCommand.QuarantineCell(Line[1], "测试"));   // 先回不去，让它停着等
         await s.UntilAsync(() => s.Completed(2, "OUT") && s.Idle(1), 30);
         int at = s.Cell(1);
@@ -269,7 +269,7 @@ static partial class EvasionTests
         foreach (bool halfway in new[] { true, false })
         {
             await using var s = await HeadOnAsync(new Kean.Domain.Kernel.Runtime.InMemoryKernelStore());
-            await s.UntilAsync(() => s.Away(1) && (halfway ? s.Cell(1) != At(7, 4) : s.Cell(2) == At(6, 4)), 60);
+            await s.UntilAsync(() => s.Away(1) && (halfway || Storage.Contains(s.Cell(1))), 60);
             if (!halfway)
             {
                 await s.Runtime.ManualAsync(new ManualCommand.QuarantineCell(Line[1], "测试"));   // 先回不去，让它停着等

@@ -25,6 +25,7 @@ internal sealed class RuntimeContext
     public required SiteState State { get; init; }
     public required SiteTicks Ticks { get; init; }
     public required KernelIo Io { get; init; }
+    public required StoreQueue Saves { get; init; }
     public required KernelJournal Journal { get; init; }
     public required StepGuard Guard { get; init; }
     public required List<PermitPush> Pushes { get; init; }

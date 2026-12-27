@@ -22,11 +22,10 @@ public record MoveResult(bool Accepted, string? RouteId, RouteFailReason FailRea
 /// <summary>
 /// 一次提交的结果分型（不能只看 Accepted=false）：
 /// NotCommitted = 没走到提交（规划失败 / 试算 / 被冻结挡住），无副作用；ConflictNoSideEffect = 提交复查或最终停靠检查拒绝，确定无副作用，可换候选；
-/// PersistFailed = 写组失败（已核对未写成并回滚，或核对不了转 PersistFault），本轮必须停止；
-/// Committed = 写组成功且发送调用正常返回；DispatchUnknown = 写组成功但发送抛异常（可能已送达），本轮停止，同号重发对账
+/// Committed = 已写进库且发送调用正常返回；DispatchUnknown = 已写进库但发送抛异常（可能已送达），本轮停止，同号重发对账
 /// </summary>
-// InProgress = 同号请求正在规划途中（上一次提交的结果还没出来），本次不重复处理，调用方按请求号对账
-public enum CommitOutcome { NotCommitted, ConflictNoSideEffect, PersistFailed, Committed, DispatchUnknown, InProgress }
+// InProgress = 还没有结论：同号请求正在规划途中；内存里已经定了、还在写库（写成后自动生效）；路线号还没取到。不是拒绝，调用方按请求号再问
+public enum CommitOutcome { NotCommitted, ConflictNoSideEffect, Committed, DispatchUnknown, InProgress }
 
 /// <summary>
 /// 移动请求的准入信息（随提交消息进循环，与登记、接收同一时刻核对）。
@@ -43,10 +42,11 @@ public sealed record MoveAdmission(MoveAuthority Authority, string? PayloadHash 
 
 /// <summary>
 /// 按请求号查询的结果（只给事实，不做 RequestState 分类——分类由策略层 RequestProgressRules 做，依赖方向保持 策略 → 内核）。
-/// Known = 账本里有这条请求；Planning = 正在线程池规划、结果未提交；Vehicle = 该请求所属车的当前视图（判是否仍被槽位持有、收尾中等）
+/// Known = 账本里有这条请求；Planning = 正在线程池规划、结果未提交；Vehicle = 该请求所属车的当前视图（判是否仍被槽位持有、收尾中等）；
+/// Saving = 现在这个样子还没写进库，先不要当真
 /// </summary>
 public sealed record KernelRequestStatus(string RequestId, bool Known, MoveRequestState State, string? Reason, RequestOutcome? Outcome,
-                                         string? RouteId, string? Detail, bool CancelRequested, bool Planning, VehicleView? Vehicle);
+                                         string? RouteId, string? Detail, bool CancelRequested, bool Planning, VehicleView? Vehicle, bool Saving = false);
 
 /// <summary>
 /// 车辆依据指纹：决策所依据的本车状态（位姿 / 路线 / 水位 / 可派状态 / 请求 / 冻结 / 收尾 / 高度载货）的稳定 64 位摘要。
@@ -121,7 +121,11 @@ public record VehicleView(
     // 进了层间线或轿厢还没出来：不换路、不取消、不叫它让
     bool InLift = false,
     // 车报的格不在放行范围内、还没对上：车报的那一格（全局格号）；对上了为 null
-    int? OffRouteCell = null);
+    int? OffRouteCell = null,
+    // 车最近一次报的格；故障、停用时 LastConfirmed 不更新，看车实际在哪用它。本次运行还没报过为 null
+    int? ReportedCell = null,
+    // 排在 RequestId 后面的另一个请求（旧路线走完才轮到它，或让完路再回去）；没有为 null
+    string? NextRequestId = null);
 
 /// <summary>人工处置指令的结果（处置界面据此提示操作员）</summary>
 public enum ManualOutcome {
@@ -140,7 +144,7 @@ public sealed record ManualResult(ManualOutcome Outcome, string Message, string?
 /// <summary>冻结新增许可的独立原因（不复用 DispatchUnconfirmed）</summary>
 public enum StoreFreeze {
     DispatchUnknown,    // 下发抛异常，结果未知：保留新路线，同号重发直到成功或超时转收尾
-    PersistFault,       // 落库失败后的补偿也失败：内存已回到旧状态，库里状态未知，每拍重写对账，成功才解冻
+    PersistFault,       // 写库没写成（或一直没有结果）：一直重写最新的，写成前不放行、不下发
 }
 
 /// <summary>活跃 Route 视图（甘特图、路径绘制用）</summary>
@@ -224,17 +228,27 @@ public interface ISiteRuntime {
     Task<MoveResult> SubmitMoveAsync(MoveAdmission admission, int rmsId, int goalCellIdx, int priority = 0, string? jobId = null, bool dryRun = false,
                                      DateTime? jobCreatedUtc = null, string? requestId = null, long? claimVersion = null);
 
+    /// <summary>提交时回 InProgress（还在写库）的，等写库有结果再看这个请求；没写成的原样返回，后台接着重写</summary>
+    Task<MoveResult> MoveSavedAsync(int rmsId, MoveResult result);
+
     /// <summary>撤销单个请求（规划途中 → 规划结果作废；在排队 / 续程 / 路线上 → 只取消持有它的槽位）；账本里没有返回 false。终态以请求唯一出口为准</summary>
     Task<bool> CancelRequestAsync(string requestId);
 
-    /// <summary>关闭一次认领：先同步落认领 fence（拦截该版本尚未登记的段），再取消持有该认领的路线 / 排队 / 续程；全部收尾返回 true，否则 false（稍后重调）</summary>
+    /// <summary>关闭一次认领：先记认领 fence（拦截该版本尚未登记的段），再取消持有该认领的路线 / 排队 / 续程；fence 写进库、全部收尾返回 true，否则 false（稍后重调）</summary>
     Task<bool> CloseClaimAsync(string jobId, long claimVersion);
+
+    /// <summary>补关没人用的认领：账本里还没收尾、不在 active（没结束的作业现在用的认领）里、也没有车拿着的；返回补关了几个</summary>
+    Task<int> CloseStaleClaimsAsync(IReadOnlyCollection<(string JobId, long ClaimVersion)> active);
 
     /// <summary>按请求号批量查询（一次查询消息、同一时刻的一致视图）</summary>
     Task<IReadOnlyDictionary<string, KernelRequestStatus>> QueryRequestsAsync(IReadOnlyCollection<string> requestIds);
 
-    /// <summary>人工处置（异步）</summary>
+    /// <summary>人工处置（异步），等写库有结果才返回</summary>
     Task<ManualResult> ManualAsync(ManualCommand cmd);
+
+    /// <summary>人工处置分两步：先执行、马上返回，再等写库有结果。拿着别的锁时用，放开锁再等第二步</summary>
+    Task<ManualResult> StartManualAsync(ManualCommand cmd);
+    Task<ManualResult> ManualSavedAsync(ManualCommand cmd, ManualResult result);
 
     /// <summary>定时拍（异步）：推进拍号、更新 Delay、扫停滞、处理堵车、预放行。由宿主按 TickMs 周期调用</summary>
     Task PumpAsync();
@@ -244,6 +258,9 @@ public interface ISiteRuntime {
 
     /// <summary>派车层更新任务占用（选停点用）</summary>
     Task SetTrafficPlanAsync(TrafficPlan plan);
+
+    /// <summary>派车层更新站台口：open = 站台现在能取 / 能放的作业，不在里面的不许从外面开进它的站台口（已经在口里的不管）。没调用过 = 不检测站台，不限制</summary>
+    Task SetPortsAsync(IReadOnlySet<string> open);
 
     /// <summary>取走内核让不开的堵车（场上已经变了的不给）</summary>
     Task<IReadOnlyList<JamReport>> TakeJamsAsync();

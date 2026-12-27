@@ -4,11 +4,11 @@ using Kean.Domain.Kernel.Connections;
 namespace Kean.Domain.Kernel.Runtime;
 
 /// <summary>
-/// 重启重建：原则——"扩大或保持占用"的输入先同步落库再生效，"缩小占用"的输入可异步，
+/// 重启重建：原则——放行写进库以后才告诉车，缩小占用的可以晚写，
 /// 库里的每一项要么准确、要么偏大，重建出来的占用 ⊇ 崩溃前的真实占用（宁可多占，不能少占）。
 /// RecoverCore：取写权 → 加载车辆 / 路线 / 水位 / 残余 / 附加冻结格 / 资源账本 → 场地转 Recovering（不签许可）→ 车进定位中（故障 / 维护保持）
 /// → 重启核对（临时退让续程、待发命令结果未知）；TryFinishRecovery：全部车有结论或超时后转 Running。
-/// RecoveryStartTick = 本次重建开始的拍（ResetAll 清零）。
+/// RecoveryStartTick = 恢复期从哪一拍起算（重建完、宿主接上车以后第一次检查时记下，重建和 ResetAll 时清空）。
 /// 只在循环线程上调用；只依赖活性（清等待图边）、车辆状态机、资源租约、内核 IO / 日志 / 拍号，不回调上层。
 /// </summary>
 internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, VehicleLifecycle life, JamResolver jams, RequestTracker requests)
@@ -17,24 +17,24 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
     private readonly IClock _clock = ctx.Clock;
     private readonly IVehicleCommandPort _cmd = ctx.Cmd;
     private readonly Dictionary<string, IVehicleAdapter> _models = ctx.Models;
-    private readonly IKernelStore _store = ctx.Store;
     private readonly Dictionary<int, VehicleRuntime> _vehicles = ctx.Vehicles;
     private readonly ReservationTable _table = ctx.Table;
     private readonly ResourceLedger _ledger = ctx.Ledger;
     private readonly SiteState _state = ctx.State;
     private readonly SiteTicks _ticks = ctx.Ticks;
     private readonly KernelIo _io = ctx.Io;
+    private readonly StoreQueue _saves = ctx.Saves;
     private readonly KernelJournal _journal = ctx.Journal;
     private readonly LeaseService _leases = leases;
     private readonly VehicleLifecycle _life = life;
     private readonly JamResolver _jams = jams;
     private readonly RequestTracker _requests = requests;   // 重建时还原请求账本与认领 fence
-    /// <summary>本次重建开始的拍，ResetAll 清零</summary>
-    public int RecoveryStartTick;
+    /// <summary>恢复期从哪一拍起算：第一次检查时记下。从重建算的话，接上车以前就过了大半，车还没来得及报位置就当成离线</summary>
+    public int? RecoveryStartTick;
 
     public async Task RecoverCoreAsync(string writerInstanceId) {
-        await _io.AcquireWriterAsync(writerInstanceId).ConfigureAwait(false);   // 重建第一步取场地写权（令牌加一）：之后旧实例的迟到写一律被存储拒绝
-        var data = await _io.WaitStoreAsync(_store.LoadAsync(), "LoadAsync").ConfigureAwait(false);
+        var data = await _io.LoadAsync(writerInstanceId).ConfigureAwait(false);   // 第一步取场地写权（令牌加一）：之后旧实例的迟到写一律被存储拒绝
+        try { await _saves.TakeIds().ConfigureAwait(false); } catch { /* 取不到以后再取，提示由 StoreQueue 报 */ }
         _vehicles.Clear(); _table.Clear(); _ledger.Clear(); _jams.Clear();
         foreach (var lease in data.Leases) _ledger.Restore(lease);
         _requests.RestoreLedger(data);   // 先还原认领 fence 与请求账本：恢复是一条写消息，之后的提交天然排在它后面，fence 不会有空窗
@@ -47,13 +47,13 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
             var v = new VehicleRuntime {
                 RmsId = sv.RmsId, ModelId = sv.ModelId, Model = model, TimingMultiplier = sv.TimingMultiplier,
                 SnapshotVersion = sv.Version,   // 版本接着库里的往上编，重启后的写入不会被当成旧写丢弃
-                LastOperationId = sv.LastOperationId, StateBeforeFreeze = sv.StateBeforeFreeze, PersistedStateRecord = sv.StateRecord,
-                Generation = sv.Generation,
+                StateBeforeFreeze = sv.StateBeforeFreeze, StateRecord = sv.StateRecord,
+                Generation = sv.Generation, Saved = sv,
             };
             v.PlaceAt(sv.LastConfirmed);
             v.RestartStallTimer(now);
             if (sv.CompletionSeen) v.MarkCompleted();
-            await RestoreWatermarksAsync(v, sv, now).ConfigureAwait(false);
+            RestoreWatermarks(v, sv, now);
             ExecutionTracker.RestoreOrderBasis(v, sv);   // 排序基准随位置组恢复（重投的旧事件在 F1 丢弃）
             // 请求墓碑随车还原：同号再提交在重启后仍按"已完成幂等 / 已结束拒绝"处理
             v.LastEndedRequestId = sv.LastEndedRequestId;
@@ -75,25 +75,27 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
             // 属于已结束路线（位置组记了终态）的未决命令已无意义——结束写组没写完时它还留在库里，不能当"不属于当前路线的未决命令"置待人工
             if (v.Route == null && v.RouteState is { } ls && RouteStateRules.IsTerminal(ls.Status) && RouteStateRules.CommandOpen(v.Command, ls.RouteId)) v.Command = null;
             v.CommitVersion = sv.CommitVersion;
+            // 最近一条请求是去取放货的、认领还没关：重启前可能正停在这里取放货，通道接着归它，也不叫它让
+            if (_requests.LedgerOf(RequestTracker.CurrentRequestId(v) ?? v.LastCompletedRequestId ?? "") is { Admission.Service: true, JobId: string job, ClaimVersion: long claim }) v.ServiceClaim = (job, claim);
 
             // 重建初始化：按状态写组还原（没有写组时按对外状态兜底）。故障 / 维护是人工处置态，连同原因与进入时刻原样保留；其余一律定位中、在线，恢复超时仍无确认再置不在线。
             // 写组自身不一致时按更保守的一方重建并报 Critical，不让故障车被重建成定位中后自洽洗白（VehicleStateRules.Rebuild）
             var dec = VehicleStateRules.Rebuild(sv.StateRecord, sv.State, _clock.UtcNow);
             v.AwaitIdleAfterRestart = _cfg.AutoRecoverOnReconnect && (v.Route != null || v.Residual != null);
             _vehicles[v.RmsId] = v;
-            await _life.InitLifeAsync(v, dec.Life, online: true, VehicleStateCause.Rebuilt, "重启重建", keepCause: dec.KeepCause, sinceUtc: dec.SinceUtc, keepDetail: dec.Detail).ConfigureAwait(false);
+            _life.InitLife(v, dec.Life, online: true, VehicleStateCause.Rebuilt, "重启重建", keepCause: dec.KeepCause, sinceUtc: dec.SinceUtc, keepDetail: dec.Detail);
             v.RestoredOfflineSinceUtc = dec.OfflineSinceUtc;   // 库里为不在线的车，恢复超时置离线时沿用原离线起点（离线超时跨重启连续）
             foreach (var issue in dec.Issues)
                 _journal.Raise(AlarmLevel.Critical, AlarmKind.RecoveryInconsistent, v.RmsId, $"车{v.RmsId} 重启核对：{issue}");
-            await CheckRecoveredLinksAsync(v, now).ConfigureAwait(false);
+            CheckRecoveredLinks(v, now);
         }
 
         // 占用重建完成后立即按释放规则扫一遍——清掉"写了资源、没写许可步"的多余持有、
         // 异步释放丢失留下的持有；持有车不在库里的无主租约释放并告警
-        await _leases.ReconcileAllLeasesAsync().ConfigureAwait(false);
+        _leases.ReconcileAllLeases();
 
         _state.RunState = SiteRunState.Recovering;
-        RecoveryStartTick = now;
+        RecoveryStartTick = null;
         _state.ChangeVersion++;
         _journal.Raise(AlarmLevel.Warning, AlarmKind.KernelRecovery, null,
             $"重启重建：载入 {_vehicles.Count} 台车（带 Route {_vehicles.Values.Count(x => x.Route != null)} 台，" +
@@ -102,14 +104,12 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
     }
 
     /// <summary>
-    /// 还原步序水位：只采用 RouteId 与当前 Route 匹配的记录；不匹配或缺失按第 0 步（新 Route 下发时 G=0 已同步落库，
-    /// 缺失只可能发生在"落库 Route 之后、落库 G=0 之前"崩溃，此时第 0 步正是车所在格）。C 夹在 [0, G] 内。
+    /// 还原步序水位：只采用 RouteId 与当前 Route 匹配的记录；不匹配或缺失按第 0 步。C 夹在 [0, G] 内。
     /// 最后确认格取占用内最早的一格（残余段优先），保证"最后确认格 ∈ 自身占用"。
     /// 路线状态按纯函数 RouteStateRules.Rebuild 还原（含收尾意图、取消属性；ClosingRouteId 冗余字段取更保守一方）。
-    /// 位置组已记本路线终态、库里路线记录却还在 = 结束写组崩在"写位置组"与"删路线"之间：位置组是权威（先写的、含停稳位姿），
-    /// **补完删除**（删路线记录、清它的待发命令），路线不复活，免得已完成 / 已取消的作业被重做
+    /// 已记本路线终态、路线却还在：以终态为准，路线不复活，免得已完成 / 已取消的作业被重做（路线记录随下一次写删掉）
     /// </summary>
-    public async Task RestoreWatermarksAsync(VehicleRuntime v, VehicleSnapshot sv, int now) {
+    private void RestoreWatermarks(VehicleRuntime v, VehicleSnapshot sv, int now) {
         // 拍窗不落库，从数据库加载的路线没有窗口——补 [当前拍, 永久) 窗口（规划视图按永久占用投影，宁可多占）；
         // 内存库原样保留旧窗口（窗口数与步数相符），不走这里
         sv = sv with { Route = WithStandInWindows(sv.Route, now), Residual = sv.Residual is { } rs0 ? rs0 with { Route = WithStandInWindows(rs0.Route, now)! } : null };
@@ -118,18 +118,7 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
             _journal.Raise(AlarmLevel.Warning, AlarmKind.RecoveryInconsistent, v.RmsId, $"车{v.RmsId} 重启核对：{issue}");
         if (dec.EndedButRouteKept && sv.Route is { } ended) {
             _journal.Raise(AlarmLevel.Warning, AlarmKind.KernelRecovery, v.RmsId,
-                  $"车{v.RmsId} 重启核对：路线 {ended.RouteId} 已在位置组记终态 {dec.State!.Status}，路线记录却还在（结束写组未写完），按位置组补完删除，路线不复活");
-            try {
-                // 一次整行快照写（Kind=RecoveryFix）：用库里读出的快照改写（此时内存车还没建完，不能用内存组装）——
-                // 去掉当前路线引用与它的水位、清掉属于它的未决命令、删除路线行；版本接着库里的往上编
-                var fix = sv with { Version = ++v.SnapshotVersion, Route = null, Granted = null, Confirmed = null, ClosingRouteId = null,
-                                    Command = RouteStateRules.CommandOpen(sv.Command, ended.RouteId) ? null : sv.Command };
-                await _io.WaitStoreAsync(_store.SaveVehicleAsync(new VehicleWrite(fix, DeleteRouteIds: new[] { ended.RouteId })), "补完删除").ConfigureAwait(false);
-            } catch (Exception ex) {
-                // 删不掉也不复活：内存按位置组（无路线）重建；残留记录交落库待对账删除
-                v.FreezePersist(now, ended.RouteId);
-                _journal.Raise(AlarmLevel.Critical, AlarmKind.RecoveryInconsistent, v.RmsId, $"车{v.RmsId} 补完删除路线 {ended.RouteId} 失败（{ex.Message}），转落库待对账");
-            }
+                  $"车{v.RmsId} 重启核对：路线 {ended.RouteId} 已记终态 {dec.State!.Status}，路线记录却还在，以终态为准，路线不复活");
         } else if (sv.Route is { } route) {
             int g = sv.Granted is { } gm && gm.RouteId == route.RouteId ? gm.Step : 0;
             int c = sv.Confirmed is { } cm && cm.RouteId == route.RouteId ? cm.Step : 0;
@@ -160,13 +149,15 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
     /// 排队从 GrantedStep 重规划（按统一优先序依次提交新软预约），同一拍内由 RetryPendingMoves 执行。
     /// </summary>
     public async Task TryFinishRecoveryAsync(int now) {
+        int since = RecoveryStartTick ??= now;
         bool allConcluded = _vehicles.Values.All(v => v.State != VehicleState.Locating);
-        if (!allConcluded && now - RecoveryStartTick < _cfg.RecoveryTimeoutTicks) return;
+        if (!allConcluded && now - since < _cfg.RecoveryTimeoutTicks) return;
 
         foreach (var v in _vehicles.Values.Where(v => v.State == VehicleState.Locating).ToList()) {
             // 只改在线性（对外 = 离线），生命周期仍为定位中；重启前就失联的车沿用库里的离线起点（离线超时连续计）
-            await _life.SetOnlineAsync(v, false, VehicleStateCause.RecoveryTimeout, "恢复期内无位置上报，按离线冻结", v.RestoredOfflineSinceUtc).ConfigureAwait(false);
-            _journal.Raise(AlarmLevel.Warning, AlarmKind.KernelRecovery, v.RmsId,
+            _life.SetOnline(v, false, VehicleStateCause.RecoveryTimeout, "恢复期内无位置上报，按离线冻结", v.RestoredOfflineSinceUtc);
+            v.OfflineUntold = true;   // 同断线：满 3 分钟还没连回来才报警（ScanOfflineAlarms）
+            _journal.Raise(AlarmLevel.Info, AlarmKind.KernelRecovery, v.RmsId,
                 $"车{v.RmsId} 在恢复期 {_cfg.RecoveryTimeoutTicks} 拍内没有上报位置，按离线处理，占用冻结不释放");
         }
         foreach (var v in _vehicles.Values) v.RestoredOfflineSinceUtc = null;   // 只在恢复期结束这一刻用一次
@@ -177,7 +168,7 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
             await _io.TryDeviceAsync(ct => _cmd.CancelRouteAsync(v.RmsId, v.RouteState!.CancelMode!.Value, ct), "取消路线", AlarmKind.KernelRecovery, v.RmsId, ex => $"车{v.RmsId} 重启后补发取消失败：{ex.Message}").ConfigureAwait(false);
         }
         _state.ChangeVersion++;
-        _journal.Raise(AlarmLevel.Info, AlarmKind.KernelRecovery, null, $"重启恢复完成（用时 {now - RecoveryStartTick} 拍），场地恢复运行");
+        _journal.Raise(AlarmLevel.Info, AlarmKind.KernelRecovery, null, $"重启恢复完成（用时 {now - since} 拍），场地恢复运行");
     }
 
     /// <summary>
@@ -186,11 +177,11 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
     /// ② 当前路线的待发命令还是 Prepared / Unknown（写组成了但发送没确认）→ 先进"下发结果未知"冻结，从本拍起按同一路线号重发对账，确认前不签新增许可；
     /// ③ 待发命令属于别的路线且结果未知 → Critical（那条路线可能已在执行），待人工
     /// </summary>
-    public async Task CheckRecoveredLinksAsync(VehicleRuntime v, int now) {
+    private void CheckRecoveredLinks(VehicleRuntime v, int now) {
         if (v.Route is { Purpose: RoutePurpose.TemporaryEvasion } tr && (v.Continuation == null || v.Continuation.TempRouteId != tr.RouteId)) {
             _journal.Raise(AlarmLevel.Critical, AlarmKind.RecoveryInconsistent, v.RmsId,
                   $"车{v.RmsId} 重启核对：临时退让路线 {tr.RouteId} 与续程记录（{v.Continuation?.TempRouteId ?? "无"}）对不上，占用保持，请求置待人工");
-            await MarkManualAsync(v, pending: false).ConfigureAwait(false);
+            MarkManual(v, pending: false);
         }
         if (v.Command is { } cmd && cmd.Status is DispatchStatus.Prepared or DispatchStatus.Unknown) {
             if (v.Route?.RouteId == cmd.RouteId) {
@@ -201,20 +192,16 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
                 _journal.Raise(AlarmLevel.Critical, AlarmKind.RecoveryInconsistent, v.RmsId,
                       $"车{v.RmsId} 重启核对：待发命令 {cmd.CommandId}（路线 {cmd.RouteId}，{cmd.Status}）不属于当前路线 {v.Route?.RouteId ?? "无"}，那条路线可能已在执行，待人工");
                 // 请求置待人工，停止自动续跑 / 重试，占用保持
-                await MarkManualAsync(v, pending: true).ConfigureAwait(false);
+                MarkManual(v, pending: true);
             }
         }
     }
 
-    /// <summary>续程 / 进展（pending = 连排队）置待人工并写库（写失败只告警：内存已经是更保守的状态）</summary>
-    private async Task MarkManualAsync(VehicleRuntime v, bool pending) {
+    /// <summary>续程 / 进展（pending = 连排队）置待人工</summary>
+    private void MarkManual(VehicleRuntime v, bool pending) {
         if (v.Continuation is { } c) v.Continuation = c with { ManualRequired = true };
         if (pending && v.Pending is { } p) v.Pending = p with { ManualRequired = true };
         if (v.ReqProgress is { } q) v.ReqProgress = q with { Exhausted = true };
-        try {
-            await _io.WaitStoreAsync(_io.SaveVehicleTask(v), "SaveContinuationAsync").ConfigureAwait(false);
-        } catch (Exception ex) {
-            _journal.Raise(AlarmLevel.Critical, AlarmKind.RecoveryInconsistent, v.RmsId, $"车{v.RmsId} 待人工标记落库失败：{ex.Message}");
-        }
+        _saves.Mark(v);
     }
 }

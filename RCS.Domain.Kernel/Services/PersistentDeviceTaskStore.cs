@@ -35,7 +35,8 @@ namespace Kean.Domain.Kernel.Services
         // ==================== 写权 ====================
 
         // 令牌要和写入在同一个事务里核对：内核重启后，旧会话迟到的写会被库里的新令牌拒绝。只读不核对
-        public Task SaveAsync(DeviceTask t) => uow.Execute(async (runtime, repo) =>
+        // 开连接是同步的，整个放到线程池，不卡调用的线程
+        public Task SaveAsync(DeviceTask t) => Task.Run(() => uow.Execute(async (runtime, repo) =>
         {
             await writer.CheckFence(runtime).ConfigureAwait(false);
             var now = DateTime.UtcNow;
@@ -100,7 +101,7 @@ namespace Kean.Domain.Kernel.Services
             row.started_at_utc = old.started_at_utc ?? (t.Status == DeviceTaskStatus.Accepted ? now : null);
             row.version = old.version + 1;
             await repo.UpdateAsync(row).ConfigureAwait(false);
-        });
+        }));
 
         public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) => LoadAsync(repo => repo.GetByVehicleAsync(_site, rmsId));
 
@@ -109,7 +110,7 @@ namespace Kean.Domain.Kernel.Services
         public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) => LoadAsync(repo => repo.GetByJobAsync(_site, jobId, 20));
 
         private Task<IReadOnlyList<DeviceTask>> LoadAsync(Func<IDeviceTaskRepository, Task<List<DeviceTaskModel>>> read) =>
-            uow.Execute<IReadOnlyList<DeviceTask>>(async (_, repo) => (await read(repo).ConfigureAwait(false)).Select(FromRow).ToList());
+            Task.Run(() => uow.Execute<IReadOnlyList<DeviceTask>>(async (_, repo) => (await read(repo).ConfigureAwait(false)).Select(FromRow).ToList()));
 
         public Task ClearAsync() =>
             uow.Execute(async (runtime, repo) =>

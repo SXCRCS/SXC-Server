@@ -16,16 +16,21 @@ internal sealed partial class VehicleExecutor
     private DateTime _liftResumeAt;           // 下次再判的时刻
     private DateTime? _liftResumeSince;       // 车停稳、开始等内核重新算路的时刻
     private string? _liftResumeNote;          // 最近一次告警的说明（同一说明不重复告警）
+    private bool _liftEndedOffline;           // 车离线时，人删了它的换层记录
+    private bool _liftResumeByHand;           // 重启前的这次换层，人已经取消了任务
 
     // =====================================================================
     // 换层（docs/提升机换层重构设计.md 第四～八节）：
     // 1 路线有乘梯、拿到第 1 步许可（规划在第 1 步声明了提升机需求 = 已占住提升机租约）→ 建换层指令组（T_DEVICE_TASK 4 行）并下发取车（提升机等车）；
+    //   一台提升机一次只做一个换层：它还有别的没完成的换层组（残留的也算）就先等，不建组、不叫梯，车也不往梯口走；
     // 2 车开到起始层层间线（梯前一格）停下；3 等进车门控；4 驶入梯格停稳 → 写 5 + 送车；5 等出车门控；
     // 6 发"设置坐标"、驶出，停稳在梯格和层间线格以外（或路线已结束）→ 写 6、删指令组、报换层结束（内核随即释放提升机租约）。
     // 没有超时：等待类单步只随取消结束；提升机故障 → 当前行标故障、报警，1 秒后再等（人工复位 / 重发后继续）；
     // 取车、送车肯定没写出去的（读写出错、提升机在故障）→ 1 秒后自动再写；写到最后一步才出错、提升机收到没有说不清的 → 行标故障，等人工重发；
     // 写 6 出错 → 每 5 秒自动再写（多写一次没有害处）。
-    // 路线在车进轿厢前结束（取消 / 失败）→ 车停稳在梯格外就写 6 解锁。车在轿厢里不自动处理，交人工。
+    // 写不写 6（用户 2026-12-26 定）：正常换层，车自己开出来、离开层间线 → 写；程序自己结束路线、车从没进过轿厢 → 写；
+    // 人点的取消、完成、删除，或车进过轿厢但没正常做完（坏在里面、被人开出来）→ 不写，PLC 自己处理；车报着故障时先不收尾，好了再按上面几条判断。
+    // 不写 6 时：车确实到了外面才报换层结束，别的车才能用这台提升机。
     // =====================================================================
 
     private enum LiftPhase { Starting, Pickup, EntryReady, InCabin, ExitReady, Finishing, Stuck }
@@ -42,7 +47,12 @@ internal sealed partial class VehicleExecutor
         public LiftPhase Phase = LiftPhase.Starting;
         public bool Busy;                   // 有一个提升机单步 / 台账写在途
         public bool Entered;                // 车进过起始层梯格
+        public bool Out;                    // 换层做完，车按路线开出了轿厢
+        public bool ByHand;                 // 人取消了任务
+        public bool WriteExit;              // 收尾要写 6
         public bool SendIssued;             // 写 5 + 送车已写出去（或说不清写没写出去），之后只等出车
+        public volatile string? BlockedBy;  // 提升机上别的没完成的换层组（组号、车号），等它结束才建组
+        public bool Dropped;                // 人工取消了，不再叫梯，等内核取消路线
         public bool Unsent;                 // 取车还没写出去，到 RetryAt 自动再写
         public DateTime RetryAt;            // 故障后下次再等的时刻
         public string? LastNote;            // 最近一次标到行上的故障说明（同一说明不重复写）
@@ -77,27 +87,51 @@ internal sealed partial class VehicleExecutor
         if (_lift == null) { MaybeStartLift(); if (_lift == null) ReleaseHintedLifts(); return; }
         var lr = _lift;
         if (lr.Busy) {
-            // 路线在车进轿厢前结束（取消 / 失败）而下发取车、等进车门控在途：取消等待，停稳后按"没进轿厢"写 6
-            if (lr.Phase is LiftPhase.Starting or LiftPhase.Pickup && !lr.Entered && !OnRoute(lr)) lr.Cts.Cancel();
+            // 路线在车进轿厢前结束（取消 / 失败）而等着建组、下发取车、等进车门控在途：取消等待，停稳后按"没进轿厢"写 6
+            // 坏在轿厢里的车被人开出来了：不再等提升机允许出车
+            if (!OnRoute(lr) && (lr.Phase == LiftPhase.Starting || lr.Phase == LiftPhase.Pickup && !lr.Entered || lr.Phase == LiftPhase.InCabin && OutsideWell(lr))) lr.Cts.Cancel();
             return;
         }
         if (lr.Phase == LiftPhase.Finishing) return;
-        if (lr.Phase == LiftPhase.Stuck) { if (Now >= lr.RetryAt) FinishLift(lr, "重写成功"); return; }
-        if (lr.Phase == LiftPhase.InCabin && Now >= lr.RetryAt) { if (lr.SendIssued) RequestLiftExit(lr); else IssueSend(lr); return; }
-        if (lr.Phase == LiftPhase.Pickup && lr.Unsent && OnRoute(lr)) { if (Now >= lr.RetryAt) IssuePickup(lr); return; }
+        if (lr.Phase == LiftPhase.Stuck) { if (Now >= lr.RetryAt) FinishLift(lr, "重试成功", lr.WriteExit); return; }
+        if (lr.Phase == LiftPhase.InCabin && Now >= lr.RetryAt && (OnRoute(lr) || !OutsideWell(lr))) { if (lr.SendIssued) RequestLiftExit(lr); else IssueSend(lr); return; }
+        if (lr.Phase == LiftPhase.Pickup && lr.Unsent && OnRoute(lr)) { if (!lr.Dropped && Now >= lr.RetryAt) IssuePickup(lr); return; }
         TryFinishLift(lr);
     }
 
-    // 兜底：没有换层记录却可能占着提升机（见 _liftHint）——车停稳在梯格外、没有待做的换层 → 报换层结束（不写 6：没发过取车）
+    /// <summary>
+    /// 人工取消了这张作业：车停在口外、在等提升机上别的换层组、没建组也没叫过梯的，就锁住不再叫梯，告诉内核可以直接取消。
+    /// 先锁再报：报出去以后那一组刚好没了，车也不会再往里开；这时才建出来的组没下发过取车，路线取消后只删记录、不写 6。
+    /// 停在层间线、轿厢里的，已经建了组的不管，照旧等车开出来再取消；但要记下是人取消的，收尾时不写 6
+    /// </summary>
+    public Task OnDropLiftWaitAsync(string jobId) {
+        if (!RouteActive || _route!.Job?.JobId == jobId) MarkLiftByHand();
+        if (_lift is not { Group: null, BlockedBy: not null, Entered: false } lr || !OnRoute(lr) || _route!.Job?.JobId != jobId) return Task.CompletedTask;
+        if (!_online || !Settled || _settleCell is not int at || _task is { Kind: not DeviceTaskKind.Wait } || _stopping != null) return Task.CompletedTask;
+        if (LiftOfCell(at) != null || _approach.Any(a => a.Cell == at)) return Task.CompletedTask;
+        if (!lr.Dropped) _h.Log(RmsId, $"人工取消作业 {jobId}：还没叫提升机 {lr.LiftId}，不再叫，直接取消");
+        lr.Dropped = true;
+        _h.RaiseLiftNotCalled(new VehicleLiftNotCalled(RmsId, lr.RouteId));
+        return Task.CompletedTask;
+    }
+
+    /// <summary>人取消了这台车正在走的路线或任务</summary>
+    public void MarkLiftByHand() {
+        if (_lift is { } lr && OnRoute(lr)) lr.ByHand = true;
+        if (_liftResume != null) _liftResumeByHand = true;
+    }
+
+    // 兜底：没有换层记录却可能占着提升机（见 _liftHint）——车停稳在梯格外、没有待做的换层 → 报换层结束，不写 6。车报着故障停在层间线上的先不报：可能还有一半在轿厢里
     private void ReleaseHintedLifts() {
         if (RouteActive && RideStepOf(_route!, _exec) is int ride && LiftIdOf(_route!.Poses[ride - 1].CellIdx, _route.Poses[ride].CellIdx) is int planned) _liftHint.Add(planned);
         if (_liftHint.Count == 0 || _stopping != null || !Settled || _settleCell is not int sc || LiftOfCell(sc) != null) return;
+        if (_lastFaultKey != null && _approach.Any(a => a.Cell == sc)) return;
         if (RouteActive && RideStepOf(_route!, _exec) != null || _pending != null) return;
         foreach (var id in _liftHint) _h.RaiseLiftReleased(new VehicleLiftReleased(RmsId, id));
         _liftHint.Clear();
     }
 
-    // 第 1 步：路线有乘梯且已拿到第 1 步许可（提升机租约已占住）→ 建换层指令组，下发取车；路线从轿厢里起步时不取车，直接进入"可进车"
+    // 第 1 步：路线有乘梯且已拿到第 1 步许可（提升机租约已占住）→ 等提升机上别的换层组都结束，建换层指令组，下发取车；路线从轿厢里起步时不取车，直接进入"可进车"
     private void MaybeStartLift() {
         if (!RouteActive || _cancelling || _stopping != null || !_online || _permitted < 1) return;
         var route = _route!;
@@ -116,16 +150,15 @@ internal sealed partial class VehicleExecutor
         bool inCabin = ride - 1 <= _exec;   // 车已在起始层梯格（路线从轿厢里起步）
         lr.Entered = inCabin;
         _lift = lr;
-        _h.Log(RmsId, $"换层开始：提升机 {liftId}，{lr.FromLayer} 层 → {lr.ToLayer} 层{(inCabin ? "（车已在轿厢里，不取车）" : "，下发取车")}");
         var log = _h.LiftLog!; var ct = lr.Cts.Token;
         var start = Task.Run(async () => {
-            var g = await log.CreateAsync(RmsId, liftId, lr.FromLayer, lr.ToLayer, ct).ConfigureAwait(false);
-            if (inCabin) {
-                await log.MarkAsync(g, LiftStep.Pickup, LiftStepState.Done, "车已在轿厢里，不取车", ct).ConfigureAwait(false);
-                await log.MarkAsync(g, LiftStep.Enter, LiftStepState.Done, null, ct).ConfigureAwait(false);
-                return (g, new LiftStepResult(true));
+            while (true) {   // 没有超时，只随取消结束
+                var (g, busy) = await log.CreateAsync(RmsId, liftId, lr.FromLayer, lr.ToLayer, ct).ConfigureAwait(false);
+                if (lr.BlockedBy != busy && busy != null) _h.Warn(RmsId, $"提升机 {liftId} 还有没完成的换层指令组（{busy}），等它结束再换层；是残留的，请在任务中心完成或删除");
+                lr.BlockedBy = busy;
+                if (g != null) return g;
+                await Task.Delay(1000, ct).ConfigureAwait(false);
             }
-            return (g, await SendPickupAsync(lr, g, ct).ConfigureAwait(false));
         });
         _h.PostWhenDone(RmsId, start, async () => {
             lr.Busy = false;
@@ -140,26 +173,29 @@ internal sealed partial class VehicleExecutor
                 await AdvanceAsync().ConfigureAwait(false);
                 return;
             }
-            var (g, r) = start.Result;
-            lr.Group = g;
-            if (inCabin) lr.Phase = LiftPhase.EntryReady;
-            else {
-                lr.Phase = LiftPhase.Pickup;
-                if (ReferenceEquals(_lift, lr)) lr.Unsent = NotSent(lr, LiftStep.Pickup, r);
+            lr.Group = start.Result;
+            _h.Log(RmsId, $"换层开始：提升机 {liftId}，{lr.FromLayer} 层 → {lr.ToLayer} 层{(inCabin ? "（车已在轿厢里，不取车）" : "，下发取车")}");
+            if (inCabin) {
+                lr.Phase = LiftPhase.EntryReady;
+                MarkLift(lr, LiftStep.Pickup, LiftStepState.Done, "车已在轿厢里，不取车");
+                MarkLift(lr, LiftStep.Enter, LiftStepState.Done);
             }
-            if (ReferenceEquals(_lift, lr)) await AdvanceAsync().ConfigureAwait(false);
+            else { lr.Phase = LiftPhase.Pickup; lr.Unsent = true; }   // 取车由 PumpLift 下发
+            await AdvanceAsync().ConfigureAwait(false);
             PumpLift();
         });
     }
 
-    // 下发取车（重启后补发、没写出去的自动再写）
+    // 下发取车（没写出去的自动再写、重启后补发也走这里）
     private void IssuePickup(LiftRun lr) {
         lr.Busy = true;
         var send = SendPickupAsync(lr, lr.Group!, lr.Cts.Token);
         _h.PostWhenDone(RmsId, send, async () => {
             lr.Busy = false;
+            var r = ResultOf(send);
+            if (r.Ok || r.MaybeSent) lr.Unsent = false;   // 这会儿取消了也一样：命令发过，收尾就要写 6 解锁
             if (Gone(lr)) return;
-            lr.Unsent = NotSent(lr, LiftStep.Pickup, ResultOf(send));
+            lr.Unsent = NotSent(lr, LiftStep.Pickup, r);
             await AdvanceAsync().ConfigureAwait(false);
         });
     }
@@ -218,15 +254,17 @@ internal sealed partial class VehicleExecutor
             if (_h.Lift == null || _h.LiftLog == null) return await FailNoLiftAsync(_route!).ConfigureAwait(false);
             return false;   // 换层还没走到"可进车"（建组 / 取车在途）：先等
         }
-        if (!await TrySaveNewAsync(task).ConfigureAwait(false)) return false;
-        _liftRiding = true;
-        lr.Entered = true;
-        lr.Phase = LiftPhase.InCabin;
-        ReportExecuting(task.RouteId);
-        MarkLift(lr, LiftStep.Enter, LiftStepState.Done);
-        _h.Log(RmsId, lr.SendAlready ? $"乘提升机 {lr.LiftId}：送车 {lr.FromLayer} 层 → {lr.ToLayer} 层重启前已下发，不重发，等出车"
-                                     : $"乘提升机 {lr.LiftId}：写入车完成 5、送车 {lr.FromLayer} 层 → {lr.ToLayer} 层");
-        if (lr.SendAlready) { lr.SendIssued = true; PumpLift(); } else IssueSend(lr);
+        await SaveNewAsync(task, () => ReferenceEquals(_lift, lr) && OnRouteStill(task), () => {
+            _liftRiding = true;
+            lr.Entered = true;
+            lr.Phase = LiftPhase.InCabin;
+            ReportExecuting(task.RouteId);
+            MarkLift(lr, LiftStep.Enter, LiftStepState.Done);
+            _h.Log(RmsId, lr.SendAlready ? $"乘提升机 {lr.LiftId}：送车 {lr.FromLayer} 层 → {lr.ToLayer} 层重启前已下发，不重发，等出车"
+                                         : $"乘提升机 {lr.LiftId}：写入车完成 5、送车 {lr.FromLayer} 层 → {lr.ToLayer} 层");
+            if (lr.SendAlready) { lr.SendIssued = true; PumpLift(); } else IssueSend(lr);
+            return Task.CompletedTask;
+        }).ConfigureAwait(false);
         return false;   // 等出车门控
     }
 
@@ -264,6 +302,7 @@ internal sealed partial class VehicleExecutor
             }
             _h.Log(RmsId, $"提升机 {lr.LiftId} 已到 {lr.ToLayer} 层、允许出车，发设置坐标");
             _task = null;   // 发"设置坐标"沿用同一条设备任务（编码后带任务号 / 整帧覆盖保存）
+            if (Held(task.FromCell)) { _retryNew = task; return; }   // 车好了由 SendNextTaskAsync 接着发，还是这一条
             await SendSetPositionAsync(task).ConfigureAwait(false);
             await AdvanceAsync().ConfigureAwait(false);
         });
@@ -272,25 +311,35 @@ internal sealed partial class VehicleExecutor
     private Task<bool> SendSetPositionAsync(DeviceTask task) =>
         EncodeSaveSendAsync(task, new VehicleCommand(VehicleCommandKind.SetPosition, 0, task.FromCell, task.ToCell, task.Axis, Loaded));
 
-    // 第 6 步：车停稳在提升机格外——出过轿厢的要不在层间线格上（或路线已结束 = 终点就在层间线格）；没进轿厢的要路线已结束（取消 / 失败）→ 写 6 并收尾
+    // 第 6 步：车没有故障、停稳在提升机格外——还在走路线的，要已经开出来、不在层间线格上；路线已结束的（终点就在层间线格，或取消、失败）→ 收尾
     private void TryFinishLift(LiftRun lr) {
-        if (_stopping != null || !Settled || _settleCell is not int sc || LiftOfCell(sc) == lr.LiftId) return;
-        bool routeOver = !OnRoute(lr);
-        bool exited = lr.Phase == LiftPhase.ExitReady;
-        if (exited ? !(routeOver || !_approach.Contains((sc, lr.LiftId))) : !routeOver) return;
-        FinishLift(lr, exited ? "车已离开层间线" : "路线结束，车未进轿厢");
+        if (!OutsideWell(lr) || OnRoute(lr) && !(lr.Out && !_approach.Contains((_settleCell!.Value, lr.LiftId)))) return;
+        FinishLift(lr, lr.Out ? "车已离开层间线" : lr.Entered ? "车进过轿厢，换层没有正常做完" : lr.ByHand ? "人工取消，车未进轿厢" : "路线结束，车未进轿厢", lr.Out || !lr.Entered && !lr.ByHand);
     }
 
-    // 写出车完成 6（取车发过才写）→ 删换层指令组 → 报换层结束（内核释放提升机租约）；出错标行，5 秒后从写 6 起再来一遍，也可以人工"完成指令组"
-    private void FinishLift(LiftRun lr, string why) {
+    // 乘梯途中车停稳在了轿厢外面：是人开出来的，这条路线走不下去了，按失败结束；收尾见 TryFinishLift
+    private void EndRideByHand() {
+        _liftRiding = false;
+        _stopBeganAt = Now;
+        if (_stopping != null) return;   // 停车流程自己会收尾
+        if (_task is { WireTaskNo: null } t) { _task = null; EndTask(t, DeviceTaskStatus.Cancelled); }   // 乘梯这一步没给车发过指令
+        if (RouteActive) FailRoute("乘梯途中车被人开出了轿厢");
+    }
+
+    // 车没有故障、停稳在这台提升机外面
+    private bool OutsideWell(LiftRun lr) => _lastFaultKey == null && _stopping == null && Settled && LiftOfCell(_settleCell!.Value) != lr.LiftId;
+
+    // 写出车完成 6（write = 要写；取车没发过的也不写）→ 删换层指令组 → 报换层结束（内核释放提升机租约）；出错标行，5 秒后从写 6 起再来一遍，也可以人工"完成指令组"
+    private void FinishLift(LiftRun lr, string why, bool write) {
         lr.Phase = LiftPhase.Finishing;
         lr.Busy = true;
+        lr.WriteExit = write;
         lr.Cts.Cancel();
         var lift = _h.Lift!; var log = _h.LiftLog!;
         var g = lr.Group;
         var finish = Task.Run(async () => {
             if (g == null) return new LiftStepResult(true);
-            var r = lr.Unsent ? new LiftStepResult(true) : await lift.ExitDoneAsync(lr.LiftId).ConfigureAwait(false);
+            var r = lr.Unsent || !write ? new LiftStepResult(true) : await lift.ExitDoneAsync(lr.LiftId, _h.ShutdownToken).ConfigureAwait(false);
             if (r.Ok) await log.FinishAsync(g).ConfigureAwait(false);
             return r;
         });
@@ -301,10 +350,10 @@ internal sealed partial class VehicleExecutor
             if (!r.Ok) {
                 lr.Phase = LiftPhase.Stuck;
                 lr.RetryAt = Now + TimeSpan.FromSeconds(5);
-                LiftFault(lr, LiftStep.Exit, $"写出车完成 6 或删换层记录出错，自动重试：{r.Reason}（也可以在任务中心对这组完成指令组）");
+                LiftFault(lr, LiftStep.Exit, $"{(write ? "写出车完成 6 或" : "")}删换层记录出错，自动重试：{r.Reason}（也可以在任务中心对这组完成指令组）");
                 return Task.CompletedTask;
             }
-            _h.Log(RmsId, $"换层结束（{why}）：{(lr.Unsent ? "取车没下发过，不用写 6" : $"提升机 {lr.LiftId} 已写出车完成 6")}，释放提升机");
+            _h.Log(RmsId, $"换层结束（{why}）：{(lr.Unsent ? "取车没下发过，不用写 6" : write ? $"提升机 {lr.LiftId} 已写出车完成 6" : $"没写出车完成 6，提升机 {lr.LiftId} 由 PLC 自己处理")}，释放提升机");
             _lift = null;
             lr.Cts.Dispose();
             _h.RaiseLiftReleased(new VehicleLiftReleased(RmsId, lr.LiftId));
@@ -357,12 +406,13 @@ internal sealed partial class VehicleExecutor
     }
 
     // 能不能判断：车在线、停稳，重启前的活动任务已对完账，没有停车流程、没有在途任务
-    private bool LiftResumeSteady => _online && Settled && _recovered == null && _stopping == null && _task == null && _lift == null;
+    private bool LiftResumeSteady => _online && Settled && _recovered == null && _stopping == null && _task == null && _newTask == null && _lift == null;
 
     private void DecideResume(LiftOpenGroup g, LiftTaskNoResult plc) {
         int at = _settleCell!.Value, layer = _h.Map.LayerOf(at);
         int? cabin = LiftOfCell(at);
-        bool sent = g.StateOf(LiftStep.Send) != LiftStepState.Waiting || g.StateOf(LiftStep.Exit) != LiftStepState.Waiting;
+        // 送车发没发过：看行状态，状态没写进库的再看提升机现在的任务号
+        bool sent = g.StateOf(LiftStep.Send) != LiftStepState.Waiting || g.StateOf(LiftStep.Exit) != LiftStepState.Waiting || plc.Ok && plc.TaskNo == g.Group.SendTaskNo;
         // 新路线来过又结束了（取消 / 终点就在脚下），或等内核重新算路超时
         bool over = !RouteActive && (_route != null || Now - _liftResumeSince!.Value > TimeSpan.FromMilliseconds(Opt.LiftResumeWaitMs));
         int? ride = RouteActive ? RideStepOf(_route!, _exec) : null;
@@ -370,7 +420,7 @@ internal sealed partial class VehicleExecutor
                     && _h.Map.LayerOf(_route.Poses[k - 1].CellIdx) == g.FromLayer && _h.Map.LayerOf(_route.Poses[k].CellIdx) == g.ToLayer;
 
         if (cabin == null && layer == g.FromLayer && !sent && g.StateOf(LiftStep.Enter) != LiftStepState.Done) {
-            if (RouteActive ? !same : over) { FinishResume(g, RouteActive ? "重新算的路线不再乘这台提升机到原目标层" : "没有可接着走的路线，车未进轿厢"); return; }
+            if (RouteActive ? !same : over) { FinishResume(g, _liftResumeByHand ? "人工取消，车未进轿厢" : RouteActive ? "重新算的路线不再乘这台提升机到原目标层" : "没有可接着走的路线，车未进轿厢", !_liftResumeByHand); return; }
             if (!RouteActive) { AskResume(g, at); return; }
             if (_permitted < 1) return;   // 第 1 步许可 = 提升机租约在手
             bool fresh = g.StateOf(LiftStep.Pickup) == LiftStepState.Waiting;
@@ -390,7 +440,7 @@ internal sealed partial class VehicleExecutor
             }
             if (_permitted < 1) return;
             if (!sent && !plc.Ok) { ResumeNote(g, null, $"读不到提升机状态，不能确认送车发过没有：{plc.Reason}"); return; }
-            TakeOver(g, ride!.Value, LiftPhase.EntryReady, sendAlready: sent || plc.TaskNo == g.Group.SendTaskNo);
+            TakeOver(g, ride!.Value, LiftPhase.EntryReady, sendAlready: sent);
             return;
         }
         if (cabin == g.LiftId && layer == g.ToLayer && sent) {
@@ -405,7 +455,7 @@ internal sealed partial class VehicleExecutor
         }
         if (cabin == null && layer == g.ToLayer && sent) {
             // 还在层间线上就等新路线开走再写 6；新路线马上又要乘梯的、或没有路线了的，停在这里就算离开
-            if (!_approach.Contains((at, g.LiftId)) || over || ride != null) { FinishResume(g, "车已出轿厢"); return; }
+            if (!_approach.Contains((at, g.LiftId)) || over || ride != null) { FinishResume(g, "车已出轿厢", g.StateOf(LiftStep.Exit) != LiftStepState.Waiting); return; }   // 没等到允许出车就到了外面，是人开出来的
             if (RouteActive) TakeOver(g, 0, LiftPhase.ExitReady, sendAlready: true);
             else AskResume(g, at);
             return;
@@ -422,7 +472,7 @@ internal sealed partial class VehicleExecutor
         var lr = new LiftRun {
             RouteId = _route!.RouteId, LiftId = g.LiftId, RideStep = ride, FromLayer = g.FromLayer, ToLayer = g.ToLayer,
             Cts = CancellationTokenSource.CreateLinkedTokenSource(_h.ShutdownToken), Group = g.Group, Phase = phase, Resumed = true,
-            Entered = phase != LiftPhase.Pickup, SendAlready = sendAlready, SendIssued = phase == LiftPhase.InCabin,
+            Entered = phase != LiftPhase.Pickup, Out = phase == LiftPhase.ExitReady && g.StateOf(LiftStep.Exit) != LiftStepState.Waiting, ByHand = _liftResumeByHand, SendAlready = sendAlready, SendIssued = phase == LiftPhase.InCabin,
         };
         _liftResume = null;
         _lift = lr;
@@ -436,15 +486,16 @@ internal sealed partial class VehicleExecutor
         if (sendPickup) IssuePickup(lr);
     }
 
-    // 不用再接着做了：写 6、删组、报换层结束（同正常收尾）
-    private void FinishResume(LiftOpenGroup g, string why) {
+    // 不用再接着做了：同正常收尾，write = 要写 6
+    private void FinishResume(LiftOpenGroup g, string why, bool write) {
+        if (_lastFaultKey != null) return;   // 车好了再收尾
         var lr = new LiftRun {
             RouteId = "", LiftId = g.LiftId, RideStep = 0, FromLayer = g.FromLayer, ToLayer = g.ToLayer,
             Cts = CancellationTokenSource.CreateLinkedTokenSource(_h.ShutdownToken), Group = g.Group, Resumed = true,
         };
         _liftResume = null;
         _lift = lr;
-        FinishLift(lr, "重启后收尾：" + why);
+        FinishLift(lr, "重启后收尾：" + why, write);
     }
 
     private void DropResume(string why) {
@@ -464,47 +515,49 @@ internal sealed partial class VehicleExecutor
     }
 
     /// <summary>
-    /// 人工结束换层（任务中心对换层指令组"完成指令组 / 删除指令组"）：车在轿厢里 / 没停稳拒绝；
-    /// 否则写 6、路线按失败结束（车交人工，不自动取消路线以外的动作）、报换层结束释放提升机。行由调用方删除。
-    /// usedBy = 这台提升机正给别的哪台车换层：这组是残留，只让调用方删行，不写 6，不然会把有车的提升机解锁
+    /// 人工结束换层（任务中心对换层指令组"完成指令组 / 删除指令组"）：不写 6，提升机由 PLC 自己处理；车的路线按失败结束，车交人工。行由调用方删除。
+    /// 车好好的：在轿厢里、没停稳都拒绝。车有故障或离线：允许删记录，但提升机继续占着，等车好了停稳在外面、或人登记了位置才给别的车用。
+    /// usedBy = 这台提升机正给别的哪台车换层：这组是残留，只让调用方删行
     /// </summary>
-    public async Task EndLiftAsync(int liftId, int? usedBy, TaskCompletionSource<(bool, string)> tcs) {
-        try {
-            int? here = _settleCell ?? _cell;
-            if (_h.Lift == null) { tcs.TrySetResult((false, "提升机服务未接入")); return; }
-            if (usedBy is int other && _lift?.LiftId != liftId) {
-                if (_liftResume?.LiftId == liftId) DropResume("人工删除");
-                tcs.TrySetResult((true, $"提升机 {liftId} 正给车 {other} 换层，这组是残留，只删记录，没写出车完成 6"));
-                return;
-            }
-            if (here is int c && LiftOfCell(c) == liftId || _liftRiding) {
-                tcs.TrySetResult((false, $"车 {RmsId} 在提升机轿厢里，不能删除 / 完成换层任务：请先把车人工开出轿厢"));
-                return;
-            }
-            if (!_online || !Settled || _task is { Kind: not DeviceTaskKind.Wait } || _stopping != null) {
-                tcs.TrySetResult((false, $"车 {RmsId} 未停稳，不能删除 / 完成换层任务：错误删除会导致掉车风险"));
-                return;
-            }
-            var lr = _lift is { } x && x.LiftId == liftId ? x : null;
-            lr?.Cts.Cancel();
-            var r = await _h.Lift.ExitDoneAsync(liftId).ConfigureAwait(false);
-            if (!r.Ok) { tcs.TrySetResult((false, $"出车完成 6 写入失败：{r.Reason}")); return; }
-            bool mine = lr != null ? _route?.RouteId == lr.RouteId : _liftResume?.LiftId == liftId;   // 车现在的路线是不是这次换层的；残留组不能连累别的路线
-            if (lr != null) { _lift = null; lr.Busy = false; }
-            if (_liftResume?.LiftId == liftId) _liftResume = null;   // 重启前的组由人结束了，不再接着做
-            string msg = $"已写出车完成 6，提升机 {liftId} 解锁";
-            if (RouteActive && mine) {
-                Fault("LiftEnded", $"人工结束换层（提升机 {liftId}），路线按失败结束，车交人工");
-                _cancelling = false;
-                FailRoute("人工结束换层");
-                msg += $"；车 {RmsId} 当前路线按失败结束，交人工";
-            }
-            _h.RaiseLiftReleased(new VehicleLiftReleased(RmsId, liftId));
-            _h.Log(RmsId, "人工结束换层：" + msg);
-            tcs.TrySetResult((true, msg));
-        } catch (Exception ex) {
-            tcs.TrySetResult((false, $"结束换层出错：{ex.Message}"));
+    public Task EndLiftAsync(int liftId, int? usedBy, TaskCompletionSource<(bool, string)> tcs) {
+        try { tcs.TrySetResult(EndLift(liftId, usedBy)); }
+        catch (Exception ex) { tcs.TrySetResult((false, $"结束换层出错：{ex.Message}")); }
+        return Task.CompletedTask;
+    }
+
+    private (bool, string) EndLift(int liftId, int? usedBy) {
+        if (_h.Lift == null) return (false, "提升机服务未接入");
+        var lr = _lift is { Group: not null } x && x.LiftId == liftId ? x : null;   // 还在等着建组的不算：要结束的这组不是它的
+        if (usedBy is int other && lr == null) {
+            if (_liftResume?.LiftId == liftId) DropResume("人工删除");
+            return (true, $"提升机 {liftId} 正给车 {other} 换层，这组是残留，只删记录");
         }
+        bool broken = !_online || _lastFaultKey != null || _carFaulted;
+        bool inside = (_settleCell ?? _cell) is int here && LiftOfCell(here) == liftId || _liftRiding;
+        bool still = _online && Settled && _task is null or { Kind: DeviceTaskKind.Wait } && _stopping == null;
+        if (!broken && inside) return (false, $"车 {RmsId} 在提升机轿厢里，不能删除 / 完成换层任务：请先把车人工开出轿厢");
+        if (!broken && !still) return (false, $"车 {RmsId} 未停稳，不能删除 / 完成换层任务：错误删除会导致掉车风险");
+        bool clear = still && !inside && !(broken && _approach.Contains((_settleCell!.Value, liftId)));   // 能确定整台车都在外面
+        bool mine = lr != null ? _route?.RouteId == lr.RouteId : _liftResume?.LiftId == liftId;   // 车现在的路线是不是这次换层的；残留组不能连累别的路线
+        lr?.Cts.Cancel();
+        if (lr != null) { _lift = null; lr.Busy = false; _liftRiding = false; }
+        if (_liftResume?.LiftId == liftId) _liftResume = null;   // 重启前的组由人结束了，不再接着做
+        string msg = $"没写出车完成 6，提升机 {liftId} 由 PLC 自己处理";
+        if (RouteActive && mine) {
+            Fault("LiftEnded", $"人工结束换层（提升机 {liftId}），路线按失败结束，车交人工");
+            _cancelling = false;
+            if (_task is null or { Kind: DeviceTaskKind.Wait }) { DropWaitTask(); FailRoute("人工结束换层"); }
+            else BeginStop("Fail", "人工结束换层");   // 指令可能还在车上：等停稳证据再收尾
+            msg += $"；车 {RmsId} 当前路线按失败结束，交人工";
+        }
+        if (clear) _h.RaiseLiftReleased(new VehicleLiftReleased(RmsId, liftId));
+        else {
+            _liftHint.Add(liftId);
+            _liftEndedOffline = !_online;
+            msg += $"；车 {RmsId} 有故障或离线，提升机先占着，等车好了停稳在外面、或人工登记车的位置后才给别的车用";
+        }
+        _h.Log(RmsId, "人工结束换层：" + msg);
+        return (true, msg);
     }
 
     private void MarkLift(LiftRun lr, LiftStep step, LiftStepState state, string? note = null) {

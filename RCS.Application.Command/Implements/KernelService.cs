@@ -2,6 +2,7 @@ using Kean.Application.Command.Interfaces;
 using Kean.Application.Command.ViewModels;
 using Kean.Domain;
 using Kean.Domain.Kernel.Commands;
+using Kean.Domain.Kernel.Enums;
 using System;
 using System.Linq;
 using System.Threading;
@@ -65,9 +66,28 @@ namespace Kean.Application.Command.Implements
         }
 
         /*
+         * 实现 Kean.Application.Command.Interfaces.IKernelService.DeleteHistory 方法
+         * 每批一个工作单元，一张表删完再删下一张；一张表单次最多 1000 批，没删完就停下，后面的表也不删（先后顺序有讲究，见 KernelHistory），下一天接着删
+         */
+        public async Task DeleteHistory(CancellationToken cancellationToken = default)
+        {
+            foreach (var table in Enum.GetValues<KernelHistory>())
+            {
+                int deleted = int.MaxValue;
+                for (int round = 0; round < 1000 && deleted >= Domain.Kernel.CommandHandlers.DeleteKernelRecordCommandHandler.HistoryBatch; round++)
+                {
+                    var command = new DeleteKernelRecordCommand { History = table };
+                    await commandBus.Execute(command, cancellationToken);
+                    deleted = command.Deleted;
+                }
+                if (deleted >= Domain.Kernel.CommandHandlers.DeleteKernelRecordCommandHandler.HistoryBatch) return;
+            }
+        }
+
+        /*
          * 实现 Kean.Application.Command.Interfaces.IKernelService.Manual 方法
          */
-        public async Task<(bool Done, string Message, Guid OperationId, Failure Failure)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId, bool? loaded = null)
+        public async Task<(bool Done, string Message, Guid OperationId, Failure Failure)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId, bool? loaded = null, bool redispatch = false, int? layer = null)
         {
             if (!Enum.TryParse<KernelManualAction>(action, true, out var a))
             {
@@ -81,7 +101,7 @@ namespace Kean.Application.Command.Implements
             }
             var command = new KernelManualCommand
             {
-                Action = a, Vehicle = vehicle, Cell = cell, JobId = jobId, BackMm = backMm, Immediate = immediate, Reason = reason, Operator = operatorId ?? "", Loaded = loaded,
+                Action = a, Vehicle = vehicle, Cell = cell, JobId = jobId, BackMm = backMm, Immediate = immediate, Reason = reason, Operator = operatorId ?? "", Loaded = loaded, Redispatch = redispatch, Layer = layer,
             };
             await commandBus.Execute(command);
             return (command.Done, command.Message ?? "", command.OperationId, notification.FirstOrDefault());

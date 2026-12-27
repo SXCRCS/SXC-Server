@@ -87,8 +87,13 @@ public sealed partial class SiteRuntime {
     private async Task LoopMainAsync() {
         var reader = _channel.Reader;
         while (await reader.WaitToReadAsync().ConfigureAwait(false)) {
-            while (reader.TryRead(out var m)) await ProcessAsync(m).ConfigureAwait(false);
-            if (!_disposed) PublishSnapshotIfChanged();
+            // 各步自己都接住了异常，这里兜底：漏出来的只记告警，循环停了全场都不动
+            try {
+                while (reader.TryRead(out var m)) await ProcessAsync(m).ConfigureAwait(false);
+                if (!_disposed) PublishSnapshotIfChanged();
+            } catch (Exception ex) {
+                try { Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, null, $"内核消息循环漏出异常（已隔离，接着处理下一条）：{ex.Message}"); } catch { }
+            }
         }
         _snapshotOut.Writer.TryComplete();
     }
@@ -104,8 +109,8 @@ public sealed partial class SiteRuntime {
         } finally {
             m.Active = false;   // 先作废令牌：本消息期间派生出去的执行流从此一律按非循环调用方处理
             _currentMessage.Value = prev;
+            m.Complete();   // 收尾漏出异常也要给调用方回音，不然它一直等
         }
-        m.Complete();
     }
 
     /// <summary>记录一条输入（循环上，按处理顺序）；记录器异常隔离为告警，不影响内核</summary>
@@ -138,10 +143,10 @@ public sealed partial class SiteRuntime {
                 // 操作本身已经有结果了，收尾出错不改它的成败：不然已经做成的会被当成失败重做
                 catch (Exception ex) { Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, null, $"操作 {name} 做完后的收尾出错（已隔离，不影响操作结果）：{ex.Message}"); }
             }
-            // 许可签发时已经落库生效，操作后来出错也照样推送，不然车拿不到、白等。同步模式出错时等待方收不到结果，留给下一次操作带出去
-            if (error != null && !_cfg.HostedAsyncMode) return;
+            // 许可签发时已经落库生效，操作后来出错也照样推送，不然车拿不到、白等。同步模式出错时等待方收不到结果、查询的不管发布，都留给下一次操作带出去
+            if ((error != null || kind == KernelMessageKind.Query) && !_cfg.HostedAsyncMode) return;
             pushes = TakePushes();
-            // 宿主异步模式：推送在循环上按处理顺序写进有序外发通道，不再交给各自的等待方发布——
+            // 宿主异步模式：推送在循环上按处理顺序写进有序推送通道，不再交给各自的等待方发布——
             // 多个任务谁先醒谁先发会让适配层先收到新许可、后收到旧许可；同步模式由等待方发布。
             if (RoutePushesToHost(pushes)) pushes = null;
         }
@@ -189,6 +194,11 @@ public sealed partial class SiteRuntime {
             if (_depth == 0) _ = DrainInboxAsync();
             return;
         }
+        Deliver(payload, handle);
+    }
+
+    /// <summary>投进收件箱（不看是不是在循环上）：写库结果从写库的线程上回来，那上面还挂着发起它的那条消息，不能当成循环上的重入</summary>
+    private void Deliver(object payload, Func<Task> handle) {
         // 事件处理异常已在 HandleEventAsync 里隔离为告警；收尾（FinishOperationAsync）若抛异常，这里观察掉，避免成为未观察的任务异常
         var pending = EnqueueAsync(KernelMessageKind.Event, payload.GetType().Name, payload,
                                    async () => { await HandleEventAsync(handle).ConfigureAwait(false); return 0; }, onDisposed: () => 0);
@@ -245,7 +255,8 @@ public sealed partial class SiteRuntime {
     /// <summary>
     /// 退订全部上行事件。之后本实例不再改任何状态；持久化数据留在 IKernelStore 里，由新实例 RecoverAsync 接管。
     /// 生命周期交接：关闭作为一条消息进收件箱 = 在途写操作完成屏障（排在它前面的消息先处理完）；
-    /// 置关闭标志后内部收件箱里没处理的旧事件丢弃，通道关闭，排在后面的消息一律拒绝（事件丢弃、问询回 NotReady、写入口抛 ObjectDisposedException）
+    /// 置关闭标志后内部收件箱里没处理的旧事件丢弃，通道关闭，排在后面的消息一律拒绝（事件丢弃、问询回 NotReady、写入口抛 ObjectDisposedException）。
+    /// 再限时等写库队列写完：没写完的强行停也不会少占，库里只会偏旧
     /// </summary>
     public async ValueTask DisposeAsync() {
         if (_disposed) return;
@@ -257,7 +268,11 @@ public sealed partial class SiteRuntime {
                                     () => done.TrySetResult());
         if (!_channel.Writer.TryWrite(msg)) return;   // 已关闭
         await done.Task.ConfigureAwait(false);
+        UnsavedAtStop = await _saves.DrainAsync().ConfigureAwait(false);
     }
+
+    /// <summary>关闭时限时内没写进库的（车号或场地），空 = 都写完了</summary>
+    public IReadOnlyList<string> UnsavedAtStop { get; private set; } = [];
 
     private void DisposeCore() {
         if (_disposed) return;
@@ -266,7 +281,7 @@ public sealed partial class SiteRuntime {
         _pushes.Clear();
         foreach (var off in _unsubscribe) off();
         _channel.Writer.TryComplete();
-        _host.Complete();   // 关闭有序外发通道：已排队的推送 / 审计 / 告警发完后发布任务退出
+        _host.Complete();   // 关闭有序外发通道（推送、审计两条）：各自排队的发完后发布任务退出
     }
 
     /// <summary>

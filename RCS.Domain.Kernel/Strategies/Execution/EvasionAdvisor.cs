@@ -35,11 +35,12 @@ internal sealed class EvasionAdvisor(DispatchCoordinator co, StrategyConfig cfg,
         {
             if (_segments is null)
             {
-                _segments = new RoadSegments(map, new SpotMap(map));
+                var segments = new RoadSegments(map, new SpotMap(map));
                 foreach (var (from, to) in co.OneWay)
-                    if (from != to && _segments.Of(from) == _segments.Of(to) && _segments.CanBeOneWay(_segments.Of(from))) _oneWay[_segments.Of(from)] = to > from;
+                    if (from != to && segments.Of(from) == segments.Of(to) && segments.CanBeOneWay(segments.Of(from))) _oneWay[segments.Of(from)] = to > from;
                     else co.AddAlarm($"软单向 {co.CodeOf(from)}>{co.CodeOf(to)} 不能启用：两格要在同一段直轨道里，两头都通");
                 await gateway.SetOneWayAsync(_oneWay).ConfigureAwait(false);
+                _segments = segments;   // 下发成了才记，没成的下一次再下发
             }
             var stats = await gateway.DrainEvasionStatsAsync().ConfigureAwait(false);
             if (stats.Count > 0) await store.AddEvasionStatsAsync(day, stats.Select(s => DayRow(day, s)).ToList()).ConfigureAwait(false);
@@ -58,13 +59,17 @@ internal sealed class EvasionAdvisor(DispatchCoordinator co, StrategyConfig cfg,
         var (suggest, stop) = SegmentAdvisor.OneWay(rows, s => _segments!.DetourCells(s) * cell, _oneWay);
         string Way(SegmentAdvisor.Verdict v) { var c = _segments!.CellsOf(v.Segment); return v.Forward ? $"{co.CodeOf(c[0])}>{co.CodeOf(c[^1])}" : $"{co.CodeOf(c[^1])}>{co.CodeOf(c[0])}"; }
         var texts = new List<(int Segment, string Text)>();
+        if (stop.Count > 0)   // 下发成了才算停用，没成的下一次再判
+        {
+            var left = _oneWay.Where(x => stop.All(v => v.Segment != x.Key)).ToDictionary(x => x.Key, x => x.Value);
+            await gateway.SetOneWayAsync(left).ConfigureAwait(false);
+            _oneWay = left;
+        }
         foreach (var v in stop)
         {
-            _oneWay.Remove(v.Segment);
             _stopped[v.Segment] = Way(v);
             texts.Add((v.Segment, $"软单向 {Way(v)} 启用后更差（每天耽误 {v.Before:F0} → {v.After:F0} 秒），已自动停用，请从配置 Kernel:Evasion:OneWay 里删掉"));
         }
-        if (stop.Count > 0) await gateway.SetOneWayAsync(_oneWay).ConfigureAwait(false);
         var advice = _stopped.ToDictionary(x => x.Key, x => new List<string> { "stopped:" + x.Value });
         foreach (var v in suggest.Where(v => !_stopped.ContainsKey(v.Segment)))
         {

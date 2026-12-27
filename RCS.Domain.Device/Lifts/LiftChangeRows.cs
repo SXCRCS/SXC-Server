@@ -12,7 +12,7 @@ namespace Kean.Domain.Device.Lifts
     /// shk：  TASK_START_DEVICE = 提升机设备号，TASK_END_DEVICE = 层间线设备号（conveyor{层}）；TASK_NUMBER = 取车 / 送车的提升机任务号（1~1000），进 / 出车行为 0；
     /// shk：  TASK_PARAMS = {"rms":车号,"lift":内核提升机编号,"from":起始层,"to":目标层}；状态只用 Created / Running / Completed / Error，从不 Ready。
     /// shk：这些行只归提升机服务 / 内核管：AutoSend（只发 Ready）不发；旧接收事件处理（按任务号查行）、AutoComplete 跳过；
-    /// shk：人工"重发"转提升机服务，"完成指令组 / 删除指令组"转内核结束换层（写 6）。
+    /// shk：人工"重发"转提升机服务，"完成指令组 / 删除指令组"转内核结束换层（不写 6）。
     /// </summary>
     public static class LiftChangeRows
     {

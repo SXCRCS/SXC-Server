@@ -48,11 +48,10 @@ public sealed record ClosingStalled(long Seq, int Tick, DateTime Utc, int RmsId,
     : KernelAuditEvent(Seq, Tick, Utc, RmsId);
 
 /// <summary>
-/// 落库写失败：What = 写的是什么（位置组 / 附加冻结格 / 结束路线…），Sync = 同步写还是异步写，
-/// Error = 异常信息，Action = 内核的处置（同步写失败进 PersistFault 冻结按拍对账；异步写失败同步补写）
+/// 一台车写库没写成（一直没写成的只记第一次）：Error = 异常信息，Action = 内核的处置
 /// </summary>
 public sealed record PersistWriteFailed(long Seq, int Tick, DateTime Utc, int RmsId,
-    string What, bool Sync, string Error, string Action)
+    string Error, string Action)
     : KernelAuditEvent(Seq, Tick, Utc, RmsId);
 
 /// <summary>

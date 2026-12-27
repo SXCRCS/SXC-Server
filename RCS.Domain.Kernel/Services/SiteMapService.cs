@@ -32,7 +32,8 @@ namespace Kean.Domain.Kernel.Services
         private const int SchemaVersion = 1;
 
         /// <summary>
-        /// 读业务库 → 转换 → 校验 → 与最近一次发布比哈希：相同沿用，不同 build_id / config_version 各加一并写入全部静态定义
+        /// 读业务库 → 转换 → 校验 → 与最近一次发布比哈希：相同沿用，不同 build_id / config_version 各加一并写入全部静态定义。
+        /// 库里只留与当前 WCS_CELL 一致的这一份，旧地图都删掉
         /// </summary>
         public async Task<SitePublication> PublishAsync(SiteMapOptions opt, string createdBy)
         {
@@ -46,6 +47,7 @@ namespace Kean.Domain.Kernel.Services
             var latest = await repository.GetLatestConfigForUpdateAsync(site).ConfigureAwait(false);
             if (latest != null && latest.ContentHash.AsSpan().SequenceEqual(b.Hash))
             {
+                await repository.DeleteOtherBuildsAsync(site, latest.BuildId).ConfigureAwait(false);
                 return new SitePublication(latest.BuildId, latest.ConfigVersion, b.Map with { BuildId = latest.BuildId },
                     new CellCodeIndex(b.Codes), true, b.Warnings);
             }
@@ -102,9 +104,19 @@ namespace Kean.Domain.Kernel.Services
 
             foreach (var r in b.Resources) { r.SiteId = site; r.BuildId = build; }
 
+            bool renumbered = latest != null && await RenumberedAsync(site, latest.BuildId, b.CellRows).ConfigureAwait(false);
             await repository.SavePublicationAsync(config, b.CellRows, laneModels, laneCellModels, b.Resources).ConfigureAwait(false);
+            await repository.DeleteOtherBuildsAsync(site, build).ConfigureAwait(false);
             logger.LogInformation(DomainParameter.LogEventId, "地图已发布：build_id={BuildId} config_version={Version}", build, ver);
-            return new SitePublication(build, ver, b.Map with { BuildId = build }, new CellCodeIndex(b.Codes), false, b.Warnings);
+            return new SitePublication(build, ver, b.Map with { BuildId = build }, new CellCodeIndex(b.Codes), false, b.Warnings, renumbered);
+        }
+
+        /// <summary>旧地图上有格码的格，在新地图同一层、同一格号上是不是变了（格码不同或没有这个格）</summary>
+        private async Task<bool> RenumberedAsync(string site, long oldBuild, IReadOnlyList<SiteCellModel> cells)
+        {
+            var now = cells.ToDictionary(c => (c.Layer, c.CellIdx), c => c.CellCode);
+            return (await repository.GetCellsByBuildAsync(site, oldBuild).ConfigureAwait(false))
+                .Any(c => c.CellCode.Length > 0 && now.GetValueOrDefault((c.Layer, c.CellIdx)) != c.CellCode);
         }
 
         /// <summary>

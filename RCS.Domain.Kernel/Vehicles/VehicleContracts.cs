@@ -95,7 +95,7 @@ public interface ILiftService {
     Task<LiftStepResult> EntryDoneAndSendAsync(int liftId, int toLayer, int taskNo, CancellationToken ct = default);
     /// <summary>等出车：送车完成则头写 2 应答；再等出车门控（.1 到位 + .3 允许出车）</summary>
     Task<LiftStepResult> WaitExitReadyAsync(int liftId, int toLayer, int taskNo, CancellationToken ct = default);
-    /// <summary>出车完成：只写字节 9 = 6（提升机解锁；取消 / 结束换层也用它）</summary>
+    /// <summary>出车完成：只写字节 9 = 6（提升机解锁；人工取消、完成、删除不写）</summary>
     Task<LiftStepResult> ExitDoneAsync(int liftId, CancellationToken ct = default);
     /// <summary>读一次提升机当前任务号：重启后判断重启前的取车 / 送车命令 PLC 收到没有</summary>
     Task<LiftTaskNoResult> ReadTaskNoAsync(int liftId, CancellationToken ct = default);
@@ -126,11 +126,14 @@ public sealed record LiftOpenGroup(int RmsId, int LiftId, int FromLayer, int ToL
 /// 界面（任务中心）直接看；人工"重发 / 完成指令组 / 删除指令组"由设备域处理（转调提升机服务 / 内核结束换层）。
 /// </summary>
 public interface ILiftTaskLog {
-    /// <summary>建组：4 行，都为等待（取车 / 送车命令写给 PLC 成功后执行器才标进行中，重启后据此判断发没发过）；分配取车、送车任务号（1~1000，避开在用的）</summary>
-    Task<LiftTaskGroup> CreateAsync(int rmsId, int liftId, int fromLayer, int toLayer, CancellationToken ct = default);
+    /// <summary>
+    /// 建组：4 行，都为等待（取车 / 送车命令写给 PLC 成功后执行器才标进行中，重启后据此判断发没发过）；分配取车、送车任务号（1~1000，避开在用的）。
+    /// 一台提升机一次只做一个换层：它还有没完成的换层组（残留的、行不全的也算）就不建，返回 Busy = 是哪一组、哪台车
+    /// </summary>
+    Task<(LiftTaskGroup? Group, string? Busy)> CreateAsync(int rmsId, int liftId, int fromLayer, int toLayer, CancellationToken ct = default);
     /// <summary>改一步的状态（note = 故障 / 说明，写进错误信息列）</summary>
     Task MarkAsync(LiftTaskGroup group, LiftStep step, LiftStepState state, string? note = null, CancellationToken ct = default);
-    /// <summary>换层结束（已写出车完成 6）：删除整组</summary>
+    /// <summary>换层结束：删除整组</summary>
     Task FinishAsync(LiftTaskGroup group, CancellationToken ct = default);
     /// <summary>台账里全部还没结束的换层组，新的在前（重启后执行器按车号认领、接着做）；行不全或参数读不出的组不返回</summary>
     Task<IReadOnlyList<LiftOpenGroup>> LoadOpenAsync(CancellationToken ct = default);

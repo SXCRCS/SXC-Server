@@ -14,7 +14,7 @@ public sealed record CorridorDeviceInput(
     string? Driver,
     string? ParamsJson,
     string? Status,
-    int ErrorCode,
+    long ErrorCode,
     bool Enabled);
 
 public sealed record CorridorRouteInput(
@@ -562,7 +562,7 @@ public static class RouteCorridorEvaluator
         {
             string reasonCode;
             string text;
-            int? errCode = null;
+            long? errCode = null;
             if (badDev != null)
             {
                 bool isErr = string.Equals(badDev.Status, "Error", StringComparison.OrdinalIgnoreCase);

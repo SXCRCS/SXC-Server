@@ -12,7 +12,7 @@ namespace Kean.Domain.Kernel.Strategies;
 // 自动调车 + 跨策略仲裁（每车一个活动意图，固定裁决顺序）。
 
 // 自动调车（层均衡）：能派的任务由派车直接叫车（可跨层），不用等这里；这里只管两种情况：
-// 某层有任务但现在还不能派（起终点被占、前置没满足），先放车过去等着；保留车层没车了，补 1 台。
+// 某层有任务但现在还不能派（起终点被占、前置没满足），先放车过去等着；保留层没车了，补 1 台。
 // 不按历史来单预先调车：仿真（tests/LayerStrategy.Tests）里那样只增加乘梯次数，等待时间没有变短。
 // 纯决策：只读快照 + 内存记忆，给出让哪几台车去哪一层的哪个停车格；建作业、认领、提交、到位收尾由 DispatchCoordinator 完成。
 
@@ -38,7 +38,8 @@ public interface ILayerRebalancePolicy
 }
 
 /// <summary>
-/// 默认自动调车策略：缺车的层（和派车同一条账，见 LayerShortage）从让得起的层调一台空闲车过来，每台车摊的单最多的层先挑；保留车层没车时补 1 台，只剩 1 台时不调走。
+/// 默认自动调车策略：缺车的层（和派车同一条账，见 LayerShortage）从让得起的层调一台空闲车过来，每台车摊的单最多的层先挑。
+/// 保留层（用户 2026-12-26 定）：只剩 1 台时不调走；没车时必须补 1 台，不算让不让得起：先从没单的层调，没有就从有 2 台以上车的层里挑摊单最少的，只剩 1 台又有单的层不动。
 /// 防止来回跑：缺车要连续满 DebounceSeconds；车到一层后至少停 MinStaySeconds；同时在途不超过 MaxConcurrentMoves 台。
 /// </summary>
 public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap map) : ILayerRebalancePolicy
@@ -75,15 +76,17 @@ public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap m
         var capacity = new LayerCapacity(snap, c);
         // 还能进几台；没单独设上限的层，自动调车以 MaxVehiclesPerLayer 为限
         int Room(int l) => c.MaxVehicles?.ContainsKey(l) == true ? capacity.Room(l) : Math.Max(0, c.MaxVehiclesPerLayer - capacity.Count(l));
-        var keep = c.EffectiveReservedLayers.ToHashSet();
-        var lacking = layers.Where(l => Room(l) > 0 && (LayerShortage.Short(demand[l], have[l]) || keep.Contains(l) && have[l] == 0)).ToList();
+        var refill = layers.Where(l => c.Reserved(l) && !DispatchEligibility.Staffed(snap, l, config.Charging)).ToHashSet();   // 没车的保留层
+        var lacking = layers.Where(l => Room(l) > 0 && (LayerShortage.Short(demand[l], have[l]) || refill.Contains(l))).ToList();
         foreach (int l in memory.ShortSince.Keys.Where(l => !lacking.Contains(l)).ToList()) memory.ShortSince.Remove(l);
         foreach (int l in lacking) memory.ShortSince.TryAdd(l, now);
 
-        // ---------- 选车：每台车摊的单最多的层先挑；从让得起的层里挑最近的（乘梯时间按层数算），再看哪一层闲、电量 ----------
-        bool Gives(int from, int to) => from != to && !(keep.Contains(from) && have[from] == 1) && LayerShortage.Gives(demand[from], have[from], demand[to], have[to]);
+        // ---------- 选车：没车的保留层先补，再是每台车摊的单最多的层；从让得起的层里挑最近的（乘梯时间按层数算），再看哪一层闲、电量；补保留层先看哪一层闲 ----------
+        bool Gives(int from, int to) => from != to && !(c.Reserved(from) && have[from] <= 1)
+            && (refill.Contains(to) ? demand[from] == 0 || have[from] >= 2 : LayerShortage.Gives(demand[from], have[from], demand[to], have[to]));
+        double Load(StrategyVehicle v) => (double)demand[v.Pose.Layer] / have[v.Pose.Layer];
         var advices = new List<LayerRebalanceAdvice>();
-        foreach (int to in lacking.OrderByDescending(l => (double)demand[l] / (have[l] + 1)).ThenBy(l => l))
+        foreach (int to in lacking.OrderByDescending(refill.Contains).ThenByDescending(l => (double)demand[l] / (have[l] + 1)).ThenBy(l => l))
         {
             if (inFlight + advices.Count >= c.MaxConcurrentMoves) break;
             if ((now - memory.ShortSince[to]).TotalSeconds < c.DebounceSeconds) continue;
@@ -92,7 +95,7 @@ public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap m
                     && (now - memory.OnLayer[v.RmsId].Since).TotalSeconds >= c.MinStaySeconds
                     && (!memory.AdvisedAt.TryGetValue(v.RmsId, out var t) || (now - t).TotalSeconds >= c.MinStaySeconds)
                     && (v.Capability.ReachableLayers is not { } rl || rl.Contains(to)))
-                .OrderBy(v => Math.Abs(v.Pose.Layer - to)).ThenBy(v => (double)demand[v.Pose.Layer] / have[v.Pose.Layer]).ThenByDescending(v => SocOf(v)).ThenBy(v => v.RmsId).FirstOrDefault();
+                .OrderBy(v => refill.Contains(to) ? Load(v) : 0).ThenBy(v => Math.Abs(v.Pose.Layer - to)).ThenBy(Load).ThenByDescending(v => SocOf(v)).ThenBy(v => v.RmsId).FirstOrDefault();
             if (v is null) continue;
             if (!LayerParking.Configured(c, to))
             {
@@ -101,7 +104,7 @@ public sealed class DefaultLayerRebalancePolicy(StrategyConfig config, SiteMap m
             }
             if (LayerParking.Pick(snap, map, c, to) is not { } goal) continue;
             advices.Add(new LayerRebalanceAdvice(v.RmsId, v.Pose.Layer, to, goal,
-                $"第 {to} 层缺车（任务 {demand[to]} 个、现有 {have[to]} 台），第 {v.Pose.Layer} 层让得起（任务 {demand[v.Pose.Layer]} 个、现有 {have[v.Pose.Layer]} 台）"));
+                $"第 {to} 层{(refill.Contains(to) ? "是保留层、没有车" : "缺车")}（任务 {demand[to]} 个、现有 {have[to]} 台），第 {v.Pose.Layer} 层让得起（任务 {demand[v.Pose.Layer]} 个、现有 {have[v.Pose.Layer]} 台）"));
             have[v.Pose.Layer]--; have[to]++;
             memory.AdvisedAt[v.RmsId] = now;
             memory.ShortSince.Remove(to);   // 这一层下一台重新计时
@@ -127,8 +130,7 @@ public static class LayerParking
         if (c.FreeParkingCells is not { } all || !all.TryGetValue(layer, out var cells) || cells.Count == 0) return null;
         var blocked = snap.BlockedCells.ToHashSet();
         var busy = snap.Occupancy.Where(o => o.Layer == layer && o.To > snap.NowTick).Select(o => o.CellIdx).ToHashSet();
-        var liftCells = (map.Facilities ?? Array.Empty<FacilityResource>()).Where(f => f.Kind == ResourceKind.Lift)
-            .SelectMany(f => f.Cells).Where(r => r.Layer == layer).Select(r => map.Cells[r.CellIdx]).ToList();
+        var liftCells = map.LiftCells().Where(cell => map.LayerOf(cell) == layer).Select(cell => map.Cells[cell]).ToList();
         int Dist(int cell) => liftCells.Count == 0 ? 0 : liftCells.Min(lc => Math.Abs(lc.X - map.Cells[cell].X) + Math.Abs(lc.Y - map.Cells[cell].Y));
         var pick = cells.Where(cell => !blocked.Contains(cell) && !busy.Contains(cell)
                 && map.Cells[cell] is { Type: not CellType.Charger, NoStop: false })

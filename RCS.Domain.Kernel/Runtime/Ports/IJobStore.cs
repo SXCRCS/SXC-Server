@@ -3,9 +3,16 @@ using Kean.Domain.Kernel.Strategies;
 
 namespace Kean.Domain.Kernel.Runtime;
 
-/// <summary>作业存储端口</summary>
+/// <summary>
+/// 作业存储端口。写进库才算数，各张单各写各的；返回的任务到写库有结果才完成（true = 写成，false = 不能改或没写成，建作业没写成抛错），写不成改回原样。
+/// 没写完的这张单先不能再改（IsSaving）。拿着锁时不要直接等，用 FollowUps 接着做
+/// </summary>
 public interface IJobStore
 {
+    /// <summary>这张单上一次改动还在写库</summary>
+    bool IsSaving(string jobId) => false;
+    /// <summary>等这张单正在写的那次有结果（写成、没写成都算）</summary>
+    Task WhenSavedAsync(string jobId) => Task.CompletedTask;
     Task AddAsync(JobRecord job);
     IReadOnlyList<JobRecord> All();
     JobRecord? Get(string jobId);
@@ -33,4 +40,6 @@ public interface IPersistentJobStore : IJobStore
     Task<int> LoadAsync();
     /// <summary>各车上次充到 100% 之后正常充完的次数（从充电记录统计，重启不丢）；被任务叫走 / 取消的不计</summary>
     Task<IReadOnlyDictionary<int, int>> LoadChargeCountsAsync();
+    /// <summary>停机：等在写的都有结果；返回没写成的作业、充电记录</summary>
+    Task<IReadOnlyList<string>> DrainAsync();
 }

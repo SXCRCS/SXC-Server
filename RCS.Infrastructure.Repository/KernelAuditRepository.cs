@@ -20,6 +20,8 @@ namespace Kean.Infrastructure.Repository
         ILogger<KernelAuditRepository> logger
     ) : Domain.Kernel.Repositories.IKernelAuditRepository
     {
+        public void SetCommandTimeout(int seconds) => database.CommandTimeout = seconds;
+
         /// <summary>查询场地当前写权令牌</summary>
         public async Task<long> GetFencingTokenAsync(string siteId)
         {

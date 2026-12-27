@@ -6,8 +6,9 @@ namespace Kean.Domain.Kernel.Models;
 /// <summary>一个格的实测坐标（毫米，WCS_CELL.x_seer / y_seer；0 = 未测，由距离表插值兜底）</summary>
 public readonly record struct CellSeer(int XMm, int YMm);
 
-/// <summary>一次发布 / 加载的结果：地图版本、配置版本、内核地图、格码对照、是否沿用了已有版本、发布时的告警（如字典里有地图上不存在的格码）</summary>
-public sealed record SitePublication(long BuildId, long ConfigVersion, SiteMap Map, CellCodeIndex Codes, bool Reused, IReadOnlyList<string> Warnings);
+/// <summary>一次发布 / 加载的结果：地图版本、配置版本、内核地图、格码对照、是否沿用了已有版本、发布时的告警（如字典里有地图上不存在的格码）；
+/// Renumbered = 和上一张地图比，有格号换了格码：按旧格号存的运行记录都不能用了</summary>
+public sealed record SitePublication(long BuildId, long ConfigVersion, SiteMap Map, CellCodeIndex Codes, bool Reused, IReadOnlyList<string> Warnings, bool Renumbered = false);
 
 /// <summary>
 /// 格码对照：业务格码（如 01-06-02）↔ 内核全局格号。线 D 的 curBarcode、线 E 的业务库位都经它换算，不自己拼算
@@ -59,7 +60,7 @@ public sealed class SiteMapOptions
     public List<string> LoadedNoEntryDicts { get; set; } = new();
     public List<string> LoadedNoStopDicts { get; set; } = new();
     public List<string> EmptyNoEntryDicts { get; set; } = new();
-    /// <summary>原样存进 site_config 的其它字典（避让点、安全区、阈值等，线 E 绑定到策略）</summary>
+    /// <summary>原样存进 site_config 留底的其它字典（避让点、安全区、阈值等）；策略启动时直接读旧字典，不从 site_config 读</summary>
     public List<string> PolicyDicts { get; set; } = new();
 
     /// <summary>提升机清单（位置 X-Y、服务层、耗时、能否载载货车）；由 T_DEVICE_MAIN 的提升机设备生成，没有 = 没有跨层能力</summary>
@@ -138,6 +139,7 @@ public sealed class SiteConfigModel
     public int Width { get; set; }
     public int Height { get; set; }
     public decimal TickMs { get; set; }
+    // 内核参数、避让参数固定写 {}，没人读：参数在 appsettings 的 Kernel 节配
     public string KernelParamsJson { get; set; } = "{}";
     public string EvasionParamsJson { get; set; } = "{}";
     public string LayersJson { get; set; } = "[]";

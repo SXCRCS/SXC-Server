@@ -50,7 +50,7 @@ namespace Kean.Application.Query.ViewModels
         /// <summary>
         /// 故障码
         /// </summary>
-        public int Error { get; set; }
+        public long Error { get; set; }
 
         /// <summary>
         /// 指令

@@ -382,6 +382,12 @@
         <member name="P:Kean.Presentation.Rest.Controllers.KernelController.ManualRequest.Loaded">
             <summary>人工确认货在不在车上（ResendJob 必填）</summary>
         </member>
+        <member name="P:Kean.Presentation.Rest.Controllers.KernelController.ManualRequest.Redispatch">
+            <summary>UnbindJob 用：true = 解绑后单子重新派车，false = 单子留着等人完成或取消</summary>
+        </member>
+        <member name="P:Kean.Presentation.Rest.Controllers.KernelController.ManualRequest.Layer">
+            <summary>目标层号（MoveToLayer 必填）</summary>
+        </member>
         <member name="M:Kean.Presentation.Rest.Controllers.KernelController.GetUserOpHistory(System.String,System.String,System.String,System.String,System.Nullable{System.DateTimeOffset},System.Nullable{System.DateTimeOffset},System.Int32,System.Int32)">
             <summary>业务操作日志页：人工操作记录按条件分页查询，时间须带时区</summary>
         </member>
@@ -1092,6 +1098,18 @@
         <member name="M:Kean.Presentation.Rest.Jobs.InstructionSendJob.#ctor(Kean.Application.Command.Interfaces.IDeviceService)">
             <summary>
             设备指令发送作业 输送线发送
+            </summary>
+        </member>
+        <member name="T:Kean.Presentation.Rest.Jobs.KernelHistoryCleanupJob">
+            <summary>
+            历史清理作业（每天一次）：内核历史表 kernel_job_his、move_request_his、outbox_msg_his、kernel_audit_his、device_task_his 里
+            超过 Kernel:HistoryKeepDays 天的记录永久删除。业务任务历史 rms_tasks_his 不在这里清
+            </summary>
+        </member>
+        <member name="M:Kean.Presentation.Rest.Jobs.KernelHistoryCleanupJob.#ctor(Kean.Application.Command.Interfaces.IKernelService)">
+            <summary>
+            历史清理作业（每天一次）：内核历史表 kernel_job_his、move_request_his、outbox_msg_his、kernel_audit_his、device_task_his 里
+            超过 Kernel:HistoryKeepDays 天的记录永久删除。业务任务历史 rms_tasks_his 不在这里清
             </summary>
         </member>
         <member name="T:Kean.Presentation.Rest.Program">

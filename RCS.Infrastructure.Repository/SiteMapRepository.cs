@@ -126,6 +126,16 @@ namespace Kean.Infrastructure.Repository
             logger.LogDebug("地图发布写入：site={SiteId} build={BuildId} 格 {Cells} 巷道 {Lanes} 资源 {Resources}", config.SiteId, config.BuildId, cells.Count, lanes.Count, resources.Count);
         }
 
+        public async Task DeleteOtherBuildsAsync(string siteId, long keepBuildId)
+        {
+            await database.From<resource_definition>().Where(r => r.site_id == siteId && r.build_id != keepBuildId).Delete().ConfigureAwait(false);
+            await database.From<lane_cell>().Where(l => l.site_id == siteId && l.build_id != keepBuildId).Delete().ConfigureAwait(false);
+            await database.From<lane>().Where(l => l.site_id == siteId && l.build_id != keepBuildId).Delete().ConfigureAwait(false);
+            await database.From<cell>().Where(c => c.site_id == siteId && c.build_id != keepBuildId).Delete().ConfigureAwait(false);
+            int builds = await database.From<site_config>().Where(c => c.site_id == siteId && c.build_id != keepBuildId).Delete().ConfigureAwait(false);
+            if (builds > 0) logger.LogInformation("旧地图已删除 {Count} 份，只留 build={BuildId}", builds, keepBuildId);
+        }
+
         public async Task<List<SiteCellModel>> GetCellsByBuildAsync(string siteId, long buildId)
         {
             var rows = await database.From<cell>()

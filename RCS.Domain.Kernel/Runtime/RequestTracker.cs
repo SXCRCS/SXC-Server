@@ -5,7 +5,7 @@ namespace Kean.Domain.Kernel.Runtime;
 /// <summary>
 /// 业务请求记账：
 /// 请求身份、排队槽（SetPending）、进展记账、续程记录、请求生命周期唯一出口（声明结局 → 清扫 → EndRequest）。
-/// 只在循环线程上调用；只依赖内核 IO、日志、拍号与共享场地状态，不回调任何上层领域服务。
+/// 内存马上改，写库交给 StoreQueue。只在循环线程上调用；只依赖日志、拍号与共享场地状态，不回调任何上层领域服务。
 /// </summary>
 internal sealed class RequestTracker(RuntimeContext ctx)
 {
@@ -16,7 +16,7 @@ internal sealed class RequestTracker(RuntimeContext ctx)
     private readonly DistanceCache _dist = ctx.Dist;
     private readonly SiteState _state = ctx.State;
     private readonly SiteTicks _ticks = ctx.Ticks;
-    private readonly KernelIo _io = ctx.Io;
+    private readonly StoreQueue _saves = ctx.Saves;
     private readonly KernelJournal _journal = ctx.Journal;
 
     /// <summary>当前未结束的业务请求身份：活跃路线 → 排队 → 续程 → 进展记账，取第一个非空的</summary>
@@ -32,8 +32,8 @@ internal sealed class RequestTracker(RuntimeContext ctx)
         return (false, null);
     }
 
-    /// <summary>内核生成的请求号；取号失败返回 null</summary>
-    public Task<string?> NewRequestIdAsync(VehicleRuntime v) => _io.NewIdAsync('Q', v.RmsId, "请求号");
+    /// <summary>内核生成的请求号；号用完了、新的还没取到返回 null</summary>
+    public string? NewRequestId(VehicleRuntime v) => _saves.NewId('Q', v.RmsId);
 
     /// <summary>车型静态距离（车型松弛动作图上的最少换格数，与占用 / 时间无关），不可达为 DistanceCache.Unreachable</summary>
     public int StaticDistance(VehicleRuntime v, int cell, int goal) => _dist.Get(_map, _map.Layer, v.Model, goal)[cell];
@@ -42,16 +42,16 @@ internal sealed class RequestTracker(RuntimeContext ctx)
     public RequestProgressRecord NewProgress(VehicleRuntime v, string requestId, int goal) =>
         new(requestId, goal, StaticDistance(v, v.LastConfirmed.CellIdx, goal), false);
 
-    /// <summary>进展记账写库后改内存（同步）；null = 请求已结束</summary>
-    public async Task SetReqProgressAsync(VehicleRuntime v, RequestProgressRecord? p) {
-        await _io.WaitStoreAsync(_io.SaveVehicleTask(v, s => s with { RequestProgress = p }), "SaveRequestProgressAsync").ConfigureAwait(false);
+    /// <summary>改进展记账；null = 请求已结束</summary>
+    public void SetReqProgress(VehicleRuntime v, RequestProgressRecord? p) {
         v.ReqProgress = p;
+        _saves.Mark(v);
     }
 
-    /// <summary>设置 / 撤销普通排队请求并同步落库（业务拿到 Queued=true 即视为请求已接受，重启后要能接着排）。
-    /// 排队的是新请求时，原请求进展记账一并换成新请求的（同步落库，重启后期限与预算照常）</summary>
-    public async Task SetPendingAsync(VehicleRuntime v, PendingRecord? p) {
-        await _io.WaitStoreAsync(_io.SaveVehicleTask(v, s => s with { Pending = p }), "SavePendingAsync").ConfigureAwait(false);   // 先落库再改内存，写失败不留半改状态
+    /// <summary>设置 / 撤销普通排队请求（写进库以后业务才拿到 Queued，重启后要能接着排）。
+    /// 排队的是新请求时，原请求进展记账一并换成新请求的</summary>
+    public void SetPending(VehicleRuntime v, PendingRecord? p) {
+        _saves.Mark(v);
         // 新排队顶掉另一个请求的排队 → 旧请求声明"被覆盖"（撤销排队 p = null 的结局由调用方声明）
         if (p != null && v.Pending?.Job.RequestId is string oldRid && oldRid != p.Job.RequestId)
             DeclareEnd(v, oldRid, RequestOutcome.Superseded, null, $"排队被同车新请求 {p.Job.RequestId} 覆盖");
@@ -59,14 +59,14 @@ internal sealed class RequestTracker(RuntimeContext ctx)
         // 活跃路线仍在执行原请求时不换记账（否则原请求的进展被新排队请求覆盖）；新请求的记账在它真正提交时由 CommitAndDispatch 新建
         bool activeOwnsProgress = v.Route?.Job?.RequestId is string act && act == v.ReqProgress?.RequestId;
         if (p != null && p.Job.RequestId is string rid && v.ReqProgress?.RequestId != rid && !activeOwnsProgress)
-            await SetReqProgressAsync(v, NewProgress(v, rid, p.GoalCell)).ConfigureAwait(false);
+            SetReqProgress(v, NewProgress(v, rid, p.GoalCell));
     }
 
     /// <summary>撤销排队并按 outcome 结束它的请求（声明随操作收尾生效）</summary>
-    public async Task EndPendingAsync(VehicleRuntime v, PendingRecord p, RequestOutcome outcome, string detail) {
+    public void EndPending(VehicleRuntime v, PendingRecord p, RequestOutcome outcome, string detail) {
         DeclareEnd(v, p.Job.RequestId, outcome, null, detail);
-        await SetPendingAsync(v, null).ConfigureAwait(false);
-        if (v.ReqProgress?.RequestId == p.Job.RequestId) await SetReqProgressAsync(v, null).ConfigureAwait(false);
+        SetPending(v, null);
+        if (v.ReqProgress?.RequestId == p.Job.RequestId) SetReqProgress(v, null);
     }
 
     /// <summary>新建排队请求——记下请求被接受的 UTC（之后重试 / 改原因都不刷新）</summary>
@@ -81,7 +81,7 @@ internal sealed class RequestTracker(RuntimeContext ctx)
         if (v.ReqProgress is not { } p) return;
         int d = StaticDistance(v, cell, p.GoalCell);
         if (d >= p.BestDistance) return;
-        v.ReqProgress = p with { BestDistance = d, Exhausted = false };   // 只改内存：调用方紧接着写整行（SaveProgressAsync），里面就有它
+        SetReqProgress(v, p with { BestDistance = d, Exhausted = false });
     }
 
     /// <summary>换路、让路以后还留着的排队：同一个请求的（断线回来续跑）随新路线走了，不再留</summary>
@@ -98,19 +98,14 @@ internal sealed class RequestTracker(RuntimeContext ctx)
     public static bool ContinuationEligible(VehicleRuntime v) =>
         v.State == VehicleState.Idle && v.Route == null && v.Residual == null && !v.CancelRequested && v.Pending == null;
 
-    /// <summary>续程记录写库后改内存（同步；写失败抛出，由调用方隔离）</summary>
-    public async Task SaveContinuationAsync(VehicleRuntime v, ContinuationRecord? c) {
-        await _io.WaitStoreAsync(_io.SaveVehicleTask(v, s => s with { Continuation = c }), "SaveContinuationAsync").ConfigureAwait(false);
-        v.Continuation = c;
-    }
-
     /// <summary>
     /// 人工明确授权恢复自动处理——清除待人工，重试次数清零；请求身份、原目标、原定序键都不变
     /// </summary>
-    public async Task ResumeRequestAsync(VehicleRuntime v) {
-        if (v.Pending is { } p) await SetPendingAsync(v, p with { ManualRequired = false, TimerRetries = 0 }).ConfigureAwait(false);
-        if (v.Continuation is { } c) await SaveContinuationAsync(v, c with { ManualRequired = false }).ConfigureAwait(false);
-        if (v.ReqProgress is { } rp) await SetReqProgressAsync(v, rp with { Exhausted = false }).ConfigureAwait(false);
+    public void ResumeRequest(VehicleRuntime v) {
+        if (v.Pending is { } p) SetPending(v, p with { ManualRequired = false, TimerRetries = 0 });
+        if (v.Continuation is { } c) v.Continuation = c with { ManualRequired = false };
+        if (v.ReqProgress is { } rp) SetReqProgress(v, rp with { Exhausted = false });
+        _saves.Mark(v);
         v.NextRetryTick = _ticks.Now;
         _state.ChangeVersion++;
         _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"恢复车{v.RmsId} 请求 {CurrentRequestId(v) ?? "-"} 的自动处理");
@@ -140,7 +135,7 @@ internal sealed class RequestTracker(RuntimeContext ctx)
     /// 内核操作收尾的请求清扫：离开全部执行槽的请求 → 唯一出口；
     /// 只剩进展记账的请求（旧数据 / 漏清）同样视为结束。清扫自身异常只告警，不影响操作结果
     /// </summary>
-    public async Task SweepRequestsAsync() {
+    public void SweepRequests() {
         foreach (var v in _vehicles.Values) {
             if (v.HeldRequests.Count == 0 && v.EndHints.Count == 0 && v.ReqProgress == null && v.Route == null && v.Pending == null && v.Continuation == null)
                 continue;
@@ -149,8 +144,8 @@ internal sealed class RequestTracker(RuntimeContext ctx)
             if (v.ReqProgress?.RequestId is string pr && !now.Contains(pr) && !ended.Contains(pr)) ended.Add(pr);
             foreach (var rid in ended) {
                 try {
-                    if (v.EndHints.TryGetValue(rid, out var h)) await EndRequestAsync(v, rid, h.Outcome, h.RouteId, h.Detail).ConfigureAwait(false);
-                    else await EndRequestAsync(v, rid, RequestOutcome.Dropped, null, "请求离开全部执行槽，但没有写入点声明结局").ConfigureAwait(false);
+                    if (v.EndHints.TryGetValue(rid, out var h)) EndRequest(v, rid, h.Outcome, h.RouteId, h.Detail);
+                    else EndRequest(v, rid, RequestOutcome.Dropped, null, "请求离开全部执行槽，但没有写入点声明结局");
                 } catch (Exception ex) {
                     _journal.Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, v.RmsId, $"车{v.RmsId} 请求 {rid} 结束处理异常（已隔离）：{ex.Message}");
                 }
@@ -162,19 +157,16 @@ internal sealed class RequestTracker(RuntimeContext ctx)
     }
 
     /// <summary>
-    /// 请求结束的唯一出口：清该请求的进展记账（同步落库）、完成时记 LastCompletedRequestId、记墓碑、发 RequestEnded。
+    /// 请求结束的唯一出口：清该请求的进展记账、完成时记 LastCompletedRequestId、记墓碑、发 RequestEnded。
+    /// 墓碑写进库后重启据此还原：同号再提交仍确定拒绝（已结束未完成）或幂等返回（已完成），不会被当成新请求重新执行。
     /// Dropped（无声明）另发 Critical：这是实现缺陷的证据
-    public async Task EndRequestAsync(VehicleRuntime v, string requestId, RequestOutcome outcome, string? routeId, string detail) {
-        if (v.ReqProgress?.RequestId == requestId) v.ReqProgress = null;   // 随下面的墓碑一起写库：库写不进也不影响结局
+    /// </summary>
+    private void EndRequest(VehicleRuntime v, string requestId, RequestOutcome outcome, string? routeId, string detail) {
+        if (v.ReqProgress?.RequestId == requestId) v.ReqProgress = null;
         if (outcome == RequestOutcome.Completed) v.LastCompletedRequestId = requestId;
         v.LastEndedRequestId = requestId;
         v.LastEndedOutcome = outcome;
-        // 请求墓碑落库：重启后据此还原，同号再提交仍确定拒绝（已结束未完成）或幂等返回（已完成），不会被当成新请求重新执行。
-        // 同步写；失败只告警不冻结——墓碑丢失只影响"重启后同号重复提交"的识别，不影响占用安全（写权被接管时 WaitStore 已转 fail-closed）
-        try { await _io.WaitStoreAsync(_io.SaveVehicleTask(v), "请求墓碑").ConfigureAwait(false); }   // 墓碑已在内存，随整行快照写
-        catch (Exception ex) {
-            _journal.Raise(AlarmLevel.Warning, AlarmKind.InvariantViolated, v.RmsId, $"车{v.RmsId} 请求 {requestId} 墓碑落库失败（{ex.Message}），重启后同号再提交可能被当成新请求");
-        }
+        _saves.Mark(v);
         _state.ChangeVersion++;
         if (outcome == RequestOutcome.Dropped)
             _journal.Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, v.RmsId,
@@ -183,35 +175,28 @@ internal sealed class RequestTracker(RuntimeContext ctx)
         LedgerEnd(requestId, outcome, routeId, detail);   // 请求账本随唯一出口同步结束
     }
 
-    /// <summary>请求结束（业务移动在原目标完成）——记下请求号供业务判完成。只改内存，进展记账由 EndRequest 清并落库</summary>
+    /// <summary>请求结束（业务移动在原目标完成）——记下请求号供业务判完成；进展记账由 EndRequest 清</summary>
     // 完成在这里声明（先于路线终态声明，故优先），由操作收尾的唯一出口 EndRequest 发 RequestEnded(Completed)
     public static void FinishRequest(VehicleRuntime v, string requestId, string? routeId = null) {
         v.LastCompletedRequestId = requestId;
         DeclareEnd(v, requestId, RequestOutcome.Completed, routeId, routeId != null ? $"路线 {routeId} 在原目标完成" : "续程时已在原终点");
     }
 
-    /// <summary>清除续程请求：先同步落库再改内存，写失败保留内存里的续程，告警并返回 false；why 非空时记一条撤销日志</summary>
-    public async Task<bool> ClearContinuationAsync(VehicleRuntime v, string? why) {
-        if (v.Continuation is not { } c) return true;
-        try { await SaveContinuationAsync(v, null).ConfigureAwait(false); }
-        catch (Exception ex) {
-            _journal.Raise(AlarmLevel.Critical, AlarmKind.EvasionContinuation, v.RmsId, $"车{v.RmsId} 清除续程（原终点 Cell{c.GoalCell}）落库失败，续程保留：{ex.Message}");
-            return false;
-        }
+    /// <summary>清除续程请求；why 非空时记一条撤销日志</summary>
+    public void ClearContinuation(VehicleRuntime v, string? why) {
+        if (v.Continuation is not { } c) return;
+        v.Continuation = null;
+        _saves.Mark(v);
         if (why != null)
             _journal.Raise(AlarmLevel.Warning, AlarmKind.EvasionContinuation, v.RmsId, $"车{v.RmsId} 临时退让续程（原终点 Cell{c.GoalCell}）已撤销：{why}");
-        return true;
     }
 
     // ==================== 请求账本与认领 fence ====================
     // 只在循环线程上读写，不加锁、没有"在途"中间态。
     // · 账本 _moves：请求号 → 账本行；准入、去重、撤销、结束都在提交 / 撤销 / 关闭 / 结束出口所在的那条消息里完成；
-    // 账本行异步落库（丢一行的后果只是重启后同号重发被重新准入：内核按请求号幂等，已关闭认领的段会被 fence 拦下）；
-    // · fence _fences：(JobId, ClaimVersion) → 是否已落库；先在内存生效、再同步落库，落库成功才算关闭完成；
+    // 账本行随所属的车一起写库；
+    // · fence _fences：(JobId, ClaimVersion) → 写进库没有；内存马上生效，写进库才算关闭完成；
     // · _planning：正在线程池规划、结果尚未提交的请求号（不落库：重启后规划自然作废，同号重发重新规划）
-
-    /// <summary>账本异步写失败在 Pump 里告警用的车号占位（与租约释放的 -1 分开，避免按车去重时互相吞掉）</summary>
-    public const int LedgerWriteRms = -2;
 
     private readonly Dictionary<string, MoveRequestRecord> _moves = new(StringComparer.Ordinal);
     private readonly Dictionary<(string JobId, long Cv), bool> _fences = new();
@@ -246,6 +231,8 @@ internal sealed class RequestTracker(RuntimeContext ctx)
         if (a.GoalCellIdx >= 0 && a.GoalCellIdx < _map.Cells.Count && _map.Cells[a.GoalCellIdx].Type == CellType.Charger
             && ad.Authority is not (MoveAuthority.Charging or MoveAuthority.Manual))
             return $"停靠用途未授权：充电位只允许 Charging 末步（{ad.Authority}）";
+        // 层间线口对着的格不能停（用户 2026-12-26 定）。登记位置不拦：车确实在那里
+        if (ad.Authority == MoveAuthority.Manual && ctx.Spots.IsMouth(a.GoalCellIdx)) return "目标格正对着层间线口，车停在这里，线里的车就出不来，请换一格";
         // 认领级关闭 fence：拦截该版本尚未登记的段2或其他迟到段
         if (IsFenced(a.JobId, a.ClaimVersion)) return "ClaimClosed：认领已关闭";
         if (ad.ExpectedBuildId is long b && b != _map.BuildId) return $"BuildId 不符 {b}≠{_map.BuildId}";
@@ -287,7 +274,7 @@ internal sealed class RequestTracker(RuntimeContext ctx)
     }
 
     /// <summary>
-    /// 按一次提交的结论更新账本：接受 / 排队 → 已准入；结果未知（下发未知 / 落库失败 / 规划在途）→ 保持已准入、按请求号对账；
+    /// 按一次提交的结论更新账本：接受 / 排队 → 已准入；结果未知（下发未知 / 还在写库 / 规划在途）→ 保持已准入、按请求号对账；
     /// 其余 → 确定拒绝（同号重发回同一结论）。已结束的行不再改
     /// </summary>
     public void LedgerSettle(SubmitMoveRequest a, string? rid, MoveResult res) {
@@ -295,8 +282,7 @@ internal sealed class RequestTracker(RuntimeContext ctx)
         var r = _moves.GetValueOrDefault(rid) ?? NewRecord(a, rid);
         if (r.State == MoveRequestState.Ended) return;
         MoveRequestRecord n;
-        if (res.Outcome is CommitOutcome.DispatchUnknown or CommitOutcome.PersistFailed or CommitOutcome.InProgress) n = r with { State = MoveRequestState.Admitted };
-        else if (res.Accepted || res.Queued) n = r with { State = MoveRequestState.Admitted, RouteId = res.RouteId ?? r.RouteId };
+        if (res.Accepted || res.Queued || res.Outcome is CommitOutcome.DispatchUnknown or CommitOutcome.InProgress) n = r with { State = MoveRequestState.Admitted, RouteId = res.RouteId ?? r.RouteId };
         else if (r.State == MoveRequestState.Admitted && _vehicles.Values.Any(v => HeldRequestGoal(v, rid).Held)) return;   // 仍被槽位持有的请求不因一次重发被拒而降级
         else n = r with { State = MoveRequestState.Rejected, Reason = res.Message };
         Put(n);
@@ -323,9 +309,29 @@ internal sealed class RequestTracker(RuntimeContext ctx)
             Put(r with { CancelRequested = true, Reason = "认领关闭" });
     }
 
-    /// <summary>该认领是否还有请求在线程池规划途中</summary>
-    public bool ClaimPlanning(string jobId, long claimVersion) =>
-        _planning.Any(id => _moves.TryGetValue(id, out var r) && r.JobId == jobId && r.ClaimVersion == claimVersion);
+    /// <summary>
+    /// 认领关闭后的收尾判定，关闭时和关闭记录写进库时各判一次：没有规划在途、没有车在任一槽位拿着（取消中的路线仍在槽上，等停稳证据后才算）、关闭记录已写进库。
+    /// 还停在已准入的请求（多半是规划途中重启留下的）按已取消结束，不然这张作业一直归不了档
+    /// </summary>
+    public bool TrySettle(string jobId, long claimVersion) {
+        if (ClaimHeld(jobId, claimVersion) || _planning.Any(id => _moves.TryGetValue(id, out var r) && r.JobId == jobId && r.ClaimVersion == claimVersion)) return false;
+        foreach (var id in _moves.Values.Where(x => x.JobId == jobId && x.ClaimVersion == claimVersion && x.State == MoveRequestState.Admitted).Select(x => x.RequestId).ToList())
+            LedgerEnd(id, RequestOutcome.Cancelled, null, "认领关闭");
+        if (!_fences.GetValueOrDefault((jobId, claimVersion))) return false;
+        ClaimSettled(jobId, claimVersion);
+        return true;
+    }
+
+    public static bool IsClaim(JobContext? j, string jobId, long claimVersion) => j != null && j.JobId == jobId && j.ClaimVersion == claimVersion;
+
+    /// <summary>还有车在路线、排队或续程上拿着这个认领</summary>
+    public bool ClaimHeld(string jobId, long claimVersion) => _vehicles.Values.Any(v =>
+        IsClaim(v.Route?.Job, jobId, claimVersion) || IsClaim(v.Pending?.Job, jobId, claimVersion) || IsClaim(v.Continuation?.Job, jobId, claimVersion));
+
+    /// <summary>账本里还没收尾的认领：没有关闭记录，或还有请求停在已准入</summary>
+    public List<(string JobId, long ClaimVersion)> OpenClaims() =>
+        _moves.Values.Where(x => x.JobId != null && x.ClaimVersion != null && (x.State == MoveRequestState.Admitted || !IsFenced(x.JobId, x.ClaimVersion)))
+                     .Select(x => (x.JobId!, x.ClaimVersion!.Value)).Distinct().ToList();
 
     /// <summary>内存里保留最近多少个已收尾认领的账本行（供关闭后的迟到查询 / 结束说明），更早的连同关闭记录移出内存</summary>
     private const int SettledClaimsKept = 1000;
@@ -333,8 +339,9 @@ internal sealed class RequestTracker(RuntimeContext ctx)
     private readonly HashSet<(string JobId, long Cv)> _settledSet = new();
 
     /// <summary>认领关闭且全部收尾：记入已收尾队列，超出保留数的最早认领，其已有结论的账本行移出内存</summary>
-    public void ClaimSettled(string jobId, long claimVersion) {
+    private void ClaimSettled(string jobId, long claimVersion) {
         if (!_settledSet.Add((jobId, claimVersion))) return;
+        foreach (var v in _vehicles.Values) if (v.ServiceClaim == (jobId, claimVersion)) v.ServiceClaim = null;   // 关闭记录以后会移出内存，不清的话久停的车又被当成在取放货
         _settledClaims.Enqueue((jobId, claimVersion));
         while (_settledClaims.Count > SettledClaimsKept) {
             var (job, cv) = _settledClaims.Dequeue();
@@ -347,22 +354,18 @@ internal sealed class RequestTracker(RuntimeContext ctx)
     }
 
     /// <summary>
-    /// 落认领 fence：先在内存生效（本进程立即拦截），再同步落库；落库成功返回 true。
-    /// 落库失败只告警并返回 false（关闭未完成，调用方稍后重调会重写）；写权被接管时 WaitStore 已转 fail-closed
+    /// 落认领 fence：内存马上生效（本进程立即拦截），写进库没有写成就一直重写。写进库后自动收尾：正常做完的作业只关一次，之后没人再来调
     /// </summary>
-    public async Task<bool> CloseFenceAsync(string jobId, long claimVersion) {
+    public void CloseFence(string jobId, long claimVersion) {
         var key = (jobId, claimVersion);
-        if (_fences.TryGetValue(key, out bool saved) && saved) return true;
-        _fences[key] = false;
-        try {
-            await _io.WaitStoreAsync(_store.SaveClaimFenceAsync(new ClaimFenceRecord(jobId, claimVersion, _clock.UtcNow)), "认领关闭 fence").ConfigureAwait(false);
-        } catch (Exception ex) {
-            _journal.Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, null,
-                           $"认领 {jobId}#{claimVersion} 关闭 fence 落库失败（本进程已拦截，关闭未完成，稍后重试）：{ex.Message}");
-            return false;
+        if (_fences.TryAdd(key, false)) {
+            var fence = new ClaimFenceRecord(jobId, claimVersion, _clock.UtcNow);
+            _saves.Put(key, () => _store.SaveClaimFenceAsync(fence), () => {
+                if (!_fences.ContainsKey(key)) return;
+                _fences[key] = true;
+                TrySettle(jobId, claimVersion);
+            });
         }
-        _fences[key] = true;
-        return true;
     }
 
     /// <summary>重启重建：从存储还原账本与 fence（在任何提交之前，恢复本身是一条写消息）</summary>
@@ -378,14 +381,11 @@ internal sealed class RequestTracker(RuntimeContext ctx)
                                      MoveRequestState.Admitted, SubmittedUtc: now, UpdatedUtc: now, Version: 0);
     }
 
-    /// <summary>改账本行：版本加一、内存替换、异步落库（库里按版本单调覆盖，迟到的旧写不会盖掉新写）</summary>
+    /// <summary>改账本行：版本加一、内存替换，随所属的车一起写库</summary>
     private void Put(MoveRequestRecord r) {
         var old = _moves.GetValueOrDefault(r.RequestId);
         var n = r with { Version = (old?.Version ?? r.Version) + 1, UpdatedUtc = _clock.UtcNow };
         _moves[n.RequestId] = n;
-        Task write;
-        try { write = _store.SaveMoveRequestAsync(n); }
-        catch (Exception ex) { write = Task.FromException(ex); }   // 存储同步抛异常也按异步写失败处理，不打断所在消息（否则第①段已加的规划在途计数回收不了）
-        _io.ObserveAsyncWrite(write, LedgerWriteRms, "请求账本");
+        _saves.SaveMove(n);
     }
 }

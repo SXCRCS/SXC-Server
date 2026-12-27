@@ -57,10 +57,10 @@ internal sealed class LivenessMonitor(RuntimeContext ctx, PermitService permits,
     /// 停滞检测：只有手里有许可（GrantedStep > ConfirmedStep）才计停滞；
     /// 阈值 = ceil(下一动作拍数 × (1 + 缓冲)) + 观测补偿 ceil(上报周期 / 拍长) + 附加拍。超阈值 → 故障，占用冻结。
     /// </summary>
-    public async Task DetectStallsAsync(int now) {
-        // 有没走完的许可才计停滞；走残余段时按残余下一动作计时，否则按当前路线
+    public void DetectStalls(int now) {
+        // 有没走完的许可才计停滞（还没写进库、没告诉车的不算）；走残余段时按残余下一动作计时，否则按当前路线
         foreach (var v in _vehicles.Values.Where(v => v.State == VehicleState.Working && v.Route != null
-                     && (v.HasUnwalkedResidual || v.HasUnwalkedGrant)).ToList()) await _guard.RunAsync("检查停滞", v.RmsId, async () => {   // 用有效确认步 c*：许可末端是原地步时 c 推不动
+                     && (v.HasUnwalkedResidual || v.HasUnwalkedGrant && v.ToldGrant > v.EffectiveConfirmedStep())).ToList()) _guard.Run("检查停滞", v.RmsId, () => {   // 用有效确认步 c*：许可末端是原地步时 c 推不动
             bool onResidual = v.HasUnwalkedResidual;
             var r = onResidual ? v.Residual!.Route : v.Route!;
             int c = onResidual ? v.Residual!.Confirmed : v.ConfirmedStep;
@@ -83,12 +83,12 @@ internal sealed class LivenessMonitor(RuntimeContext ctx, PermitService permits,
                     $"车{v.RmsId} 停滞：路线 {r.RouteId} 已 {now - since} 拍（阈值 {threshold}）未确认到达第 {e + 1} 步，占用保持，等车继续走或报空闲后自动恢复");
                 return;
             }
-            await _life.EnterFaultAsync(v, VehicleStateCause.Stalled, "停滞超时").ConfigureAwait(false);
+            _life.EnterFault(v, VehicleStateCause.Stalled, "停滞超时");
             _journal.Raise(AlarmLevel.Critical, AlarmKind.VehicleStalled, v.RmsId,
                 onResidual   // 残余段停滞单独说明：占用含旧路线残余，转故障后只能人工登记
                     ? $"车{v.RmsId} 停滞：旧路线 {r.RouteId} 残余许可到第 {v.Residual!.Granted} 步，但 {now - since} 拍（阈值 {threshold}）未确认到达第 {e + 1} 步且无停稳证据，转故障，占用（含残余）冻结，需人工"
                     : $"车{v.RmsId} 停滞：有许可到第 {v.GrantedStep} 步，但 {now - since} 拍（阈值 {threshold}）未确认到达第 {e + 1} 步，转故障，占用冻结");
-        }).ConfigureAwait(false);
+        });
     }
 
     /// <summary>
@@ -115,7 +115,7 @@ internal sealed class LivenessMonitor(RuntimeContext ctx, PermitService permits,
 
     /// <summary>完成滞留候选：作业中、非收尾 / 非取消、无残余与附加冻结格、已许可到末步且有效确认步也在末步（c* = g = 末步）——只差一个终态</summary>
     public bool IsFinishCandidate(VehicleRuntime v) =>
-        v.State == VehicleState.Working && v.Route is { } r && !v.IsClosing && !v.CancelRequested
+        v.State == VehicleState.Working && v.Route is { } r && !v.IsClosing && !v.CancelRequested && !v.RouteUnsent && !v.GrantUnsaved
         && v.Residual == null && v.ExtraCells.Count == 0
         && v.GrantedStep == r.LastStep && v.EffectiveConfirmedStep() == r.LastStep;
 
@@ -148,7 +148,7 @@ internal sealed class LivenessMonitor(RuntimeContext ctx, PermitService permits,
                 return;   // 调用里同线程重入的终态事件可能已经结束了路线，下一拍再看
             }
             if (now - since <= warn + _cfg.ClosingFaultTicks) return;
-            await _life.EnterFaultAsync(v, VehicleStateCause.FinishTimeout, "完成滞留超时").ConfigureAwait(false);
+            _life.EnterFault(v, VehicleStateCause.FinishTimeout, "完成滞留超时");
             _journal.Raise(AlarmLevel.Critical, AlarmKind.VehicleStalled, v.RmsId,
                   $"车{v.RmsId} 完成滞留超时：路线 {r.RouteId} 已到末步 {now - since} 拍仍无终态（阈值 {warn}+{_cfg.ClosingFaultTicks}），转故障，占用冻结不释放，需人工确认后登记");
             AuditLiveness(LivenessEventKind.FinishTimeout, new[] { v.RmsId }, v.RmsId,
@@ -161,14 +161,14 @@ internal sealed class LivenessMonitor(RuntimeContext ctx, PermitService permits,
         _journal.Audit((seq, tick, utc) => new LivenessEvent(seq, tick, utc, kind, members, victim, detail));
 
     /// <summary>
-    /// 排队请求重试：按统一优先序（请求自带的完整定序键）依次尝试；成功即下发并清除排队（随新路线的原子写组一起清），失败继续排队。
+    /// 排队请求重试：按统一优先序（请求自带的完整定序键）依次尝试；成功即下发并清除排队，失败继续排队。
     /// 触发 = 场地有变化（事件唤醒），或到了定时重试拍（场地没变也按 RetryEveryTicks 重试，最多 MaxRetryAttempts 次）；
     /// 同一请求同一拍最多试一次；资格不满足（冻结 / 收尾 / 残余）不消耗次数；待人工的请求不再自动试。
     /// 没得出结论的（RetryOwed）接着试；一台车出错只跳过它自己。
     /// 防抖：业务改目的地、重启恢复续跑两类以外的排队（IsDebounceExemptPending），车仍在前进（IsStillProgressing）时不触发规划
     /// </summary>
     public async Task RetryPendingMovesAsync(int now) {
-        foreach (var v in _vehicles.Values) await GuardAsync(v, "给剩下的路排重算", () => _life.QueueReplanIfNoReservationsAsync(v)).ConfigureAwait(false);   // 断线回来、重启后，剩下的路要重算
+        foreach (var v in _vehicles.Values) _guard.Run("给剩下的路排重算", v.RmsId, () => _life.QueueReplanIfNoReservations(v));   // 断线回来、重启后，剩下的路要重算
         bool changed = _state.ChangeVersion != RetriedVersion;
         RetriedVersion = _state.ChangeVersion;
         // 让完路回原终点的单独一槽，优先于普通排队请求
@@ -190,31 +190,31 @@ internal sealed class LivenessMonitor(RuntimeContext ctx, PermitService permits,
         if (RouteDispatcher.CommitBlockedReason(v) != null) return;   // 冻结 / 收尾中先不重试，解除时场地版本号会变，再按序重试
         // 防抖：非例外的排队请求，车还在作业中且手里有没走完的许可 / 还能签发新许可时不触发规划，
         // 等它停到许可末端且签不出新许可再试（不占本拍试次、不消耗定时重试次数）；例外请求不做签发探测
-        if (!IsDebounceExemptPending(v, p) && await IsStillProgressingAsync(v).ConfigureAwait(false)) return;
+        if (!IsDebounceExemptPending(v, p) && IsStillProgressing(v)) return;
         // 排队请求所属认领已关闭 / 请求已撤销（如停稳合法化或重启续跑重新排进来的）：不再规划，撤销排队、按已取消结束
         // 停在轿厢里的先照常算路开出来，再取消（RunHeldCancelsAsync）
         if (!_lifts.CancelWaits(v) && _requests.Revoked(p.Job.RequestId, p.Job) is string revoked) {
-            await _requests.EndPendingAsync(v, p, RequestOutcome.Cancelled, revoked).ConfigureAwait(false);
+            _requests.EndPending(v, p, RequestOutcome.Cancelled, revoked);
             _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"车{v.RmsId} 排队的移动请求 {p.Job.RequestId} 已撤销（{revoked}），不再重试");
             return;
         }
+        // 排队这一会儿场上变了：现在去会和提升机口里的车互相等死的，先等它走
+        if (_lifts.Ring(v, p.GoalCell) is not null) return;
         v.LastTrialTick = now; v.NextRetryTick = now + _cfg.RetryEveryTicks;
-        // 排队的是新请求：旧请求让完路要回的地方作废，不然车到了新终点还会被叫回去
-        var back = v.Continuation?.Job.RequestId == p.Job.RequestId ? v.Continuation : null;
         var res = await _dispatch.PlanAndDispatchAsync(v, p.GoalCell, p.Job, false, null, isReplan: false,
-                                  intent: new CommitIntent(p.Purpose, back, null, "排队重试")).ConfigureAwait(false);
-        // 库出错、算的时候跨了拍，都不是没有路：不计次数，接着试
-        v.RetryOwed = res.Outcome == CommitOutcome.PersistFailed || res.Outcome == CommitOutcome.ConflictNoSideEffect && _ticks.Now != now;
+                                  intent: RouteDispatcher.PendingIntent(v, p, "排队重试")).ConfigureAwait(false);
+        // 路线号还没取到、算的时候跨了拍，都不是没有路：不计次数，接着试
+        v.RetryOwed = !res.Accepted && (res.Outcome == CommitOutcome.InProgress || res.Outcome == CommitOutcome.ConflictNoSideEffect && _ticks.Now != now);
         if (!res.Accepted && !v.RetryOwed) v.NoWayVersion = _state.ChangeVersion;
         int retries = p.TimerRetries + (timer && !v.RetryOwed ? 1 : 0);
         if (res.Accepted) {
             _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"车{v.RmsId} 排队的移动请求（目标 Cell{p.GoalCell}）重试成功：{res.Message}");
         } else if (res.FailReason == RouteFailReason.NoPath) {
-            await _requests.EndPendingAsync(v, p, RequestOutcome.Unreachable, $"排队目标 Cell{p.GoalCell} 在车型静态图上不可达").ConfigureAwait(false);
+            _requests.EndPending(v, p, RequestOutcome.Unreachable, $"排队目标 Cell{p.GoalCell} 在车型静态图上不可达");
             _journal.Raise(AlarmLevel.Warning, AlarmKind.ReplanFailed, v.RmsId, $"车{v.RmsId} 排队的移动请求目标 Cell{p.GoalCell} 已不可达，撤销排队（请求 {p.Job.RequestId}）");
         } else if (v.Pending == p && (p.LastReason != res.FailReason || p.TimerRetries != retries)) {
             // 记最后失败原因（诊断，不进等待图）与定时重试次数；不刷新接受时间
-            await _requests.SetPendingAsync(v, p with { LastReason = res.FailReason, TimerRetries = retries }).ConfigureAwait(false);
+            _requests.SetPending(v, p with { LastReason = res.FailReason, TimerRetries = retries });
         }
     }
 
@@ -233,8 +233,8 @@ internal sealed class LivenessMonitor(RuntimeContext ctx, PermitService permits,
     /// "仍在前进"：作业中且有路线，并且手里还有没走完的许可（GrantedStep &gt; 有效确认步），或此刻还能签发新许可
     /// （签发成功即已推送，车继续走，本拍不规划）。到了许可末端且签不出新许可才返回 false
     /// </summary>
-    public async Task<bool> IsStillProgressingAsync(VehicleRuntime v) =>
-        v.State == VehicleState.Working && v.Route != null && (v.HasUnwalkedGrant || await _permits.ReevaluateAsync(v).ConfigureAwait(false));
+    private bool IsStillProgressing(VehicleRuntime v) =>
+        v.State == VehicleState.Working && v.Route != null && (v.HasUnwalkedGrant || _permits.Reevaluate(v));
 
     /// <summary>
     /// 在线不变量：任意两车的水位占用不相交。被破坏 → 场地暂停（不再签发许可，车自然停在段尾）；

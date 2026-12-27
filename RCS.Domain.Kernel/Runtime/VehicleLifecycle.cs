@@ -6,7 +6,7 @@ using static Kean.Domain.Kernel.Enums.VehicleLife;
 
 /// <summary>
 /// 车辆状态机：生命周期（定位中 / 可调度 / 故障 / 维护）+ 在线性的唯一迁移入口
-/// （InitLife / Transit / SetOnline / EnterFault → ApplyStateChange：过合法边表、统一副作用、状态写组落库、审计），
+/// （InitLife / Transit / SetOnline / EnterFault → ApplyStateChange：过合法边表、统一副作用、审计），
 /// 人工处置（退出故障 / 进维护 / 两段式登记位置 + 作废命令确认 OnCommandsInvalidated）与每拍扫描（待确认登记超时、离线超时转维护）。
 /// 规则本身在纯函数类 VehicleStateRules，这里只做"调规则 + 统一副作用"。附带两个只在状态迁移时用到的辅助：
 /// 清附加冻结格 ClearExtraCells、重启后无软预约车登记续跑 QueueReplanIfNoReservations、排序基准清零 ResetOrderBasis。
@@ -24,6 +24,7 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
     private readonly SiteState _state = ctx.State;
     private readonly SiteTicks _ticks = ctx.Ticks;
     private readonly KernelIo _io = ctx.Io;
+    private readonly StoreQueue _saves = ctx.Saves;
     private readonly KernelJournal _journal = ctx.Journal;
     private readonly StepGuard _guard = ctx.Guard;
     private readonly VehicleFlags _flags = flags;
@@ -37,22 +38,22 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
     /// 初始化（注册：定位中、不在线；重建：故障 / 维护连同原因、进入时刻与说明原样还原，其余定位中、在线）。不走迁移表。
     /// keepCause / sinceUtc / keepDetail 只给重建用（审计仍记 cause）
     /// </summary>
-    public Task InitLifeAsync(VehicleRuntime v, VehicleLife life, bool online, VehicleStateCause cause, string detail,
+    public void InitLife(VehicleRuntime v, VehicleLife life, bool online, VehicleStateCause cause, string detail,
                           VehicleStateCause? keepCause = null, DateTime? sinceUtc = null, string? keepDetail = null) =>
-        ApplyStateChangeAsync(v, life, online, cause, detail, init: true, keepCause: keepCause, sinceUtc: sinceUtc, keepDetail: keepDetail);
+        ApplyStateChange(v, life, online, cause, detail, init: true, keepCause: keepCause, sinceUtc: sinceUtc, keepDetail: keepDetail);
 
     /// <summary>
     /// 生命周期迁移（唯一入口）：按迁移总表校验 (来源, 目标, 原因)；进可调度要求在线（不变量）。
     /// 不合法 → 拒绝（状态与占用都不变）+ Critical 告警 + VehicleStateRejected 审计，返回 false；调用方按返回值处理。
-    /// 自环不改进入时刻、原因与说明，只落库与审计
+    /// 自环不改进入时刻、原因与说明，只审计
     /// </summary>
-    public async Task<bool> TransitAsync(VehicleRuntime v, VehicleLife to, VehicleStateCause cause, string detail, string? op = null) {
+    public bool Transit(VehicleRuntime v, VehicleLife to, VehicleStateCause cause, string detail, string? op = null) {
         if (!CheckEdge(v, to, cause, op)) return false;
         if (to == Schedulable && !v.Online) {
             RejectState(v, to, cause, StateRejectKind.IllegalTransition, "不在线却要转可调度（违反不变量“不在线 ⇒ 非可调度”）", op);
             return false;
         }
-        await ApplyStateChangeAsync(v, to, v.Online, cause, detail, op: op).ConfigureAwait(false);
+        ApplyStateChange(v, to, v.Online, cause, detail, op: op);
         return true;
     }
 
@@ -88,24 +89,22 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
     /// 在线性变化。可调度的车掉线同时转定位中（迁移表 可调度 → 定位中 / 掉线，同样过表）；
     /// 定位中 / 故障 / 维护的车只改标志，生命周期不变。sinceUtc = 在线性变化时刻（只给重建后恢复超时沿用库里的离线起点）。无变化或被拒返回 false
     /// </summary>
-    public async Task<bool> SetOnlineAsync(VehicleRuntime v, bool online, VehicleStateCause cause, string detail, DateTime? sinceUtc = null) {
+    public bool SetOnline(VehicleRuntime v, bool online, VehicleStateCause cause, string detail, DateTime? sinceUtc = null) {
         if (v.Online == online) return false;
         var toLife = !online && v.Life == Schedulable ? Locating : v.Life;
         if (toLife != v.Life && !CheckEdge(v, toLife, cause, null)) return false;
-        await ApplyStateChangeAsync(v, toLife, online, cause, detail, onlineSinceUtc: sinceUtc).ConfigureAwait(false);
+        ApplyStateChange(v, toLife, online, cause, detail, onlineSinceUtc: sinceUtc);
         return true;
     }
 
     /// <summary>
-    /// 统一副作用（所有状态变化的唯一落点）：
-    /// ① 组装车辆状态写组（迁移后的完整新值）并写库。初始化：写失败抛给宿主。其余：写失败不抛出——内存照常迁移（迁移由证据 / 人工决定，
-    /// 冻结方向更保守，解冻方向由 PersistFault 冻结新增许可兜住），车进 PersistFault 按拍整组重写对账；被删软预约路线号暂存到对账写成为止；
-    /// ② 改内存（生命周期 / 在线性 / 原因 / 进入时刻 / 说明；自环与纯在线性变化不改原因、进入时刻与说明）；
-    /// ③ 冻结（可调度且在线 → 其它）：出待重评估清单、清挂起记录（冻结车不是等待者）、删除该车全部软预约——不变量"冻结 ⇒ 无窗口"；
-    /// ④ 规划代次 +1、场地变化版本 +1、VehicleStateChanged 审计；
-    /// ⑤ 解冻（其它 → 可调度且在线）：收尾 / 取消滞留重新计时；还有未许可步的，下一拍排重规划（QueueReplanIfNoReservationsAsync）
+    /// 统一副作用（所有状态变化的唯一落点；写库交给 StoreQueue）：
+    /// ① 改内存（生命周期 / 在线性 / 原因 / 进入时刻 / 说明；自环与纯在线性变化不改原因、进入时刻与说明）；
+    /// ② 冻结（可调度且在线 → 其它）：出待重评估清单、清挂起记录（冻结车不是等待者）、删除该车全部软预约——不变量"冻结 ⇒ 无窗口"；
+    /// ③ 规划代次 +1、场地变化版本 +1、VehicleStateChanged 审计；
+    /// ④ 解冻（其它 → 可调度且在线）：收尾 / 取消滞留重新计时；还有未许可步的，下一拍排重规划（QueueReplanIfNoReservations）
     /// </summary>
-    public async Task ApplyStateChangeAsync(VehicleRuntime v, VehicleLife toLife, bool toOnline, VehicleStateCause cause, string detail,
+    private void ApplyStateChange(VehicleRuntime v, VehicleLife toLife, bool toOnline, VehicleStateCause cause, string detail,
                                   bool init = false, VehicleStateCause? keepCause = null, DateTime? sinceUtc = null, string? keepDetail = null,
                                   DateTime? onlineSinceUtc = null, string? op = null) {
         var fromLife = v.Life;
@@ -120,44 +119,29 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
         var stateDetail = lifeChanged ? keepDetail ?? WithOperator(detail, op) : v.StateDetail;
         var onlineSince = onlineChanged ? onlineSinceUtc ?? utcNow : v.OnlineSinceUtc;
         var dropped = wasLive && !isLive ? ReservedRouteIds(v) : (IReadOnlyList<string>)Array.Empty<string>();
-        // 上次写失败未落库的被删路线号并入本次写组（软预约若将来落库，同事务删除的义务不丢）
-        var toDrop = v.UnpersistedDroppedRouteIds.Count == 0 ? dropped : v.UnpersistedDroppedRouteIds.Concat(dropped).Distinct().ToList();
 
-        // ① 写库：写组是迁移后的完整新值（对外状态按新两维 + 当前路线投影）
-        var record = new VehicleStateRecord(VehicleStateRules.Project(toLife, toOnline, v.Route != null), toLife, toOnline, stateCause, since,
-                                            stateDetail, toDrop, onlineSince, op,
-                                            _io.NewOp("VehicleState", v.RmsId, null));   // 车辆状态写组带操作身份
-        // 冻结前对外状态——由"可调度且在线"转冻结时记下迁移前的对外投影，只供展示（注册初始化为 Unregistered）
-        var beforeFreeze = !init && wasLive && !isLive ? fromState : v.StateBeforeFreeze;   // 初始化沿用（注册 = Unregistered，重建 = 库里还原值）
-        // 整行快照写（Kind=State），快照里的状态列 = 本次新写组；写成后才记为"最近写成的状态写组"
-        Task WriteState() => _io.SaveVehicleTask(v,
-                                             s => s with { StateRecord = record, State = record.State, StateBeforeFreeze = beforeFreeze }, op: record.Op);
-        bool ok = true;
-        if (init) await _io.WaitStoreAsync(WriteState(), "SaveVehicleStateAsync").ConfigureAwait(false);
-        else ok = await _flags.TryPersistSyncAsync(v, () => _io.WaitStoreAsync(WriteState(), "SaveVehicleStateAsync"), "车辆状态写组").ConfigureAwait(false);
-        v.UnpersistedDroppedRouteIds = ok ? Array.Empty<string>() : toDrop;
-        if (ok) { v.PersistedStateRecord = record; KernelIo.OnOpPersisted(v, record.Op); }
-        v.StateBeforeFreeze = beforeFreeze;
-
-        // ② 改内存
+        // ① 改内存。冻结前对外状态：由"可调度且在线"转冻结时记下迁移前的，只供展示
+        if (!init && wasLive && !isLive) v.StateBeforeFreeze = fromState;
+        v.StateRecord = new VehicleStateRecord(VehicleStateRules.Project(toLife, toOnline, v.Route != null), toLife, toOnline, stateCause, since, stateDetail, onlineSince, op);
+        _saves.Mark(v);
         v.ApplyOnline(toOnline, onlineSince);
         if (lifeChanged) {
             int tick = sinceUtc is DateTime s ? _ticks.Now - (int)Math.Max(0, (utcNow - s).TotalMilliseconds / _map.TickMs) : _ticks.Now;
             v.ApplyLife(toLife, stateCause, tick, since, stateDetail);
         }
-        // ③ 冻结
+        // ② 冻结
         if (wasLive && !isLive) {
             VehicleFlags.ClearPendingReeval(v);
             _flags.SetHold(v, null);   // 冻结车不是等待者，旧挂起记录与计时作废；解冻后由重算重新登记、从头计时
             foreach (var routeId in dropped) _table.RemoveRoute(routeId);
         }
-        // ④
+        // ③
         v.Generation++;     // 状态变了，基于旧状态的规划结果不得提交
         _state.ChangeVersion++;   // 状态变了，排队的请求可能可以重试了
         var toState = v.State;
         _journal.Audit((seq, tick, utc) => new VehicleStateChanged(seq, tick, utc, v.RmsId, fromState, toState, fromLife, toLife, toOnline, cause, detail, op));
         if (!wasLive && isLive) _journal.ClearVehicle(v);
-        // ⑤ 解冻
+        // ④ 解冻
         if (!wasLive && isLive && !init) {
             // 解冻重置收尾 / 取消滞留的计时：只计可调度且在线的时间，避免解冻同拍就超时转故障
             if (v.AwaitsStopEvidence) v.RestartStopTimer(_ticks.Now);
@@ -175,47 +159,37 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
     }
 
     /// <summary>
-    /// 当前状态的写组（不迁移、不删窗口：落库对账重写用）。带上写失败暂存的被删路线号，
-    /// 对账写成后由 OnStateRecordReconciled 清掉
-    /// </summary>
-    public VehicleStateRecord CurrentStateRecord(VehicleRuntime v) =>
-        new(v.State, v.Life, v.Online, v.StateCause, v.StateSinceUtc, v.StateDetail, v.UnpersistedDroppedRouteIds, v.OnlineSinceUtc);
-
-    /// <summary>对账写组写成——暂存的被删路线号已随写组落库</summary>
-    public static void OnStateRecordReconciled(VehicleRuntime v) => v.UnpersistedDroppedRouteIds = Array.Empty<string>();
-
-    /// <summary>
     /// 进故障的统一入口：维护是人工处置态，设备 / 停稳证据等自动原因不把它降级为故障，只告警（维护 → 故障 ✗）。
     /// 返回是否真的转了故障
     /// </summary>
-    public Task<bool> EnterFaultAsync(VehicleRuntime v, VehicleStateCause cause, string detail) {
+    public bool EnterFault(VehicleRuntime v, VehicleStateCause cause, string detail) {
         if (v.Life == Maintenance) {
             _journal.Raise(AlarmLevel.Warning, AlarmKind.ManualAction, v.RmsId, $"车{v.RmsId} 处于维护（人工处置态），{detail}：不降级为故障，保持维护");
-            return Task.FromResult(false);
+            return false;
         }
-        return TransitAsync(v, Fault, cause, detail);
+        return Transit(v, Fault, cause, detail);
     }
 
     /// <summary>
     /// 人工退出（故障 / 维护 → 定位中）：只接受故障或维护车；带附加冻结格的拒绝——
     /// 冻结格只能由人工登记清除，不能被一次定位自洽洗掉
     /// </summary>
-    public async Task<ManualResult> ManualExitAsync(VehicleRuntime v, string? op) {
+    public ManualResult ManualExit(VehicleRuntime v, string? op) {
         if (!VehicleStateRules.IsManualHold(v.Life))
             return RejectManual(v, Locating, VehicleStateCause.ManualExit, StateRejectKind.ManualPrecondition,
                                 $"处于 {v.State}，不是故障 / 维护，拒绝“退出维护”", op);
         if (v.ExtraCells.Count > 0)
             return RejectManual(v, Locating, VehicleStateCause.ManualExit, StateRejectKind.ManualPrecondition,
                                 $"带附加冻结格 {string.Join(",", v.ExtraCells.OrderBy(c => c))}，拒绝退出维护：请先到现场确认并人工登记位置", op);
-        if (!await TransitAsync(v, Locating, VehicleStateCause.ManualExit, "人工退出维护", op).ConfigureAwait(false)) return ManualResult.No("迁移被拒（见告警）");
+        if (!Transit(v, Locating, VehicleStateCause.ManualExit, "人工退出维护", op)) return ManualResult.No("迁移被拒（见告警）");
         v.IdleRecoverCount = 0;
         _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"车{v.RmsId} 退出维护，等待定位确认");
         return ManualResult.Ok("已退出维护，等待定位确认");
     }
 
     /// <summary>人工转维护：任何生命周期都可以（离线车转维护后仍保持不在线标志）；出待重评估清单等由迁移入口统一做</summary>
-    public async Task<ManualResult> ManualEnterMaintenanceAsync(VehicleRuntime v, string reason, string? op) {
-        if (!await TransitAsync(v, Maintenance, VehicleStateCause.ManualEnterMaintenance, reason, op).ConfigureAwait(false)) return ManualResult.No("迁移被拒（见告警）");
+    public ManualResult ManualEnterMaintenance(VehicleRuntime v, string reason, string? op) {
+        if (!Transit(v, Maintenance, VehicleStateCause.ManualEnterMaintenance, reason, op)) return ManualResult.No("迁移被拒（见告警）");
         _journal.Raise(AlarmLevel.Warning, AlarmKind.ManualAction, v.RmsId, $"车{v.RmsId} 转维护：{WithOperator(reason, op)}");
         return ManualResult.Ok("已转维护");
     }
@@ -247,7 +221,8 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
 
         // 待确认：不再签发、规划视图永久投影、对后车算阻塞方异常（都由"已请求取消"表达）；占用与状态不变
         v.PendingRegistration = new PendingRegistration(requestId, cell, _ticks.Now + _cfg.InvalidateAckTimeoutTicks, op, fromReport || op == AutoOperator);
-        // 路线同时经唯一入口置取消属性并同步落库——
+        v.UnsentRouteId = null;   // 还没发给车的路线也作废，不再发
+        // 路线同时经唯一入口置取消属性——
         // 作废命令已发出，登记被拒 / 超时后路线仍是取消中（不续跑、跨重启保持），等停稳证据或再次登记。适配层已收到作废命令，不再另发取消
         if (v.Route != null) await _routes.RequestRouteCancelAsync(v, CancelMode.Immediate, RouteStateCause.ManualRegister, $"人工登记待确认（请求 {requestId}）", notifyAdapter: false).ConfigureAwait(false);
         VehicleFlags.ClearPendingReeval(v);
@@ -276,29 +251,27 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
 
     /// <summary>
     /// ③④ 人工登记提交（设备侧命令已确认作废之后）：先一次迁移到定位中（不经过空闲），
-    /// 再结束路线（不改状态）、清残余 / 冻结格 / 车尾、写新最后确认位姿（位置组同步写，失败进 PersistFault 对账）、释放该车全部资源持有、
+    /// 再结束路线（不改状态）、清残余 / 冻结格 / 车尾、改最后确认位姿、按新位置释放资源（提升机要等执行器报换层结束，见 LeaseService.ReleaseOnRegister）、
     /// 撤销排队 / 续程 / 进展
     /// </summary>
     public async Task<ManualResult> CommitRegistrationAsync(VehicleRuntime v, int cell, string? op) {
         bool failed = v.Life == Fault || (v.Life == Schedulable && v.Route != null);   // 断线重连、等位超时不算做作业出问题
-        if (!await TransitAsync(v, Locating, VehicleStateCause.ManualRegister, $"人工登记位置 Cell{cell}", op).ConfigureAwait(false)) return ManualResult.No("迁移被拒（见告警）");
+        if (!Transit(v, Locating, VehicleStateCause.ManualRegister, $"人工登记位置 Cell{cell}", op)) return ManualResult.No("迁移被拒（见告警）");
         if (op != AutoOperator) v.IdleRecoverCount = 0;
         else if (failed && RecoverJobOf(v) != null && !v.SwitchedManual && !v.AwaitsIdle) v.IdleRecoverCount++;
         v.AwaitIdleAfterRestart = false; v.SwitchedManual = false; v.FailedJob = null;
         // 经进终态的唯一入口 → 已取消（原因 = 人工登记）
         RequestTracker.DeclareEndAll(v, RequestOutcome.Cancelled, $"人工登记位置 Cell{cell}");   // 路线 / 排队 / 续程里的请求全部按已取消结束
-        if (v.Route != null) await _routes.FinishRouteAsync(v, v.Route.Poses[v.ConfirmedStep], RouteStatus.Cancelled, RouteStateCause.ManualRegister, $"人工登记位置 Cell{cell}").ConfigureAwait(false);
+        if (v.Route != null) _routes.FinishRoute(v, v.Route.Poses[v.ConfirmedStep], RouteStatus.Cancelled, RouteStateCause.ManualRegister, $"人工登记位置 Cell{cell}");
         _routes.DropResidual(v);
         v.SupersededRoutes.Clear();
-        await ClearExtraCellsAsync(v).ConfigureAwait(false);
-        await _requests.SetPendingAsync(v, null).ConfigureAwait(false);                                   // 人工接管后原排队请求作废，由业务重新提交
-        await _requests.ClearContinuationAsync(v, "人工登记位置").ConfigureAwait(false);                   // 撤销临时退让的续程
-        if (v.ReqProgress != null) await _requests.SetReqProgressAsync(v, null).ConfigureAwait(false);    // 进展记账一并结束
+        ClearExtraCells(v);
+        _requests.SetPending(v, null);                                   // 人工接管后原排队请求作废，由业务重新提交
+        _requests.ClearContinuation(v, "人工登记位置");                   // 撤销临时退让的续程
+        if (v.ReqProgress != null) _requests.SetReqProgress(v, null);    // 进展记账一并结束
         PlaceAt(v, cell);
-        ResetOrderBasis(v);   // 与登记位置同一个位置组落库
-        // 人工登记的位置就是新的占用：位置组同步写；失败不抛出（内存已是登记结果），进 PersistFault 按拍对账
-        await _flags.TryPersistSyncAsync(v, () => _io.SaveProgressAsync(v, sync: true), "人工登记位置组").ConfigureAwait(false);
-        await _leases.ReleaseAllLeasesAsync(v).ConfigureAwait(false);
+        ResetOrderBasis(v);
+        _leases.ReleaseOnRegister(v);
         _state.ChangeVersion++;
         _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"人工登记车{v.RmsId} 在 Cell{cell}{(op != null ? $"（操作人 {op}）" : "")}，等待定位确认");
         // 登记前那条位置已经用掉了，车不动就不会再报：要求适配层下一帧补报当前格，拿到确认后自洽转空闲
@@ -315,6 +288,7 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
                     : v.LastConfirmed.Axis;
         v.PlaceAt(new Pose(_map.LayerOf(cell), cell, regAxis));
         v.TailCells.Clear();
+        _saves.Mark(v);
     }
 
     /// <summary>
@@ -324,7 +298,7 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
     /// </summary>
     public async Task OnLiftResumeAsync(VehicleLiftResume e) {
         if (!_vehicles.TryGetValue(e.RmsId, out var v) || !v.AwaitsIdle) return;
-        if (v.Route is not { } r || v.PendingRegistration != null || v.PersistFaulted || v.Life is Fault or Maintenance) return;
+        if (v.Route is not { } r || v.PendingRegistration != null || v.Life is Fault or Maintenance) return;
         string? bad = v.AwaitsStopEvidence ? "原路线已取消或在收尾"
             : r.Job is null ? "原路线没有作业上下文"
             : r.Purpose == RoutePurpose.TemporaryEvasion || v.Continuation != null ? "原路线是临时退让"
@@ -338,17 +312,16 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
         }
         int goal = r.Poses[r.LastStep].CellIdx;
         string detail = $"重启后接着换层，从 Cell{e.Cell} 重新算路";
-        await SetOnlineAsync(v, true, VehicleStateCause.CameOnline, "上报停稳位置").ConfigureAwait(false);
-        if (!await TransitAsync(v, Locating, VehicleStateCause.ManualRegister, detail, AutoOperator).ConfigureAwait(false)) return;
-        // 先排队再结束旧路线：同一请求一直在执行槽里，不会被当成已结束；崩在两步之间重启后同号排队还在，重来一遍即可
-        if (v.Pending == null) await _requests.SetPendingAsync(v, _requests.NewPending(goal, r.Job!, RouteFailReason.None, r.Purpose)).ConfigureAwait(false);
-        if (!await _routes.FinishRouteAsync(v, r.Poses[v.ConfirmedStep], RouteStatus.Cancelled, RouteStateCause.ManualRegister, detail).ConfigureAwait(false)) return;
+        SetOnline(v, true, VehicleStateCause.CameOnline, "上报停稳位置");
+        if (!Transit(v, Locating, VehicleStateCause.ManualRegister, detail, AutoOperator)) return;
+        // 先排队再结束旧路线：同一请求一直在执行槽里，不会被当成已结束
+        if (v.Pending == null) _requests.SetPending(v, _requests.NewPending(goal, r.Job!, RouteFailReason.None, r.Purpose));
+        if (!_routes.FinishRoute(v, r.Poses[v.ConfirmedStep], RouteStatus.Cancelled, RouteStateCause.ManualRegister, detail)) return;
         v.AwaitIdleAfterRestart = false;
         _routes.DropResidual(v);
-        await ClearExtraCellsAsync(v).ConfigureAwait(false);
+        ClearExtraCells(v);
         PlaceAt(v, e.Cell);
         ResetOrderBasis(v);
-        await _flags.TryPersistSyncAsync(v, () => _io.SaveProgressAsync(v, sync: true), "重启接着换层位置组").ConfigureAwait(false);
         _leases.ReconcileLeases(v);
         _state.ChangeVersion++;
         _journal.Raise(AlarmLevel.Info, AlarmKind.KernelRecovery, v.RmsId, $"车{v.RmsId} {detail}（提升机 {e.LiftId}），原目标 Cell{goal} 不变");
@@ -378,7 +351,7 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
             RejectRegister(v, $"拒绝人工登记到 Cell{pr.Cell}：确认到达时复核不通过（{bad}）；占用与状态不变", pr.Operator);
         else
             await CommitRegistrationAsync(v, pr.Cell, pr.Operator).ConfigureAwait(false);
-        await _permits.ReevaluateAsync().ConfigureAwait(false);
+        _permits.Reevaluate();
     }
 
     /// <summary>待确认登记超时→ 拒绝，占用与状态不变（每拍扫，恢复期也扫）</summary>
@@ -395,31 +368,31 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
     /// 离线超时转维护——定位中且不在线超过 OfflineMaintenanceTicks → 经迁移入口转维护（原因 OfflineTimeout）。
     /// 只在运行期扫（恢复期的离线由恢复超时处理）；按 UTC 计（离线起点进状态写组，跨重启连续）
     /// </summary>
-    public async Task ScanOfflineTimeoutAsync() {
+    public void ScanOfflineTimeout() {
         var utc = _clock.UtcNow;
         foreach (var v in _vehicles.Values.Where(x => VehicleStateRules.OfflineTimedOut(x.Life, x.Online, x.OnlineSinceUtc, utc,
-                                                         _cfg.OfflineMaintenanceTicks, _map.TickMs)).ToList()) await _guard.RunAsync("检查离线", v.RmsId, async () => {
+                                                         _cfg.OfflineMaintenanceTicks, _map.TickMs)).ToList()) _guard.Run("检查离线", v.RmsId, () => {
             int ticks = (int)((utc - v.OnlineSinceUtc).TotalMilliseconds / _map.TickMs);
-            if (await TransitAsync(v, Maintenance, VehicleStateCause.OfflineTimeout, $"失联 {ticks} 拍（阈值 {_cfg.OfflineMaintenanceTicks}）").ConfigureAwait(false))
+            if (Transit(v, Maintenance, VehicleStateCause.OfflineTimeout, $"失联 {ticks} 拍（阈值 {_cfg.OfflineMaintenanceTicks}）"))
                 _journal.Raise(AlarmLevel.Warning, AlarmKind.VehicleOffline, v.RmsId,
                       $"车{v.RmsId} 失联 {ticks} 拍超过阈值 {_cfg.OfflineMaintenanceTicks}，转维护：上线后不自动恢复，需人工确认（退出维护或登记位置）");
-        }).ConfigureAwait(false);
+        });
     }
 
-    /// <summary>清空附加冻结格（定位自洽、人工登记位置）；原来就没有则不写库</summary>
-    public Task ClearExtraCellsAsync(VehicleRuntime v) {
-        if (v.ExtraCells.Count == 0) return Task.CompletedTask;
+    /// <summary>清空附加冻结格（定位自洽、人工登记位置）；原来就没有则不动</summary>
+    public void ClearExtraCells(VehicleRuntime v) {
+        if (v.ExtraCells.Count == 0) return;
         v.ExtraCells.Clear();
-        return _io.SaveProgressAsync(v, sync: false, "附加冻结格");
+        _saves.Mark(v);
     }
 
     /// <summary>
     /// 作业中的车，其 Route 在预约表里没有窗口（重启后软预约为空）且还有未许可的步 → 排队从 GrantedStep 重规划到原终点。
     /// 已许可到终点的车不必重规划：它的剩余格按永久占用投影（PlanningView 规则②），到达后自然结束。
-    /// 场地运行时每拍看一遍（LivenessMonitor.RetryPendingMovesAsync）：库写不进，下一拍再来，不会漏掉；车被覆盖重发时残余段照常生成并同步落库。
+    /// 场地运行时每拍看一遍（LivenessMonitor.RetryPendingMovesAsync），不会漏掉；车被覆盖重发时残余段照常生成。
     /// </summary>
-    public async Task QueueReplanIfNoReservationsAsync(VehicleRuntime v) {
-        if (v.State != VehicleState.Working || v.Route is not { } r || v.Pending != null || v.PersistFaulted) return;   // 等库对账的，对完再排
+    public void QueueReplanIfNoReservations(VehicleRuntime v) {
+        if (v.State != VehicleState.Working || v.Route is not { } r || v.Pending != null) return;
         // 收尾中只等停稳证据，不续跑（重启还原的收尾中路线已在设备上作废）；
         // 已请求取消同理
         if (v.AwaitsStopEvidence || v.CancelRequested || v.AwaitsIdle) return;
@@ -431,18 +404,18 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
         // 续跑沿用路线上持久化的作业上下文（完整定序键）；
         // 缺键（旧数据）不退化为车号序：告警等人工，路线照常按永久占用投影
         if (r.Job is not { } job) {
-            _journal.Raise(AlarmLevel.Critical, AlarmKind.KernelRecovery, v.RmsId, $"车{v.RmsId} 路线 {r.RouteId} 缺少作业上下文，不能自动续跑，需人工处理");
+            if (v.ViolationAlarmed.Add("replan-nojob"))   // 每拍都会走到这里，只报一次
+                _journal.Raise(AlarmLevel.Critical, AlarmKind.KernelRecovery, v.RmsId, $"车{v.RmsId} 路线 {r.RouteId} 缺少作业上下文，不能自动续跑，需人工处理");
             return;
         }
         // 续跑沿用原路线用途（临时退让路线重启后仍是临时退让，不能变成业务移动）
-        await _requests.SetPendingAsync(v, _requests.NewPending(r.Poses[r.LastStep].CellIdx, job, RouteFailReason.None, r.Purpose)).ConfigureAwait(false);
+        _requests.SetPending(v, _requests.NewPending(r.Poses[r.LastStep].CellIdx, job, RouteFailReason.None, r.Purpose));
         _state.ChangeVersion++;
     }
 
     /// <summary>
     /// 人工登记位置时重置排序基准与违约 / 回退记账：人工登记的位置是新的真值，
     /// 登记后车无路线、待走区为空，迟到的旧事件只会落到"原地"或"窗外 → 维护"，不会少占；不重置的话，序号已重置却没加会话号的设备读回会被永久丢弃。
-    /// 调用方随后同步写位置组（基准与位置同组落库）
     /// </summary>
     public static void ResetOrderBasis(VehicleRuntime v) {
         v.OrderBasis = PositionOrderKey.Empty;

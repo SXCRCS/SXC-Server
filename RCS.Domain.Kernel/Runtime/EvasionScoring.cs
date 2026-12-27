@@ -2,12 +2,12 @@ using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
 namespace Kean.Domain.Kernel.Runtime;
 
-/// <summary>选停点要用的地图特征（只看地图，启动时算一次）：路口、提升机口的层间线、两头通的通道</summary>
+/// <summary>停车规则要用的地图特征（只看地图，启动时算一次）：路口、提升机口的层间线和它对着的轨道格、两头通的通道</summary>
 internal sealed class SpotMap
 {
     private static readonly (int Dx, int Dy, EdgeMask Edge)[] Sides = [(1, 0, EdgeMask.R), (-1, 0, EdgeMask.L), (0, -1, EdgeMask.U), (0, 1, EdgeMask.D)];
     private readonly SiteMap _map;
-    private readonly HashSet<int> _junctions = new(), _through = new();
+    private readonly HashSet<int> _junctions = new(), _through = new(), _mouths = new();
     private readonly Dictionary<int, int> _liftLines = new();   // 层间线的格 → 它连着的轿厢格
 
     public SpotMap(SiteMap map)
@@ -20,7 +20,11 @@ internal sealed class SpotMap
         {
             var queue = new Queue<int>(Around(lift));
             while (queue.TryDequeue(out int c))
-                if (IsRoad(c) && !_junctions.Contains(c) && _liftLines.TryAdd(c, lift)) foreach (int n in Around(c)) queue.Enqueue(n);
+            {
+                if (!IsRoad(c)) continue;
+                if (_junctions.Contains(c)) _mouths.Add(c);
+                else if (_liftLines.TryAdd(c, lift)) foreach (int n in Around(c)) queue.Enqueue(n);
+            }
         }
         foreach (var lane in map.Lanes ?? Array.Empty<Lane>())
             if (Around(lane.Cells[0]).Concat(Around(lane.Cells[^1])).Where(IsRoad).Except(lane.Cells).Distinct().Count() > 1) _through.UnionWith(lane.Cells);
@@ -28,6 +32,8 @@ internal sealed class SpotMap
 
     public bool IsJunction(int cell) => _junctions.Contains(cell);
     public bool IsLiftLine(int cell) => _liftLines.ContainsKey(cell);
+    /// <summary>层间线口对着的那格轨道：只能经过、不能停，停了里面的车就出不来（用户 2026-12-26 定）</summary>
+    public bool IsMouth(int cell) => _mouths.Contains(cell);
     /// <summary>这一格是哪个轿厢格外面的层间线；不是层间线为 null</summary>
     public int? LiftOfLine(int cell) => _liftLines.TryGetValue(cell, out int lift) ? lift : null;
     public bool IsThroughLane(int cell) => _through.Contains(cell);

@@ -95,6 +95,10 @@ namespace Kean.Infrastructure.Connection.Lifts
                 {
                     return LiftResult.Fail($"提升机 {lift} 故障，故障码 {s.State}", s.State);
                 }
+                if (s.CabinOccupied)
+                {
+                    return LiftResult.Fail($"提升机 {lift} 轿厢里还有车或托盘，等它空了再叫");   // 人删了换层记录、车其实还在里面时，不能把提升机叫走
+                }
                 await SettleDoneAsync(unit, ct).ConfigureAwait(false);
                 var r = await CommandAsync(unit, ElevatorCommand.Pickup, taskNo, target, false, ct).ConfigureAwait(false);
                 if (r.Ok) _logger.LogInformation(DomainParameter.LogEventId, "提升机 {Lift}：下发取车，任务号 {TaskNo}，{Layer} 层，目标设备 {Target}。", lift, taskNo, layer, target);

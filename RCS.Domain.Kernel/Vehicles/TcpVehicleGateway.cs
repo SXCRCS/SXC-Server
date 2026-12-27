@@ -201,9 +201,9 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     }
 
     /// <summary>
-    /// 原地取 / 放货（顶升 / 放下），业务桥接在段完成后调用；claim = 作业认领版本，记进指令台账供重启后核对，人工单步取放不传；投进该车邮箱执行，返回车的完成结果（条件不满足立即返回原因）
+    /// 原地取 / 放货（顶升 / 放下），业务桥接在段完成后调用；at = 该在哪一格做，车不在那里不发；claim = 作业认领版本，记进指令台账供重启后核对，人工单步取放不传；投进该车邮箱执行，返回车的完成结果（条件不满足立即返回原因）
     /// </summary>
-    public Task<VehicleServiceResult> ServiceAsync(int rmsId, MoveKind kind, long? claim = null) {
+    public Task<VehicleServiceResult> ServiceAsync(int rmsId, MoveKind kind, int at, long? claim = null) {
         if (_disposed) return Task.FromResult(new VehicleServiceResult(false, "网关已关闭"));
         if (!_exec.TryGetValue(rmsId, out var e)) return Task.FromResult(new VehicleServiceResult(false, $"车 {rmsId} 未登记到网关"));
         var tcs = new TaskCompletionSource<VehicleServiceResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -211,13 +211,13 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
         _services[tcs] = 0;
         _ = tcs.Task.ContinueWith(done => _services.TryRemove(tcs, out _), TaskScheduler.Default);
         if (_disposed) { tcs.TrySetResult(new VehicleServiceResult(false, "网关已关闭")); return tcs.Task; }
-        if (!TryPost(rmsId, () => e.StartServiceAsync(kind, claim, tcs), out var reason)) tcs.TrySetResult(new VehicleServiceResult(false, $"车 {rmsId} 服务被拒：{reason}"));
+        if (!TryPost(rmsId, () => e.StartServiceAsync(kind, claim, at, tcs), out var reason)) tcs.TrySetResult(new VehicleServiceResult(false, $"车 {rmsId} 服务被拒：{reason}"));
         return tcs.Task;
     }
 
     /// <summary>
     /// 人工结束换层（设备任务界面对换层指令组"完成指令组 / 删除指令组"）：投进该车邮箱，
-    /// 车没停稳 / 在轿厢里拒绝；否则写出车完成 6、该车路线按失败结束（车交人工）、报换层结束释放提升机租约。返回是否执行与说明
+    /// 车好好的但没停稳 / 在轿厢里拒绝；否则该车路线按失败结束（车交人工），不写 6，车确实在外面才释放提升机租约。返回是否执行与说明
     /// </summary>
     public Task<(bool Done, string Message)> EndLiftAsync(int rmsId, int liftId) {
         if (_disposed) return Task.FromResult((false, "网关已关闭"));
@@ -227,6 +227,15 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
         if (!TryPost(rmsId, () => e.EndLiftAsync(liftId, usedBy, tcs), out var reason)) tcs.TrySetResult((false, $"车 {rmsId} 结束换层被拒：{reason}"));
         return tcs.Task;
     }
+
+    /// <summary>
+    /// 人工取消了这张作业：车还停在口外、等提升机上别的换层组结束、没建组也没叫过梯的，就不再叫梯，报 LiftNotCalled，内核不用等车开出来就能取消；
+    /// 别的情形什么都不做
+    /// </summary>
+    public void DropLiftWait(int rmsId, string jobId) { if (_exec.TryGetValue(rmsId, out var e)) Post(rmsId, () => e.OnDropLiftWaitAsync(jobId)); }
+
+    /// <summary>人取消了这台车的路线：没做完的换层收尾时不写 6</summary>
+    public void MarkLiftByHand(int rmsId) { if (_exec.TryGetValue(rmsId, out var e)) Post(rmsId, () => { e.MarkLiftByHand(); return Task.CompletedTask; }); }
 
     /// <summary>订阅段许可端口（问询 + 推送）</summary>
     public void AttachPermitPort(ISegmentPermitPort permits) {
@@ -330,6 +339,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     public event Action<VehicleCommandsInvalidated>? CommandsInvalidated;
     public event Action<VehicleIdleConfirmed>? IdleConfirmed;
     public event Action<VehicleLiftReleased>? LiftReleased;
+    public event Action<VehicleLiftNotCalled>? LiftNotCalled;
     public event Action<VehicleLiftResume>? LiftResume;
 
     // 逐订阅者隔离：一个订阅者抛异常只记日志，不影响后面的订阅者
@@ -349,6 +359,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     void IExecutorHost.RaiseInvalidated(VehicleCommandsInvalidated e) => Raise(CommandsInvalidated, e, e.RmsId);
     void IExecutorHost.RaiseIdleConfirmed(VehicleIdleConfirmed e) => Raise(IdleConfirmed, e, e.RmsId);
     void IExecutorHost.RaiseLiftReleased(VehicleLiftReleased e) => Raise(LiftReleased, e, e.RmsId);
+    void IExecutorHost.RaiseLiftNotCalled(VehicleLiftNotCalled e) => Raise(LiftNotCalled, e, e.RmsId);
     void IExecutorHost.RaiseLiftResume(VehicleLiftResume e) => Raise(LiftResume, e, e.RmsId);
 
     /// <summary>

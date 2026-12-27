@@ -45,9 +45,15 @@ public static class DispatchEligibility
 
     /// <summary>能干活的车，手上正忙的、驮着货在等的也算：在线、没故障、不用人处理、不在充电（闲充可叫走的不算在充电）、电量够接单</summary>
     public static bool CanWork(StrategyVehicle v, double? soc, ChargingConfig charging) =>
-        v.State is VehicleState.Idle or VehicleState.Working && v.ActivePurpose != DispatchPurpose.Charging
-        && (v.Blocks & (VehicleBlock.ManualRequired | VehicleBlock.Frozen | VehicleBlock.DispatchUnknown)) == 0
-        && (!charging.Enabled || soc >= charging.ChargeThreshold);
+        Fit(v) && v.ActivePurpose != DispatchPurpose.Charging && (!charging.Enabled || soc >= charging.ChargeThreshold);
+
+    private static bool Fit(StrategyVehicle v) =>
+        v.State is VehicleState.Idle or VehicleState.Working && (v.Blocks & (VehicleBlock.ManualRequired | VehicleBlock.Frozen | VehicleBlock.DispatchUnknown)) == 0;
+
+    /// <summary>这一层有没有车，保留层用：能干活的，加上在这一层充电的（充着电也还在这一层，不用再调一台来）；正在过来的算要去的那一层。except = 不算这些车</summary>
+    public static bool Staffed(StrategySnapshot snap, int layer, ChargingConfig charging, IReadOnlySet<int>? except = null) =>
+        snap.Vehicles.Any(v => except?.Contains(v.RmsId) != true && FinalLayer(v) == layer
+            && (Fit(v) && v.ActivePurpose == DispatchPurpose.Charging || CanWork(v, EnergyEstimator.Of(v, snap, charging).SocPercent, charging)));
 
     /// <summary>全场能干活的车</summary>
     public static List<StrategyVehicle> Able(StrategySnapshot snap, ChargingConfig charging) =>

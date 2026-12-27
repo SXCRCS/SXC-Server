@@ -11,8 +11,8 @@ using System.Threading.Tasks;
 namespace Kean.Domain.Device.CommandHandlers
 {
     /// <summary>
-    /// shk：任务中心对换层指令组的"完成 / 删除"（2026-12-18 换层重构，用户确认）：结束换层、给提升机解锁统一用"完成指令组"或"删除指令组"
-    /// shk：（对"车出提升机"点"完成指令"也一样），都转内核结束换层：车没停稳 / 在轿厢里由内核拒绝；通过后内核已写出车完成 6、
+    /// shk：任务中心对换层指令组的"完成 / 删除"（2026-12-18 换层重构，用户确认）：结束换层统一用"完成指令组"或"删除指令组"
+    /// shk：（对"车出提升机"点"完成指令"也一样），都转内核结束换层：车好好的但没停稳 / 在轿厢里由内核拒绝；不写出车完成 6，提升机由 PLC 自己处理（用户 2026-12-26 定），
     /// shk：该车路线按失败结束（车交人工），这里再删整组行。不调 WMS 完成 / 取消（换层组不是 WMS 任务）。
     /// </summary>
     internal static class LiftChangeManual
@@ -29,7 +29,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
             if (!wholeGroup && !(complete && instruction.Type == InstructionType.ElevatorCarExit))
             {
-                await Reject("换层指令只能整组完成 / 删除（或对“车出提升机”点完成指令），用来结束换层、给提升机解锁");
+                await Reject("换层指令只能整组完成 / 删除（或对“车出提升机”点完成指令），用来结束换层");
                 return;
             }
             if (!LiftChangeRows.TryParse(instruction, out var rmsId, out var liftId))

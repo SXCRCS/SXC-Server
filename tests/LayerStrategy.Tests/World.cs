@@ -24,18 +24,24 @@ static class World
 }
 
 /// <summary>固定耗时的试算：本层到取货点 30 秒，跨层 = 到梯 30 + 乘梯 10 + 5 × 层差 + 出梯到取货点 30；送货 60 秒。</summary>
-sealed class FakePlanner : ITrialPlanner
+class FakePlanner : ITrialPlanner
 {
     public static int Empty(int from, int to) => from == to ? 30 : 70 + 5 * Math.Abs(from - to);
     public TrialResult Plan(int rmsId, Pose from, PoseGoal goal, MotionContext ctx, int startTick, SearchLimit limit) => Trip(from, goal, startTick);
     public TrialResult StaticDuration(string modelId, double multiplier, Pose from, PoseGoal goal, MotionContext ctx, SearchLimit limit) => Trip(from, goal, 0);
     private static TrialResult Trip(Pose from, PoseGoal goal, int start) =>
         new(TrialStatus.Ok, Empty(from.Layer, goal.Layer), start + Empty(from.Layer, goal.Layer), new Pose(goal.Layer, goal.CellIdx, TravelAxis.Main), 1, 1);
-    public JobTrialResult PlanJob(JobTrialRequest r, SearchLimit limit)
+    public virtual JobTrialResult PlanJob(JobTrialRequest r, SearchLimit limit)
     {
         int t1 = Empty(r.From.Layer, r.Pickup.Layer);
         return new JobTrialResult(TrialStatus.Ok, r.StartTick + t1 + 60, new Pose(r.Dropoff.Layer, r.Dropoff.CellIdx, TravelAxis.Main), 1, 1);
     }
     public long? LowerBoundTicks(int rmsId, Pose from, PoseGoal goal, LoadState load) => Empty(from.Layer, goal.Layer);
     public long? JobLowerBoundTicks(JobTrialRequest r) => Empty(r.From.Layer, r.Pickup.Layer) + 60;
+}
+
+/// <summary>这几台车试算走不通，其余同 FakePlanner</summary>
+sealed class BadCarPlanner(int[] bad) : FakePlanner
+{
+    public override JobTrialResult PlanJob(JobTrialRequest r, SearchLimit limit) => base.PlanJob(r, limit) is var ok && bad.Contains(r.RmsId) ? ok with { Status = TrialStatus.Infeasible } : ok;
 }

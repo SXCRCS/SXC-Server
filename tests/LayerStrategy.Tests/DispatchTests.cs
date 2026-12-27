@@ -71,6 +71,25 @@ static class DispatchTests
         check(Call([.. idle, Hold(2), Hold(3)], [], [2], int.MaxValue) == "J0:1", "驮货车正在等的那一单，本层没有别的车能做：马上从别的层叫车");
         check(Call([.. idle, Hold(2), own with { RmsId = 3 }], [], [2], int.MaxValue) == "", "驮货车正在等的那一单，本层还有别的车在干活：先等那台车");
         check(Call([.. idle, own], [], [2], barred: [2]) == "J0:1", "本层的车被这张单排除了，做不了：马上从别的层叫车");
+        {
+            // 人工解绑过的单（原来是车 1，在第 1 层）：先给本层别的车，没有才给它。bad = 试算走不通的车；返回派给谁、没派的原因
+            string Unbound(StrategyVehicle[] cars, int[]? bad = null, int[]? lacking = null)
+            {
+                var cfg = StrategyConfig.Default();
+                cfg = cfg with { Layer = cfg.Layer with { AllowChangeLayer = true } };
+                var snap = World.Snap(t0, cars, [World.Job("J", 1, t0) with { Unbound = 1 }]) with { ShortLayers = (lacking ?? []).ToHashSet(), NoCarLayers = lacking?.ToHashSet() };
+                var got = new StrictOrderDispatchPolicy(cfg).Assign(snap, new BadCarPlanner(bad ?? []), snap.Budget);
+                return got.Assignments.Count > 0 ? $"车{got.Assignments[0].RmsId}" : got.Skipped[0].Reason.ToString();
+            }
+            StrategyVehicle first = World.Car(1, 1), second = World.Car(2, 1), busy2 = second with { State = VehicleState.Working, RouteId = "r", ActiveClaimJobId = "X" };
+            check(Unbound([first, second]) == "车2" && Unbound([first]) == "车1", "解绑过的单：本层有别的空车就派它，只有原来的车就派原来的");
+            check(Unbound([first, busy2]) == "Unbound", "解绑过的单：本层别的车在忙，等它");
+            check(Unbound([first, second], bad: [2]) == "车1" && Unbound([first, busy2, World.Car(3, 1)], bad: [3]) == "Unbound", "解绑过的单：别的空车走不通就派原来的车；还有一台在忙的，等它");
+            check(Unbound([first, second with { Blocks = VehicleBlock.Holding, ActiveClaimJobId = "H" }]) == "车1", "解绑过的单：别的车驮着货在等，不等它，派原来的车");
+            check(new[] { second with { State = VehicleState.Fault }, second with { State = VehicleState.Offline }, second with { Blocks = VehicleBlock.ManualRequired }, busy2 with { ActivePurpose = DispatchPurpose.Charging }, busy2 with { HeadingLayers = [2] }, busy2 with { Pose = World.Car(2, 2).Pose, HeadingLayers = [1] } }
+                .All(x => Unbound([first, x]) == "车1"), "解绑过的单：别的车故障、离线、待人工、在充电、要换走、还没换过来，都不等，派原来的车");
+            check(Unbound([first, World.Car(5, 2), World.Car(6, 2)], lacking: [1]) == "车1" && Unbound([first, busy2, World.Car(5, 2), World.Car(6, 2)], lacking: [1]) == "Unbound", "解绑过的单：不因为避开原来的车就从别的层叫车");
+        }
         check(Call(idle, [2, 3], [2, 3]) == "J0:1,J1:1", "两个没车的层都有单，第 1 层没单：两台都可以走");
         check(Call([World.Car(1, 1), World.Car(2, 1), World.Car(3, 1)], [2], [2, 2]) == "J0:1", "没车的层有两张单：先过去一台，后一张等它，不会一下叫两台");
         // 都有单时从忙的层匀车：第 1 层两台车，一台在忙、一台空着，手上还有单

@@ -8,12 +8,13 @@ using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Threading.Tasks;
 
 namespace Kean.Infrastructure.Repository
 {
     /// <summary>
-    /// 调度内核运行态仓库（site_runtime / tick_epoch / vehicle_runtime / route / route_step / vehicle_intent / lease / kernel_operation）
+    /// 调度内核运行态仓库（site_runtime / tick_epoch / vehicle_runtime / route / route_step / vehicle_intent / lease）
     /// </summary>
     public class KernelRuntimeRepository(
         IMapper mapper,     // 模型映射
@@ -21,10 +22,14 @@ namespace Kean.Infrastructure.Repository
         ILogger<KernelRuntimeRepository> logger
     ) : Domain.Kernel.Repositories.IKernelRuntimeRepository
     {
-        public async Task<SiteRuntimeModel> GetSiteRuntimeForUpdateAsync(string siteId, bool holdLock = false)
+        // 之后每条 SQL 最多跑这么多秒，到点报错、事务回滚，锁随之放开
+        public void SetCommandTimeout(int seconds) => database.CommandTimeout = seconds;
+
+        // 平时写库只核对写权令牌，用共享锁，各台车互不等；接管写权时才独占，等在途的写都结束
+        public async Task<SiteRuntimeModel> GetSiteRuntimeAsync(string siteId, bool forUpdate = false)
         {
             var row = await database.From<site_runtime>()
-                .Lock(holdLock ? Lock.UHoldLock : Lock.Ulock)
+                .Lock(forUpdate ? Lock.UHoldLock : Lock.Slock)
                 .Where(s => s.site_id == siteId)
                 .Single()
                 .ConfigureAwait(false);
@@ -78,7 +83,12 @@ namespace Kean.Infrastructure.Repository
 
         public async Task DeleteOrphanRoutesAsync(string siteId)
         {
-            var used = await UsedRoutesAsync(siteId).ConfigureAwait(false);
+            // 锁住车辆行，删路线期间不会又被引用（只在接管写权时做）
+            var used = RoutesOf(await database.From<vehicle_runtime>()
+                .Lock(Lock.Ulock)
+                .Where(v => v.site_id == siteId)
+                .Select()
+                .ConfigureAwait(false));
             var routes = await database.From<route>()
                 .Where(r => r.site_id == siteId)
                 .Select()
@@ -91,40 +101,46 @@ namespace Kean.Infrastructure.Repository
             await DeleteRoutesAsync(siteId, orphans).ConfigureAwait(false);
         }
 
-        /// <summary>车正在走的和残留的路线。锁住车辆行，删路线期间不会又被引用</summary>
-        private async Task<HashSet<string>> UsedRoutesAsync(string siteId) => RoutesOf(await database.From<vehicle_runtime>()
-            .Lock(Lock.Ulock)
-            .Where(v => v.site_id == siteId)
-            .Select()
-            .ConfigureAwait(false));
+        public async Task ClearForNewMapAsync(string siteId)
+        {
+            // 作业要留在历史表里：同一张业务单重新入池时，认领版本从历史接着往上加，不会和以前的设备任务对上号
+            var jobs = (await database.From<kernel_job>().Where(j => j.site_id == siteId).Select().ConfigureAwait(false)).ToList();
+            if (jobs.Count > 0)
+            {
+                await database.From<kernel_job_his>().AddRange(mapper.Map<List<kernel_job_his>>(jobs)).ConfigureAwait(false);
+                await database.From<kernel_job>().Where(j => j.site_id == siteId).Delete().ConfigureAwait(false);
+            }
+            await database.From<device_task>().Where(t => t.site_id == siteId).Delete().ConfigureAwait(false);
+            await database.From<move_request>().Where(m => m.site_id == siteId).Delete().ConfigureAwait(false);
+            await database.From<claim_fence>().Where(f => f.site_id == siteId).Delete().ConfigureAwait(false);
+            await database.From<lease>().Where(l => l.site_id == siteId).Delete().ConfigureAwait(false);
+            await database.From<vehicle_intent>().Where(i => i.site_id == siteId).Delete().ConfigureAwait(false);
+            await database.From<route_step>().Where(s => s.site_id == siteId).Delete().ConfigureAwait(false);
+            await database.From<route>().Where(r => r.site_id == siteId).Delete().ConfigureAwait(false);
+            await database.From<vehicle_occupancy>().Where(o => o.site_id == siteId).Delete().ConfigureAwait(false);
+            await database.From<evasion_stat>().Where(e => e.site_id == siteId).Delete().ConfigureAwait(false);
+            int vehicles = await database.From<vehicle_runtime>().Where(v => v.site_id == siteId).Delete().ConfigureAwait(false);
+            logger.LogInformation("换了地图，旧格号的运行记录已清：车 {Vehicles} 台，作业 {Jobs} 个迁入历史", vehicles, jobs.Count);
+        }
 
         private static HashSet<string> RoutesOf(IEnumerable<vehicle_runtime> vehicles) =>
             vehicles.SelectMany(v => new[] { v.current_route_id, v.residual_route_id }).Where(id => !string.IsNullOrEmpty(id)).ToHashSet(StringComparer.Ordinal);
 
-        private async Task DeleteRoutesAsync(string siteId, List<string> ids)
+        public async Task DeleteRoutesAsync(string siteId, List<string> ids)
         {
-            if (ids.Count == 0) return;
-            await database.From<route_step>().Where(st => st.site_id == siteId && ids.Contains(st.route_id)).Delete().ConfigureAwait(false);
-            await database.From<route>().Where(r => r.site_id == siteId && ids.Contains(r.route_id)).Delete().ConfigureAwait(false);
+            foreach (string id in ids)   // 一条一条删，只锁自己的行；一次删一批，表小时会整表扫、等别的车的锁
+            {
+                await database.From<route_step>().Where(st => st.site_id == siteId && st.route_id == id).Delete().ConfigureAwait(false);
+                await database.From<route>().Where(r => r.site_id == siteId && r.route_id == id).Delete().ConfigureAwait(false);
+            }
         }
 
-        public async Task<VehicleRuntimeModel> GetVehicleForUpdateAsync(string siteId, int rmsId)
+        public async Task<bool> VehicleExistsAsync(string siteId, int rmsId)
         {
-            var row = await database.From<vehicle_runtime>()
-                .Lock(Lock.Ulock)
+            return await database.From<vehicle_runtime>()
                 .Where(v => v.site_id == siteId && v.rms_id == rmsId)
                 .Single()
-                .ConfigureAwait(false);
-            return mapper.Map<VehicleRuntimeModel>(row.AsUtc());
-        }
-
-        public async Task<VehicleRuntimeModel> GetVehicleAsync(string siteId, int rmsId)
-        {
-            var row = await database.From<vehicle_runtime>()
-                .Where(v => v.site_id == siteId && v.rms_id == rmsId)
-                .Single()
-                .ConfigureAwait(false);
-            return mapper.Map<VehicleRuntimeModel>(row.AsUtc());
+                .ConfigureAwait(false) != null;
         }
 
         public async Task InsertVehicleAsync(VehicleRuntimeModel model)
@@ -134,17 +150,25 @@ namespace Kean.Infrastructure.Repository
                 .ConfigureAwait(false);
         }
 
-        public async Task UpdateVehicleAsync(VehicleRuntimeModel model)
+        private static readonly PropertyInfo[] VehicleColumns = typeof(vehicle_runtime).GetProperties().Where(p => p.GetCustomAttribute<IdentifierAttribute>() == null).ToArray();
+
+        public async Task<bool> TryUpdateVehicleAsync(VehicleRuntimeModel model)
         {
-            await database.From<vehicle_runtime>()
-                .Update(mapper.Map<vehicle_runtime>(model))
-                .ConfigureAwait(false);
+            var row = mapper.Map<vehicle_runtime>(model);
+            string site = row.site_id;
+            int rms = row.rms_id;
+            long version = row.version;
+            var values = new Parameters();   // 按实体更新会把前面的 Where 丢掉，条件更新只能传参数
+            foreach (var column in VehicleColumns) values.Add(column.Name, column.GetValue(row));
+            return await database.From<vehicle_runtime>()
+                .Where(v => v.site_id == site && v.rms_id == rms && v.version < version)
+                .Update(values)
+                .ConfigureAwait(false) == 1;
         }
 
-        public async Task<bool> RouteExistsForUpdateAsync(string siteId, string routeId)
+        public async Task<bool> RouteExistsAsync(string siteId, string routeId)
         {
             var row = await database.From<route>()
-                .Lock(Lock.UHoldLock)
                 .Where(r => r.site_id == siteId && r.route_id == routeId)
                 .Single()
                 .ConfigureAwait(false);
@@ -160,10 +184,10 @@ namespace Kean.Infrastructure.Repository
             }
         }
 
-        public async Task<VehicleIntentModel> GetActiveIntentForUpdateAsync(string siteId, int rmsId, string intentKind)
+        // 查找时可能扫过别的车的行：写库时要放在最前面读，先写了再读，两台车会互相等
+        public async Task<VehicleIntentModel> GetActiveIntentAsync(string siteId, int rmsId, string intentKind)
         {
             var row = await database.From<vehicle_intent>()
-                .Lock(Lock.Ulock)
                 .Where(i => i.site_id == siteId && i.rms_id == rmsId && i.intent_kind == intentKind && i.state == "Active")
                 .Single()
                 .ConfigureAwait(false);
@@ -182,35 +206,6 @@ namespace Kean.Infrastructure.Repository
         {
             await database.From<vehicle_intent>()
                 .Add(mapper.Map<vehicle_intent>(model))
-                .ConfigureAwait(false);
-        }
-
-        public async Task DeleteUnreferencedRoutesAsync(string siteId, IReadOnlyList<string> candidateRouteIds)
-        {
-            if (candidateRouteIds.Count == 0) return;
-
-            var used = await UsedRoutesAsync(siteId).ConfigureAwait(false);
-            var drop = candidateRouteIds
-                .Where(id => !string.IsNullOrEmpty(id))
-                .Distinct(StringComparer.Ordinal)
-                .Where(id => !used.Contains(id))
-                .ToList();
-            await DeleteRoutesAsync(siteId, drop).ConfigureAwait(false);
-        }
-
-        public async Task<KernelOperationModel> GetOperationAsync(string siteId, Guid operationId)
-        {
-            var row = await database.From<kernel_operation>()
-                .Where(o => o.site_id == siteId && o.operation_id == operationId)
-                .Single()
-                .ConfigureAwait(false);
-            return mapper.Map<KernelOperationModel>(row.AsUtc());
-        }
-
-        public async Task InsertOperationAsync(KernelOperationModel model)
-        {
-            await database.From<kernel_operation>()
-                .Add(mapper.Map<kernel_operation>(model))
                 .ConfigureAwait(false);
         }
 
@@ -247,25 +242,22 @@ namespace Kean.Infrastructure.Repository
         }
 
         /// <summary>
-        /// 结束后的行不会再变，先不加锁挑出一批；删之前先锁场地行，和内核写库（CheckFence）同一个顺序，只排队、不死锁。
+        /// 结束后的行不会再变，先把三张表的都挑出来，再按主键删；不锁场地行，内核写库不用等它。
         /// </summary>
         public async Task<int> DeleteFinishedAsync(string siteId, DateTime beforeUtc, int batch)
         {
             var operations = (await database.From<kernel_operation>()
-                .Lock(Lock.NoLock)
                 .Where(o => o.site_id == siteId && o.at_utc < beforeUtc)
                 .Take(batch)
                 .Select()
                 .ConfigureAwait(false)).Select(o => o.operation_id).ToList();
             var intents = (await database.From<vehicle_intent>()
-                .Lock(Lock.NoLock)
                 .Where(i => i.site_id == siteId && i.state != "Active" && i.updated_at_utc < beforeUtc)
                 .Take(batch)
                 .Select()
                 .ConfigureAwait(false)).Select(i => i.intent_id).ToList();
             byte released = (byte)LeaseStatus.Released;
             var leases = (await database.From<lease>()
-                .Lock(Lock.NoLock)
                 .Where(l => l.site_id == siteId && l.status == released && l.updated_at_utc < beforeUtc)
                 .Take(batch)
                 .Select()
@@ -273,7 +265,6 @@ namespace Kean.Infrastructure.Repository
             int most = Math.Max(operations.Count, Math.Max(intents.Count, leases.Count));
             if (most == 0) return 0;
 
-            await GetSiteRuntimeForUpdateAsync(siteId).ConfigureAwait(false);
             if (operations.Count > 0)
                 await database.From<kernel_operation>().Where(o => o.site_id == siteId && operations.Contains(o.operation_id)).Delete().ConfigureAwait(false);
             if (intents.Count > 0)
@@ -283,13 +274,51 @@ namespace Kean.Infrastructure.Repository
             return most;
         }
 
+        /// <summary>
+        /// 挑出一批，再按主键删，不挡归档。作业、行走请求、消息按最后更新时间算，审计按发生时间，设备任务按创建时间（只有这一列有索引）。
+        /// </summary>
+        public async Task<int> DeleteHistoryAsync(KernelHistory table, string siteId, DateTime beforeUtc, int batch)
+        {
+            switch (table)
+            {
+                case KernelHistory.Audit:
+                    var audits = (await database.From<kernel_audit_his>()
+                        .Where(a => a.site_id == siteId && a.at_utc < beforeUtc)
+                        .Take(batch).Select(a => new { a.audit_id }).ConfigureAwait(false)).Select(a => (Guid)a.audit_id).ToList();
+                    return audits.Count == 0 ? 0 : await database.From<kernel_audit_his>().Where(a => audits.Contains(a.audit_id)).Delete().ConfigureAwait(false);
+                case KernelHistory.Outbox:
+                    var messages = (await database.From<outbox_msg_his>()
+                        .Where(o => o.site_id == siteId && o.updated_at_utc < beforeUtc)
+                        .Take(batch).Select(o => new { o.outbox_id }).ConfigureAwait(false)).Select(o => (Guid)o.outbox_id).ToList();
+                    return messages.Count == 0 ? 0 : await database.From<outbox_msg_his>().Where(o => messages.Contains(o.outbox_id)).Delete().ConfigureAwait(false);
+                case KernelHistory.DeviceTask:
+                    var tasks = (await database.From<device_task_his>()
+                        .Where(t => t.site_id == siteId && t.created_at_utc < beforeUtc)
+                        .Take(batch).Select(t => new { t.task_id }).ConfigureAwait(false)).Select(t => (long)t.task_id).ToList();
+                    return tasks.Count == 0 ? 0 : await database.From<device_task_his>().Where(t => tasks.Contains(t.task_id)).Delete().ConfigureAwait(false);
+                case KernelHistory.MoveRequest:
+                    var moves = (await database.From<move_request_his>()
+                        .Where(m => m.site_id == siteId && m.updated_at_utc < beforeUtc)
+                        .Take(batch).Select(m => new { m.request_id }).ConfigureAwait(false)).Select(m => (string)m.request_id).ToList();
+                    return moves.Count == 0 ? 0 : await database.From<move_request_his>().Where(m => m.site_id == siteId && moves.Contains(m.request_id)).Delete().ConfigureAwait(false);
+                case KernelHistory.Job:
+                    var jobs = (await database.From<kernel_job_his>()
+                        .Where(j => j.site_id == siteId && j.updated_at_utc < beforeUtc)
+                        .Take(batch).Select(j => new { j.job_id }).ConfigureAwait(false)).Select(j => (string)j.job_id).Distinct().ToList();
+                    // 任务号会再用：同一个作业号近期的那几行不删
+                    return jobs.Count == 0 ? 0 : await database.From<kernel_job_his>().Where(j => j.site_id == siteId && jobs.Contains(j.job_id) && j.updated_at_utc < beforeUtc).Delete().ConfigureAwait(false);
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(table), table, null);
+            }
+        }
+
         /// <summary>写行走请求；库里的版本不小于这次的（晚到的旧写）就不写，返回是否写了</summary>
         public async Task<bool> UpsertMoveRequestAsync(MoveRequestModel model)
         {
             string site = model.site_id;
             string id = model.request_id;
             var cur = await database.From<move_request>()
-                .Lock(Lock.UHoldLock)
+                .Lock(Lock.Ulock)   // 不锁空档，别的车插新请求不用等；同一请求的写在内核里排队，不会重复插
                 .Where(m => m.site_id == site && m.request_id == id)
                 .Single()
                 .ConfigureAwait(false);
@@ -313,7 +342,7 @@ namespace Kean.Infrastructure.Repository
             string job = model.job_id;
             long claim = model.claim_version;
             var cur = await database.From<claim_fence>()
-                .Lock(Lock.UHoldLock)
+                .Lock(Lock.Ulock)   // 同上，不锁空档
                 .Where(f => f.site_id == site && f.job_id == job && f.claim_version == claim)
                 .Single()
                 .ConfigureAwait(false);
@@ -350,11 +379,6 @@ namespace Kean.Infrastructure.Repository
                     .ConfigureAwait(false));
             }
             return mapper.Map<List<MoveRequestModel>>(rows);
-        }
-
-        public Task<long> NextRouteSeqAsync()
-        {
-            return database.NextSequenceAsync("kernel_route_seq");
         }
 
         public Task<long> NextRouteSeqRangeAsync(int count)

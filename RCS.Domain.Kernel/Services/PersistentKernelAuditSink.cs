@@ -35,10 +35,17 @@ namespace Kean.Domain.Kernel.Services
         /// <summary>全局格 → 格码（会话组装时给）</summary>
         public Func<int, string?>? CodeOf { get; set; }
 
-        public Task ClearAlarmsAsync(int? rmsId, AlarmKind? kind, DateTime utc) =>
-            uow.Execute(repo => repo.ClearAlarmsAsync(_site, rmsId, kind?.ToString(), utc));
+        /// <summary>和内核别的写库同一个上限：许可推送排在同一条通道里，这里卡住会拖住它</summary>
+        private Task WriteAsync(Func<IKernelAuditRepository, Task> work, bool replayable = false) => uow.Execute(repo =>
+        {
+            repo.SetCommandTimeout((int)Math.Ceiling(Math.Max(0, options.StoreTimeoutMs) / 1000.0));
+            return work(repo);
+        }, replayable);
 
-        public Task WriteAuditAsync(KernelAuditEvent e) => uow.Execute(async repo =>
+        public Task ClearAlarmsAsync(int? rmsId, AlarmKind? kind, DateTime utc) =>
+            WriteAsync(repo => repo.ClearAlarmsAsync(_site, rmsId, kind?.ToString(), utc));
+
+        public Task WriteAuditAsync(KernelAuditEvent e) => WriteAsync(async repo =>
         {
             string kind = Trunc(e.GetType().Name, 32);
             long token = await repo.GetFencingTokenAsync(_site).ConfigureAwait(false);
@@ -62,7 +69,7 @@ namespace Kean.Domain.Kernel.Services
         public static Guid AuditOperationId(string site, long token, long seq) =>
             new(Sha256($"audit|{site}|{token}|{seq}").AsSpan(0, 16));
 
-        public Task WriteAlarmAsync(Alarm a) => uow.Execute(async repo =>
+        public Task WriteAlarmAsync(Alarm a) => WriteAsync(async repo =>
         {
             string msg = a.Message.Length > 500 ? a.Message[..500] : a.Message;
             await repo.InsertAlarmAsync(new VehicleAlarmModel

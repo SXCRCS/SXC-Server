@@ -26,10 +26,15 @@ namespace Kean.Application.Command.Interfaces
         Task ArchiveFinished(CancellationToken cancellationToken = default);
 
         /// <summary>
+        /// 永久删除超过 Kernel:HistoryKeepDays 天的内核历史（定时作业每天调用一次）；0 = 不清
+        /// </summary>
+        Task DeleteHistory(CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// shk：内核人工命令（action 取 Disable / Enable / Reset / CancelRoute / SelfRecover / QuarantineCell / ReleaseCell / RegisterPosition / RegisterAllPositions / Move / CancelJob / ClearOrphan / PauseDispatch / ResumeDispatch / ResendJob / UnbindJob / RebindJob / ChangeEnd / GoCharge / EndCharge）；
         /// shk：返回 (是否执行, 说明, 操作号, 失败通知)。只在内核 Active 时执行【迁移方案§2.3.12 E-4】
         /// </summary>
-        Task<(bool Done, string Message, Guid OperationId, Failure Failure)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId, bool? loaded = null);
+        Task<(bool Done, string Message, Guid OperationId, Failure Failure)> Manual(string action, int? vehicle, string cell, string jobId, int? backMm, bool immediate, string reason, string operatorId, bool? loaded = null, bool redispatch = false, int? layer = null);
 
         /// <summary>
         /// shk：内核状态（模式、链路是否在监听、车辆、活动作业、派车是否暂停、孤儿、最近告警、投影错误）【迁移方案§2.3.12 E-4】

@@ -40,13 +40,6 @@ namespace Kean.Infrastructure.Repository
 
         internal static List<kernel_job> AsUtc(this IEnumerable<kernel_job>? xs) => xs == null ? new List<kernel_job>() : xs.Select(x => x.AsUtc()!).ToList();
 
-        internal static kernel_operation? AsUtc(this kernel_operation? e)
-        {
-            if (e == null) return null;
-            e.at_utc = Utc(e.at_utc);
-            return e;
-        }
-
         internal static lease? AsUtc(this lease? e)
         {
             if (e == null) return null;

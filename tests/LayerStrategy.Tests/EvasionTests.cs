@@ -206,12 +206,12 @@ static partial class EvasionTests
         await using (var s = await Site.CreateAsync([]))
         {
             await s.AddAsync(1, At(4, 4));
-            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, Down[3][1], requestId: "IN");
-            await s.AddAsync(2, Down[3][2]);
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, Down[2][1], requestId: "IN");
+            await s.AddAsync(2, Down[2][2]);
             await s.PlanAsync([], [], pinned: [2]);   // 先不许内核叫它让，等口上的车到了再给它下单
-            await s.UntilAsync(() => s.Cell(1) == Down[3][0], 30);
-            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, Down[3][4], requestId: "DEEPER");
-            bool done = await s.UntilAsync(() => s.Cell(1) == Down[3][1] && s.Cell(2) == Down[3][4], 20);
+            await s.UntilAsync(() => s.Cell(1) == Down[2][0], 30);
+            await s.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, Down[2][4], requestId: "DEEPER");
+            bool done = await s.UntilAsync(() => s.Cell(1) == Down[2][1] && s.Cell(2) == Down[2][4], 20);
             var alarms = (await s.Runtime.QueryAsync()).Alarms;
             int cycles = alarms.Count(a => a.Message.Contains("检测到等待环"));
             check(done && s.Evaded.Count == 0 && cycles == 0,
@@ -291,8 +291,9 @@ static partial class EvasionTests
         var runs = await Task.WhenAll(Enumerable.Range(1, 6).Select(seed => RandomRunAsync(seed, cars: 3, ticks: 600)));
         check(runs.All(r => r.Stuck == 0), $"随机跑 6 组：没有车卡住（到终点 {string.Join("、", runs.Select(r => r.Arrived))} 次）");
         check(runs.All(r => r.MostEvades <= 4), $"随机跑 6 组：一趟路最多让 {runs.Max(r => r.MostEvades)} 次，不来回折腾");
-        var crowded = await Task.WhenAll(new[] { (6, 4), (48, 4), (56, 5), (115, 5) }.Select(x => RandomRunAsync(x.Item1, x.Item2, ticks: 600)));
-        check(crowded.All(r => r.Stuck == 0), $"一层 4、5 台车随机跑：没有车卡住（卡住 {string.Join("、", crowded.Select(r => r.Stuck))} 台，到终点 {string.Join("、", crowded.Select(r => r.Arrived))} 次）");
+        // 后 4 组：两台都在挨着的层间线里、计划互相穿插；让路两次时排着的新请求
+        var crowded = await Task.WhenAll(new[] { (6, 4), (48, 4), (56, 5), (115, 5), (627, 5), (313, 6), (705, 6), (307, 6) }.Select(x => RandomRunAsync(x.Item1, x.Item2, ticks: 600)));
+        check(crowded.All(r => r.Stuck == 0), $"一层 4~6 台车随机跑：没有车卡住（卡住 {string.Join("、", crowded.Select(r => r.Stuck))} 台，到终点 {string.Join("、", crowded.Select(r => r.Arrived))} 次）");
     }
 
     /// <summary>每台车到了就随机换个地方去。Stuck = 最后 200 拍没到过任何终点的车；MostEvades = 一趟路里让过最多几次</summary>
@@ -853,6 +854,7 @@ static partial class EvasionTests
             var (store, co) = s.StartDispatch(null, [(Line[0], Line[1])]);
             await s.RunAsync(() => false, 65);
             await co.StopAsync();
+            await co.StatsWritten;
             var rows = await store.LoadEvasionStatsAsync(new DateTime(2026, 12, 20));
             check(rows.Sum(r => r.Stat.Evades) >= 1 && rows.All(r => !r.OneWay), "避让统计：每分钟写进作业库");
             check(co.AlarmsSnapshot().Any(a => a.Contains("软单向") && a.Contains("不能启用")), "软单向配置：路段不是两头都通的直轨道时不启用，并提示");
@@ -905,6 +907,7 @@ static partial class EvasionTests
             await store.AddEvasionStatsAsync(today, [.. Enumerable.Range(1, 3).Select(i => new SegmentDay(today.AddDays(-i), hot, false))]);
             await s.RunAsync(() => false, 3);
             await co.StopAsync();
+            await co.StatsWritten;
             var advice = (await store.LoadEvasionStatsAsync(today)).Where(r => r.Advice is not null).ToList();
             check(advice is [{ Advice: var text }] && text == $"reserve:Cell{Down[3][0]}" && co.AlarmsSnapshot().Any(a => a.Contains("预留货位")), $"预留货位：每天耽误多、又没有空位可退，建议旁边最近的通道口（{string.Join("，", advice)}）");
         }
@@ -960,26 +963,33 @@ static partial class EvasionTests
         await t.AddAsync(2, Line[1]);
         await t.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 2, At(0, 4), requestId: "OUT");
         bool ok = await t.UntilAsync(() => t.Cell(1) == Line[0] && t.Cell(2) == At(0, 4));
-        // 同一条通道里头停着空车（如充满了要离桩），来车要去它旁边的格，堵在口上：来车去不了、它也出不来
-        foreach (bool queued in new[] { false, true })
+        // 同一条通道里头停着空车（如充满了要离桩），来车被人停在口上，要去它旁边的格：来车去不了、它也出不来
+        await using (var c = await Site.CreateAsync(Storage))
         {
-            await using var c = await Site.CreateAsync(Storage);
-            if (queued) await c.AddAsync(2, Line[0]);   // 车 1 一开始就算不出路线，停在口上排队
-            await c.AddAsync(1, queued ? At(7, 4) : At(0, 4));
+            await c.AddAsync(2, Line[0]);   // 车 1 一开始就算不出路线，停在口上排队
+            await c.AddAsync(1, At(7, 4));
             await c.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, Line[1], requestId: "IN");
-            if (!queued) await c.AddAsync(2, Line[0]);  // 车 1 有路线，走到口上才停下
             int? exit = null;
-            bool blocked = await c.UntilAsync(() => c.Cell(1) == At(7, 4), 30) && await c.Runtime.PickParkingAsync(2, null, null) is null;
+            bool blocked = await c.Runtime.PickParkingAsync(2, null, null) is null;
             await c.UntilAsync(() => exit is not null, each: async () => exit = await c.Runtime.PickParkingAsync(2, null, null));
-            check(blocked && c.Evaded.SetEquals([1]) && exit is int, $"里头的空车被{(queued ? "排队的" : "有路线的")}车堵着出不来：口上的车先退开（到 {c.Cell(1)}），它就能走了（{exit}）");
+            check(blocked && c.Evaded.SetEquals([1]) && exit is int, $"里头的空车被停在口上的车堵着出不来：口上的车先退开（到 {c.Cell(1)}），它就能走了（{exit}）");
+        }
+        // 来车自己开过来的：口对着的格不能停，在旁边就停下，从那里退开
+        await using (var c = await Site.CreateAsync(Storage))
+        {
+            await c.AddAsync(1, At(0, 4));
+            await c.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, Line[1], requestId: "IN");
+            await c.AddAsync(2, Line[0]);
+            int? exit = null;
+            await c.UntilAsync(() => exit is not null && c.Evaded.Count > 0, 40, async () => exit = await c.Runtime.PickParkingAsync(2, null, null));
+            check(c.EvadedFrom.SetEquals([At(4, 4)]) && exit is int, $"里头的空车被有路线的车堵着出不来：来车不停在口上，从旁边（{string.Join("、", c.EvadedFrom)}）先退开，它就能走了（{exit}）");
         }
         await using (var h = await Site.CreateAsync(Storage.Except([Down[3][0], Down[3][1], Down[2][0], Down[2][1]])))
         {
-            await h.AddAsync(1, At(1, 4));
-            await h.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, Line[0], requestId: "IN");
             await h.AddAsync(2, Line[1]);
             await h.LoadAsync(2);
-            await h.UntilAsync(() => h.Cell(1) == At(7, 4), 30);
+            await h.AddAsync(1, At(7, 4));   // 人停在口上的
+            await h.Runtime.SubmitMoveAsync(MoveAdmission.Manual, 1, Line[0], requestId: "IN");
             check(await h.Runtime.PickParkingAsync(2, null, null) is null, "驮着货在层间线里等的车：口上堵着车，出不去");
             int? to = null;
             await h.UntilAsync(() => to is not null, each: async () => to = await h.Runtime.PickParkingAsync(2, null, null));
@@ -1443,7 +1453,7 @@ static partial class EvasionTests
             check(Low(state, blocks) is { ChargerCode: "C2", Level: ChargingLevel.MustCharge }, $"换桩：桩上的车自己走不了（{state} {blocks}），低电量的车不等它，去别的层充");
     }
 
-    private sealed class Site : IAsyncDisposable
+    private sealed partial class Site : IAsyncDisposable
     {
         public SiteRuntime Runtime = null!;
         private readonly TestVehicles _cars = new();
@@ -1475,8 +1485,29 @@ static partial class EvasionTests
                 Lanes: [new Lane(21, 1, Line, TravelAxis.Cross), new Lane(22, 1, Line2, TravelAxis.Cross), .. Up.Select((x, i) => new Lane(i + 1, 1, x, TravelAxis.Cross, DeadEnd: true)), .. Down.Select((x, i) => new Lane(i + 11, 1, even && i == 0 ? x[..4] : x, TravelAxis.Cross, DeadEnd: !through || i == 3))]);
             var s = new Site { _map = map, _charger = charger, _db = store };
             s.Runtime = new SiteRuntime(map, [new FourWayModelAdapter("m"), BadModel.Wrap(new FourWayModelAdapter("bad"), () => s.ModelBroken)], s._cars, s._cars, s._clock, store);
+            s.Runtime.PermitAvailable += s._cars.Told;
             await s.Runtime.SetInitialGoodsStateAsync(goods);
             return s;
+        }
+
+        /// <summary>车手上的路线里已经告诉它能走、还没走完的格，第一格是脚下</summary>
+        public IReadOnlyList<int> ToldCells(int id) => _cars.ToldCells(id) is { Count: > 0 } cells ? cells : [Cell(id)];
+        public int? LaneIdOf(int cell) => _map.Lanes!.FirstOrDefault(l => l.Cells.Contains(cell))?.LaneId;
+        /// <summary>当作这时断电：另起一个内核，只按库里现在的内容重建（原来的照常跑）</summary>
+        public async Task<SiteRuntime> RebuildAsync(InMemoryKernelStore db)
+        {
+            var copy = new InMemoryKernelStore { RouteSeq = db.RouteSeq };
+            lock (db)
+            {
+                foreach (var x in db.Vehicles) copy.Vehicles.Add(x.Key, x.Value);
+                foreach (var x in db.Leases) copy.Leases.Add(x.Key, x.Value);
+                foreach (var x in db.RouteRows) copy.RouteRows.Add(x.Key, x.Value);
+                foreach (var x in db.MoveRequests) copy.MoveRequests.Add(x.Key, x.Value);
+            }
+            var cars = new TestVehicles();
+            var back = new SiteRuntime(_map, [new FourWayModelAdapter("m")], cars, cars, _clock, copy);
+            await back.RecoverAsync();
+            return back;
         }
 
         public Task PlanAsync(IEnumerable<int> active, IEnumerable<int> pending, IEnumerable<int>? reserved = null, IEnumerable<int>? pinned = null) =>
@@ -1498,6 +1529,8 @@ static partial class EvasionTests
 
         /// <summary>“bad”车型算耗时会抛错</summary>
         public bool ModelBroken;
+        /// <summary>车只走内核推送过的步（推送晚一点到，每次跑的先后不固定）；平时按内核里的放行直接走</summary>
+        public bool OnlyTold;
         /// <summary>内核一拍里抛出来的错，有几次（同正式宿主：记下来，下一拍照常）</summary>
         public int PumpErrors { get; private set; }
 
@@ -1534,6 +1567,7 @@ static partial class EvasionTests
             await Runtime.DisposeAsync();
             _cars.Forget();
             Runtime = new SiteRuntime(_map, [new FourWayModelAdapter("m")], _cars, _cars, _clock, _db);
+            Runtime.PermitAvailable += _cars.Told;
             await Runtime.SetInitialGoodsStateAsync(goods);
             await Runtime.RecoverAsync();
             foreach (var (id, pose) in at) { _cars.Here(id, pose); _cars.Idle(id, pose.CellIdx, _loaded.Contains(id)); }
@@ -1585,7 +1619,7 @@ static partial class EvasionTests
                         Visited.Add((id, step.CellIdx));
                         continue;
                     }
-                    if (v.ConfirmedStep < v.GrantedStep) { _cars.Report(v.RmsId, v.RouteId, route.Poses[v.ConfirmedStep + 1]); Visited.Add((v.RmsId, route.Poses[v.ConfirmedStep + 1].CellIdx)); }
+                    if (v.ConfirmedStep < (OnlyTold ? Math.Min(v.GrantedStep, _cars.ToldStep(id)) : v.GrantedStep)) { _cars.Report(v.RmsId, v.RouteId, route.Poses[v.ConfirmedStep + 1]); Visited.Add((v.RmsId, route.Poses[v.ConfirmedStep + 1].CellIdx)); }
                     else if (v.ConfirmedStep == route.LastStep) _cars.Finish(v.RmsId, route.RouteId, route.LastStep);
                     else if (v.CancelPending) _cars.Stop(v.RmsId, route.RouteId, v.ConfirmedStep);   // 取消：放行的走完就停下报位置
                     await LookAsync();   // 报完位置可能又放行了几格，换路线时旧路线要走到最新放行的那一格
@@ -1627,6 +1661,7 @@ static partial class EvasionTests
             if (refuse is not null) gateway = RefuseHook.Wrap(gateway, refuse);
             if (jams is not null) gateway = JamHook.Wrap(gateway, jams);
             if (broken is int bad) { gateway = BreakHook.Wrap(gateway, bad); _faulty = true; }
+            if (Wrap is not null) gateway = Wrap(gateway);
             _store = new InMemoryJobStore("s");
             _telemetry = new TelemetryStore();
             var cfg = StrategyConfig.Default(_map.ConfigVersion);
@@ -1634,7 +1669,7 @@ static partial class EvasionTests
             if (charging is not null) cfg = cfg with { Charging = charging with { MaxQueueLength = 0 } };
             var builder = new StrategySnapshotBuilder("s", Runtime, _map, () => cfg, _store, _telemetry, [], _charger is int c ? [new ChargerConfig("C1", 1, c, TravelAxis.Main)] : [], () => _clock.UtcNow);
             _co = new DispatchCoordinator("s", cfg, _map, new Dictionary<string, IVehicleAdapter> { ["m"] = new FourWayModelAdapter("m") }, _store, gateway, builder,
-                new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { OneWay = oneWay ?? [], TasksOfJob = TasksAsync };
+                new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { OneWay = oneWay ?? [], TasksOfJob = TasksAsync, CheckStations = Stations is not null, LiftBlockedOf = r => BlockedLift?.Invoke(r) };
             return (_store, _co);
         }
 
@@ -1665,6 +1700,7 @@ static partial class EvasionTests
         {
             var ks = await Runtime.QueryAsync();
             foreach (var v in ks.Vehicles) _telemetry.Report(v.RmsId, Soc.GetValueOrDefault(v.RmsId, 80), _clock.UtcNow, _clock.UtcNow.Ticks);
+            if (Stations is { } state) _co.SetStations(_store.All().SelectMany(j => new[] { (j.JobId, false), (j.JobId, true) }).ToDictionary(x => x, _ => state), _co.StationStamp);
             try { await _co.TickAsync(ks.NowTick); await _co.CurrentRound; }
             catch (Exception) when (_faulty) { }   // 同正式宿主：记日志，下一拍照常
         });
@@ -1800,14 +1836,37 @@ sealed class TestVehicles : IVehicleCommandPort, IVehicleEventPort
     private readonly Dictionary<int, List<(Route Route, int At)>> _routes = [];   // 车 → 收到、还没走完的路线和走到第几步；最后一条是内核现在的，前面的先走到下一条的起点
     private List<(Route Route, int At)> RoutesOf(int id) { lock (_routes) return _routes.TryGetValue(id, out var l) ? l : _routes[id] = []; }
 
+    private readonly Dictionary<string, int> _told = [];   // 路线 → 告诉过车能走到第几步
+    public void Told(PermitPush p) { lock (_told) _told[p.RouteId] = Math.Max(_told.GetValueOrDefault(p.RouteId), p.GrantedToStep); }
+    private int ToldStep(string route) { lock (_told) return _told.GetValueOrDefault(route); }
+    /// <summary>手上最后一条路线，内核告诉过能走到第几步</summary>
+    public int ToldStep(int id) => RoutesOf(id) is [.., var last] ? ToldStep(last.Route.RouteId) : 0;
+    /// <summary>旧路线走到新路线的起点为止。路线可能走回头、两次经过那里：走到放行范围里的后一次</summary>
+    private int EndOf(Route old, int at, Route next)
+    {
+        var hits = Enumerable.Range(at, old.LastStep - at + 1).Where(s => old.Poses[s] == next.Poses[0]).ToList();
+        return hits.Count == 0 ? at : hits.LastOrDefault(s => s <= ToldStep(old.RouteId), hits[0]);
+    }
+    public IReadOnlyList<int> ToldCells(int id)
+    {
+        var cells = new List<int>();
+        var l = RoutesOf(id);
+        for (int i = 0; i < l.Count; i++)
+        {
+            var (r, at) = l[i];
+            int end = i == l.Count - 1 ? Math.Max(at, ToldStep(id)) : EndOf(r, at, l[i + 1].Route);
+            cells.AddRange(Enumerable.Range(at, end - at + 1).Select(s => r.Poses[s].CellIdx));
+        }
+        return [.. cells.Distinct()];
+    }
+
     /// <summary>还没走完的旧路线，下一步走到哪；没有返回 null</summary>
     public (string RouteId, Pose Step)? Behind(int id)
     {
         for (var l = RoutesOf(id); l.Count > 1; l.RemoveAt(0))
         {
             var (r, at) = l[0];
-            int end = Enumerable.Range(at, r.LastStep - at + 1).FirstOrDefault(s => r.Poses[s] == l[1].Route.Poses[0], at);
-            if (end > at) return (r.RouteId, r.Poses[at + 1]);
+            if (EndOf(r, at, l[1].Route) > at) return (r.RouteId, r.Poses[at + 1]);
         }
         return null;
     }

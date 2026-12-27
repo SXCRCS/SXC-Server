@@ -24,13 +24,19 @@ public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = n
         CarOffline = "vehicle.offline",      //   离线
         CarMaintenance = "vehicle.maintenance", // 停用（维护）
         CarManual = "vehicle.manual",        //   手上的单或车上的货在等人处理
+        NotReady = "vehicle.not_ready",      // 做这一单的车 RmsId 报着故障或在手动，指令先不发，好了自动接着做；只提示，不另外报警
+        Unbound = "vehicle.unbound",         // 刚和车 RmsId 人工解绑，本层还有别的车，等它忙完来做；只提示，不报警
         Traffic = "traffic.blocked",         // 路上被别的车挡住，等它让开；RmsId = 挡路的车
         TrafficQueue = "traffic.queued",     // 停着等路空出来（排队，或让完路等着回去），说不清是哪台车挡着
         NoWay = "traffic.no_way",            // 没有车挡着，就是没有路：格被隔离、有货挡着，或提升机、充电位停用；只提示，不报警
         Stalled = "traffic.stalled",         // 车有路可走却没往前走；只提示，不报警
+        Saving = "vehicle.saving",           // 车 RmsId 的数据一直没写进库（数据库慢或被锁住），写成前不给它放行；只提示
         LiftLeaving = "lift.leaving",        // 要取消，但车还在层间线或轿厢里，等它开出来再取消
+        LiftBusy = "lift.group_open",        // 要乘的提升机还有没完成的换层任务组（可能是残留的），完成或删除那一组以后才能再换层；只提示，不报警
         NoRoute = "route.none",              // 地图上没有路到终点，等人改终点
         PickupNoGoods = "pickup.no_goods",   // 取完货、托板升着，车的有货开关报无货：原地等人处理，报有货了自动出发；只提示，不报警
+        NotAtPickup = "pickup.not_at_start", // 车 RmsId 不在取货起点 Cell，取货指令先不发，等车回到起点；只提示，不报警
+        NotAtDropoff = "dropoff.not_at_end", // 车 RmsId 不在放货终点 Cell，放货指令先不发，等车回到终点；只提示，不报警
         PortGoods = "port.goods",            // 出口有货，等人取走
         PortLogic = "port.logic",            // 出口没货，但还有逻辑有货
         PortEmpty = "port.empty",            // 入口还没有货

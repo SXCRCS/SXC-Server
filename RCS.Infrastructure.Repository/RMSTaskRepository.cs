@@ -512,7 +512,9 @@ namespace Kean.Infrastructure.Repository
 
         public async Task<int> DeleteRmsTask(RMSTasks task)
         {
-            return await database.From<rms_tasks>().Where(p => p.Task_no == task.Task_no).Delete();
+            // 按主键删，只锁自己那一行；按任务号删，表小时会整表扫一遍，等别的单的锁
+            var ids = (await database.From<rms_tasks>().Where(p => p.Task_no == task.Task_no).Select(p => new { p.Task_id })).Select(p => (long)p.Task_id).ToList();
+            return ids.Count == 0 ? 0 : await database.From<rms_tasks>().Where(p => ids.Contains(p.Task_id)).Delete();
         }
 
         public async Task<int> DeleteRmsTaskByTaskNo(long taskNo)
@@ -591,7 +593,7 @@ namespace Kean.Infrastructure.Repository
                 entity.pallet_barcode = rMSTasks.pallet_barcode;
                 entity.status = rMSTasks.status;
                 entity.origin_pallet_barcode = rMSTasks.origin_pallet_barcode;
-                entity.deal_flag = rMSTasks.deal_flag;
+                entity.deal_flag = rMSTasks.deal_flag.ToString();
                 entity.task_level = rMSTasks.task_level;
                 entity.remark = rMSTasks.remark;
                 entity.task_kind = rMSTasks.task_kind;

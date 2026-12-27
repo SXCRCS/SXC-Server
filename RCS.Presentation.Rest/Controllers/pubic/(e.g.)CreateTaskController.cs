@@ -127,11 +127,11 @@ namespace Kean.Presentation.Rest.Controllers.Public
                 }
                 if (await _sdeviceCommandService.CheckTransport(start, end) is { } reason) return Reply(1, reason);
 
-                //判断下当前任务在当前任务列表中有么有  有就不在插入了
-                if ((await _interfaceService.Output("WCS", "GetByManageId", null, null, task.taskId, false)).Response is JObject) continue;
+                // 先占住单号再查有没有：先查后占的话，同一单同时推两次会建两张控制单
                 if (!_processing.TryAdd(task.taskId, true)) continue;
                 try
                 {
+                    if ((await _interfaceService.Output("WCS", "GetByManageId", null, null, task.taskId, false)).Response is JObject) continue;
                     object obj = new
                     {
                         taskId = task.taskId,

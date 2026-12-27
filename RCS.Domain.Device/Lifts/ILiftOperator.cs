@@ -27,7 +27,7 @@ namespace Kean.Domain.Device.Lifts
         /// <summary>shk：等出车：送车完成则头写 2 应答；再等出车门控（停在目标层 + .1 到位 + .3 允许出车）</summary>
         Task<LiftResult> WaitExitReadyAsync(string lift, int toLayer, int taskNo, CancellationToken ct = default);
 
-        /// <summary>shk：出车完成：只写字节 9 = 6（提升机解锁；也用于取消 / 结束换层）</summary>
+        /// <summary>shk：出车完成：只写字节 9 = 6（提升机解锁；人工取消、完成、删除不写）</summary>
         Task<LiftResult> ExitDoneAsync(string lift, CancellationToken ct = default);
 
         /// <summary>shk：只读一次 DB2 状态（重启后判断旧命令 PLC 收到没有）；读不到时 Result 失败、Status 为 null</summary>

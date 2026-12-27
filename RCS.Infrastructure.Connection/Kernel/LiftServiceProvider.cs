@@ -95,7 +95,7 @@ namespace Kean.Infrastructure.Connection.Kernel
         private static readonly SemaphoreSlim CreateGate = new(1, 1);
         private static int _lastNo = LiftChangeRows.TaskNoMin - 1;
 
-        public async Task<LiftTaskGroup> CreateAsync(int rmsId, int liftId, int fromLayer, int toLayer, CancellationToken ct = default)
+        public async Task<(LiftTaskGroup Group, string Busy)> CreateAsync(int rmsId, int liftId, int fromLayer, int toLayer, CancellationToken ct = default)
         {
             if (!devices.TryGetValue(liftId, out var device))
             {
@@ -107,10 +107,15 @@ namespace Kean.Infrastructure.Connection.Kernel
             await CreateGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                var group = await instructions.Execute(async repo =>
+                var (group, busy) = await instructions.Execute(async repo =>
                 {
-                    var used = (await repo.GetInstructions().ConfigureAwait(false))
-                        .Where(LiftChangeRows.Is).Select(i => i.Number).ToHashSet();
+                    var rows = (await repo.GetInstructions().ConfigureAwait(false)).Where(LiftChangeRows.Is).ToList();
+                    // shk：一台提升机一次只做一个换层：它的换层行只要还在（残留的、行不全的也算）就不建新组
+                    if (rows.FirstOrDefault(i => i.OriginalDevice == device) is { } open)
+                    {
+                        return ((LiftTaskGroup)null, $"组 {open.Task}，{(LiftChangeRows.TryParse(open, out var rms, out _) ? $"车 {rms}" : "车号读不出")}");
+                    }
+                    var used = rows.Select(i => i.Number).ToHashSet();
                     if (now0 != null) used.Add(now0.TaskNo);
                     int pickupNo = NextNo(used);
                     used.Add(pickupNo);
@@ -145,11 +150,15 @@ namespace Kean.Infrastructure.Connection.Kernel
                             remark = $"车{rmsId} 换层 {fromLayer}层→{toLayer}层",
                         }).ConfigureAwait(false);
                     }
-                    return created;
+                    return (created, (string)null);
                 }, cancellationToken: ct).ConfigureAwait(false);
+                if (group == null)
+                {
+                    return (null, busy);
+                }
                 logger.LogInformation(DomainParameter.LogEventId, "换层指令组 {Group}：车 {Rms}，提升机 {Device}，{From} 层 → {To} 层，取车任务号 {Pickup}，送车任务号 {Send}。",
                     group.Group, rmsId, device, fromLayer, toLayer, group.PickupTaskNo, group.SendTaskNo);
-                return group;
+                return (group, null);
             }
             finally
             {

@@ -9,6 +9,7 @@ using Kean.Domain.Kernel.Strategies.Execution;
 using Kean.Domain.Kernel.Strategies.Snapshot;
 using Kean.Domain.Kernel.Vehicles;
 using Kean.Domain.Kernel.Legacy;
+using Microsoft.Extensions.Configuration;
 namespace Kean.Domain.Kernel
 {
     /// <summary>
@@ -24,7 +25,7 @@ namespace Kean.Domain.Kernel
 
     /// <summary>
     /// 内核配置（对应 appsettings 的 Kernel 节，绑定在线 E 的宿主里做）
-    /// 只放宿主层参数；内核算法参数仍在 KernelConfig（地图 site_config 发布），生产统一取 KernelConfig.ForProduction
+    /// 内核算法参数在 KernelConfig 里，用代码里的缺省值加 KernelConfig.ForProduction，只有这里列出的几项能配；site_config 表里的内核参数、避让参数两列固定是 {}，没人读，改了不起作用
     /// </summary>
     /// <summary>
     /// Active 的充电策略配置（Kernel:Charging 节）：充电位取地图里的充电格（Kernel:Map:ChargerDicts，即旧字典 AllChargingPositions），桩名 = 格码、进桩方向 Cross；
@@ -113,6 +114,10 @@ namespace Kean.Domain.Kernel
         /// <summary>每层最多几台车：层号 → 台数，如 { "1": 3, "2": 2 }；没写的层按 DefaultMaxVehicles。派车、跨层充电、自动调车都不超过它，人工换层不受限</summary>
         public Dictionary<string, int> MaxVehicles { get; set; } = new();
 
+        /// <summary>保留层：层号列表，可以写多层，如 [1, 3]。这几层一直要有 1 台车：最后 1 台不会被别的层的单、自动调车、跨层充电叫走，没车了自动补 1 台；人工换层、移车不受限。
+        /// 写了就以它为准，[] = 没有保留层；不写 = 沿用旧字典 reservedVehicleLayer</summary>
+        public List<int>? ReservedLayers { get; set; }
+
         /// <summary>一层有单没车，连续这么久还没等到车，就从有 2 台以上车的层叫一台，不管那边忙不忙；不能小于 DebounceSeconds</summary>
         public int NoCarWaitSeconds { get; set; } = 600;
 
@@ -160,11 +165,11 @@ namespace Kean.Domain.Kernel
     /// </summary>
     public sealed class PortOptions
     {
-        /// <summary>派车去站台取货之前查；空 = 不查</summary>
-        public string PickCheck { get; set; } = "D;I";
+        /// <summary>派车去站台取货之前查：有货、空闲、允许四向车取货（4.2）；空 = 不查</summary>
+        public string PickCheck { get; set; } = "D;I;D.4.2";
 
-        /// <summary>车驮着货进站台口之前查；空 = 不查</summary>
-        public string DropCheck { get; set; } = "D-;I;L-";
+        /// <summary>车驮着货送去站台，出发之前和开进层间线之前各查一次：没货、空闲、没有逻辑有货、允许四向车放货（4.3）；空 = 不查</summary>
+        public string DropCheck { get; set; } = "D-;I;L-;D.4.3";
 
         /// <summary>每个出库口同时最多几台车在途（派车起算，放完为止），超出的单先不派；0 = 不限</summary>
         public int MaxOutboundPerPort { get; set; } = 2;
@@ -212,7 +217,7 @@ namespace Kean.Domain.Kernel
         /// <summary>设备端口限时（毫秒），写入 KernelConfig.DevicePortTimeoutMs</summary>
         public int DevicePortTimeoutMs { get; set; } = 2000;
 
-        /// <summary>落库限时（毫秒），写入 KernelConfig.StoreTimeoutMs</summary>
+        /// <summary>内核每条 SQL 限时（毫秒）：取写权、启动读库、写库、写审计和告警都按它，写入 KernelConfig.StoreTimeoutMs；0 = 不限</summary>
         public int StoreTimeoutMs { get; set; } = 5000;
 
         /// <summary>掉线自动恢复：true = 掉线、故障或重启后，车报空闲且停稳就按上报位置自动登记并恢复调度（人工转的维护除外）；写入 KernelConfig.AutoRecoverOnReconnect</summary>
@@ -223,6 +228,9 @@ namespace Kean.Domain.Kernel
 
         /// <summary>重启后全场最多等几拍再开始派车：没上报的车照旧占着自己的格，不拖住别的车；写入 KernelConfig.RecoveryTimeoutTicks，0 = 不等</summary>
         public int RecoveryTimeoutTicks { get; set; } = 2;
+
+        /// <summary>内核历史表（kernel_job_his、move_request_his、outbox_msg_his、kernel_audit_his、device_task_his）保留多少天，超过的每天清一次、永久删除；0 = 不清</summary>
+        public int HistoryKeepDays { get; set; } = 90;
 
         /// <summary>连续多少毫秒收不到车的心跳判离线（TCP 适配器用）</summary>
         public int VehicleOfflineMs { get; set; } = 3000;
@@ -261,5 +269,13 @@ namespace Kean.Domain.Kernel
 
         /// <summary>启动失败后的重试间隔（秒，0 = 不重试）；作用逻辑：开机时库 / 网络暂不可用不至于让内核永久不起，失败期间内核不挂载、旧系统不受影响</summary>
         public int StartRetrySec { get; set; } = 10;
+
+        /// <summary>绑定以后补一处：系统读配置时把 [] 当成没写，而保留层写 [] 是“没有保留层”、没写才沿用旧字典，要从原始配置（Kernel 节）里分清</summary>
+        public KernelOptions KeepEmptyList(IConfiguration kernel)
+        {
+            if (Layer.ReservedLayers is null && kernel.GetSection("Layer").GetChildren().Any(x => x.Key.Equals(nameof(LayerOptions.ReservedLayers), StringComparison.OrdinalIgnoreCase) && x.Value is null))
+                Layer.ReservedLayers = [];
+            return this;
+        }
     }
 }

@@ -20,11 +20,9 @@ namespace Kean.Domain.Kernel.Repositories
     {
         Task<List<BusinessTask>> ScanTasksAsync();
         Task<bool> TryBindJobAsync(long taskNo, string jobId, DateTime updateTime);
-        /// <summary>单事务批量条件绑定作业号（仅 job_id 为空的行写入），返回实际绑定成功的 TaskNo 集合</summary>
-        Task<HashSet<long>> BindJobsBatchAsync(IReadOnlyList<(long TaskNo, string JobId)> items, DateTime updateTime);
         Task UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime);
-        /// <summary>单事务批量进度回写（仅状态或车号实际变化的行更新，消除逐行 SELECT + N+1 事务）</summary>
-        Task UpdateProgressBatchAsync(IReadOnlyList<(long TaskNo, int Status, int RmsId)> items, DateTime updateTime);
+        /// <summary>业务行还在、还没写过开始时间</summary>
+        Task<bool> IsNotStartedAsync(long taskNo);
         /// <summary>条件写开始时间（仅 start_time 为空时写入），返回是否首次写入</summary>
         Task<bool> TryMarkStartedAsync(long taskNo, DateTime startTime);
         Task<CellBroadcastHint> UpdateCellsForPickupAsync(BusinessTask task);
@@ -32,12 +30,16 @@ namespace Kean.Domain.Kernel.Repositories
         /// <summary>只改普通货位的有货状态（人工取 / 放货）；货位不存在时抛异常</summary>
         Task<CellBroadcastHint> SetCellLoadedAsync(string cellCode, bool loaded);
         Task CompleteTaskAndAdvanceInstructionsAsync(BusinessTask task);
-        /// <summary>取消任务：归档后删行，并删除还没结束的指令组；返回是否删了指令组（删了才要通知 WMS 取消）</summary>
-        Task<bool> CancelTaskRecordsAsync(BusinessTask task);
+        /// <summary>任务所在的指令组还没结束，取消时要通知 WMS；已由人工删除 / 完成指令处理掉的不用</summary>
+        Task<bool> HasOpenGroupAsync(BusinessTask task);
+        /// <summary>取消任务：归档后删行，并删除还没结束的指令组</summary>
+        Task CancelTaskRecordsAsync(BusinessTask task);
         /// <summary>IO_CONTROL 里四向车还没做完的单（状态小于 12）</summary>
         Task<List<OpenControl>> GetOpenControlsAsync();
         Task UpdateRemarksAsync(IReadOnlyList<(long TaskNo, string Remark)> items);
-        /// <summary>改终点：rms_tasks 的终点格、巷道、层和 IO_CONTROL 的终点一起改</summary>
+        /// <summary>改终点：rms_tasks 的终点格、巷道、层</summary>
         Task ChangeEndAsync(BusinessTask task, string endCell);
+        /// <summary>改终点：IO_CONTROL 的终点</summary>
+        Task ChangeControlEndAsync(BusinessTask task, string endCell);
     }
 }

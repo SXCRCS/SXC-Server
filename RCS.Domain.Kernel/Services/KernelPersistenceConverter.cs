@@ -135,7 +135,6 @@ namespace Kean.Domain.Kernel.Services
                 last_device_utc = ob?.DeviceUtc,
                 generation = s.Generation,
                 version = s.Version,
-                last_operation_id = s.LastOperationId,
                 updated_at_utc = now,
             };
         }
@@ -160,7 +159,6 @@ namespace Kean.Domain.Kernel.Services
                     Parse<VehicleStateCause>(r.state_cause!),
                     Utc(r.state_since_utc ?? default),
                     r.state_detail ?? "",
-                    Array.Empty<string>(),
                     Utc(r.online_since_utc),
                     r.state_operator);
             RouteStateRecord? rs = r.route_status == null ? null
@@ -215,7 +213,6 @@ namespace Kean.Domain.Kernel.Services
                 StateBeforeFreeze: Parse<VehicleState>(r.state_before_freeze),
                 CompletionSeen: r.completion_seen,
                 LastConfirmedAtUtc: Utc(r.last_confirmed_at_utc),
-                LastOperationId: r.last_operation_id,
                 Generation: r.generation);
         }
 
@@ -479,7 +476,7 @@ namespace Kean.Domain.Kernel.Services
 
         /// <summary>
         /// 账本 → 表行：完整记录存在 payload_json，加载只认它；其余列只供查询。
-        /// 目标格不在地图上（准入时就拒的请求）层号记 0；摘要不是 64 位十六进制就记 32 个 0 字节。
+        /// 目标格不在地图上（准入时就拒的请求）层号记 0、格号照原样记；摘要不是 64 位十六进制就记 32 个 0 字节。
         /// </summary>
         internal static MoveRequestModel ToMoveRequestRow(string siteId, MoveRequestRecord r, SiteMap? map)
         {
@@ -488,6 +485,7 @@ namespace Kean.Domain.Kernel.Services
             {
                 try { hash = Convert.FromHexString(hex); } catch (FormatException) { }
             }
+            bool onMap = map != null && r.GoalCell >= 0 && r.GoalCell < map.Cells.Count;
             return new MoveRequestModel
             {
                 site_id = siteId,
@@ -498,8 +496,8 @@ namespace Kean.Domain.Kernel.Services
                 rms_id = r.RmsId,
                 purpose = r.Admission.Authority.ToString(),
                 abortable = true,
-                goal_layer = map != null && r.GoalCell >= 0 && r.GoalCell < map.Cells.Count ? map.LayerOf(r.GoalCell) : 0,
-                goal_cell_idx = r.GoalCell,
+                goal_layer = onMap ? map!.LayerOf(r.GoalCell) : 0,
+                goal_cell_idx = onMap ? map.Local(r.GoalCell) : r.GoalCell,
                 priority = r.Priority,
                 order_time_utc = r.OrderTimeUtc ?? r.SubmittedUtc,
                 expected_build_id = r.Admission.ExpectedBuildId ?? 0,

@@ -32,6 +32,9 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         public int Tried;                                           // Ranked 中已安排试算的前缀长度
         public bool AnyUnknown, AnyEnergyFail, AnyUntriedBudget, AnyInfeasible;
         public string? FullText;                                    // 有车能做但要去的层车数已到上限
+        public string? KeepText;                                    // 有车能做但它是保留层最后 1 台，不能叫走
+        public (int Col, long Lb)? Spare;                           // 人工解绑前的车：能做，但先不用它
+        public bool OthersBusy;                                     // … 本层还有别的能做这张单的车在忙，等它
         public int Untried => Ranked.Count - Tried;                 // 粗筛 K 之外没查的车
     }
 
@@ -57,14 +60,21 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         // ① 本层有车，但都做不了这张单，马上叫：驮着货在等的车做不了它正在等的那一单（优先级是最高的，见 PassLead）
         // ② 本层缺车已经连续满防抖时间才叫，那一层也要让得起（怎么算见 LayerShortage）；那一层只数不比这张单低的单，急单才叫得到车
         // ③ 本层没车已经等得太久（NoCarWaitSeconds），那一层有 2 台以上车就叫一台，不算账
+        // 保留层最后 1 台能干活的车，以上哪一种都不能叫走（用户 2026-12-26 定）
         var working = Rules.DispatchEligibility.Able(snap, _cfg.Charging);
         var able = working.GroupBy(Rules.DispatchEligibility.FinalLayer).ToDictionary(g => g.Key, g => g.Count());
         var orders = LayerCapacity.Orders(snap);
         var loads = snap.Jobs.Select(j => j.Priority).Distinct().ToDictionary(p => p, p => LayerCapacity.Orders(snap, p));
-        bool Stays(StrategyJob j, StrategyVehicle v, IReadOnlyDictionary<int, int> able)
+        bool Stays(Row row, StrategyVehicle v, IReadOnlyDictionary<int, int> able)
         {
+            var j = row.Job;
             int to = j.Pickup.Layer, from = v.Pose.Layer, cars = able.GetValueOrDefault(to);
             if (from == to) return false;
+            if (_cfg.Layer.Reserved(from) && able.GetValueOrDefault(from) <= 1)
+            {
+                row.KeepText = $"第 {from} 层是保留层，只剩车 {v.RmsId} 能干活，不能叫走";
+                return true;
+            }
             // 本层原有的车（这一轮刚派过来的不在里面）都做不了这张单
             var own = working.Where(x => Rules.DispatchEligibility.FinalLayer(x) == to).ToList();
             bool awaited = j.Priority == int.MaxValue;
@@ -73,6 +83,11 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
             if (cars == 0 && others >= 2 && snap.NoCarLayers?.Contains(to) == true) return false;
             return snap.ShortLayers?.Contains(to) != true || !LayerShortage.Short(wanted, cars) || !LayerShortage.Gives(loads[j.Priority].GetValueOrDefault(from), others, wanted, cars);
         }
+        // 人工解绑过的单：本层除了原来那台，还有哪些能干活的车做得了它，正忙的也算。原来的车占着起终点又没法让的，别的车做不了；
+        // 正在过来的、要换走的不算，驮着货在等的也不算（它可能正等着这一单，会互相等死）
+        List<StrategyVehicle> Others(Row row) => row.Job.Unbound is not int car || row.Held.Vehicles.Contains(car) ? []
+            : working.Where(x => x.RmsId != car && x.Pose.Layer == row.Job.Pickup.Layer && Rules.DispatchEligibility.FinalLayer(x) == x.Pose.Layer && !x.Blocks.HasFlag(VehicleBlock.Holding)
+                && EdgeFilter(row.Job, x, EnergyEstimator.Of(x, snap, _cfg.Charging)) is null).ToList();
         var (ordered, last) = OrderJobs(snap, vehicles, energy, endpoints);
         if (d.InOutRatio is { } ratio) ordered = InOutTurn.Order(ordered, ratio, snap.InOut, last);
         var skipped = new List<SkippedJob>();
@@ -97,19 +112,24 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                 var row = new Row { Job = job, Held = endpoints.Of(job.Pickup, job.Dropoff) };
                 rows.Add(row);
                 var reasons = new List<SkipReason>();
+                var others = Others(row);
+                row.OthersBusy = others.Any(x => !IsCandidate(x));
+                // 原来的车就空在本层：不因为先不用它，就从别的层叫车
+                bool atHome = others.Count > 0 && vehicles.Any(x => x.RmsId == job.Unbound && x.Pose.Layer == job.Pickup.Layer);
                 for (int ci = 0; ci < vehicles.Count; ci++)
                 {
                     var v = vehicles[ci];
                     var why = EdgeFilter(job, v, energy[v.RmsId]);
                     if (why is not null) { reasons.Add(why.Value); continue; }
-                    if (Stays(job, v, able)) { reasons.Add(SkipReason.LayerChangeHeld); continue; }
+                    if (atHome && v.Pose.Layer != job.Pickup.Layer || Stays(row, v, able)) { reasons.Add(SkipReason.LayerChangeHeld); continue; }
                     if (capacity.FullLayer(v.RmsId, LayersOf(job)) is int full) { reasons.Add(SkipReason.LayerFull); row.FullText = capacity.Text(full); continue; }
                     // 起终点被别的车占住：除占位车自己外谁去都不可行，不进试算（占位车自己能接就由它接）
                     if (row.Held.Quarantined || row.Held.Vehicles.Any(r => r != v.RmsId)) { reasons.Add(SkipReason.EndpointOccupied); continue; }
                     var lb = planner.JobLowerBoundTicks(Request(snap, job, v));
                     if (lb is null) { reasons.Add(SkipReason.Infeasible); continue; }   // 拓扑确定不可达
-                    row.Ranked.Add((ci, lb.Value));
+                    if (others.Count > 0 && v.RmsId == job.Unbound) row.Spare = (ci, lb.Value); else row.Ranked.Add((ci, lb.Value));
                 }
+                if (row.Ranked.Count == 0) UseSpare(row);
                 if (row.Ranked.Count == 0) { row.FilterReason = MostSpecific(reasons); continue; }
                 // 平局 RmsId（列下标即 RmsId 升序）
                 row.Ranked.Sort((a, b) => a.Lb != b.Lb ? a.Lb.CompareTo(b.Lb) : a.Col.CompareTo(b.Col));
@@ -117,6 +137,15 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                 added.Add(rows.Count - 1);
             }
             return added;
+        }
+
+        // 本层别的车都空着、却都做不了：用人工解绑前的车
+        static bool UseSpare(Row row)
+        {
+            if (row.OthersBusy || row.Spare is not { } spare) return false;
+            row.Ranked.Insert(row.Tried, spare);
+            row.Spare = null;
+            return true;
         }
 
         // ---------- ② 两段时空试算（预算：试算次数 / 单次节点 / 轮内展开总量）----------
@@ -174,6 +203,8 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                         rows[ri].Tried++;
                     }
                 RunTrials(first);
+                var spare = added.Where(ri => trialsUsed < budget.MaxTrialsPerRound && !edges.Any(e => e.Row == ri) && UseSpare(rows[ri])).Select(ri => new Trial(ri, rows[ri].Ranked[rows[ri].Tried++].Col)).ToList();
+                RunTrials(spare);
                 sel = RowSelector.Select(rows.Count, vehicles.Count, edges, ops);
             }
 
@@ -223,7 +254,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
             {
                 var layers = LayersOf(rows[r].Job);
                 if (cap.FullLayer(vehicles[c].RmsId, layers) is int full) { over.Add(full); rows[r].FullText = cap.Text(full); continue; }
-                if (Stays(rows[r].Job, vehicles[c], staff)) { held.Add((r, c)); continue; }
+                if (Stays(rows[r], vehicles[c], staff)) { held.Add((r, c)); continue; }
                 cap.Enter(vehicles[c].RmsId, layers);
                 kept.Add((r, c));
                 if (vehicles[c].Pose.Layer == rows[r].Job.Dropoff.Layer) continue;
@@ -231,7 +262,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                 staff[rows[r].Job.Dropoff.Layer] = staff.GetValueOrDefault(rows[r].Job.Dropoff.Layer) + 1;
             }
             if (kept.Count == assignment.Count) return false;
-            edges.RemoveAll(e => held.Contains((e.Row, e.Col)) || !kept.Contains((e.Row, e.Col)) && Stays(rows[e.Row].Job, vehicles[e.Col], staff));
+            edges.RemoveAll(e => held.Contains((e.Row, e.Col)) || !kept.Contains((e.Row, e.Col)) && Stays(rows[e.Row], vehicles[e.Col], staff));
             edges.RemoveAll(e => !kept.Contains((e.Row, e.Col)) && LayersOf(rows[e.Row].Job).Any(l => over.Contains(l) && vehicles[e.Col].Pose.Layer != l));
             return true;
         }
@@ -268,14 +299,16 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
     private static SkippedJob SkipOf(Row row, bool hasEdge, bool stopped)
     {
         SkipReason reason =
-            row.FilterReason is SkipReason fr ? fr
+            row.Spare is not null ? SkipReason.Unbound
+            : row.FilterReason is SkipReason fr ? fr
             : hasEdge ? (stopped ? SkipReason.MatchingBudgetExhausted : SkipReason.NotSelected)
             : row.FullText is not null ? SkipReason.LayerFull
             : row.AnyUntriedBudget ? SkipReason.TrialBudgetExhausted
             : row.AnyUnknown ? SkipReason.TrialUnknown
             : row.AnyEnergyFail ? SkipReason.EnergyInsufficient
+            : row.KeepText is not null && !row.AnyInfeasible ? SkipReason.LayerChangeHeld   // 试算都走得通，只是同一轮前面的单先叫走了保留层别的车
             : SkipReason.Infeasible;
-        var detail = new[] { row.Held.Text, reason == SkipReason.LayerFull ? row.FullText : null, row.Untried > 0 ? $"K 外未查 {row.Untried} 车" : null }.Where(x => x is not null).ToList();
+        var detail = new[] { row.Held.Text, reason == SkipReason.LayerFull ? row.FullText : null, reason == SkipReason.LayerChangeHeld ? row.KeepText : null, row.Untried > 0 ? $"K 外未查 {row.Untried} 车" : null }.Where(x => x is not null).ToList();
         return new SkippedJob(row.Job.JobId, reason, detail.Count == 0 ? null : string.Join("；", detail), row.Held.Text is null ? null : row.Held.Vehicles);
     }
 
@@ -376,8 +409,8 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
     private static AssignmentResult Reject(string reason) => new([], [], false, new MatchingScope([], []), 0, 0, reason);
 }
 
-/// <summary>一个能去的桩；EtoWh = 预计到桩耗能</summary>
-public sealed record ChargerOption(ChargerView Charger, double EtoWh);
+/// <summary>一个能去的桩；NeedWh = 预计到桩耗能，要排队的加上排队耗能上界；车已经停在这个桩上为 0</summary>
+public sealed record ChargerOption(ChargerView Charger, double NeedWh);
 
 /// <summary>到桩能耗估算（派车电量硬项与充电策略共用同一安全口径）。</summary>
 public static class ChargerReach
@@ -406,7 +439,23 @@ public static class ChargerReach
                                   && (ch.OccupiedByRmsId is null || ch.OccupiedByRmsId == forRms || ch.QueueLength < c.MaxQueueLength))
             .OrderBy(ch => ch.Code, StringComparer.Ordinal);
 
-    /// <summary>一辆车能去的桩，按优先顺序排好（自动充电、人工去充电共用）；cross = 可以跨层</summary>
+    /// <summary>
+    /// 现在不能跨层去充的原因，null = 能；自动充电、人工去充电共用。保留层最后 1 台车留在本层充；电量低于低电量线、本层又没有能去的桩时还是让它走，
+    /// 不然会没电停在那（选桩本来就先选本层的）。left = 这一轮已经安排离开本层的车
+    /// </summary>
+    public static string? NoCross(StrategySnapshot snap, StrategyVehicle v, double soc, StrategyConfig cfg, IEnumerable<int>? left = null)
+    {
+        var c = cfg.Charging;
+        int at = v.Pose.Layer;
+        return !cfg.Layer.AllowChangeLayer ? "提升机没有启用，不能换层"
+            : !c.CrossLayerCharge ? "跨层充电没有打开"
+            : soc >= c.EffectiveSameLayerOnlySoc ? $"电量 {soc:F0}%，低于 {c.EffectiveSameLayerOnlySoc:F0}% 才跨层去充"
+            : cfg.Layer.Reserved(at) && soc >= c.ChargeThreshold && !DispatchEligibility.Staffed(snap, at, c, new HashSet<int>(left ?? []) { v.RmsId })
+                ? $"第 {at} 层是保留层，它是这一层最后 1 台车，电量低于 {c.ChargeThreshold:F0}% 才跨层去充"
+            : null;
+    }
+
+    /// <summary>一辆车能去的桩，按优先顺序排好（自动充电、人工去充电共用）；cross = 可以跨层，见 NoCross</summary>
     public static List<ChargerOption> Options(StrategySnapshot snap, ITrialPlanner planner, StrategyVehicle v, ChargingConfig c, LayerCapacity capacity, bool cross)
     {
         var options = new List<ChargerOption>();
@@ -417,7 +466,7 @@ public static class ChargerReach
             var r = planner.StaticDuration(v.ModelId, v.TimingMultiplier, v.Pose, new PoseGoal(ch.Layer, ch.CellIdx, new[] { ch.EntryAxis }),
                 new MotionContext(v.Pose.Axis, v.Context.Height, LoadState.Empty, true, v.TimingMultiplier), new SearchLimit(snap.Budget.SearchNodeLimit));
             if (ch.OccupiedByRmsId == v.RmsId) options.Add(new ChargerOption(ch, 0));
-            else if (r.Status == TrialStatus.Ok) options.Add(new ChargerOption(ch, r.EnergyWh * c.ChargerReachCongestionFactor));
+            else if (r.Status == TrialStatus.Ok) options.Add(new ChargerOption(ch, r.EnergyWh * c.ChargerReachCongestionFactor + QueueWh(ch, c)));
         }
         // 选位顺序：本车所在桩 → 当前层 → 空闲 → 排队最少；平局按预计到桩耗能、Code
         return options
@@ -425,7 +474,7 @@ public static class ChargerReach
             .ThenBy(o => o.Charger.Layer == v.Pose.Layer ? 0 : 1)
             .ThenBy(o => o.Charger.OccupiedByRmsId is null ? 0 : 1)
             .ThenBy(o => o.Charger.QueueLength)
-            .ThenBy(o => o.EtoWh)
+            .ThenBy(o => o.NeedWh)
             .ThenBy(o => o.Charger.Code, StringComparer.Ordinal)
             .ToList();
     }

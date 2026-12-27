@@ -19,6 +19,7 @@ public sealed partial class DispatchCoordinator
     /// <summary>驮着货等的车：能放了 → 提交送货；还不能放 → 停在货位、又不挡正在做的任务就原地等，否则请内核选一个空货位去等；都去不了就按别的车让开了选，交给内核排队，由堵车处理叫它们让（挡着但很快就能走的不撵，见 WorthLeavingAsync）。w = 还不能放的原因，null = 能放了。车没停稳、离线时不动，指令结果对不上转人工</summary>
     private async Task DriveHoldingAsync(JobRecord j, VehicleView? v, TaskWait? w, SiteSnapshot ks, int now)
     {
+        if (Busy(j.JobId)) return;   // 可能刚改了终点、还没写成，或在等着接着做：等有结果再走，别按旧终点送
         bool ready = w is null;
         if (v is null || v.State is VehicleState.Fault or VehicleState.Maintenance)
         {
@@ -61,6 +62,7 @@ public sealed partial class DispatchCoordinator
         if (quiet && !w!.IsPort) return;
         int scene = LayerScene(ks, v.RmsId);
         if (scene == _holding[j.JobId] || parked && _stayUntil.TryGetValue(j.JobId, out int until) && now < until) return;
+        await TasksAsync(j.JobId).ConfigureAwait(false);   // 下面走之前要核对指令记录：没读完的先不往下，读完再来
         _holding[j.JobId] = scene;
         if (await ParkingGoalAsync(v.RmsId, j.Dropoff.CellIdx, HoldAvoid(j, v, w!), clearWay: !quiet).ConfigureAwait(false) is not { } goal) return;   // 别的车都让开也没有能去的空货位：原地等，场上变了再找
         var snap = await BuildAsync().ConfigureAwait(false);
@@ -77,7 +79,19 @@ public sealed partial class DispatchCoordinator
         var req = new MoveRequest(_siteId, $"{HoldRequestPrefix(j)}{JobStamp}-{++_holdSeq}:C{j.ClaimVersion}", v.RmsId, j.JobId, 2, goal, j.Priority, j.OrderTimeUtc, DispatchPurpose.Relocation, false,
             j.ClaimVersion, snap.BuildId, snap.ConfigVersion, sv.Generation, new RemainingIntentSpec(j.Dropoff, MoveKind.DropOff, "小黑屋等待后送货"));
         var o = await _gateway.SubmitAsync(req).ConfigureAwait(false);
-        AddAlarm($"[{now}] {j.JobId} 终点还不能放货，车{v.RmsId} 去 {CodeOf(goal.CellIdx)} 等待：{o.Status}");
+        if (o.Saved is not { } saved) { Told(o); return; }
+        await AfterAsync(j.JobId, "驮货等待", saved, async () =>
+        {
+            try { Told(await saved.ConfigureAwait(false)); }
+            catch { _holding.TryUpdate(j.JobId, 0, _holding.GetValueOrDefault(j.JobId)); throw; }
+        }).ConfigureAwait(false);
+
+        void Told(SubmitOutcome o)
+        {
+            // 结果不明、临时被拒：当成没做完，下一拍再选、再提交，不等场上有变化
+            if (o.Status == SubmitStatus.Unknown || o is { Status: SubmitStatus.Rejected, NoPath: false, BlockedBy: null }) throw new InvalidOperationException($"去 {CodeOf(goal.CellIdx)} 等待没有提交成：{o.Reason}");
+            AddAlarm($"[{now}] {j.JobId} 终点还不能放货，车{v.RmsId} 去 {CodeOf(goal.CellIdx)} 等待：{o.Status}");
+        }
     }
 
     /// <summary>驮着货去等的时候不能停的格：现在这条通道；等出口的，还有出口正对着的通道</summary>

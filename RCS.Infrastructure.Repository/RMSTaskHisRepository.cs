@@ -33,7 +33,7 @@ namespace Kean.Infrastructure.Repository
                         .Where(d => d.job_id == task.job_id && d.rms_id == task.Rms_Id && d.created_at_utc >= since)
                         .OrderBy(d => d.created_at_utc, Order.Ascending)
                         .Single();
-                    var archived = await database.From<device_task_his>().Lock(Lock.NoLock)
+                    var archived = await database.From<device_task_his>()
                         .Where(d => d.job_id == task.job_id && d.rms_id == task.Rms_Id && d.created_at_utc >= since)
                         .OrderBy(d => d.created_at_utc, Order.Ascending)
                         .Single();

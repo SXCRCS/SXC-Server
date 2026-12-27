@@ -58,7 +58,7 @@ public sealed record KernelFloorTraffic(
                 if (vehicle.Closing || vehicle.CancelPending || routeView.CancelPending || vehicle.State != VehicleState.Working ||
                     vehicle.HoldBlocker is not { } hold || hold.Step < 0 || hold.Step > route.LastStep ||
                     hold.Step <= Math.Max(vehicle.ConfirmedStep, vehicle.GrantedStep) ||
-                    hold.Reason is WaitReason.Positional or WaitReason.NotReady or WaitReason.RouteExpired)
+                    hold.Reason is WaitReason.Positional or WaitReason.NotReady or WaitReason.RouteExpired or WaitReason.PortClosed)
                     continue;
 
                 var conflict = route.Poses[hold.Step];

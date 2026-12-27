@@ -6,14 +6,15 @@ namespace Kean.Domain.Kernel.Strategies.Rules;
 /// <summary>
 /// 任务被堵死放回待派后的兜底，免得一直在放回：挡路的车还挡着这台车去取货的路，就不再派给它。单通道要整车离开这条通道才算让开；
 /// 双通道让开要走的格和旁边一格就行，但它要从来车进去的这一头出来的，是迎面开过来的，也要整车离开。
-/// 同一单连着放回 StopAfter 次还没取到货就停派，等最后挡它的车让开再派，次数清零。只在内存，重启从头记
+/// 同一单连着放回 StopAfter 次还没取到货就停派，等最后挡它的车让开再派，次数清零。
+/// 人工解绑的单另外记原来是哪台车，本层有别的车就先不派给它。都只在内存，重启从头记
 /// </summary>
 public sealed class PutBackGuard
 {
     private const int StopAfter = 3;
 
     /// <summary>
-    /// 一次放回。By = 挡路的车（没有车挡为空）；Area = 它们离开这些格才算让开；Dead = 当时自己走不了的车，修好、上线后能叫它让，也放开；
+    /// 一次放回。By = 挡路的车（没有车挡为空）；Area = 它们离开这些格才算让开；Dead = 当时自己走不了的车，全部修好、上线后能叫它们让，也放开；
     /// Mouths = 来车要从双通道的哪一头进，见 LaneOrder.Mouths；At = 只在这台车停在这些格里时不能派（提升机口互相堵死的）；Look = 没有车挡时本层的样子
     /// </summary>
     private sealed record Bar(IReadOnlyList<int> By, IReadOnlySet<int> Area, IReadOnlyList<(int Mouth, IReadOnlyList<int> Lane)> Mouths, IReadOnlySet<int> Dead, IReadOnlySet<int>? At, string Look);
@@ -24,6 +25,7 @@ public sealed class PutBackGuard
         public int Last;                                           // 最近一次是哪台车
     }
     private readonly Dictionary<string, Entry> _jobs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _unbound = new(StringComparer.Ordinal);   // 人工解绑的单 → 原来的车
 
     /// <summary>记一次放回：这台车去取货的路被 by 堵死。way = 它还要走的格</summary>
     public void Add(string jobId, int rms, IReadOnlyList<int> by, SiteSnapshot ks, IReadOnlySet<int> way, LaneOrder lanes)
@@ -61,7 +63,20 @@ public sealed class PutBackGuard
         if (bar.At is { } at && CarOf(ks, rms) is { } me && !at.Contains(me.LastConfirmed.CellIdx)) return false;
         if (bar.By.Count == 0) return Look(rms, ks) == bar.Look;
         var cars = ks.Vehicles.Where(v => bar.By.Contains(v.RmsId)).ToList();
-        return cars.Any(v => CellsOf(v).Any(bar.Area.Contains) || bar.Mouths.Any(m => CellsOf(v).Any(m.Lane.Contains) && ks.CellsAhead(v).Contains(m.Mouth))) && !cars.Any(v => bar.Dead.Contains(v.RmsId) && !Dead(v));
+        return cars.Any(v => CellsOf(v).Any(bar.Area.Contains) || bar.Mouths.Any(m => CellsOf(v).Any(m.Lane.Contains) && ks.CellsAhead(v).Contains(m.Mouth)))
+            && (bar.Dead.Count == 0 || cars.Any(v => bar.Dead.Contains(v.RmsId) && Dead(v)));
+    }
+
+    /// <summary>人工解绑：重新派车时先不派给这台车，本层没有别的车能做这一单才用它（用户 2026-12-26 定），怎么选见 StrictOrderDispatchPolicy</summary>
+    public void Unbind(string jobId, int rms) => _unbound[jobId] = rms;
+
+    /// <summary>人工解绑前是哪台车；没解绑过为 null</summary>
+    public int? UnboundFrom(string jobId) => _unbound.TryGetValue(jobId, out int rms) ? rms : null;
+
+    /// <summary>每拍一次：派出去了、做完、取消、没了的不再记，任务号会再用</summary>
+    public void ForgetUnbound(Func<string, bool> gone)
+    {
+        foreach (var id in _unbound.Keys.Where(gone).ToList()) _unbound.Remove(id);
     }
 
     /// <summary>这一单不能派给哪些车</summary>
@@ -73,6 +88,9 @@ public sealed class PutBackGuard
     /// <summary>这一单现在被哪台车堵着；没有记录、或没有车挡为 null</summary>
     public int? BlockedBy(string jobId) =>
         !_jobs.TryGetValue(jobId, out var e) || e.Cars.Count == 0 ? null : (e.Cars.GetValueOrDefault(e.Last) ?? e.Cars.Values.First()).By is { Count: > 0 } by ? by[0] : null;
+
+    /// <summary>所有记录里挡路的车：Key = 哪一单（或哪台车的移动）被堵，Area = 它要离开哪些格才算让开</summary>
+    public IEnumerable<(string Key, int RmsId, IReadOnlySet<int> Area)> Blocking() => _jobs.SelectMany(x => x.Value.Cars.Values.SelectMany(b => b.By.Select(r => (x.Key, r, b.Area))));
 
     private static VehicleView? CarOf(SiteSnapshot ks, int rms) => ks.Vehicles.FirstOrDefault(v => v.RmsId == rms);
     private static IEnumerable<int> CellsOf(VehicleView v) => v.OccupiedCells.Append(v.LastConfirmed.CellIdx);

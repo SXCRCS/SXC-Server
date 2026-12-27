@@ -29,6 +29,7 @@ static void Check(bool ok, string what)
     Console.WriteLine("通过 " + what);
 }
 
+if (args is ["db"]) { await DbParameterTests.RunAsync(Check); return; }   // 只跑数据库参数这一组
 // ---------- 假数据：1 层、11 层两条巷道，出库站台 12006，入库站台 12004 ----------
 var cells = new HashSet<string> { "01-08-03", "01-08-05", "11-04-09" };
 Route Edge(int id, string a, string b) => new() { Id = id, Start = a, End = b, Weight = 10, Enabled = true, Healthy = true };
@@ -38,6 +39,8 @@ var instructions = new List<Instruction>();            // T_DEVICE_TASK
 var rms = new Dictionary<long, RMSTasks>();            // rms_tasks
 var log = new List<string>();
 bool saveFails = false;
+TaskCompletionSource slowFind = null;                  // 不为空：下一次按任务号查控制单先不返回
+int inserted = 0;
 
 T Fake<T>(Func<string, object[], object> call) where T : class
 {
@@ -108,10 +111,16 @@ var input = Fake<Kean.Application.Command.Interfaces.IInterfaceService>((m, a) =
         case "changePriorityWmsTask": io[(string)a[2]]["Priority"] = (string)a[4]; response = 1; break;
         case "CreateTask":
             if (saveFails) { failure = new NotificationEvent(null, "库里的报错原文", "x", null); break; }
+            inserted++;
             var msg = JObject.Parse((string)a[3]);
             io[(string)msg["taskId"]] = new JObject { ["Id"] = 100 + io.Count, ["Status"] = 0, ["Start"] = msg["startNode"], ["End"] = msg["endNode"] };
             break;
         default: throw new NotSupportedException((string)a[1]);
+    }
+    if ((string)a[1] == "GetByManageId" && slowFind is { } slow)
+    {
+        slowFind = null;
+        return Task.Run(async () => { await slow.Task; return (response, failure); });
     }
     return Task.FromResult((response, failure));
 });
@@ -143,6 +152,14 @@ saveFails = true;
 Check(await Create("X8", 2, "030801", "12006") is (1, var m8) && !m8.Contains("原文"), "保存失败：返回失败，不带库里的报错原文");
 saveFails = false;
 Check(io.Count == count && await Create("X8", 2, "030801", "12006") is (0, _), "被拒的都没写库；保存失败后可以重发");
+
+// 同一单同时推两次：第一次查完还没建，第二次就来了
+inserted = 0;
+var finding = slowFind = new TaskCompletionSource();
+var first = Create("TWICE", 2, "030801", "12006");
+var second = await Create("TWICE", 2, "030801", "12006");
+finding.SetResult();
+Check(await first is (0, _) && second is (0, _) && inserted == 1, $"同一单同时推两次：只建一张控制单（建了 {inserted} 张）");
 
 // ---------- 取消 / 改优先级 ----------
 void Accepted(string id, long no, int rmsId = 0)
@@ -278,14 +295,29 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
         return Task.CompletedTask;
     });
     var groupRepo = new BusinessTaskRepository(null, null, null!, NullLogger<BusinessTaskRepository>.Instance, null, legs, rows, his, instructionRepo, lockDevices);
-    var uow = Fake<Kean.Domain.IBackgroundWorkUnit<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService>>((m, a) =>
-        ((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0])(groupRepo, wms));
+    bool deleteFails = false;
+    var order = new List<string>();   // 写业务行、通知 WMS、删本地的先后；“提交”= 一次提交完
+    var tracked = Fake<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository>((m, a) =>
+    {
+        if (m == "UpdateProgressIfChangedAsync") { order.Add($"写 {a[1]}"); return Task.CompletedTask; }
+        if (m == "CancelTaskRecordsAsync") { if (deleteFails) throw new TimeoutException("测试：本地删不掉"); order.Add("删本地"); }
+        if (m is "ChangeEndAsync" or "ChangeControlEndAsync") { order.Add($"{m} {a[1]}"); return Task.CompletedTask; }
+        return typeof(Kean.Domain.Kernel.Repositories.IBusinessTaskRepository).GetMethod(m)!.Invoke(groupRepo, a)!;
+    });
+    var uow = Fake<Kean.Domain.IBackgroundWorkUnit<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService>>((m, a) => CommitAsync((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0]));
+    async Task CommitAsync(Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task> work)
+    {
+        int told = log.Count;
+        await work(tracked, wms);
+        if (log.Count > told) order.Add("通知 WMS");
+        order.Add("提交");
+    }
     var service = new Kean.Domain.Kernel.Services.BusinessTaskService(uow, null!);
     int control = (int)io["OUT11"]["Id"];
     var cancelled = ended with { TaskNo = 4002, RelativeTaskNo = control, JobId = "RMS-4002" };
     async Task Cancel(params Instruction[] group)
     {
-        instructions.Clear(); freed.Clear(); steps.Clear(); log.Clear();
+        instructions.Clear(); freed.Clear(); steps.Clear(); log.Clear(); order.Clear();
         instructions.Add(new Instruction { Id = 9, Number = 4002, Task = control + 1000, Type = InstructionType.LanewayVirtual, State = InstructionState.Running });   // 别的单，指令号相同
         foreach (var i in group) { i.Task = control; instructions.Add(i); }
         await service.CancelledAsync(cancelled);
@@ -297,12 +329,40 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
     await Cancel(Belt(1, 4001, 5, InstructionState.Completed), Car(InstructionState.Running), Belt(3, 4003, 6, InstructionState.Created));
     Check(instructions.Count == 1 && log.SequenceEqual([$"WMS.Cancel {control}"]), "内核取消：整组指令删除，WMS 收到一次取消");
     Check(freed.SequenceEqual(["解锁 12004:1,3", "解锁 1801:2", "LoadRoute 6 -1"]), "内核取消：设备解锁，路径负载只减没完成的、每条一次");
+    Check(order.SequenceEqual(["写 900", "通知 WMS", "提交", "删本地", "提交"]), $"内核取消：先通知 WMS 并提交，再删本地（{string.Join("，", order)}）");
+    deleteFails = true;
+    try { await Cancel(Car(InstructionState.Running)); } catch (TimeoutException) { }
+    Check(instructions.Count == 2 && log.Count == 1, "内核取消：通知了 WMS、本地没删掉，指令组还在");
+    deleteFails = false;
+    await service.CancelledAsync(cancelled);
+    Check(instructions.Count == 1 && log.Count == 2, "内核取消：下一轮接着做，重新通知并删掉本地");
+    order.Clear();
+    await service.ChangeEndAsync(cancelled, "01-08-05");
+    Check(order.SequenceEqual(["ChangeControlEndAsync 01-08-05", "提交", "ChangeEndAsync 01-08-05", "提交"]), $"改终点：先改 WMS，再改业务行，分两次提交（{string.Join("，", order)}）");
     await Cancel(Belt(3, 4003, 6, InstructionState.Ready));
     Check(instructions.Count == 2 && freed.Count == 0 && log.Count == 0, "虚拟段已被单条删除：后续指令保留，不通知 WMS");
     await Cancel(Car(InstructionState.Completed), Belt(3, 4003, 6, InstructionState.Ready));
     Check(instructions.Count == 3 && freed.Count == 0 && log.Count == 0, "虚拟段已单条完成：后续指令保留，不通知 WMS");
     await Cancel();
     Check(freed.Count == 0 && log.Count == 0, "指令组已被整组删除：不重复通知 WMS");
+
+    // 回告“开始执行”：先告诉 WMS 再写开始时间，WMS 卡住时不锁业务行；写过开始时间的不再回告
+    bool notStarted = true;
+    var startRepo = Fake<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository>((m, a) =>
+    {
+        if (m == "IsNotStartedAsync") return Task.FromResult(notStarted);
+        log.Add(m);
+        return Task.FromResult(true);
+    });
+    var starting = new Kean.Domain.Kernel.Services.BusinessTaskService(Fake<Kean.Domain.IBackgroundWorkUnit<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService>>((m, a) =>
+        ((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0])(startRepo, wms)), null!);
+    log.Clear();
+    await starting.StartedAsync(cancelled);
+    Check(log.SequenceEqual([$"WMS.VehicleExecute {control}", "TryMarkStartedAsync"]), $"回告开始执行：先告诉 WMS，再写开始时间（{string.Join("，", log)}）");
+    notStarted = false;
+    log.Clear();
+    await starting.StartedAsync(cancelled);
+    Check(log.Count == 0, "回告开始执行：写过开始时间的不再回告");
 }
 
 // ---------- 扫码申请：PLC 报条码 → 写申请表，应答 DB2 第 0 字节 = 2 ----------
@@ -426,6 +486,7 @@ Check(await SiteRuntime(false, null, false) is ("Stopped", false), "内核没运
     sql.SetResult();
     Check(await read is EmptyResult, "SQL 收尾后按已取消结束，不记错误日志");
 }
+await DbParameterTests.RunAsync(Check);
 Console.WriteLine("WMS 接口检查通过。");
 
 public class Proxy : DispatchProxy

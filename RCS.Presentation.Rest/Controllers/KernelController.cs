@@ -32,6 +32,10 @@ namespace Kean.Presentation.Rest.Controllers
             public bool Immediate { get; set; }
             /// <summary>人工确认货在不在车上（ResendJob 必填）</summary>
             public bool? Loaded { get; set; }
+            /// <summary>UnbindJob 用：true = 解绑后单子重新派车，false = 单子留着等人完成或取消</summary>
+            public bool Redispatch { get; set; }
+            /// <summary>目标层号（MoveToLayer 必填）</summary>
+            public int? Layer { get; set; }
             public string Reason { get; set; }
         }
 
@@ -68,7 +72,7 @@ namespace Kean.Presentation.Rest.Controllers
             // 操作人取当前登录账号，不采信客户端自报，保证人工操作留痕可追溯到人
             var user = await identityQueryService.GetUser(session);
             var (done, message, operationId, failure) = await kernelCommandService.Manual(
-                req.Action, req.Vehicle, req.Cell, req.JobId, req.BackMm, req.Immediate, req.Reason, user.Account, req.Loaded);
+                req.Action, req.Vehicle, req.Cell, req.JobId, req.BackMm, req.Immediate, req.Reason, user.Account, req.Loaded, req.Redispatch, req.Layer);
             return failure == null ? StatusCode(200, new { done, message, operationId }) : FailureResult(failure);
         }
 

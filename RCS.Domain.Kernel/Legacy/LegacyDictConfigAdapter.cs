@@ -272,16 +272,24 @@ public sealed class LegacyDictConfigAdapter(
         double? soc = null;
         if (double.TryParse(Raw("允许换层电量"), out var socV) && socV >= 0 && socV <= 100) soc = socV;
         else logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 允许换层电量 没有有效值（0~100），层均衡不选车，请先配置。");
-        var reserved = (Raw("reservedVehicleLayer") ?? "").Split(new[] { ';', ',', '；', '，' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(x => int.TryParse(x, out var rn) ? rn : 0).Where(x => x > 0).Distinct().ToList();
-        if (reserved.Count == 0) logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 reservedVehicleLayer 没有有效值，保留车层按第 1 层。");
+        // 保留层：Kernel:Layer:ReservedLayers 写了就以它为准，没写沿用旧字典
+        var reserved = o.ReservedLayers ?? (Raw("reservedVehicleLayer") ?? "").Split(new[] { ';', ',', '；', '，' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(x => int.TryParse(x, out var rn) ? rn : 0).Where(x => x > 0).ToList();
+        if (o.ReservedLayers is null && reserved.Count == 0)
+        {
+            logger.LogWarning(DomainParameter.LogEventId, "Kernel:Layer:ReservedLayers 没写，旧字典 reservedVehicleLayer 也没有有效值，保留层按第 1 层。");
+            reserved = [1];
+        }
+        foreach (int ly in reserved.Where(l => !layers.Contains(l))) logger.LogWarning(DomainParameter.LogEventId, "保留层里的第 {Layer} 层不在地图上，这一项不生效。", ly);
+        reserved = reserved.Where(layers.Contains).Distinct().ToList();
+        logger.LogInformation(DomainParameter.LogEventId, "保留层（一直要有 1 台车）：{Layers}。", reserved.Count == 0 ? "没有" : string.Join("、", reserved.Select(l => $"第 {l} 层")));
         return baseline with
         {
             AllowChangeLayerSoc = soc,
             MaxVehiclesPerLayer = PosInt("MaxVehiclesPerLayer", baseline.MaxVehiclesPerLayer),
             EvalPeriodSeconds = o.EvalPeriodSeconds, MinStaySeconds = o.MinStaySeconds,
             MaxConcurrentMoves = o.MaxConcurrentMoves,
-            ReservedLayers = reserved.Count > 0 ? reserved : null,
+            ReservedLayers = reserved,
             FreeParkingCells = Parking(),
         };
     }

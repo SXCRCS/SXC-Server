@@ -39,6 +39,7 @@ public static class JobRules
 /// 作业状态机核心（纯内存校验、CAS 迁移与无锁只读快照）：
 /// 供 PersistentJobStore（生产写穿镜像）与 InMemoryJobStore（仿真/测试）共用，消除生产对测试实现的耦合。
 /// 写路径由调用方串行化（如 lock）；读路径 All / Get 读取已发布的不可变快照，完全无锁且不被 DB I/O 阻塞。
+/// 各张单各写各的库，所以一次只发布一张单，别的单没写成的状态不会跟着出去。
 /// </summary>
 public sealed class JobStateMachine
 {
@@ -54,7 +55,7 @@ public sealed class JobStateMachine
     public JobStateMachine(string siteId)
     {
         SiteId = siteId;
-        _snapshot = BuildSnapshot();
+        _snapshot = new ReadSnapshot(new Dictionary<string, JobRecord>(StringComparer.Ordinal), []);
     }
 
     public string SiteId { get; }
@@ -78,21 +79,12 @@ public sealed class JobStateMachine
     /// <summary>在写锁内直接读取当前工作态副本（用于落库前读取最新结果或保存回滚前状态）</summary>
     public JobRecord? GetWorking(string jobId) => _jobs.TryGetValue(jobId, out var j) ? j.Clone() : null;
 
-    /// <summary>将当前工作态原子发布为新的只读快照（生产写穿仅在 DB 落库成功后调用，避免脏读）</summary>
-    public void PublishSnapshot() => Volatile.Write(ref _snapshot, BuildSnapshot());
-
-    private ReadSnapshot BuildSnapshot()
+    /// <summary>发布这一张单现在的样子；工作态里已经没有的（作废的新单、清出内存的旧单）从快照里去掉</summary>
+    public void Publish(string jobId)
     {
-        var byId = new Dictionary<string, JobRecord>(_jobs.Count, StringComparer.Ordinal);
-        var sorted = new List<JobRecord>(_jobs.Count);
-        foreach (var j in _jobs.Values)
-        {
-            var copy = j.Clone();
-            byId[copy.JobId] = copy;
-            sorted.Add(copy);
-        }
-        sorted.Sort((a, b) => string.CompareOrdinal(a.JobId, b.JobId));
-        return new ReadSnapshot(byId, sorted);
+        var byId = Volatile.Read(ref _snapshot).ById.Where(x => x.Key != jobId && _jobs.ContainsKey(x.Key)).ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal);
+        if (_jobs.TryGetValue(jobId, out var job)) byId[jobId] = job.Clone();
+        Volatile.Write(ref _snapshot, new ReadSnapshot(byId, byId.Values.OrderBy(j => j.JobId, StringComparer.Ordinal).ToList()));
     }
 
     /// <summary>加新作业。同号的旧作业已结束就替换（业务任务号会循环使用），认领版本接着旧的往上加，旧单的请求号和取放货指令不会被当成新单的</summary>

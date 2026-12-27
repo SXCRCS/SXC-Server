@@ -6,22 +6,8 @@ public interface IBusinessTaskPort
 {
     Task<IReadOnlyList<BusinessTask>> ScanAsync();
     Task<bool> BindJobAsync(long taskNo, string jobId);
-    /// <summary>单事务批量条件绑定作业号，返回实际绑定成功的 TaskNo 集合（默认回退逐条绑定，生产实现走单事务批量 SQL）</summary>
-    async Task<HashSet<long>> BindJobsBatchAsync(IReadOnlyList<(long TaskNo, string JobId)> items)
-    {
-        var bound = new HashSet<long>();
-        foreach (var (taskNo, jobId) in items)
-            if (await BindJobAsync(taskNo, jobId).ConfigureAwait(false)) bound.Add(taskNo);
-        return bound;
-    }
     Task UpdateProgressAsync(long taskNo, int status, int rmsId);
-    /// <summary>单事务批量进度回写（默认回退逐条更新，生产实现走单事务批量 SQL）</summary>
-    async Task UpdateProgressBatchAsync(IReadOnlyList<(long TaskNo, int Status, int RmsId)> items)
-    {
-        foreach (var (taskNo, status, rmsId) in items)
-            await UpdateProgressAsync(taskNo, status, rmsId).ConfigureAwait(false);
-    }
-    /// <summary>业务任务首次开始执行：写开始时间并回告 WMS VehicleExecute（仅首次生效，幂等）</summary>
+    /// <summary>业务任务首次开始执行：写开始时间并回告 WMS VehicleExecute（仅首次生效，幂等）。没成功就抛错、什么都没写，由桥接隔几秒重试，不挡取货</summary>
     Task StartedAsync(BusinessTask task);
     Task PickedUpAsync(BusinessTask task);
     Task DroppedAsync(BusinessTask task);

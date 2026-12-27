@@ -133,6 +133,7 @@ public enum WaitReason {
     Positional = 6, // 判据⑤ 位置型截断（禁停块太远，先不批进去）；进待重评估
     NotReady,       // 现在判不了：场地非运行 / 车非作业 / 收尾中，或 Defer（规划在途 / 下发未确认 / 无软预约窗口）
     RouteExpired,   // 车不存在 / 路线号与当前路线不符（旧路线）
+    PortClosed,     // 要进的站台口现在不能取 / 放，或还没有检测结果：停在口外等。没有对端车；不算堵车，但挡着别人时可以叫它让
 }
 
 // 待重评估（Defer）的细分原因。对外契约仍只用 WaitReason（NotReady / Positional），
@@ -219,4 +220,22 @@ public enum AlarmKind {
     ManualCheckRequired,     // 任务停在某一步、或车上方的货来历不明，等人到现场核对
     RecoveryInconsistent,    // 重启时路线用途 / 续程 / 待发命令关联对不上，保守保持占用，待人工
     AdapterContractViolation, // 适配层违约（缺声明的排序字段、序号与设备时间矛盾、排序键持续回退、已完成步校验不过）
+}
+
+/// <summary>
+/// 内核历史表，清理时按这个顺序。作业放最后：任务号会再用，新作业的认领版本接着作业历史往下排，
+/// 作业历史先没了、指令历史还在，新单会把以前的取货记录当成自己的
+/// </summary>
+public enum KernelHistory
+{
+    /// <summary>kernel_audit_his</summary>
+    Audit,
+    /// <summary>outbox_msg_his</summary>
+    Outbox,
+    /// <summary>device_task_his</summary>
+    DeviceTask,
+    /// <summary>move_request_his</summary>
+    MoveRequest,
+    /// <summary>kernel_job_his</summary>
+    Job,
 }

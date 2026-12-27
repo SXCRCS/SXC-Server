@@ -26,19 +26,19 @@ internal static class BoundedWait
         await t.ConfigureAwait(false);
     }
 
-    /// <summary>同步落库：最多等 ms；超时的那次写可能事后才完成，库里状态以对账时整组重写为准</summary>
-    public static async Task StoreAsync(Task t, string what, int ms)
+    /// <summary>启动时等库：最多等 ms</summary>
+    public static async Task<T> StoreAsync<T>(Task<T> t, string what, int ms)
     {
-        if (ms <= 0 || t.IsCompleted) { await t.ConfigureAwait(false); return; }
+        if (ms <= 0 || t.IsCompleted) return await t.ConfigureAwait(false);
         using var delayCts = new CancellationTokenSource();
         var delay = Task.Delay(ms, delayCts.Token);
         if (await Task.WhenAny(t, delay).ConfigureAwait(false) != t)
         {
             ObserveLate(t);
-            throw new TimeoutException($"落库{what}超过 {ms}ms 未完成");
+            throw new TimeoutException($"{what}超过 {ms}ms 未完成");
         }
         delayCts.Cancel();
-        await t.ConfigureAwait(false);
+        return await t.ConfigureAwait(false);
     }
 
     private static void ObserveLate(Task t) =>

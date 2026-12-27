@@ -21,18 +21,34 @@ namespace Kean.Infrastructure.Repository
     ) : Domain.Kernel.Repositories.IKernelJobRepository
     {
         private static readonly List<string> FinishedStatuses = ["Completed", "Cancelled"];
+
+        public void SetCommandTimeout(int seconds) => database.CommandTimeout = seconds;
+
         public async Task<List<KernelJobModel>> GetActiveJobsAsync(string siteId)
         {
-            var rows = await database.From<kernel_job>()
+            var rows = (await database.From<kernel_job>()
                 .Where(j => j.site_id == siteId && j.status != "Completed" && j.status != "Cancelled")
                 .Select()
-                .ConfigureAwait(false);
+                .ConfigureAwait(false)).ToList();
+            var active = rows.Select(j => j.job_id).ToHashSet(StringComparer.Ordinal);
+            var bound = (await database.From<rms_tasks>().Where(t => t.job_id != null).Select(t => new { t.job_id }).ConfigureAwait(false))
+                .Select(t => (string)t.job_id).Where(id => !active.Contains(id)).Distinct().ToList();
+            foreach (var part in bound.Chunk(1000))
+            {
+                var ended = (await database.From<kernel_job>().Where(j => j.site_id == siteId && part.Contains(j.job_id)).Select().ConfigureAwait(false)).ToList();
+                // 已经转历史的：任务号会循环使用，同号取最近的一条
+                var rest = part.Except(ended.Select(j => j.job_id)).ToList();
+                if (rest.Count > 0)
+                    ended.AddRange((await database.From<kernel_job_his>().Where(j => j.site_id == siteId && rest.Contains(j.job_id)).Select().ConfigureAwait(false))
+                        .GroupBy(j => j.job_id).Select(g => g.OrderByDescending(j => j.claim_version).ThenByDescending(j => j.created_at_utc).First()));
+                rows.AddRange(ended.Where(j => j.status == "Cancelled"));
+            }
             return mapper.Map<List<KernelJobModel>>(rows.AsUtc());
         }
 
         public async Task<List<Domain.Kernel.Repositories.ChargeEnd>> GetChargeEndsAsync(string siteId, DateTime sinceUtc)
         {
-            var rows = await database.From<vehicle_charge>().Lock(Lock.NoLock)
+            var rows = await database.From<vehicle_charge>()
                 .Where(c => c.site_id == siteId && c.end_utc != null && c.end_utc >= sinceUtc)
                 .Select()
                 .ConfigureAwait(false);
@@ -107,7 +123,7 @@ namespace Kean.Infrastructure.Repository
 
         public async Task<IReadOnlyList<SegmentDay>> GetEvasionStatsAsync(string siteId, DateTime since)
         {
-            var rows = await database.From<evasion_stat>().Lock(Lock.NoLock).Where(e => e.site_id == siteId && e.stat_date >= since).Select().ConfigureAwait(false);
+            var rows = await database.From<evasion_stat>().Where(e => e.site_id == siteId && e.stat_date >= since).Select().ConfigureAwait(false);
             return rows.Select(e => new SegmentDay(e.stat_date, new SegmentStat(e.segment_cell, e.evades, e.delay_seconds, e.head_on, e.forward_count, e.backward_count, e.no_spot, e.hold_seconds, e.queue_seconds), e.one_way, e.from_code, e.to_code, e.advice)).ToList();
         }
 
@@ -144,7 +160,7 @@ namespace Kean.Infrastructure.Repository
         public async Task<KernelJobModel> GetJobForUpdateAsync(string siteId, string jobId)
         {
             var row = await database.From<kernel_job>()
-                .Lock(Lock.UHoldLock)
+                .Lock(Lock.Ulock)   // 不锁空档，别的单建作业不用等；同一张单的写在作业库里排队，不会重复插
                 .Where(j => j.site_id == siteId && j.job_id == jobId)
                 .Single()
                 .ConfigureAwait(false);
@@ -162,7 +178,6 @@ namespace Kean.Infrastructure.Repository
         public async Task<long> GetArchivedClaimVersionAsync(string siteId, string jobId)
         {
             var row = await database.From<kernel_job_his>()
-                .Lock(Lock.NoLock)
                 .Where(j => j.site_id == siteId && j.job_id == jobId)
                 .OrderBy(j => j.claim_version, Order.Descending)
                 .Single()
@@ -190,26 +205,24 @@ namespace Kean.Infrastructure.Repository
 
         /// <summary>
         /// 作业、行走请求、认领关闭记录在同一个事务里处理，事务由命令总线的工作单元提供。
-        /// 还有行走请求没结束、认领没关闭的作业这次不迁，判断口径与内核重启时加载未完请求的一致（GetOpenMoveRequestsAsync）。
+        /// 还有行走请求没结束、认领没关闭的作业不迁，挑的时候就排除，攒多了也不挡后面的；判断口径与内核重启时加载未完请求的一致（GetOpenMoveRequestsAsync）。
         /// </summary>
         public async Task<int> ArchiveFinishedAsync(string siteId, DateTime updatedBeforeUtc, int batch)
         {
+            var open = (await database.From<move_request, claim_fence>()
+                .Join(Join.Left, (m, f) => m.site_id == f.site_id && m.job_id == f.job_id && m.claim_version == f.claim_version)
+                .Where((m, f) => m.site_id == siteId && m.job_id != null && (m.state == "Admitted" || f.job_id == null))
+                .Select((m, f) => new { m.job_id })
+                .ConfigureAwait(false)).Select(r => (string)r.job_id).Distinct().ToList();
             // 加更新锁：归档期间同号的新作业要等这次提交完才能写，不会被误删
             var jobs = (await database.From<kernel_job>()
                 .Lock(Lock.Ulock)
-                .Where(j => j.site_id == siteId && FinishedStatuses.Contains(j.status) && j.updated_at_utc < updatedBeforeUtc)
+                .Where(j => j.site_id == siteId && FinishedStatuses.Contains(j.status) && j.updated_at_utc < updatedBeforeUtc && !open.Contains(j.job_id))
                 .OrderBy(j => j.updated_at_utc, Order.Ascending)
                 .Take(batch)
                 .Select()
                 .ConfigureAwait(false)).ToList();
             var ids = jobs.Select(j => j.job_id).ToList();
-            var open = (await database.From<move_request, claim_fence>()
-                .Join(Join.Left, (m, f) => m.site_id == f.site_id && m.job_id == f.job_id && m.claim_version == f.claim_version)
-                .Where((m, f) => m.site_id == siteId && ids.Contains(m.job_id) && (m.state == "Admitted" || f.job_id == null))
-                .Select((m, f) => new { m.job_id })
-                .ConfigureAwait(false)).Select(r => (string)r.job_id).ToHashSet();
-            jobs.RemoveAll(j => open.Contains(j.job_id));
-            ids = jobs.Select(j => j.job_id).ToList();
 
             // 作业的行走请求，加上没有作业号的（人工移车、避让）
             var moves = (await database.From<move_request>()
@@ -221,6 +234,8 @@ namespace Kean.Infrastructure.Repository
                 .Take(batch)
                 .Select()
                 .ConfigureAwait(false)).ToList();
+            // 认领关闭记录先删：内核启动读库时先锁它、再读行走请求，顺序反过来会互相等
+            if (ids.Count > 0) await database.From<claim_fence>().Where(f => f.site_id == siteId && ids.Contains(f.job_id)).Delete().ConfigureAwait(false);
             foreach (var part in moves.Concat(loose).Chunk(1000))
             {
                 var requests = part.Select(m => m.request_id).ToList();
@@ -231,7 +246,6 @@ namespace Kean.Infrastructure.Repository
             if (jobs.Count > 0)
             {
                 await database.From<kernel_job_his>().AddRange(mapper.Map<List<kernel_job_his>>(jobs)).ConfigureAwait(false);
-                await database.From<claim_fence>().Where(f => f.site_id == siteId && ids.Contains(f.job_id)).Delete().ConfigureAwait(false);
                 await database.From<kernel_job>().Where(j => j.site_id == siteId && ids.Contains(j.job_id)).Delete().ConfigureAwait(false);
             }
             if (jobs.Count + loose.Count > 0) logger.LogDebug("内核作业归档 {Jobs} 个，行走请求 {Moves} 条", jobs.Count, moves.Count + loose.Count);

@@ -99,10 +99,15 @@ public sealed class KernelSessionFactory(
         var storeScope = storeScopes.Create();
         cleanup.Push(() => { storeScope.Dispose(); return ValueTask.CompletedTask; });
         var stores = storeScope.Service;
-        stores.Bind(map, pub.BuildId, pub.ConfigVersion);
+        stores.Bind(map, pub.BuildId, pub.ConfigVersion, pub.Renumbered);
+        if (pub.Renumbered)
+            logger.LogWarning(DomainParameter.LogEventId, "地图格号变了：旧地图的车位置、路线、占用、作业这次启动全部清掉，车按新地图上报位置后自动登记；没派车的业务单会重新入池，人工隔离的格要重新设。");
 
         var link = await links.CreateAsync(ct).ConfigureAwait(false);
         cleanup.Push(async () => await link.CloseAsync().ConfigureAwait(false));
+        // 取写权会让正在用这个库的后端停写：自己起不来的（链路没在监听、配置不对）要在那之前就停下
+        if (link.IsListening?.Invoke() == false)
+            throw new InvalidOperationException("车辆链路没有在监听（车辆通讯还没启动、端口被占用或 Connections:Tcp:Server 配置无效），内核暂不启动。");
 
         var seerByCode = await maps.LoadSeerAsync().ConfigureAwait(false);
         var seer = new Dictionary<int, CellSeer>();
@@ -127,6 +132,7 @@ public sealed class KernelSessionFactory(
         var lift = await liftPorts.CreateAsync(mapOptions.Lifts, ct).ConfigureAwait(false);
         if (lift == null && mapOptions.Lifts.Count > 0)
             logger.LogWarning(DomainParameter.LogEventId, "T_DEVICE_MAIN 有 {Count} 台提升机，但一台都没配设备号，本次不允许换层。", mapOptions.Lifts.Count);
+        var cfg = mode == KernelMode.Active ? await BuildStrategyAsync(map, pub.Codes, lift != null).ConfigureAwait(false) : null;
         var gateway = new TcpVehicleGateway(map, model, codec, link.Link, stores.DeviceTasks, clock, gwOptions, lift: lift,
             log: s => logger.LogInformation(DomainParameter.LogEventId, "车辆网关：{Message}", s),
             warn: s => logger.LogWarning(DomainParameter.LogEventId, "车辆网关：{Message}", s));
@@ -155,28 +161,25 @@ public sealed class KernelSessionFactory(
         var session = new KernelSession(mode, pub, runtime, gateway, link, clock, storeScope,
             log: s => logger.LogWarning(DomainParameter.LogEventId, "{Message}", s));
 
-        if (mode == KernelMode.Active) await BuildDispatchAsync(session, map, model, clock, gateway, stores.Jobs, stores.Paused).ConfigureAwait(false);
-        if (options.Projection.Enabled) AttachProjection(session);
+        if (cfg != null) await BuildDispatchAsync(session, cfg, map, model, clock, gateway, stores.Jobs, stores.Paused).ConfigureAwait(false);
+        if (options.Projection.Enabled)
+        {
+            AttachProjection(session);
+            cleanup.Push(() => session.Projection!.DisposeAsync());
+        }
         if (options.AutoRegisterVehicles) HookAutoRegister(session, model.ModelId, known);
 
         await link.OpenAsync().ConfigureAwait(false);
         return session;
     }
 
-    private async Task BuildDispatchAsync(KernelSession session, SiteMap map, IVehicleAdapter model, IClock clock, TcpVehicleGateway gateway, IPersistentJobStore sessionJobs, bool paused)
+    /// <summary>读出并校验派车、充电、换层配置，不对就抛错</summary>
+    private async Task<StrategyConfig> BuildStrategyAsync(SiteMap map, CellCodeIndex codes, bool hasLift)
     {
-        var runtime = session.Runtime;
-        sessionJobs.BindClock(runtime.UtcOfTick, runtime.TickOfUtc);
-        int loaded = await sessionJobs.LoadAsync().ConfigureAwait(false);
-        var telemetry = new TelemetryStore();
-        long seq = 0;
-        gateway.Telemetry += e => telemetry.Report(e.RmsId, e.BatteryPercent, clock.UtcNow, Interlocked.Increment(ref seq), e.Charging);
-
         var baseCfg = StrategyConfig.Default(map.ConfigVersion);   // 与内核准入核对用的配置版本同源
         var charging = await legacyDictConfig.BuildChargingConfigAsync(baseCfg.Charging).ConfigureAwait(false);
         var layer = await legacyDictConfig.BuildLayerConfigAsync(
-            baseCfg.Layer with { AllowChangeLayer = gateway.Lift != null, LayerRebalanceEnabled = gateway.Lift != null },
-            map, session.Publication.Codes).ConfigureAwait(false);
+            baseCfg.Layer with { AllowChangeLayer = hasLift, LayerRebalanceEnabled = hasLift }, map, codes).ConfigureAwait(false);
         var o = options.Dispatch;
         var dispatch = baseCfg.Dispatch with
         {
@@ -186,12 +189,24 @@ public sealed class KernelSessionFactory(
         };
         if (dispatch.InOutRatio is null && !string.IsNullOrWhiteSpace(o.InOutRatio))
             logger.LogWarning(DomainParameter.LogEventId, "Kernel:Dispatch:InOutRatio 的 {Value} 写法不对，应为 入库:出库:移库，如 1:1:1；这次按下单先后派车。", o.InOutRatio);
-        var cfg = (baseCfg with { Dispatch = dispatch, Charging = charging, Layer = layer }).Validate();
+        return (baseCfg with { Dispatch = dispatch, Charging = charging, Layer = layer }).Validate();
+    }
+
+    private async Task BuildDispatchAsync(KernelSession session, StrategyConfig cfg, SiteMap map, IVehicleAdapter model, IClock clock, TcpVehicleGateway gateway, IPersistentJobStore sessionJobs, bool paused)
+    {
+        var runtime = session.Runtime;
+        sessionJobs.BindClock(runtime.UtcOfTick, runtime.TickOfUtc);
+        await runtime.SetPortsAsync(new HashSet<string>()).ConfigureAwait(false);   // 刚启动，站台还没有检测结果：先不许开进站台口
+        int loaded = await sessionJobs.LoadAsync().ConfigureAwait(false);
+        var telemetry = new TelemetryStore();
+        long seq = 0;
+        gateway.Telemetry += e => telemetry.Report(e.RmsId, e.BatteryPercent, clock.UtcNow, Interlocked.Increment(ref seq), e.Charging);
+
         var chargers = ChargersOf(map, session.Publication.Codes);
         if (cfg.Layer.MaxVehicles is { } caps && map.Layers is { Count: > 1 } ls && ls.All(caps.ContainsKey) && ls.Sum(l => caps[l]) <= session.Link.DeviceNos.Count)
             logger.LogWarning(DomainParameter.LogEventId, "各层车数上限加起来是 {Sum} 台，不多于车数 {Count} 台：车停满后没有一层有空名额，车会换不了层，请调大。",
                 ls.Sum(l => caps[l]), session.Link.DeviceNos.Count);
-        if (charging.Enabled && chargers.Count == 0)
+        if (cfg.Charging.Enabled && chargers.Count == 0)
             logger.LogWarning(DomainParameter.LogEventId, "内核充电已启用，但地图上没有充电格（Kernel:Map:ChargerDicts 未配或字典为空），车不会被派去充电。");
 
         var builder = new StrategySnapshotBuilder(options.SiteId, runtime, map, () => cfg, sessionJobs, telemetry,
@@ -205,6 +220,8 @@ public sealed class KernelSessionFactory(
             OnAlarm = s => logger.LogWarning(DomainParameter.LogEventId, "派车执行器：{Message}", s),
             TasksOfJob = gateway.Store.LoadByJobAsync,
             OnManualCheck = runtime.RaiseManualCheckAsync,
+            LiftBlockedOf = rms => gateway.View(rms)?.LiftBlocked,
+            DropLiftWait = gateway.DropLiftWait,
             CodeOf = session.Publication.Codes.CodeOf,
             CheckStations = true,
             DispatchPaused = paused,
@@ -212,7 +229,7 @@ public sealed class KernelSessionFactory(
         };
 
         var bridge = new BusinessBridge(map, session.Publication.Codes, business, sessionJobs, coordinator, moves,
-            (rms, kind, claim) => gateway.ServiceAsync(rms, kind, claim), async () => (await runtime.QueryAsync().ConfigureAwait(false)).Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,
+            (rms, kind, at, claim) => gateway.ServiceAsync(rms, kind, at, claim), async () => (await runtime.QueryAsync().ConfigureAwait(false)).Vehicles, () => session.NowTick, () => clock.UtcNow, options.Bridge,
             info: s => logger.LogInformation(DomainParameter.LogEventId, "业务桥接：{Message}", s),
             warn: s => logger.LogWarning(DomainParameter.LogEventId, "业务桥接：{Message}", s),
             onGoodsChanged: (cell, hasGoods) => runtime.SetGoodsStateAsync(cell, hasGoods),

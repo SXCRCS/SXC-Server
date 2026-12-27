@@ -53,7 +53,7 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// <summary>
         /// 错误码
         /// </summary>
-        public int DEVICE_ERROR { get; set; }
+        public long DEVICE_ERROR { get; set; }
 
         /// <summary>
         /// 指令

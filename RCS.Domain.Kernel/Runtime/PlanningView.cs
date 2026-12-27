@@ -13,7 +13,7 @@ namespace Kean.Domain.Kernel.Runtime;
 /// ④ 不允许出现"不看时间"的封格。
 /// 脚下格禁令：只跳过本车自己的软窗，不跳他车软窗；起点格同样按他车投影判（规划器出发时检查当前格守得住）。
 /// 牺牲车：excludeSoftOf 中车辆的软预约（环内失真的计划）不投影，其真实占用由调用方以额外障碍永久投影。
-/// 环内他车软预约在规划与提交时一律不参与冲突（含脚下格）；
+/// 环内他车还没放行的软预约在规划与提交时一律不参与冲突（含脚下格）；
 /// 牺牲车自己的起点按起点豁免——脚下格从当前拍到首次离开为止，不与任何他车软预约投影冲突（只看永久占用与执行占用），
 /// 见 IsFreeFromStart / NextBlockStartFromStart。非牺牲车规划（excludeSoftOf 为空）口径不变。
 /// 不可变快照：构造时（在单写者循环线程上）把他车软预约一次投影成只读区间表，之后不再引用车辆字典与预约表，
@@ -152,14 +152,14 @@ internal sealed class PlanningView {
 
     /// <summary>
     /// 他车一条有效窗口在规划视图里的投影 [f, e)（规则①：晚点顺延 + 跟车间隔；已许可未走完从现在起占）。
-    /// 本车窗口、失效窗口、环内他车（牺牲车规划时）的软窗返回 false。只在构造时调用（循环线程），故为静态
+    /// 本车窗口、失效窗口、环内他车（牺牲车规划时）还没放行的软窗返回 false。只在构造时调用（循环线程），故为静态
     /// </summary>
     private static bool TryProject(IReadOnlyDictionary<int, VehicleRuntime> vehicles, KernelConfig cfg, int now, int selfRmsId,
                                    IReadOnlySet<int>? excludeSoft, CellReservation r, out int f, out int e) {
         f = e = 0;
         if (r.RmsId == selfRmsId) return false;
-        if (excludeSoft != null && excludeSoft.Contains(r.RmsId)) return false;   // 环内他车软预约不参与冲突（含脚下格）
         if (!IsLiveReservation(vehicles, r, out var u, out _, out int g)) return false;
+        if (r.Step > g && excludeSoft?.Contains(r.RmsId) == true) return false;   // 环内他车软预约不参与冲突（含脚下格）；已放行没走完的它照样会开过去，仍算占用
         f = r.FromTick;
         e = Tick.AddSaturating(r.ToTick, u.DelayTicks + cfg.MinFollowGapTicks);   // 晚点顺延 + 跟车间隔（原窗起点不动，结束只扩不缩）
         if (r.Step <= g) { f = Math.Min(f, now); e = Math.Max(e, now + 1); }      // 已许可未走完：从现在起就占

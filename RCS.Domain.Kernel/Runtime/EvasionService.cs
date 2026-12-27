@@ -34,7 +34,7 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
 
     // ==================== 选停点 ====================
 
-    /// <summary>选点条件。Obstacles = 当障碍的格；Avoid = 另外不能停的格；ExcludeSoft = 不看这些车的预约（它们正等着本车让开）；GoalCell = 之后要去的终点；NearGoal = 驮着货等，停得离终点近；ShortStop = 顶死短停，允许停轨道；Gone = 当作已经开走的车（向外扩散试算用）；Relaxed = 别的办法都不行时的兜底：只避开 ExcludeSoft 那几台车的路，任务要用的通道、路口都可以临时停（层间线、禁停格、有别的车的通道照样不停）</summary>
+    /// <summary>选点条件。Obstacles = 当障碍的格；Avoid = 另外不能停的格；ExcludeSoft = 不看这些车的预约（它们正等着本车让开）；GoalCell = 之后要去的终点；NearGoal = 驮着货等，停得离终点近；ShortStop = 顶死短停，允许停轨道；Gone = 当作已经开走的车（向外扩散试算用）；Relaxed = 别的办法都不行时的兜底：只避开 ExcludeSoft 那几台车的路，任务要用的通道、路口都可以临时停（层间线和它口对着的格、禁停格、有别的车的通道照样不停）</summary>
     public sealed record SpotQuery(int? GoalCell = null, int? ConflictCell = null, IReadOnlySet<int>? Obstacles = null, IReadOnlySet<int>? Avoid = null,
         IReadOnlySet<int>? ExcludeSoft = null, bool ShortStop = false, IReadOnlySet<int>? Gone = null, bool NearGoal = false, bool Relaxed = false);
 
@@ -125,13 +125,14 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
         return new Field(start, occupied, noStop, cells, moves, at);
     }
 
-    /// <summary>这一格不能停的原因，null = 能停。空车停货位（有货没货都行），载货车停空货位（有货的格它开不进去）；轨道只在顶死时短停，路口、层间线一律不停</summary>
+    /// <summary>这一格不能停的原因，null = 能停。空车停货位（有货没货都行），载货车停空货位（有货的格它开不进去）；轨道只在顶死时短停，路口平时不停；层间线和它口对着的格一律不停</summary>
     private string? StopReject(VehicleRuntime v, int cell, SpotQuery q, Field f)
     {
         var m = _map.Cells[cell];
         if (cell == f.Start.CellIdx || cell == q.ConflictCell || cell == q.GoalCell) return "是起点 / 冲突格 / 原终点";
-        bool typeOk = m.Type == CellType.Cell || m.Type == CellType.Road && q.ShortStop && (q.Relaxed || !_spots.IsJunction(cell)) && !_spots.IsLiftLine(cell);
-        if (!typeOk && !(Traffic.Reserved.Contains(cell) && m.Type is not (CellType.Wall or CellType.Charger))) return $"类型 {m.Type} 不能停，或是路口 / 层间线";
+        if (_spots.IsLiftLine(cell) || _spots.IsMouth(cell)) return "是层间线，或层间线口对着的格";
+        bool typeOk = m.Type == CellType.Cell || m.Type == CellType.Road && q.ShortStop && (q.Relaxed || !_spots.IsJunction(cell));
+        if (!typeOk && !(Traffic.Reserved.Contains(cell) && m.Type is not (CellType.Wall or CellType.Charger))) return $"类型 {m.Type} 不能停，或是路口";
         if (v.Load == LoadState.Loaded ? m.LoadedNoEntry || _goods.GetCell(cell) : m.EmptyNoEntry) return "本车不能进";
         return ParkedReject(v, cell, f);
     }
@@ -163,6 +164,8 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
     public int? PickParking(int rmsId, SpotQuery q, bool clearWay)
     {
         if (!_vehicles.TryGetValue(rmsId, out var v) || v.Route is not null || v.LastConfirmed is null) return null;
+        // 停着等本车让开的车，后面的计划不作数：不然它等本车走，本车又因为要避开它的计划找不到地方去
+        q = q with { ExcludeSoft = _vehicles.Values.Where(u => u.IsHalted && u.HoldBlocker!.Blockers.Contains(rmsId)).Select(u => u.RmsId).ToHashSet() };
         var best = RankSpots(v, q).FirstOrDefault();
         // 层间线要留给提升机和站台对接，路口要留给别的车过：没有空货位去的载货车先停到旁边不是路口的轨道，之后有空货位再挪过去
         if (best is null && v.Load == LoadState.Loaded && (_spots.IsLiftLine(v.LastConfirmed.CellIdx) || _spots.IsJunction(v.LastConfirmed.CellIdx))) best = RankSpots(v, q with { ShortStop = true }).FirstOrDefault();
@@ -231,7 +234,7 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
         MoveResult res;
         if (GoalOf(v) is not int goal)
         {
-            if (await _requests.NewRequestIdAsync(v).ConfigureAwait(false) is not string rid) return false;
+            if (_requests.NewRequestId(v) is not string rid) return false;
             // 驮着货等终点的车也会被叫来让路：照样按载货走，指令记在它那一单名下，之后核对“车停在上一条指令的终点”才对得上
             var held = Traffic.Holding?.GetValueOrDefault(v.RmsId);
             var job = new JobContext(held?.JobId, new OrderKey(-1, _clock.UtcNow, v.RmsId), RequestId: rid, ClaimVersion: held?.ClaimVersion, Loaded: v.Load == LoadState.Loaded);
@@ -239,11 +242,12 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
         }
         else
         {
-            if (JobOf(v) is not { } job || await _dispatch.NewRouteIdAsync(v).ConfigureAwait(false) is not string routeId) return false;
+            if (JobOf(v) is not { } job || _dispatch.NewRouteId(v) is not string routeId) return false;
             var basis = _dispatch.MakePlanBasis(v, q.Obstacles, q.ExcludeSoft, spot.CellIdx);
             var route = _dispatch.PlanRoute(v, basis, spot.CellIdx, routeId);
             if (!route.Success) return false;
-            var cont = v.Continuation ?? new ContinuationRecord(goal, job, routeId);
+            // 让完回哪去，记的要是现在这个请求：排队的是新请求时，旧请求要回的地方已经作废，沿用它新请求就丢了
+            var cont = v.Continuation is { } back && back.Job.RequestId == job.RequestId ? back : new ContinuationRecord(goal, job, routeId);
             // 没有路线的车：排队请求转成续程；最终停靠按提交时的场上情况再查一次
             var intent = new CommitIntent(RoutePurpose.TemporaryEvasion, cont, v.Route is null ? null : RequestTracker.PendingAfterReroute(v), "临时退让", FinalStop: rt => FinalStopReject(v, rt, q, FieldOf(v, q)));
             int at = ConflictCellOf(v) ?? v.LastConfirmed.CellIdx;
@@ -382,21 +386,22 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
     /// <summary>
     /// 续程：单独一槽、优先于普通排队请求，先于排队请求执行。
     /// 临时路线结束（车回到空闲、无残余、无别的排队）后才续程；按原优先序 / 原提交时间规划到原终点。
-    /// · 内核接受续程 = 原子写组提交新的业务移动路线并同时清除续程槽；
+    /// · 内核接受续程 = 提交新的业务移动路线并同时清除续程槽；
     /// · 触发 = 场地有变化，或到了定时重试拍（场地没变也重试）；同一请求同一拍最多试一次；待人工的不再自动试；
     /// · 已在原终点：空闲且无路线 / 残余（路线已凭停稳证据结束）= 业务段完成，清续程并记请求完成；
     /// · 车型静态图确认不可达（NoPath）才终止并记原因；其余失败保留，场上一变就重算；
-    /// · 请求已撤销（撤销那一刻库写不进，没清掉的）：不再回去
+    /// · 请求已撤销：不再回去
     /// </summary>
     public async Task RetryContinuationAsync(VehicleRuntime v, int now, bool changed) {
         if (v.Continuation is not { ManualRequired: false } c || !RequestTracker.ContinuationEligible(v)) return;
         if (_requests.Revoked(c.Job.RequestId, c.Job) is string revoked) {
             RequestTracker.DeclareEnd(v, c.Job.RequestId, RequestOutcome.Cancelled, null, revoked);
-            await _requests.ClearContinuationAsync(v, revoked).ConfigureAwait(false);
+            _requests.ClearContinuation(v, revoked);
             return;
         }
         if (v.LastConfirmed.CellIdx == c.GoalCell) {
-            if (await _requests.ClearContinuationAsync(v, null).ConfigureAwait(false) && c.Job.RequestId is string rid) RequestTracker.FinishRequest(v, rid);
+            _requests.ClearContinuation(v, null);
+            if (c.Job.RequestId is string rid) RequestTracker.FinishRequest(v, rid);
             return;
         }
         // 原终点上还停着别的车就先不回去：它可能在等提升机，按它的计划提前开回去只会又把出口堵上
@@ -410,8 +415,9 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
                   $"车{v.RmsId} 临时退让结束，续程到原终点 Cell{c.GoalCell}（请求 {c.Job.RequestId}）：{res.Message}");
         } else if (res.FailReason == RouteFailReason.NoPath) {
             RequestTracker.DeclareEnd(v, c.Job.RequestId, RequestOutcome.Unreachable, null, $"续程原终点 Cell{c.GoalCell} 在车型静态图上不可达");
-            if (await _requests.ClearContinuationAsync(v, "原终点在车型静态动作图上不可达，终止续程").ConfigureAwait(false) && v.ReqProgress != null) await _requests.SetReqProgressAsync(v, null).ConfigureAwait(false);
-        } else if (res.Outcome != CommitOutcome.PersistFailed) v.NoWayVersion = _state.ChangeVersion;
+            _requests.ClearContinuation(v, "原终点在车型静态动作图上不可达，终止续程");
+            if (v.ReqProgress != null) _requests.SetReqProgress(v, null);
+        } else if (res.Outcome != CommitOutcome.InProgress) v.NoWayVersion = _state.ChangeVersion;
     }
 
     /// <summary>避让决策日志：按场地配置的等级过滤；摘要级 = Info，完整级 = Debug</summary>

@@ -11,9 +11,6 @@ namespace Kean.Domain.Kernel.Runtime;
 /// </summary>
 internal sealed record ResidualRoute(Route Route, int Confirmed, int Granted);
 
-/// <summary>换路线前的水位，写库失败时用来恢复（VehicleRuntime.Mark / Restore）</summary>
-internal sealed record RouteMark(Route? Route, int Confirmed, int Granted, ResidualRoute? Residual, int GrantTick, bool Completed);
-
 /// <summary>
 /// ②′ 两段式人工登记的待确认项：请求号（与适配层确认事件对应）、登记格、超时拍、操作人。
 /// 待确认期间车已置"已请求取消"（不再签发、规划视图永久投影、对后车算阻塞方异常），占用与状态都不变
@@ -46,15 +43,43 @@ internal sealed class VehicleRuntime {
     }
     internal void ApplyOnline(bool online, DateTime sinceUtc) { Online = online; OnlineSinceUtc = sinceUtc; }
 
-    // 状态写组写失败时暂存的"被删软预约路线号"——对账重写写组时照带，成功才清（移植落库时同事务删窗口的义务不丢）
-    public IReadOnlyList<string> UnpersistedDroppedRouteIds = Array.Empty<string>();
+    // ==================== 写库（见 StoreQueue）====================
+    public StoreSlot? Store;
+    /// <summary>最近写成的那份快照。对外发的指令、放行、报的成功都看它：里面有了才发</summary>
+    public VehicleSnapshot? Saved;
+    // 上次写成以后变过的租约、请求账本行，随下一次写一起写
+    public readonly Dictionary<Guid, Lease> UnsavedLeases = new();
+    public readonly Dictionary<string, MoveRequestRecord> UnsavedMoves = new(StringComparer.Ordinal);
+
+    /// <summary>写进库的放行步；路线还没写进去时是 0，没有路线是 -1</summary>
+    public int SavedGrant => Route is not { } r ? -1 : Saved?.Granted is { } g && g.RouteId == r.RouteId ? g.Step : 0;
+    /// <summary>有放行还没写进库：没告诉车，写成前不换路线、不放新的</summary>
+    public bool GrantUnsaved => GrantedStep > SavedGrant;
+    /// <summary>已经告诉车的放行步</summary>
+    public int ToldGrant { get; private set; } = -1;
+    /// <summary>把写进库的放行告诉车了：停滞从这一拍算起</summary>
+    public void TellGrant(int tick) { ToldGrant = SavedGrant; LastGrantTick = tick; }
+
+    /// <summary>已经换上、还没发给车的路线（等写进库）</summary>
+    public string? UnsentRouteId;
+    public bool RouteUnsent => UnsentRouteId is not null && Route?.RouteId == UnsentRouteId;
+    /// <summary>已经要取消、还没发给车的路线（等写进库）</summary>
+    public string? UnsentCancelId;
+    /// <summary>人工取消时还没叫过梯、以后也不叫的路线：放行到了提升机口也能直接取消，见 LiftZone.CancelWaits</summary>
+    public string? LiftNotCalledId;
+    public bool CancelUnsent => UnsentCancelId is not null && Route?.RouteId == UnsentCancelId;
+
+    /// <summary>这个请求有没有写进库（排队、续程，或路线上的）</summary>
+    public bool RequestSaved(string requestId) => Saved is { } s
+        && (s.Route?.Job?.RequestId == requestId || s.Pending?.Job.RequestId == requestId || s.Continuation?.Job.RequestId == requestId);
+
     // 待适配层确认的人工登记（②′ 两段式）；不落库：崩溃后需重新登记，占用保持
     public PendingRegistration? PendingRegistration;
     // 重建时库里写组为"不在线"的离线起点；恢复超时置离线时沿用它，离线超时跨重启连续计
     public DateTime? RestoredOfflineSinceUtc;
     // 执行器已报"换层结束"（写过出车完成 6）的提升机编号：提升机租约要等它报了才释放（不落库：重启后由人工删除 / 完成换层指令组或人工登记兜底）
     public readonly HashSet<int> LiftsReleased = new();
-    /// <summary>最近一条请求是去取放货的：它的认领。认领没关、车还在通道里，通道就一直归它（取放货时车没有路线）。只在内存，重启后不补</summary>
+    /// <summary>最近一条请求是去取放货的：它的认领。认领没关、车还在通道里，通道就一直归它（取放货时车没有路线）。不落库，重启时按请求账本补</summary>
     public (string JobId, long ClaimVersion)? ServiceClaim;
 
     /// <summary>
@@ -67,7 +92,7 @@ internal sealed class VehicleRuntime {
     // 最后确认位姿（"最后确认"不是"实时"）
     public Pose LastConfirmed { get; private set; } = null!;
     public int ConfirmedAtTick { get; private set; }
-    // 最近一次 GrantedStep 增大的拍：停滞计时从"有许可且该走"那一刻算起，避免长时间挂起后一拿到许可就被误判停滞
+    // 最近一次告诉车新放行的拍：停滞计时从"有许可且该走"那一刻算起，避免长时间挂起后一拿到许可就被误判停滞
     public int LastGrantTick { get; private set; }
     // 活跃 Route 与步序水位；无活跃 Route 时两者为 -1
     public Route? Route { get; private set; }
@@ -90,29 +115,24 @@ internal sealed class VehicleRuntime {
     public void ConfirmResidual(int step, Pose pose, int tick) {
         Residual = Residual! with { Confirmed = step }; LastConfirmed = pose; ConfirmedAtTick = tick;
     }
-    /// <summary>许可放到第 step 步</summary>
-    public void Grant(int step, int tick) { GrantedStep = step; LastGrantTick = tick; }
+    /// <summary>许可放到第 step 步；写进库以后才告诉车（TellGrant）</summary>
+    public void Grant(int step) => GrantedStep = step;
     /// <summary>换上新路线，从第 0 步开始，重新等 Completed。keepOld = 旧路线已许可的部分还没走完，转成残余</summary>
     public void StartRoute(Route route, bool keepOld, int tick) {
         if (keepOld) Residual = new ResidualRoute(Route!, ConfirmedStep, GrantedStep);
-        Route = route; ConfirmedStep = GrantedStep = 0; LastGrantTick = tick; CompletedReported = false;
+        Route = route; ConfirmedStep = GrantedStep = ToldGrant = 0; LastGrantTick = tick; CompletedReported = false;
     }
     public void DropResidual() => Residual = null;
     /// <summary>路线结束，车停在 stopPose（残余由 DropResidual 单独清）</summary>
     public void EndRoute(Pose stopPose) {
-        LastConfirmed = stopPose; Route = null; ConfirmedStep = GrantedStep = -1; CompletedReported = false;
+        LastConfirmed = stopPose; Route = null; ConfirmedStep = GrantedStep = ToldGrant = -1; CompletedReported = false;
     }
     /// <summary>重启重建：接回库里的路线和水位</summary>
     public void ResumeRoute(Route route, int confirmed, int granted) {
-        Route = route; ConfirmedStep = confirmed; GrantedStep = granted; LastConfirmed = route.Poses[confirmed];
+        Route = route; ConfirmedStep = confirmed; GrantedStep = ToldGrant = granted; LastConfirmed = route.Poses[confirmed];
     }
     /// <summary>重启重建：接回库里的残余；残余没走完，车还在残余上</summary>
     public void ResumeResidual(ResidualRoute residual) { Residual = residual; LastConfirmed = residual.Route.Poses[residual.Confirmed]; }
-    public RouteMark Mark() => new(Route, ConfirmedStep, GrantedStep, Residual, LastGrantTick, CompletedReported);
-    /// <summary>新路线写库失败，水位恢复成换路线之前的</summary>
-    public void Restore(RouteMark m) {
-        (Route, ConfirmedStep, GrantedStep, Residual, LastGrantTick, CompletedReported) = (m.Route, m.Confirmed, m.Granted, m.Residual, m.GrantTick, m.Completed);
-    }
 
     // 排序基准：所有通过 F1 的事件都把它推到自己的排序键（含未确认事件、任何车辆状态）；随位置组落库，重启随位置组恢复；
     // 兼容口径（未声明会话号）上线只清序号维；人工登记位置整体重置。只在 ExecutionTracker.Position.cs 改
@@ -150,9 +170,6 @@ internal sealed class VehicleRuntime {
     // 牺牲车环内可见性豁免——只绑定这条新路线：规划 / 提交时已排除这些环内车的失真软窗，判据② 与计划等待点保护
     // 也暂不对它们让行；本车在这条路线上的有效确认水位从第 0 步前推后解除，换路线 / 结束时清除
     public (string RouteId, IReadOnlySet<int> RmsIds)? YieldExempt;
-
-    // 许可落库失败后内存已回退、库里待写成"已释放"的租约（对账时先写回水位，再写这些释放）
-    public readonly List<Lease> PendingLeaseReleases = new();
 
     // 越界上报格等附加冻结格（判据⑦：上报格与原范围都封）
     public readonly HashSet<int> ExtraCells = new();
@@ -227,40 +244,24 @@ internal sealed class VehicleRuntime {
     // 临时路线结束后按排队规则重规划到原终点；业务再次提交不覆盖也不撤销，只有显式取消原作业 / 人工登记位置才撤销
     public ContinuationRecord? Continuation;
 
-    // 整行单车快照的版本：每次组装快照（任何车辆写）加一，重启从库里接着编
+    // 整行单车快照的版本：每次开始写加一，重启从库里接着编
     public long SnapshotVersion;
-    // 最近一次写成的带操作身份写的操作号（Guid.Empty = 尚无）、冻结前对外状态（只供展示）、
-    // 最近一次写成的车辆状态写组（整行快照的状态列只取它：状态只由状态写组 / 对账写组改变，写失败未对账前库里保持旧写组）
-    public Guid LastOperationId;
+    // 冻结前对外状态（只供展示）、最近一次状态变化的记录（原因、时刻、操作人）
     public VehicleState StateBeforeFreeze = VehicleState.Unregistered;
-    public VehicleStateRecord? PersistedStateRecord;
+    public VehicleStateRecord? StateRecord;
 
     // ==================== 冻结 ====================
-    // 新增许可冻结的独立原因——DispatchUnknown（下发结果未知，同号重发）/ PersistFault（落库待对账）。
-    // 冻结只挡新增许可与新提交，不撤销已获许可。两种冻结各有一组字段，可同时成立、各自计时、各自解除；对外 Freeze 为投影：落库待对账优先
+    // 新增许可冻结的独立原因——DispatchUnknown（下发结果未知，同号重发）/ PersistFault（写库没写成，一直在重写，状态在 StoreSlot 里）。
+    // 冻结只挡新增许可与新提交，不撤销已获许可。两种可同时成立、各自解除；对外 Freeze 为投影：写库没写成优先
     public bool DispatchUnknown { get; private set; }
     public int DispatchUnknownSinceTick { get; private set; }
     public int DispatchRetryTick { get; private set; }
-    public bool PersistFaulted { get; private set; }
-    public int PersistRetryTick { get; private set; }
-    public StoreFreeze? Freeze => PersistFaulted ? StoreFreeze.PersistFault : DispatchUnknown ? StoreFreeze.DispatchUnknown : null;
-    public string? PersistStaleRouteId { get; private set; }   // 对账时要从库里删掉的新路线号（内存已回到旧路线）
+    public StoreFreeze? Freeze => Store?.Failing == true ? StoreFreeze.PersistFault : DispatchUnknown ? StoreFreeze.DispatchUnknown : null;
 
     /// <summary>下发结果未知：从 tick 起冻结，到 retryTick 按同一路线号重发</summary>
     public void FreezeDispatch(int tick, int retryTick) { DispatchUnknown = true; DispatchUnknownSinceTick = tick; DispatchRetryTick = retryTick; }
     public void RetryDispatchAt(int tick) => DispatchRetryTick = tick;
     public void UnfreezeDispatch() => DispatchUnknown = false;
-    /// <summary>落库待对账：到 retryTick 整组重写。没给新的残留路线号时保留原来的，不丢待删记录</summary>
-    public void FreezePersist(int retryTick, string? staleRouteId) {
-        PersistFaults++;
-        PersistFaulted = true; PersistRetryTick = retryTick; PersistStaleRouteId = staleRouteId ?? PersistStaleRouteId;
-    }
-    public void RetryPersistAt(int tick) => PersistRetryTick = tick;
-    /// <summary>这台车落库失败过几次</summary>
-    public long PersistFaults { get; private set; }
-    /// <summary>正在写的整车对账（不占着循环线程）；没有为空</summary>
-    public PersistRewrite? Rewrite;
-    public void UnfreezePersist() { PersistFaulted = false; PersistStaleRouteId = null; }
 
     // ==================== 收尾 ====================
     // 已收到当前路线的 Completed，但完成判据（c*=G=末步、无残余、无附加冻结格）还没满足——"待终点确认"，每次确认后重查
@@ -324,6 +325,9 @@ internal sealed class VehicleRuntime {
 
     /// <summary>停在路上等：有挂起原因，走到了许可末端，手里没有还能走的步。跟着走的车不算；收尾中、已请求取消的不算</summary>
     public bool IsHalted => State == VehicleState.Working && HoldBlocker != null && !IsClosing && !CancelRequested && !HasUnwalkedGrant && !HasUnwalkedResidual;
+
+    /// <summary>停在站台口外，等站台能取 / 能放</summary>
+    public bool WaitsPort => IsHalted && HoldBlocker!.Reason == WaitReason.PortClosed;
 
     // 冻结态：离线 / 定位中 / 故障 / 维护——占用不再变化，规划期投影为 [当前拍, Forever)
     // 冻结 = 非（可调度且在线）

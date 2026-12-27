@@ -1505,59 +1505,6 @@ namespace Kean.Domain.Kernel.Models
     }
 
     /// <summary>
-    /// 调度内核安全写操作回执
-    /// 调度内核实体（类名 = 表名）
-    /// 对应表 kernel_operation，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射
-    /// </summary>
-    public class KernelOperationModel
-    {
-        /// <summary>
-        /// 场地
-        /// </summary>
-        public string site_id { get; set; }
-
-        /// <summary>
-        /// 操作号
-        /// </summary>
-        public Guid operation_id { get; set; }
-
-        /// <summary>
-        /// 操作种类
-        /// </summary>
-        public string operation_kind { get; set; }
-
-        /// <summary>
-        /// 车号
-        /// </summary>
-        public int? rms_id { get; set; }
-
-        /// <summary>
-        /// 请求号
-        /// </summary>
-        public string request_id { get; set; }
-
-        /// <summary>
-        /// 内容哈希（同号异内容拒绝）
-        /// </summary>
-        public byte[] payload_hash { get; set; }
-
-        /// <summary>
-        /// 结果 JSON
-        /// </summary>
-        public string result_json { get; set; }
-
-        /// <summary>
-        /// 提交版本
-        /// </summary>
-        public long? committed_version { get; set; }
-
-        /// <summary>
-        /// 时间
-        /// </summary>
-        public DateTime at_utc { get; set; }
-    }
-
-    /// <summary>
     /// 调度内核资源账本
     /// 调度内核实体（类名 = 表名）
     /// 对应表 lease，字段与实体同名，经 Infrastructure.Repository.AutoMapper 映射

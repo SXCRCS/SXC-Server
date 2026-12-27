@@ -31,45 +31,45 @@ namespace Kean.Domain.Kernel.Services
         ILogger<BusinessTaskService>? logger = null
     ) : IBusinessTaskPort
     {
+        /// <summary>开连接是同步的，整个放到线程池：桥接拿着锁调用，不能卡在这里</summary>
+        private Task<T> RunAsync<T>(Func<IBusinessTaskRepository, IInterfaceService, Task<T>> work) => Task.Run(() => uow.Execute(work));
+        private Task RunAsync(Func<IBusinessTaskRepository, IInterfaceService, Task> work) => Task.Run(() => uow.Execute(work));
+
         public async Task<IReadOnlyList<BusinessTask>> ScanAsync() =>
-            await uow.Execute((repo, _) => repo.ScanTasksAsync()).ConfigureAwait(false);
+            await RunAsync((repo, _) => repo.ScanTasksAsync()).ConfigureAwait(false);
 
         public Task<bool> BindJobAsync(long taskNo, string jobId) =>
-            uow.Execute((repo, _) => repo.TryBindJobAsync(taskNo, jobId, DateTime.Now));
-
-        public Task<HashSet<long>> BindJobsBatchAsync(IReadOnlyList<(long TaskNo, string JobId)> items) =>
-            items.Count == 0
-                ? Task.FromResult(new HashSet<long>())
-                : uow.Execute((repo, _) => repo.BindJobsBatchAsync(items, DateTime.Now));
+            RunAsync((repo, _) => repo.TryBindJobAsync(taskNo, jobId, DateTime.Now));
 
         public Task UpdateProgressAsync(long taskNo, int status, int rmsId) =>
-            uow.Execute((repo, _) => repo.UpdateProgressIfChangedAsync(taskNo, status, rmsId, DateTime.Now));
+            RunAsync((repo, _) => repo.UpdateProgressIfChangedAsync(taskNo, status, rmsId, DateTime.Now));
 
-        public Task UpdateProgressBatchAsync(IReadOnlyList<(long TaskNo, int Status, int RmsId)> items) =>
-            items.Count == 0
-                ? Task.CompletedTask
-                : uow.Execute((repo, _) => repo.UpdateProgressBatchAsync(items, DateTime.Now));
-
-        /// <summary>首次开始：写 start_time（仅首次）+ 回告 WMS VehicleExecute（RelativeTaskNo>0 才回告，与旧 AutoReceiveFourEventHandler_Status 一致）</summary>
+        /// <summary>
+        /// 首次开始：回告 WMS VehicleExecute（RelativeTaskNo>0 才回告，与旧 AutoReceiveFourEventHandler_Status 一致）+ 写 start_time（仅首次），一起提交，一个没成都不算。
+        /// 先回告再写：它和取货同时进行，先写的话 WMS 卡住时一直锁着业务行，取货进度写不进去
+        /// </summary>
         public Task StartedAsync(BusinessTask task) =>
-            uow.Execute(async (repo, interfaces) =>
+            RunAsync(async (repo, interfaces) =>
             {
-                bool first = await repo.TryMarkStartedAsync(task.TaskNo, DateTime.Now).ConfigureAwait(false);
-                if (!first || task.RelativeTaskNo <= 0) return;
-                await interfaces
-                    .SyncOutput("WMS", "VehicleExecute", task.RelativeTaskNo.ToString(), null!, null!)
-                    .ConfigureAwait(false);
+                if (!await repo.IsNotStartedAsync(task.TaskNo).ConfigureAwait(false)) return;
+                if (task.RelativeTaskNo > 0)
+                {
+                    await interfaces
+                        .SyncOutput("WMS", "VehicleExecute", task.RelativeTaskNo.ToString(), null!, null!)
+                        .ConfigureAwait(false);
+                }
+                await repo.TryMarkStartedAsync(task.TaskNo, DateTime.Now).ConfigureAwait(false);
             });
 
         public async Task PickedUpAsync(BusinessTask task)
         {
-            var hint = await uow.Execute((repo, _) => repo.UpdateCellsForPickupAsync(task)).ConfigureAwait(false);
+            var hint = await RunAsync((repo, _) => repo.UpdateCellsForPickupAsync(task)).ConfigureAwait(false);
             await BroadcastCellAsync(hint).ConfigureAwait(false);
         }
 
         public async Task DroppedAsync(BusinessTask task)
         {
-            var hint = await uow.Execute(async (repo, interfaces) =>
+            var hint = await RunAsync(async (repo, interfaces) =>
             {
                 var h = await repo.UpdateCellsForDropoffAsync(task).ConfigureAwait(false);
                 if (task.RelativeTaskNo > 0)
@@ -86,41 +86,51 @@ namespace Kean.Domain.Kernel.Services
         public Task FailedAsync(BusinessTask task, string reason) =>
             task.RelativeTaskNo <= 0
                 ? Task.CompletedTask
-                : uow.Execute((_, interfaces) => interfaces.SyncOutput("WMS", "Fail", task.RelativeTaskNo.ToString(), null!, reason));
+                : RunAsync((_, interfaces) => interfaces.SyncOutput("WMS", "Fail", task.RelativeTaskNo.ToString(), null!, reason));
 
         public async Task SetCellLoadedAsync(string cellCode, bool loaded)
         {
-            var hint = await uow.Execute((repo, _) => repo.SetCellLoadedAsync(cellCode, loaded)).ConfigureAwait(false);
+            var hint = await RunAsync((repo, _) => repo.SetCellLoadedAsync(cellCode, loaded)).ConfigureAwait(false);
             await BroadcastCellAsync(hint).ConfigureAwait(false);
         }
 
-        public Task FinishAsync(BusinessTask task, int rmsId) =>
-            uow.Execute(async (repo, interfaces) =>
-            {
-                await repo.CompleteTaskAndAdvanceInstructionsAsync(task).ConfigureAwait(false);
-                if (task.RelativeTaskNo == -1) return;
-                await interfaces
-                    .SyncOutput("WCS", "UpdateVehicle", rmsId.ToString(), task.RelativeTaskNo.ToString(), null!)
-                    .ConfigureAwait(false);
-            });
+        /// <summary>先把车号写给 WMS，成了再收尾本地，分两次提交：中间断了业务行还在，重启后接着做，重复写车号不要紧</summary>
+        public async Task FinishAsync(BusinessTask task, int rmsId)
+        {
+            if (task.RelativeTaskNo != -1)
+                await RunAsync((_, interfaces) => interfaces.SyncOutput("WCS", "UpdateVehicle", rmsId.ToString(), task.RelativeTaskNo.ToString(), null!)).ConfigureAwait(false);
+            await RunAsync((repo, _) => repo.CompleteTaskAndAdvanceInstructionsAsync(task)).ConfigureAwait(false);
+        }
 
-        public Task CancelledAsync(BusinessTask task, string? cancelledBy = null) =>
-            uow.Execute(async (repo, interfaces) =>
+        /// <summary>
+        /// 本地库和 WMS 是两次提交，所以分两步：先通知 WMS，成了再删本地。中间断了，业务行和指令组都还在，下一轮（重启后也是）接着做，重复通知不要紧。
+        /// 业务行先写成 900（和通知一起，本地先提交）：重启后认得出是取消，不会又派出去
+        /// </summary>
+        public async Task CancelledAsync(BusinessTask task, string? cancelledBy = null)
+        {
+            await RunAsync(async (repo, interfaces) =>
             {
-                if (!await repo.CancelTaskRecordsAsync(task).ConfigureAwait(false)) return;
+                if (!await repo.HasOpenGroupAsync(task).ConfigureAwait(false)) return;
+                await repo.UpdateProgressIfChangedAsync(task.TaskNo, 900, task.RmsId, DateTime.Now).ConfigureAwait(false);
                 await interfaces
                     .SyncOutput("WMS", "Cancel", task.RelativeTaskNo.ToString(), cancelledBy!, null!)
                     .ConfigureAwait(false);
-            });
+            }).ConfigureAwait(false);
+            await RunAsync((repo, _) => repo.CancelTaskRecordsAsync(task)).ConfigureAwait(false);
+        }
 
         public async Task<IReadOnlyList<OpenControl>> OpenControlsAsync() =>
-            await uow.Execute((repo, _) => repo.GetOpenControlsAsync()).ConfigureAwait(false);
+            await RunAsync((repo, _) => repo.GetOpenControlsAsync()).ConfigureAwait(false);
 
         public Task UpdateRemarksAsync(IReadOnlyList<(long TaskNo, string Remark)> items) =>
-            items.Count == 0 ? Task.CompletedTask : uow.Execute((repo, _) => repo.UpdateRemarksAsync(items));
+            items.Count == 0 ? Task.CompletedTask : RunAsync((repo, _) => repo.UpdateRemarksAsync(items));
 
-        public Task ChangeEndAsync(BusinessTask task, string endCell) =>
-            uow.Execute((repo, _) => repo.ChangeEndAsync(task, endCell));
+        /// <summary>先改 WMS 再改业务行，分两次提交：业务行改了就说明 WMS 也改了，中间断了由桥接按作业终点重写</summary>
+        public async Task ChangeEndAsync(BusinessTask task, string endCell)
+        {
+            await RunAsync((repo, _) => repo.ChangeControlEndAsync(task, endCell)).ConfigureAwait(false);
+            await RunAsync((repo, _) => repo.ChangeEndAsync(task, endCell)).ConfigureAwait(false);
+        }
 
         private Task BroadcastCellAsync(CellBroadcastHint hint)
         {

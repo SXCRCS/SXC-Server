@@ -27,13 +27,14 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
         public bool Told;
     }
 
+    private readonly SiteMap _map = ctx.Map;
     private readonly Dictionary<int, VehicleRuntime> _vehicles = ctx.Vehicles;
     private readonly ReservationTable _table = ctx.Table;
     private readonly ResourceCatalog _catalog = ctx.Catalog;
     private readonly ResourceLedger _ledger = ctx.Ledger;
     private readonly SiteState _state = ctx.State;
     private readonly SiteTicks _ticks = ctx.Ticks;
-    private readonly KernelIo _io = ctx.Io;
+    private readonly StoreQueue _saves = ctx.Saves;
     private readonly KernelJournal _journal = ctx.Journal;
     private readonly StepGuard _guard = ctx.Guard;
     private readonly GoodsState _goods = goods;
@@ -55,8 +56,11 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
 
     public void Clear() { _attempts.Clear(); _reports.Clear(); _known.Clear(); _queuedOn.Clear(); }
 
-    /// <summary>停下来等的车：停在放行末端拿不到下一步；没有路线、在排队 / 让完等着回去；断线回来、剩下的路在排队重算</summary>
-    private bool Waits(VehicleRuntime v) => v.IsHalted || Queued(v) || Resuming(v);
+    /// <summary>
+    /// 停下来等的车：停在放行末端拿不到下一步；没有路线、在排队 / 让完等着回去；断线回来、剩下的路在排队重算。
+    /// 等站台的不算：站台好了自己会走，不换路、不放回。写库没写成、下发没结论的也不算：这时不重新判放行，记着的挡路车可能早就走了，不能去叫它让
+    /// </summary>
+    private bool Waits(VehicleRuntime v) => v.IsHalted && !v.WaitsPort && v.Freeze is null || Queued(v) || Resuming(v);
     /// <summary>断线回来：预约没了，放行的已经走完，剩下的路在排队重算</summary>
     private bool Resuming(VehicleRuntime v) => v.State == VehicleState.Working && v.Route is { } r && !_table.HasRoute(r.RouteId) && v.Pending is not null
         && !v.HasUnwalkedGrant && !v.HasUnwalkedResidual && !v.PlanningInFlight && !v.CancelRequested && RouteDispatcher.CommitBlockedReason(v) is null && !RequestTracker.IsManualRequired(v);
@@ -67,8 +71,8 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
     private bool Parked(VehicleRuntime v) => v.State == VehicleState.Idle && v.Route is null && v.Residual is null && !v.PlanningInFlight
         && RequestTracker.WaitingGoal(v) is null && (!_evasion.Busy(v) || _evasion.Traffic.Pinned?.Contains(v.RmsId) == true);
 
-    /// <summary>自己不会走开的车：故障、离线、有路不走、重启后等空闲、待人工、到了终点一直不报完成、停着没事</summary>
-    private bool Dead(VehicleRuntime v) => v.IsFrozen || v.IsStalled || v.AwaitsIdle || RequestTracker.IsManualRequired(v)
+    /// <summary>自己不会走开的车：故障、离线、有路不走、重启后等空闲、待人工、到了终点一直不报完成、停着没事、停在口外等站台</summary>
+    private bool Dead(VehicleRuntime v) => v.WaitsPort || v.IsFrozen || v.IsStalled || v.AwaitsIdle || RequestTracker.IsManualRequired(v)
         || v.Route is { } r && v.FinishEvidenceRouteId == r.RouteId || Parked(v);
 
     /// <summary>有没有车刚停下来等（上次看过以后）</summary>
@@ -157,13 +161,14 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
         if (isNew || a!.Progress != progress) _attempts[key] = a = new Attempts(progress);
         if (a.Hopeless == Site(group)) { if (a.Report is { } told) _reports.Add(told); return false; }
         if (isNew && group.Count > 1) Audit(LivenessEventKind.JamDetected, group, null, $"检测到等待环：{key}");
-        foreach (var v in group.OrderBy(PermitService.KeyOf)) if (v.IsHalted && await _permits.ReevaluateAsync(v).ConfigureAwait(false)) return true;
+        foreach (var v in group.OrderBy(PermitService.KeyOf)) if (v.IsHalted && _permits.Reevaluate(v)) return true;
 
-        int scene = Scene(group);
-        long faults = _io.StoreFaults;
-        bool StoreDown() => _io.StoreFaults != faults;   // 有办法、只是库没写进：不算没办法，也不接着试别的，下一拍再来
-        bool Used(VehicleRuntime v, int act) => a.Done.Contains((scene, v.RmsId, act));
-        bool Did(VehicleRuntime v, int act, string what) { a.Done.Add((scene, v.RmsId, act)); Audit(LivenessEventKind.JamResolved, group, v.RmsId, $"{key} {why}：车{v.RmsId} {what}"); return true; }
+        // 堵着的车自己的办法：挡路的换了车、挪了地方，就可以再试；叫别的车让的不看它们在哪，不然它让来让去没有完
+        int scene = Scene(group), around = Scene(group.Concat(blockers));
+        int SceneOf(VehicleRuntime v) => group.Contains(v) ? around : scene;
+        bool NoIds() => _saves.OutOfIds;   // 有办法、只是路线号还没取到：不算没办法，也不接着试别的，下一拍再来
+        bool Used(VehicleRuntime v, int act) => a.Done.Contains((SceneOf(v), v.RmsId, act));
+        bool Did(VehicleRuntime v, int act, string what) { a.Done.Add((SceneOf(v), v.RmsId, act)); Audit(LivenessEventKind.JamResolved, group, v.RmsId, $"{key} {why}：车{v.RmsId} {what}"); return true; }
         bool ring = group.Count > 1, noWay = !ring && blockers.Count == 0;
         // 被挡的一台只有里面的车要靠它让开才出得来时才让；互相堵着的按退让负担从小到大：空车先让，载货后让
         var own = group.Where(CanMove).Select(v => (V: v, Spots: ring || blockers.Any(u => _evasion.ShutInBy(u, v)) ? _evasion.OwnSpots(v, group, Used) : []))
@@ -177,17 +182,23 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
             return Did(group[0], Swap, $"和车{group[1].RmsId} 都还没取货，请派车层重新配车");
         }
 
-        foreach (var (v, spots) in own)
+        // 先把每台车的换路都试完，再试让开：能换路就谁都不用停下来让
+        foreach (var (v, _) in own)
         {
             var others = group.Concat(blockers).Where(u => u != v).ToList();
-            // 只有隔离格挡着时没有别的车，把那一格当障碍
-            var closed = others.Count > 0 ? _evasion.HeldAgainst(v, others) : EvasionService.ConflictCellOf(v) is int c ? [c] : new HashSet<int>();
-            if (v.Route is not null && !Used(v, Detour) && await _dispatch.ReplanAsync(v, closed, why, others.Select(u => u.RmsId).ToHashSet()).ConfigureAwait(false)) return Did(v, Detour, "换路");
-            if (StoreDown()) return false;
+            // 只有隔离格挡着时没有别的车，把那一格当障碍；一格都没有，就照原来的终点和用途重算
+            var closed = others.Count > 0 ? _evasion.HeldAgainst(v, others) : EvasionService.ConflictCellOf(v) is int c ? [c] : [];
+            // 排队的车：挡它的都没有路线，重试排队时已经绕着它们算过；有路线的停着不走，它们的计划不作数，再算一次
+            if ((v.Route is not null || others.Any(u => u.Route is not null)) && !Used(v, Detour)
+                && await _dispatch.ReplanAsync(v, closed.Count > 0 ? closed : null, why, others.Select(u => u.RmsId).ToHashSet()).ConfigureAwait(false)) return Did(v, Detour, "换路");
+            if (NoIds()) return false;
+        }
+        foreach (var (v, spots) in own)
+        {
             foreach (var step in spots)
             {
                 if (await _evasion.GoAsync(step, group, why).ConfigureAwait(false)) { if (ring) _evasion.HeadOn(v); return Did(v, step.Spot.CellIdx, $"让到 Cell{step.Spot.CellIdx}"); }
-                if (StoreDown()) return false;
+                if (NoIds()) return false;
             }
         }
         // 没有车挡着、就是没有路：谁让都没用，车也不用挪，直接报给派车层
@@ -203,7 +214,7 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
                 moved = Did(s.V, s.Spot.CellIdx, $"让路到 Cell{s.Spot.CellIdx}{(relaxed ? "（放宽停车限制）" : "")}");
             }
             if (moved) return true;
-            if (StoreDown()) return false;
+            if (NoIds()) return false;
         }
         a.Hopeless = Site(group);
         a.Report = group.Where(v => !_lifts.Inside(v)).ToList() is { Count: > 0 } cars ? Report(cars, ring ? group : blockers, swap: false) : null;
@@ -238,10 +249,14 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
             if (!_table.At(cell).Any(x => x.RouteId == r.RouteId && x.Step > late.ConfirmedStep && x.ToTick <= _ticks.Now)) continue;
             string key = $"{v.RmsId}<{id}", at = $"{v.Route.RouteId}:{hold.Step}";
             if (_attempts.TryGetValue(key, out var a) && a.Progress == at) continue;   // 同一次等待只重排一次
-            _attempts[key] = new Attempts(at);
+            if (!_dispatch.CanReroute(late)) continue;   // 正在写库、冻结：还没算过，下一拍再试
             await _guard.RunAsync("晚点重排", id, async () =>
             {
-                if (await _dispatch.ReplanAsync(late, null, $"晚点，车{v.RmsId} 已到前面等它，重新排时间").ConfigureAwait(false)) Audit(LivenessEventKind.JamResolved, [v], id, $"车{id} 晚点重排");
+                int now = _ticks.Now;
+                bool done = await _dispatch.ReplanAsync(late, null, $"晚点，车{v.RmsId} 已到前面等它，重新排时间").ConfigureAwait(false);
+                if (!done && (_saves.OutOfIds || _ticks.Now != now)) return;   // 路线号没取到、算的时候跨了拍：同样不算试过
+                _attempts[key] = new Attempts(at);
+                if (done) Audit(LivenessEventKind.JamResolved, [v], id, $"车{id} 晚点重排");
             }).ConfigureAwait(false);
         }
     }
@@ -278,10 +293,11 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
         return h.ToHashCode();
     }
 
-    /// <summary>这几层场上的样子：每台车（等库对账的叫不动）、货、任务占用、提升机归谁、哪些格隔离和哪些设施停用。没变就不用再算一遍</summary>
+    /// <summary>这几台车所在层、要去的层场上的样子：每台车（写库没写成的叫不动）、货、任务占用、提升机归谁、哪些格隔离和哪些设施停用。没变就不用再算一遍</summary>
     private int Site(IReadOnlyList<VehicleRuntime> group)
     {
-        var layers = group.Select(v => v.LastConfirmed.Layer).ToHashSet();
+        // 要去别的层的，那一层的车动了也算
+        var layers = group.SelectMany(v => new[] { v.LastConfirmed.CellIdx, EvasionService.GoalOf(v) ?? v.LastConfirmed.CellIdx }).Select(_map.LayerOf).ToHashSet();
         var h = new HashCode();
         foreach (var u in _vehicles.Values.Where(u => layers.Contains(u.LastConfirmed.Layer))) h.Add((u.RmsId, u.LastConfirmed.CellIdx, EvasionService.GoalOf(u) ?? -1, u.State, u.Load, u.Freeze, _evasion.Busy(u)));
         foreach (var u in _vehicles.Values) foreach (var l in _ledger.OwnedBy(u.RmsId)) if (l.Resource.Kind == ResourceKind.Lift) h.Add((u.RmsId, l.Resource.Id));

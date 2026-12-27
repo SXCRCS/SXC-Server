@@ -62,6 +62,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
     private CellCodeIndex _codes = null!;
     private Fleet _fleet = null!;
     private readonly double _stationSeconds = extra.TryGetValue("stations", out var sec) ? double.Parse(sec!) : 0;   // 出口的货平均多少秒被取走；0 = 不模拟站台
+    private readonly double _flip = extra.TryGetValue("flip", out var fl) ? double.Parse(fl!) : 0;   // 站台中途变得不能取放的概率
 
     private readonly int _batch = extra.TryGetValue("batch", out var b) ? int.Parse(b!) : 0;   // 同一条通道连着下几单（最多）；0 = 同一条通道隔若干单才再用
 
@@ -73,7 +74,17 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
     private readonly Random _hand = new(seed + 1000);
     private readonly double _loss = extra.TryGetValue("loss", out var ls) ? double.Parse(ls!) : 0;   // 下行指令丢失、上行状态丢失、上行状态重复的概率
     private readonly double _kfail = extra.TryGetValue("kfail", out var kf) ? double.Parse(kf!) : 0;  // 内核存储、指令台账每次写失败的概率
+    private readonly double _hang = extra.TryGetValue("hang", out var hg) ? double.Parse(hg!) : 0;    // 内核存储、指令台账每次写卡住几秒的概率
+    private readonly double _jhang = extra.TryGetValue("jhang", out var jh) ? double.Parse(jh!) : 0;  // 作业库、业务表每次写卡住几秒的概率（配正式的作业库）
     private readonly int _cancel = extra.TryGetValue("cancel", out var cc) ? int.Parse(cc!) : 0;     // 每多少秒取消或改车一次
+
+    /// <summary>执行器、桥接还有没有在等结果、接着做的</summary>
+    private static bool Following(object of)
+    {
+        const BindingFlags Any = BindingFlags.Instance | BindingFlags.NonPublic;
+        object later = of.GetType().GetField("_later", Any)!.GetValue(of)!, entries = later.GetType().GetField("_entries", Any)!.GetValue(later)!;
+        return !(bool)entries.GetType().GetProperty("IsEmpty")!.GetValue(entries)!;
+    }
 
     private readonly Queue<(DateTime At, int Rms, int Lift, string Text)> _trace = new();
     private readonly HashSet<string> _dumped = [];
@@ -100,7 +111,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
     /// <summary>打印同一层所有车的状态和最近几分钟的经过；最多打印 6 次</summary>
     private int _layerDumps;
     /// <summary>谁占着这一格：车、位置、手上的作业，以及格上的租约</summary>
-    private async Task<string> Holders(SiteRuntime rt, InMemoryJobStore store, int cell)
+    private async Task<string> Holders(SiteRuntime rt, IJobStore store, int cell)
     {
         var ks = await rt.QueryAsync();
         var cars = StrategySnapshotBuilder.HoldersOf(ks, cell).Select(id => $"车{id} 在 {_codes.CodeOf(_fleet.Cars[id].Cell)}，"
@@ -109,7 +120,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         return $"{_codes.CodeOf(cell)}：{string.Join("；", cars)}；租约 {string.Join("；", leases)}";
     }
 
-    private async Task DumpLayer(SiteRuntime rt, int rms, InMemoryJobStore store, string why)
+    private async Task DumpLayer(SiteRuntime rt, int rms, IJobStore store, string why)
     {
         if (++_layerDumps > 6) return;
         int layer = _map.LayerOf(_fleet.Cars[rms].Cell);
@@ -186,12 +197,18 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         var binding = await new LiftServiceProvider(lifts, repo, NullLoggerFactory.Instance).CreateAsync(mapOptions.Lifts);
 
         // ---------- 网关、内核 ----------
-        var store = new InMemoryJobStore("S");
+        StuckDb.Now = () => _clock.UtcNow;
+        var saved = _jhang > 0 ? new PersistentJobStore(new JobTable(_jhang), new KernelOptions { SiteId = "S" }) : null;
+        IJobStore store = saved is null ? new InMemoryJobStore("S") : saved;
         var tasks = new TaskStore(rms => store.All().FirstOrDefault(j => j.ClaimedBy == rms && JobRules.IsActive(j.Status))?.JobId);
-        var gateway = new TcpVehicleGateway(_map, model, new Codec(), _fleet, FlakyPort<IDeviceTaskStore>.Of(tasks, _kfail, seed + 1), _clock,
+        var gateway = new TcpVehicleGateway(_map, model, new Codec(), _fleet, FlakyPort<IDeviceTaskStore>.Of(tasks, _kfail, _hang, seed + 1), _clock,
             new VehicleGatewayOptions { TimerMs = 3, MailboxWarnDepth = 0, AckTimeoutMs = 10000, OfflineMs = 10000 }, lift: binding, log: GatewayLog, warn: s => { GatewayLog("!" + s); Log("网关 " + s); });
-        var rt = new SiteRuntime(_map, [model], gateway, gateway, _clock, FlakyPort<IKernelStore>.Of(new InMemoryKernelStore(), _kfail, seed + 2));
-        gateway.AttachPermitPort(rt.PermitPort);
+        var db = new InMemoryKernelStore();
+        var outgoing = new Outgoing(db, t => { if (!_fleet.Violations.Contains(t)) _fleet.Bad(t); });
+        var rt = new SiteRuntime(_map, [model], outgoing.Wrap(gateway), gateway, _clock, FlakyPort<IKernelStore>.Of(db, _kfail, _hang, seed + 2));
+        gateway.AttachPermitPort(new Outgoing.Permitting(rt.PermitPort, outgoing));
+        rt.PermitAvailable += p => outgoing.Permit(p.RmsId, p.RouteId, p.GrantedToStep);
+        if (saved is not null) { saved.Bind(_map); saved.BindClock(rt.UtcOfTick, rt.TickOfUtc); }
         for (int i = 1; i <= 13; i++) gateway.AddVehicle(1000 + i);
         await rt.RecoverAsync();
         int[] layers = [.. _map.Layers!];
@@ -229,10 +246,10 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         var moves = new KernelMoveGateway(rt);
         var co = new DispatchCoordinator("S", cfg, _map, new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model }, jobs, moves, builder,
             new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = id => _dbFail > 0 && Random.Shared.NextDouble() < _dbFail ? throw new TimeoutException("测试：指令记录读不出来") : tasks.LoadByJobAsync(id), CheckStations = _stationSeconds > 0, CodeOf = _codes.CodeOf };
-        var stations = _stationSeconds > 0 ? new Stations(_map, _codes, _clock, _stationSeconds, new Random(seed)) : null;
+        var stations = _stationSeconds > 0 ? new Stations(_map, _codes, _clock, _stationSeconds, new Random(seed), _flip) : null;
         if (stations is not null) _fleet.OnStationDrop = (id, c) => stations.Dropped(id, c, t => _fleet.Bad(t, id));
         int now = 0;
-        var bridge = new BusinessBridge(_map, _codes, _table, jobs, co, moves, (r, k, c) => gateway.ServiceAsync(r, k, c), async () => (await rt.QueryAsync()).Vehicles,
+        var bridge = new BusinessBridge(_map, _codes, StuckTable.Of(_table, _jhang), jobs, co, moves, (r, k, at, c) => gateway.ServiceAsync(r, k, at, c), async () => (await rt.QueryAsync()).Vehicles,
             () => now, () => _clock.UtcNow, options.Bridge, warn: s => Log("桥接 " + s), onGoodsChanged: (c, g) => rt.SetGoodsStateAsync(c, g), stations: stations);
 
         // ---------- 跑 ----------
@@ -256,6 +273,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         for (; s < steps && _table.Count + _future.Count > 0; s++)
         {
             _clock.Advance(500);
+            StuckDb.Step();
             AddDue();
             if (scenario == "fault") InjectFault(s, liftOf);
             if (_offline > 0 && s % (_offline * 120) == 60 && _fleet.Cars.Values.ElementAt(_hand.Next(13)) is var lost) { lost.Lost = true; _back[lost.Id] = s + 30; }
@@ -275,6 +293,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             foreach (var a in ks.Alarms.Skip(fresh))
             {
                 if (a.RmsId is int ar) Trace(ar, -1, "内核 " + a.Message); else foreach (Match m in Regex.Matches(a.Message, @"\b10\d\d\b")) Trace(int.Parse(m.Value), -1, "内核 " + a.Message);
+                if (Environment.GetEnvironmentVariable("DUMP") is { Length: > 0 } dump && a.RmsId is int dr && a.Message.Contains(dump)) Dump(dr, -1, a.Message, 30);
                 if (a.Level >= AlarmLevel.Warning) Log($"内核 {a.Kind} {a.Message}");
             }
             if (ks.Alarms.Count > 0) lastAlarm = ks.Alarms[^1];
@@ -293,6 +312,8 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             }
             t = Stopwatch.GetTimestamp();
             await bridge.TickAsync();
+            // 时钟是假的，一步 0.5 秒其实只过了几毫秒：放开锁以后在后台接着做的先等它做完，不然凭空多算一拍。写库会卡住、会失败的场景不等：那要时钟往前走才有结果
+            while (_jhang == 0 && _hang == 0 && _kfail == 0 && (Following(bridge) || Following(co))) await Task.Yield();
             maxBridge = Math.Max(maxBridge, Stopwatch.GetElapsedTime(t).TotalMilliseconds);
             await Task.Delay(1);   // 让邮箱、提升机轮询这些后台任务跑一跑
 
@@ -378,13 +399,14 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         }
         bool Outbound(BusinessTask r) => _map.Cells[Cell(r.EndCell)].Type == CellType.Road;
         Console.WriteLine($"完成入库 {_table.Done.Count(x => !Outbound(x.Task))}，出库 {_table.Done.Count(x => Outbound(x.Task))}"
-            + (stations is null ? "" : $"；出口放货 {stations.Drops} 次，货取走后平均 {stations.Gaps.DefaultIfEmpty().Average():F0} 秒放下一托"));
+            + (stations is null ? "" : $"；出口放货 {stations.Drops} 次，货取走后平均 {stations.Gaps.DefaultIfEmpty().Average():F0} 秒放下一托；驮货进口 {stations.Entered} 次，其中站台不能放还开进去 {stations.EnteredDown.Count} 次（那时已经坏了 {string.Join("、", stations.EnteredDown.Order())} 秒）"));
         Console.WriteLine($"放行了车却停着满 {IdleGrantSteps / 2} 秒 {_idleGrants} 次，最长 {_idleGrantMax / 2} 秒");
         Console.WriteLine($"排队等路、没有车挡着却停满 60 秒 {_queuedStuck} 次");
         Console.WriteLine($"该走却停满 20 秒、任务上没有提示 {_silentStops} 次；没有任务号可提示的充电、移位 {_silentIdle} 次；提示里说不出是哪台车共 {_unnamedSteps / 2} 秒");
         if (_fleet.Blanks + _fleet.Misreads > 0) Console.WriteLine($"漏扫 {_fleet.Blanks} 格，误读 {_fleet.Misreads} 次");
         Console.WriteLine($"放回待派 {_putBacks.Sum(x => x.Value.Count)} 次，同一单最多 {_putBacks.Values.Select(x => x.Count).DefaultIfEmpty().Max()} 次，又派回同一台车再放回 {_putBacks.Values.Sum(x => x.Count - x.Distinct().Count())} 次；同一趟最多让路 {_evadesOf.Values.DefaultIfEmpty().Max()} 次");
         Console.WriteLine($"没人管的充电、移位作业 {store.All().Count(j => j.Kind != IntentKind.Transport && j.Status == JobStatus.New)} 条");
+        Console.WriteLine($"写库卡住 {StuckDb.Count} 次；核对放行 {outgoing.Permits} 次、路线 {outgoing.Routes} 条，都要先写进库再发");
         Console.WriteLine($"危险动作 {_fleet.Violations.Count} 条" + string.Concat(_fleet.Violations.Take(8).Select(v => "\n  " + v)));
         Console.WriteLine("日志 / 告警：" + string.Concat(_logs.Values.OrderByDescending(x => x.Count).Where((x, i) => i < 16 || Regex.IsMatch(x.Sample, "放回待派（|越界|转故障|经常收不到格码")).Select(x => $"\n  {x.Count,6} 次 {(x.Sample.Length > 210 ? x.Sample[..210] : x.Sample)}")));
         co.RequestStop();
@@ -454,7 +476,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
     private readonly Dictionary<string, int> _evadesOf = [];         // 行走请求 → 临时让过几次路
 
     /// <summary>车有地方要去、却停着满 20 秒（不算故障、断线、换层、取消中）：任务上应该写着在等什么</summary>
-    private void WatchHints(SiteSnapshot ks, InMemoryJobStore store, DispatchCoordinator co, TcpVehicleGateway gateway)
+    private void WatchHints(SiteSnapshot ks, IJobStore store, DispatchCoordinator co, TcpVehicleGateway gateway)
     {
         var waits = co.WaitsSnapshot();
         var jobs = store.All().Where(j => j.ClaimedBy is not null && JobRules.IsActive(j.Status) && j.Status is not (JobStatus.ManualRequired or JobStatus.Closing)).ToLookup(j => j.ClaimedBy!.Value);

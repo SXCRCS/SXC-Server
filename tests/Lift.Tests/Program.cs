@@ -10,6 +10,8 @@ static void Check(bool ok, string what)
     Console.WriteLine("通过 " + what);
 }
 
+if (args is ["rule"]) { await LiftRuleTests.RunAsync(Check); return; }   // 只跑换层规则这一组
+
 // ---------- 协议层：DB1 命令体 ----------
 var body = ElevatorProtocol.EncodeCommandBody(ElevatorCommand.Pickup, 0x1234, 12031);
 Check(body.Length == 7 && ElevatorProtocol.CommandBodyOffset == 1, "命令体为字节 1~7");
@@ -103,6 +105,10 @@ using (var cts = new CancellationTokenSource(50))
     Check(!(await svc.WaitEntryReadyAsync("15001", 1, 13, cts.Token)).Ok, "等进车：提升机空闲停在 2 层、允许进车，1 层的车要接着等");
 plc.SetDb2(0, 13, 1, 0b0110);
 Check((await svc.WaitEntryReadyAsync("15001", 1, 13)).Ok, "等进车：提升机到了 1 层才放车");
+plc.Clear();
+plc.SetDb2(0, 11, 1, 0b0111);
+var full = await svc.SendPickupAsync("15001", 1, 14);
+Check(!full.Ok && !full.MaybeSent && full.Reason.Contains("轿厢里还有") && plc.Requests.Count == 0, "取车：提升机空闲但轿厢里还有东西，不叫走，之后自动再试");
 plc.FailWrites = true;
 Check(!(await svc.ExitDoneAsync("15001")).Ok, "写失败返回失败（不抛）");
 
@@ -239,6 +245,7 @@ Check(!(await svc.ExitDoneAsync("15001")).Ok, "写失败返回失败（不抛）
 
 // ---------- 重启后接着换层（真实内核 + 车辆网关 + 提升机服务，假车、假 PLC、内存台账）----------
 await RestartTests.RunAsync(Check);
+await LiftRuleTests.RunAsync(Check);
 
 Console.WriteLine("全部通过");
 

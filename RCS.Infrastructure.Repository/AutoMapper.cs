@@ -291,7 +291,6 @@ namespace Kean.Infrastructure.Repository
             CreateMap<RouteModel, route>().ReverseMap();
             CreateMap<RouteStepModel, route_step>().ReverseMap();
             CreateMap<VehicleIntentModel, vehicle_intent>().ReverseMap();
-            CreateMap<KernelOperationModel, kernel_operation>().ReverseMap();
             CreateMap<LeaseModel, lease>().ReverseMap();
             // 移动请求账本 + 认领关闭 fence
             CreateMap<MoveRequestModel, move_request>().ReverseMap();

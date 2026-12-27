@@ -42,6 +42,6 @@ public sealed class VehicleLinkSession {
     /// <summary>关闭链路（如关 TCP 监听、断开全部车）；可重复调用</summary>
     public required Func<Task> CloseAsync { get; init; }
 
-    /// <summary>链路是否在监听（状态查询用；不提供 = 未知，按 true 显示）</summary>
+    /// <summary>链路是否在监听：内核启动时先看它，没在监听就不取写权、不启动；状态查询也用。不提供 = 未知，按在监听算</summary>
     public Func<bool>? IsListening { get; init; }
 }

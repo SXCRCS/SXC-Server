@@ -21,6 +21,9 @@ namespace Kean.Domain.Kernel.Repositories
     /// <summary>内核作业与出箱持久化仓储接口（对应 kernel_job / outbox_msg）</summary>
     public interface IKernelJobRepository
     {
+        /// <summary>这个工作单元里之后每条 SQL 最多跑多少秒</summary>
+        void SetCommandTimeout(int seconds);
+        /// <summary>启动时要读的作业：没结束的，加上已作废、业务行却还在的（取消做到一半就停机了，要接着取消，不能当新单再派）</summary>
         Task<List<KernelJobModel>> GetActiveJobsAsync(string siteId);
         /// <summary>sinceUtc 之后结束的充电（充电次数统计用）</summary>
         Task<List<ChargeEnd>> GetChargeEndsAsync(string siteId, DateTime sinceUtc);

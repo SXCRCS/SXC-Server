@@ -29,6 +29,13 @@ internal sealed class StepGuard(IClock clock, KernelJournal journal)
         return Done(step, rmsId);
     }
 
+    /// <summary>不是当场做完的步骤（写库），有结果了来报：ex = 出的错，规则同上；为空 = 做成了，马上清掉</summary>
+    public void Report(string step, int? rmsId, Exception? ex)
+    {
+        if (ex is null) _faults.Remove((step, rmsId));
+        else Failed(step, rmsId, ex);
+    }
+
     public void Clear() => _faults.Clear();
 
     private bool Done(string step, int? rmsId)

@@ -208,10 +208,10 @@ static class RestartTests
         // 3 车在轿厢里、送车途中重启（连续重启两次）；同车另有一组更旧的残留
         await using (var w = await World.NewAsync())
         {
-            w.Repo.AddGroup(900, 901, 1, 3);
             w.Plc.HoldSend = true;
             await w.SubmitAsync();
             check(await w.Until(() => w.Plc.Text == "取车1,写5,送车2"), "重启 3：送车已下发，车在轿厢里" + w.Why());
+            w.Repo.AddGroup(900, 901, 1, 3, older: true);   // 开始换层以后才放进来：一开始就有的话，这次换层会先等它
             await w.RestartAsync();
             await w.Steps(15);
             await w.RestartAsync();
@@ -305,7 +305,7 @@ static class RestartTests
     }
 
     /// <summary>库、车、PLC 跨重启保留；内核和网关每次重启新建。时钟是假的：每步走 500 毫秒</summary>
-    private sealed class World : IAsyncDisposable
+    internal sealed class World : IAsyncDisposable
     {
         public const int W = 8;
         public static int G(int layer, int x) => (layer - 1) * W + x;
@@ -378,6 +378,7 @@ static class RestartTests
         public void ForgetKernel() { _store = new(); _registered = false; }
 
         public async Task<VehicleState> StateAsync() => (await _runtime!.QueryAsync()).Vehicles.Single().State;
+        public VehicleExecutorView Executor => _gateway!.View(1)!;
         public async Task<IReadOnlyList<Alarm>> AlarmsAsync() => (await _runtime!.QueryAsync()).Alarms;
 
         /// <summary>另一台停在 cell 的车先后报这些状态，返回遥测里“是不是在充电”的变化</summary>
@@ -399,9 +400,33 @@ static class RestartTests
             return await _gateway.EndLiftAsync(id, 1);
         }
 
-        public async Task SubmitAsync(int? goal = null, string requestId = "REQ-1")
+        /// <summary>取消作业（同派车执行器：撤销请求、关闭认领，每拍重试）。byHand = 人在界面上点的</summary>
+        public async Task CancelAsync(string jobId, bool byHand)
         {
-            var r = await _runtime!.SubmitMoveAsync(MoveAdmission.Manual, 1, goal ?? Goal, requestId: requestId);
+            if (byHand) _gateway!.DropLiftWait(1, jobId);
+            await _runtime!.CancelRequestAsync("REQ-" + jobId);
+        }
+
+        /// <summary>人在任务中心删这台车的换层组：内核同意了才删行（同 LiftChangeManual）</summary>
+        public async Task<(bool Done, string Message)> DeleteLiftAsync()
+        {
+            var end = _gateway!.EndLiftAsync(1, 1);
+            for (int i = 0; i < 100 && !end.IsCompleted; i++) await Task.Delay(5);
+            var r = await end;
+            if (r.Done) lock (Repo.Rows) Repo.Rows.Clear();
+            return r;
+        }
+
+        /// <summary>车断电：断线以后不再上报</summary>
+        public void PowerOff() { Off = true; _gateway!.PostOffline(1); }
+        public volatile bool Off;
+        public Task<ManualResult> RegisterAsync(int cell) => _runtime!.ManualAsync(new ManualCommand.RegisterPosition(1, cell));
+        public void DropLiftWait(string jobId) => _gateway!.DropLiftWait(1, jobId);
+        public async Task<VehicleView> CarViewAsync() => (await _runtime!.QueryAsync()).Vehicles.Single();
+
+        public async Task SubmitAsync(int? goal = null, string requestId = "REQ-1", string? jobId = null)
+        {
+            var r = await _runtime!.SubmitMoveAsync(MoveAdmission.Manual, 1, goal ?? Goal, jobId: jobId, requestId: jobId is null ? requestId : "REQ-" + jobId);
             if (!r.Accepted && !r.Queued) throw new InvalidOperationException("移车没受理：" + r.Message);
         }
 
@@ -417,7 +442,7 @@ static class RestartTests
             _clock.Advance(500);
             Car.Step();
             Plc.Publish();
-            _gateway!.PostStatus(1, Car.Status());
+            if (!Off) _gateway!.PostStatus(1, Car.Status());
             await _runtime!.PumpAsync();
             await Task.Delay(5);   // 让邮箱、提升机轮询这些后台任务跑一跑
         }
@@ -484,7 +509,7 @@ static class RestartTests
     }
 
     /// <summary>假车：收到一条指令，下一步走完；Hold = 收到但不走，Drop = 没收到。顺带检查进出轿厢时提升机是不是真在这一层</summary>
-    private sealed class CarSim : IVehicleLink
+    internal sealed class CarSim : IVehicleLink
     {
         private readonly object _lock = new();
         private int _seq, _taskNo;
@@ -537,7 +562,7 @@ static class RestartTests
     }
 
     /// <summary>假 PLC：记录收到的命令；HoldPickup / HoldSend = 命令收到但还在执行</summary>
-    private sealed class PlcSim
+    internal sealed class PlcSim
     {
         private readonly object _lock = new();
         private readonly CarSim _car;
@@ -589,7 +614,7 @@ static class RestartTests
     }
 
     /// <summary>内存里的 T_DEVICE_TASK：只实现换层台账用到的方法</summary>
-    private sealed class RepoFake : IBackgroundWorkUnit<IInstructionRepository>
+    internal sealed class RepoFake : IBackgroundWorkUnit<IInstructionRepository>
     {
         private int _id;
         public readonly List<Row> Rows = [];
@@ -609,21 +634,22 @@ static class RestartTests
 
         public IReadOnlyList<Row> Snapshot() { lock (Rows) return Rows.ToList(); }
 
-        public void AddGroup(int pickupNo, int sendNo, int from, int to)
+        /// <summary>放进一组还没完成的换层；rows = 只放前几行，older = 比现有的都早</summary>
+        public void AddGroup(int pickupNo, int sendNo, int from, int to, int rms = 1, int rows = 4, bool older = false)
         {
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < rows; i++)
                 Add(new Instruction
                 {
                     Task = LiftChangeRows.GroupBase + pickupNo, Index = i, Type = LiftChangeRows.StepTypes[i], OriginalDevice = "15001", State = InstructionState.Created,
-                    Parameters = $"{{\"rms\":1,\"lift\":1,\"from\":{from},\"to\":{to}}}", Number = i == 0 ? pickupNo : i == 2 ? sendNo : 0,
-                });
+                    Parameters = $"{{\"rms\":{rms},\"lift\":1,\"from\":{from},\"to\":{to}}}", Number = i == 0 ? pickupNo : i == 2 ? sendNo : 0,
+                }, older ? i - 100 : null);
         }
 
-        private int Add(Instruction i)
+        private int Add(Instruction i, int? id = null)
         {
             lock (Rows)
             {
-                Rows.Add(new Row { Id = ++_id, Task = i.Task, Index = i.Index, Type = i.Type, OriginalDevice = i.OriginalDevice, Number = i.Number, State = i.State, Parameters = i.Parameters });
+                Rows.Add(new Row { Id = id ?? ++_id, Task = i.Task, Index = i.Index, Type = i.Type, OriginalDevice = i.OriginalDevice, Number = i.Number, State = i.State, Parameters = i.Parameters });
                 return _id;
             }
         }

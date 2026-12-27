@@ -8,7 +8,7 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// 自增主键
         /// </summary>
         [Identifier(true)]
-        public string LOG_ID { get; set; }
+        public int LOG_ID { get; set; }
 
         /// <summary>
         /// 标签

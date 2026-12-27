@@ -66,6 +66,11 @@ namespace Kean.Domain.Kernel.Repositories
             IReadOnlyList<SiteResourceModel> resources);
 
         /// <summary>
+        /// 删掉本场地其他构建的地图，只留 keepBuildId 这一份
+        /// </summary>
+        Task DeleteOtherBuildsAsync(string siteId, long keepBuildId);
+
+        /// <summary>
         /// 获取指定构建的格
         /// </summary>
         Task<List<SiteCellModel>> GetCellsByBuildAsync(string siteId, long buildId);

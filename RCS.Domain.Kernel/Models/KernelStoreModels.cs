@@ -4,9 +4,9 @@ using Kean.Domain.Kernel.Adapters;
 namespace Kean.Domain.Kernel.Models;
 
 /// <summary>
-/// 一次车辆写：整行快照 + 操作身份（可空）+ 本次要删的路线号（只删没有被快照当前路线 / 残余引用的；不可变路线行按引用保留）
+/// 一次车辆写：整行快照 + 上次写成以后变过的租约和请求账本行。库里快照不再引用的路线由存储自己删
 /// </summary>
-public sealed record VehicleWrite(VehicleSnapshot Snapshot, KernelOperation? Op = null, IReadOnlyList<string>? DeleteRouteIds = null)
+public sealed record VehicleWrite(VehicleSnapshot Snapshot, IReadOnlyList<Lease> Leases, IReadOnlyList<MoveRequestRecord> Moves)
 {
     public int RmsId => Snapshot.RmsId;
 }
@@ -15,46 +15,13 @@ public sealed record VehicleWrite(VehicleSnapshot Snapshot, KernelOperation? Op 
 public sealed record WriterGrant(long FencingToken, string WriterInstanceId, DateTime AcquiredUtc);
 
 /// <summary>
-/// 一次安全写操作的身份：操作号（同号重试幂等，确定性生成）、操作种类、车号、关联请求号、发起 UTC。
-/// 挂在写组上一起提交，存储在同一事务里写回执；同号异内容应拒绝
-/// </summary>
-public sealed record KernelOperation(Guid OperationId, string Kind, int RmsId, string? RequestId, DateTime Utc);
-
-/// <summary>操作回执：操作号、种类、车号、本次提交的版本（路线提交 = 提交版本；签发 = 已许可步；其余为 0）、提交 UTC</summary>
-public sealed record KernelOperationReceipt(Guid OperationId, string Kind, int RmsId, long CommittedVersion, DateTime Utc);
-
-/// <summary>
 /// 写权已被新实例接管：存储发现库里的 fencing_token 不再是本实例的，拒绝本次写入。
 /// 内核收到后立即 fail-closed（拒绝全部写入与许可、发 Critical），不再重试——由持有新令牌的实例接管场地
 /// </summary>
 public sealed class KernelWriterFencedException(string message) : Exception(message);
 
 /// <summary>
-/// 一次路线提交的原子写组。字段是提交后该车持久状态的完整新值（不是增量）：
-/// Continuation / Pending / RequestProgress 为 null 表示清除；DeleteRouteId 是被覆盖、要从主表删掉的旧路线（残余随 Progress 自带格序列）
-/// </summary>
-public record RouteCommitGroup(
-    VehicleSnapshot Snapshot,
-    string? DeleteRouteId,
-    KernelOperation? Op = null)
-{
-    public int RmsId => Snapshot.RmsId;
-    public long CommitVersion => Snapshot.CommitVersion;
-    public Route Route => Snapshot.Route!;
-}
-
-/// <summary>
-/// 签发写组：路线号 + 新已许可步 + 本次签发新登记的租约（可为空：本次签发不需要新资源）。
-/// </summary>
-public record GrantCommitGroup(VehicleSnapshot Snapshot, IReadOnlyList<Lease> Acquired, KernelOperation? Op = null)
-{
-    public int RmsId => Snapshot.RmsId;
-    public string RouteId => Snapshot.Granted!.RouteId;
-    public int GrantedStep => Snapshot.Granted!.Step;
-}
-
-/// <summary>
-/// 车辆状态写组：一次原子写的完整新值。
+/// 车辆状态：对外状态、生命周期、在线性，以及最近一次变化的原因、时刻、说明、操作人。
 /// </summary>
 public record VehicleStateRecord(
     VehicleState State,
@@ -63,10 +30,8 @@ public record VehicleStateRecord(
     VehicleStateCause Cause,
     DateTime SinceUtc,
     string Reason,
-    IReadOnlyList<string> DroppedReservationRouteIds,
     DateTime? OnlineSinceUtc = null,
-    string? Operator = null,
-    KernelOperation? Op = null);
+    string? Operator = null);
 
 // 待发命令。CommandId 是幂等键（同一意图重发用同一个 ID），关联路线号与提交版本
 public record DispatchCommandRecord(string CommandId, string RouteId, long CommitVersion, DispatchStatus Status);
@@ -124,7 +89,6 @@ public sealed record VehicleSnapshot(
     VehicleState StateBeforeFreeze = VehicleState.Unregistered,
     bool CompletionSeen = false,
     DateTime LastConfirmedAtUtc = default,
-    Guid LastOperationId = default,
     long Generation = 0);
 
 public record ContinuationRecord(int GoalCell, JobContext Job, string TempRouteId,

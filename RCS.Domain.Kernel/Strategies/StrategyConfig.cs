@@ -80,7 +80,7 @@ public sealed record LayerConfig(
     bool LayerRebalanceEnabled = false,
     double? AllowChangeLayerSoc = null,        // 旧字典"允许换层电量"（%）：空闲车电量大于它才能被自动调走；没有缺省，取不到则不自动调车并告警
     int MaxVehiclesPerLayer = 3,               // 旧字典 MaxVehiclesPerLayer：没有单独设上限的层，自动调车最多调到几台（派车 / 充电不受它限制）
-    IReadOnlyList<int>? ReservedLayers = null, // 旧字典 reservedVehicleLayer：没任务也要留 1 台车的层；null / 空 = 第 1 层
+    IReadOnlyList<int>? ReservedLayers = null, // 保留层（Kernel:Layer:ReservedLayers，没写就取旧字典 reservedVehicleLayer）：这几层一直要有 1 台车，最后 1 台谁都不能叫走；null / 空 = 没有保留层
     IReadOnlyDictionary<int, int>? MaxVehicles = null,   // 层号 → 该层车数上限，派车 / 跨层充电 / 自动调车都不许超；没写的层不限。口径见 LayerCapacity
     int NoCarWaitSeconds = 600,                // 一层有单没车连续这么久，就从有 2 台以上车的层叫一台，不管那边忙不忙
     int EvalPeriodSeconds = 20,                // 自动调车的评估周期
@@ -89,8 +89,8 @@ public sealed record LayerConfig(
     int MaxConcurrentMoves = 2,                // 同时最多几台车在自动调车途中
     IReadOnlyDictionary<int, IReadOnlyList<int>>? FreeParkingCells = null)   // 层号 → 该层自由避让点（全局格号），由旧字典"X层自由避让点"解析
 {
-    /// <summary>保留车层（未配置默认第 1 层）</summary>
-    public IReadOnlyList<int> EffectiveReservedLayers => ReservedLayers is { Count: > 0 } r ? r : new[] { 1 };
+    /// <summary>这一层是不是保留层</summary>
+    public bool Reserved(int layer) => ReservedLayers?.Contains(layer) == true;
 }
 
 public sealed record StrategyConfig(
@@ -106,7 +106,7 @@ public sealed record StrategyConfig(
     {
         var d = Dispatch;
         var b = d.EffectiveBudget;
-        Require(d.K > 0 && d.K <= d.KMax, "K 必须 >0 且 ≤ KMax");
+        Require(d.K > 0 && d.K <= d.KMax, $"Kernel:Dispatch 的 K = {d.K} 必须 >0 且 ≤ KMax = {d.KMax}");
         Require(b.MaxJobsScanned > 0 && b.MaxTrialsPerRound > 0 && b.SearchNodeLimit > 0 && b.MaxPlanningExpansions > 0 && b.MaxMatchingOperations > 0, "各预算必须 >0");
         Require(d.Parallelism >= 1, "并行度必须 ≥1");
         Require(d.DispatchEveryTicks >= 1, "DispatchEveryTicks 必须 ≥1");
@@ -114,20 +114,32 @@ public sealed record StrategyConfig(
         var c = Charging;
         if (c.Enabled)
         {
-            Require(c.ResumeThreshold > c.ChargeThreshold, "ResumeThreshold 必须大于 ChargeThreshold");
-            Require(c.ChargeThreshold is >= 0 and <= 100 && c.ResumeThreshold <= 100, "阈值必须在 0–100");
-            Require(c.ShutdownSoc >= 0 && c.ShutdownSoc <= c.ProtectSoc && c.ProtectSoc <= c.ChargeThreshold && c.ChargeThreshold <= c.WorkSoc && c.WorkSoc <= c.ResumeThreshold,
-                "充电档位必须满足 关机 ≤ 保护 ≤ 低电量 ≤ 工作 ≤ 满电");
-            Require(c.RechargeBelowSoc <= c.ResumeThreshold && c.EffectiveSameLayerOnlySoc is >= 0 and <= 100, "再充线须 ≤ 满电电量，同层充电线须在 0–100");
+            const string Section = "Kernel:Charging";
+            var low = (Name: "低电量线 ChargeThreshold", Value: c.ChargeThreshold);
+            var protect = (Name: "低电量保护线 ProtectSoc", Value: c.ProtectSoc);
+            var work = (Name: "工作电量 WorkSoc", Value: c.WorkSoc);
+            var full = (Name: "满电电量 ResumeThreshold", Value: c.ResumeThreshold);
+            const string LowFrom = "（ChargeThreshold 没配时取旧字典，默认是“不分配任务的电量”）";
+            RequireAbove(full, low, Section, LowFrom, orEqual: false);
+            Require(c.ShutdownSoc >= 0 && c.ChargeThreshold is >= 0 and <= 100 && c.ResumeThreshold <= 100 && c.EffectiveSameLayerOnlySoc is >= 0 and <= 100,
+                $"{Section} 的各条电量线必须在 0–100：ShutdownSoc = {c.ShutdownSoc}，ChargeThreshold = {c.ChargeThreshold}，ResumeThreshold = {c.ResumeThreshold}，SameLayerOnlySoc = {c.EffectiveSameLayerOnlySoc}");
+            RequireAbove(protect, ("关机保护线 ShutdownSoc", c.ShutdownSoc), Section);
+            RequireAbove(low, protect, Section, LowFrom);
+            RequireAbove(work, low, Section, LowFrom);
+            RequireAbove(full, work, Section);
+            RequireAbove(full, ("再充线 RechargeBelowSoc", c.RechargeBelowSoc), Section);
             Require(c.IdleWaitLowSec >= 0 && c.IdleWaitHighSec >= 0 && c.ForceFullEvery >= 0 && c.EvalPeriodSeconds > 0, "充电等待 / 次数 / 周期非法");
-            Require(c.SwapUrgentSoc > c.ProtectSoc && c.SwapSoc > c.ChargeThreshold && c.SwapMinMinutes >= 0, "换桩电量须高于来车的电量线");
+            RequireAbove(("换桩电量 SwapUrgentSoc", c.SwapUrgentSoc), protect, Section, orEqual: false);
+            RequireAbove(("换桩电量 SwapSoc", c.SwapSoc), low, Section, LowFrom, orEqual: false);
+            Require(c.SwapMinMinutes >= 0, "换桩至少充电分钟数 SwapMinMinutes 不能为负");
             Require(c.SafetyFactor > 1, "k安全 必须 >1");
             Require(c.EffectiveCapacityWh > 0 && c.ReserveWh >= 0, "容量/保底非法");
             Require(c.ChargerReachCongestionFactor >= 1, "到桩估算系数必须 ≥1");
             Require(c.MaxQueueLength >= 0 && c.MaxQueueWaitSec >= 0, "排队上界非法");
         }
         var l = Layer;
-        Require(l.DebounceSeconds >= 0 && l.NoCarWaitSeconds >= l.DebounceSeconds, "没车最多等的秒数不能小于防抖秒数，防抖不能为负");
+        Require(l.DebounceSeconds >= 0, $"Kernel:Layer 的防抖秒数 DebounceSeconds = {l.DebounceSeconds} 不能为负");
+        RequireAbove(("没车最多等的秒数 NoCarWaitSeconds", l.NoCarWaitSeconds), ("防抖秒数 DebounceSeconds", l.DebounceSeconds), "Kernel:Layer");
         Require(l.MaxVehicles is null || l.MaxVehicles.Values.All(n => n >= 0), "每层车数上限不能为负");
         if (l.LayerRebalanceEnabled)
         {
@@ -136,6 +148,11 @@ public sealed record StrategyConfig(
         }
         return this;
     }
+
+    /// <summary>两个配置要一高一低：不对时写清是哪两个数、改哪里</summary>
+    private static void RequireAbove((string Name, double Value) high, (string Name, double Value) low, string section, string note = "", bool orEqual = true) =>
+        Require(orEqual ? high.Value >= low.Value : high.Value > low.Value,
+            $"{high.Name} = {high.Value} 必须{(orEqual ? "不低于" : "高于")}{low.Name} = {low.Value}，请改 appsettings 的 {section}{note}");
 
     private static void Require(bool ok, string msg)
     {

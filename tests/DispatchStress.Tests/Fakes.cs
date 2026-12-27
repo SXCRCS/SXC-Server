@@ -6,7 +6,9 @@ using Kean.Domain.Device.Lifts;
 using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
 using Kean.Domain.Kernel.Enums;
+using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Models;
+using Kean.Domain.Kernel.Repositories;
 using Kean.Domain.Kernel.Runtime;
 using Kean.Domain.Kernel.Vehicles;
 using Kean.Infrastructure.Connection.Lifts;
@@ -259,8 +261,13 @@ sealed class PlcSim : IOpcTagIo
 }
 
 /// <summary>假站台：出口放下货以后，隔一段时间才被取走；没取走又放、或两台驮货车同时在一个口里，都记为危险动作</summary>
-sealed class Stations(SiteMap map, CellCodeIndex codes, IClock clock, double seconds, Random rnd) : IStationCheckPort
+sealed class Stations(SiteMap map, CellCodeIndex codes, IClock clock, double seconds, Random rnd, double flip = 0) : IStationCheckPort
 {
+    /// <summary>flip：每 30 秒一段，站台有这么大概率在这一段里不能取、不能放（现场有人放了货、设备切了模式）</summary>
+    private bool Down(int cell, DateTime at) => flip > 0 && new Random((int)((cell * 7919L + at.Ticks / (30 * TimeSpan.TicksPerSecond) * 104729L) % int.MaxValue)).NextDouble() < flip;
+    private readonly Dictionary<int, int> _row = [];          // 车 → 上次在第几排
+    public int Entered;                                       // 驮着货从外面开进口的次数
+    public readonly List<int> EnteredDown = [];               // 其中站台不能放还开进去的：那时已经坏了几秒
     private readonly object _lock = new();
     private readonly Dictionary<int, DateTime> _until = [];   // 出口（放货格）→ 货被取走的时间
     public readonly List<double> Gaps = [];                   // 货取走到下一托放下，隔了多少秒
@@ -282,6 +289,19 @@ sealed class Stations(SiteMap map, CellCodeIndex codes, IClock clock, double sec
 
     public void Watch(IEnumerable<Fleet.Car> cars, Action<string> bad)
     {
+        foreach (var c in cars)
+        {
+            int y = map.Cells[c.Cell].Y, x = map.Cells[c.Cell].X;
+            if (c.Loaded && y <= 2 && _row.GetValueOrDefault(c.Id) > 2 && map.Cells[c.Cell].Type == CellType.Road)
+            {
+                Entered++;
+                int station = map.GlobalOf(map.LayerOf(c.Cell), map.Width + x);
+                int down = 0;
+                while (down < 60 && Down(station, clock.UtcNow.AddSeconds(-down))) down++;
+                if (down > 0) EnteredDown.Add(down);
+            }
+            _row[c.Id] = y;
+        }
         foreach (var g in cars.Where(c => c.Loaded && map.Cells[c.Cell] is { Type: CellType.Road, Y: <= 2 }).GroupBy(c => (map.LayerOf(c.Cell), map.Cells[c.Cell].X)))
             if (g.Count() > 1) bad($"第 {g.Key.Item1} 层 X{g.Key.X + 1} 口里同时有车 {string.Join("、", g.Select(c => c.Id))}");
     }
@@ -290,6 +310,7 @@ sealed class Stations(SiteMap map, CellCodeIndex codes, IClock clock, double sec
     {
         lock (_lock)
             return Task.FromResult<IReadOnlyDictionary<StationCheckRequest, StationResult>>(items.ToDictionary(x => x, x => new StationResult(
+                codes.TryGetCell(x.CellCode, out int at) && Down(at, clock.UtcNow) ? x.Drop ? StationState.Goods : StationState.Empty :
                 x.Drop && codes.TryGetCell(x.CellCode, out int c) && _until.TryGetValue(c, out var until) && until > clock.UtcNow ? StationState.Goods : StationState.Ready)));
     }
 }
@@ -378,25 +399,153 @@ sealed class RepoFake : IBackgroundWorkUnit<IInstructionRepository>
 /// <summary>登记完车以后才开始出错</summary>
 public static class FlakyPort { public static volatile bool On; }
 
-/// <summary>按概率出错的内核存储、指令台账：一半写之前错（没写成），一半写完才报错（其实写成了）</summary>
+/// <summary>数据库卡住：这次写要过几秒到十几秒（假时钟）才有结果，一半最后写成，一半报超时、没写进去</summary>
+public static class StuckDb
+{
+    private static readonly List<(DateTime Until, TaskCompletionSource<bool> Tcs)> Waits = [];
+    private static readonly Random Rnd = new(7);
+    public static Func<DateTime> Now = () => DateTime.UtcNow;
+    public static int Count;
+
+    /// <summary>这次卡不卡：空 = 不卡；结果 = 最后写成没有</summary>
+    public static Task<bool>? Hit(double rate, double seconds = 15)
+    {
+        lock (Waits)
+        {
+            if (!FlakyPort.On || rate <= 0 || Rnd.NextDouble() >= rate) return null;
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Waits.Add((Now().AddSeconds(1 + Rnd.NextDouble() * (seconds - 1)), tcs));
+            Count++;
+            return tcs.Task;
+        }
+    }
+
+    /// <summary>每步调一次：到时候的放开</summary>
+    public static void Step()
+    {
+        lock (Waits)
+        {
+            foreach (var w in Waits.Where(w => w.Until <= Now())) w.Tcs.SetResult(Rnd.Next(2) == 0);
+            Waits.RemoveAll(w => w.Until <= Now());
+        }
+    }
+
+    public static async Task<T> LateAsync<T>(Task<bool> stuck, Func<Task<T>> write) => await stuck ? await write() : throw new TimeoutException("测试：写库卡住，超时");
+}
+
+/// <summary>按概率出错、卡住的内核存储、指令台账：出错的一半写之前错（没写成），一半写完才报错（其实写成了）</summary>
 public class FlakyPort<T> : System.Reflection.DispatchProxy where T : class
 {
-    private T _inner = null!; private double _rate; private Random _rnd = null!;
-    public static T Of(T inner, double rate, int seed)
+    private T _inner = null!; private double _rate, _hang; private Random _rnd = null!;
+    public static T Of(T inner, double rate, double hang, int seed)
     {
-        if (rate <= 0) return inner;
+        if (rate <= 0 && hang <= 0) return inner;
         var p = Create<T, FlakyPort<T>>();
         var f = (FlakyPort<T>)(object)p;
-        (f._inner, f._rate, f._rnd) = (inner, rate, new Random(seed));
+        (f._inner, f._rate, f._hang, f._rnd) = (inner, rate, hang, new Random(seed));
+        return p;
+    }
+    private object? Call(System.Reflection.MethodInfo m, object?[]? args) { lock (_inner) return m.Invoke(_inner, args); }
+    protected override object? Invoke(System.Reflection.MethodInfo? m, object?[]? args)
+    {
+        double dice; lock (_rnd) dice = _rnd.NextDouble();
+        bool save = m!.Name.StartsWith("Save");
+        if (save && StuckDb.Hit(_hang) is { } stuck) return StuckDb.LateAsync(stuck, async () => { await (Task)Call(m, args)!; return true; });
+        if (!FlakyPort.On || dice >= _rate || !save && !m.Name.StartsWith("Take")) return Call(m, args);
+        if (dice < _rate / 2) Call(m, args);
+        var ex = new TimeoutException("测试：写库失败");
+        return m.ReturnType == typeof(Task) ? Task.FromException(ex) : typeof(Task).GetMethods().Single(x => x is { Name: nameof(Task.FromException), IsGenericMethod: true }).MakeGenericMethod(m.ReturnType.GetGenericArguments()[0]).Invoke(null, [ex]);
+    }
+}
+
+/// <summary>业务表：写一张单会卡住（同一行被锁）；读整表有时也会卡</summary>
+public class StuckTable : System.Reflection.DispatchProxy
+{
+    private IBusinessTaskPort _inner = null!; private double _hang;
+    public static IBusinessTaskPort Of(IBusinessTaskPort inner, double hang)
+    {
+        if (hang <= 0) return inner;
+        var p = Create<IBusinessTaskPort, StuckTable>();
+        (((StuckTable)(object)p)._inner, ((StuckTable)(object)p)._hang) = (inner, hang);
         return p;
     }
     protected override object? Invoke(System.Reflection.MethodInfo? m, object?[]? args)
     {
-        double dice; lock (_rnd) dice = _rnd.NextDouble();
-        if (!FlakyPort.On || dice >= _rate || !m!.Name.StartsWith("Save") && !m.Name.StartsWith("Commit") && !m.Name.StartsWith("Next")) return m!.Invoke(_inner, args);
-        if (dice < _rate / 2) m.Invoke(_inner, args);
-        var ex = new TimeoutException("测试：写库失败");
-        return m.ReturnType == typeof(Task) ? Task.FromException(ex) : typeof(Task).GetMethods().Single(x => x is { Name: nameof(Task.FromException), IsGenericMethod: true }).MakeGenericMethod(m.ReturnType.GetGenericArguments()[0]).Invoke(null, [ex]);
+        if (StuckDb.Hit(_hang, 5) is not { } stuck) return m!.Invoke(_inner, args);
+        if (m!.ReturnType == typeof(Task)) return StuckDb.LateAsync(stuck, async () => { await (Task)m.Invoke(_inner, args)!; return true; });
+        if (m.ReturnType == typeof(Task<bool>)) return StuckDb.LateAsync(stuck, () => (Task<bool>)m.Invoke(_inner, args)!);
+        if (m.ReturnType == typeof(Task<IReadOnlyList<BusinessTask>>)) return StuckDb.LateAsync(stuck, () => (Task<IReadOnlyList<BusinessTask>>)m.Invoke(_inner, args)!);
+        return m.Invoke(_inner, args);
+    }
+}
+
+/// <summary>内存里的作业表，写会卡住：配正式的 PersistentJobStore 用</summary>
+sealed class JobTable(double hang) : IBackgroundWorkUnit<IKernelJobRepository>
+{
+    private readonly Dictionary<string, KernelJobModel> _rows = [];
+    public class Repo : System.Reflection.DispatchProxy
+    {
+        internal Dictionary<string, KernelJobModel> Rows = null!;
+        protected override object? Invoke(System.Reflection.MethodInfo? m, object?[]? a)
+        {
+            lock (Rows)
+                switch (m!.Name)
+                {
+                    case nameof(IKernelJobRepository.GetActiveJobsAsync): return Task.FromResult(new List<KernelJobModel>());
+                    case nameof(IKernelJobRepository.GetMaxOutboxSeqAsync) or nameof(IKernelJobRepository.GetArchivedClaimVersionAsync): return Task.FromResult(0L);
+                    case nameof(IKernelJobRepository.GetJobForUpdateAsync): return Task.FromResult(Rows.GetValueOrDefault((string)a![1]!));
+                    case nameof(IKernelJobRepository.InsertJobAsync) or nameof(IKernelJobRepository.OverwriteFinishedJobAsync): Rows[((KernelJobModel)a![0]!).job_id] = (KernelJobModel)a[0]!; return Task.CompletedTask;
+                    case nameof(IKernelJobRepository.TryUpdateJobVersionAsync):
+                        var row = (KernelJobModel)a![0]!;
+                        if (Rows[row.job_id].job_version != (long)a[1]!) return Task.FromResult(false);
+                        Rows[row.job_id] = row;
+                        return Task.FromResult(true);
+                    default: return m.ReturnType == typeof(void) ? null : Task.CompletedTask;
+                }
+        }
+    }
+    private IKernelJobRepository Open() { var p = System.Reflection.DispatchProxy.Create<IKernelJobRepository, Repo>(); ((Repo)(object)p).Rows = _rows; return p; }
+    public Task<T> Execute<T>(Func<IKernelJobRepository, Task<T>> work, bool replayable = false, CancellationToken cancellationToken = default) =>
+        StuckDb.Hit(hang, 5) is { } stuck ? StuckDb.LateAsync(stuck, () => work(Open())) : work(Open());
+    public Task Execute(Func<IKernelJobRepository, Task> work, bool replayable = false, CancellationToken cancellationToken = default) => Execute(async r => { await work(r); return true; }, replayable, cancellationToken);
+    public T ExecuteSync<T>(Func<IKernelJobRepository, Task<T>> work, bool replayable = false) => throw new NotSupportedException();
+    public void ExecuteSync(Func<IKernelJobRepository, Task> work, bool replayable = false) => throw new NotSupportedException();
+}
+
+/// <summary>核对“没写进库的不发给车”：放行、路线、取消发出去的那一刻，库里都已经有了</summary>
+sealed class Outgoing(InMemoryKernelStore db, Action<string> bad)
+{
+    public int Permits, Routes;
+    private VehicleSnapshot? Row(int rms) { lock (db) return db.Vehicles.GetValueOrDefault(rms); }
+    public void Permit(int rms, string routeId, int to)
+    {
+        Interlocked.Increment(ref Permits);
+        if (Row(rms) is { } s && s.Route?.RouteId == routeId && !(s.Granted is { } g && g.Step >= to)) bad($"放行没写进库就发给车{rms}：{routeId} 第 {to} 步，库里 {s.Granted?.Step}");
+    }
+    public void Command(System.Reflection.MethodInfo m, object?[] a)
+    {
+        if (m.Name == nameof(IVehicleCommandPort.DispatchRouteAsync) && a[1] is Kean.Domain.Kernel.Models.Route r)
+        {
+            Interlocked.Increment(ref Routes);
+            if (Row((int)a[0]!)?.Route?.RouteId != r.RouteId) bad($"路线没写进库就发给车{a[0]}：{r.RouteId}");
+        }
+    }
+    public class Commands : System.Reflection.DispatchProxy
+    {
+        internal IVehicleCommandPort Inner = null!; internal Outgoing Check = null!;
+        protected override object? Invoke(System.Reflection.MethodInfo? m, object?[]? a) { Check.Command(m!, a!); return m!.Invoke(Inner, a); }
+    }
+    public IVehicleCommandPort Wrap(IVehicleCommandPort inner) { var p = System.Reflection.DispatchProxy.Create<IVehicleCommandPort, Commands>(); (((Commands)(object)p).Inner, ((Commands)(object)p).Check) = (inner, this); return p; }
+
+    public sealed class Permitting(ISegmentPermitPort inner, Outgoing check) : ISegmentPermitPort
+    {
+        public event Action<PermitPush>? PermitAvailable { add => inner.PermitAvailable += value; remove => inner.PermitAvailable -= value; }
+        public async Task<SegmentPermitResult> RequestPermitAsync(int rmsId, string routeId, int fromStep, int toStep, CancellationToken ct = default)
+        {
+            var r = await inner.RequestPermitAsync(rmsId, routeId, fromStep, toStep, ct);
+            if (r is SegmentPermitResult.Grant g) check.Permit(rmsId, routeId, g.ToStep); else if (r is SegmentPermitResult.Truncated t) check.Permit(rmsId, routeId, t.ToStep);
+            return r;
+        }
     }
 }
 

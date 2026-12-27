@@ -39,8 +39,10 @@ public interface IVehicleEventPort {
     event Action<VehicleCommandsInvalidated>? CommandsInvalidated { add { } remove { } }
     // 车空闲证据：成立期间约每秒报一次，内核据此自动解除故障 / 收尾 / 重启待续；默认空访问器，不实现的适配层不受影响
     event Action<VehicleIdleConfirmed>? IdleConfirmed { add { } remove { } }
-    // 换层结束（已写出车完成 6、车已离开层间线）：内核据此释放提升机租约；默认空访问器
+    // 换层结束（车已离开层间线；写没写出车完成 6 见 VehicleExecutor.Lift）：内核据此释放提升机租约；默认空访问器
     event Action<VehicleLiftReleased>? LiftReleased { add { } remove { } }
+    // 人工取消时这条路线还没叫过梯、以后也不叫了：内核可以直接取消它；默认空访问器
+    event Action<VehicleLiftNotCalled>? LiftNotCalled { add { } remove { } }
     // 重启后接着换层：请内核从车的实际位置重新算路；默认空访问器
     event Action<VehicleLiftResume>? LiftResume { add { } remove { } }
 }

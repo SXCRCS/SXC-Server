@@ -95,7 +95,8 @@ public sealed record StrategyJob(
     JobFlow Flow = JobFlow.Other,     // 入库 / 出库 / 移库，按起终点是不是站台定
     int? PickupLane = null,           // 起点在哪条通道里
     IReadOnlySet<int>? Barred = null, // 不能派的车：去取货的路刚被堵死，挡路的车还没动
-    bool Awaited = false);            // 按通道深浅，别的种类的单在等它先做：不按入库、出库、移库的比例往后排
+    bool Awaited = false,             // 按通道深浅，别的种类的单在等它先做：不按入库、出库、移库的比例往后排
+    int? Unbound = null);             // 人工解绑前的车：本层没有别的车能做才派给它
 
 /// <summary>充电位只读视图（Resources；一桩一 ChargingPoint，不用 Zone 计容量）。</summary>
 // ParkedBlocked = 物理占位车没有该桩的活动充电认领（只是停在桩上的空闲车），排队不会被它释放
@@ -186,6 +187,7 @@ public enum SkipReason
     EnergyUnknown,
     EndpointOccupied,      // 起点或终点被别的车占住（或被隔离），谁去都不可行：挂起等它离开，不试算
     Jammed,                // 能派的车去取货的路都被堵死，等挡路的车走开
+    Unbound,               // 刚和这台空车人工解绑，等本层别的车来做
     Infeasible,            // 已试算的候选全部确定不可行
     TrialUnknown,          // 有试算被预算截断（Unknown），且无可行边
     TrialBudgetExhausted,  // 候选未试算完就耗尽 MaxTrialsPerRound

@@ -17,7 +17,7 @@ namespace Kean.Domain.Kernel.Strategies;
 //        SoC < 工作电量        空闲满 IdleWaitLowSec 秒去充
 //        SoC < 再充线          空闲满 IdleWaitHighSec 秒去充（闲时充电）
 //        本层没有空桩时换桩（SwapOut）：低电量的车来充，桩上电量够了的车让出来，见 Swap
-//        SoC < 同层充电线      且开关打开才允许跨层充电，否则只选同层桩
+//        SoC < 同层充电线      且开关打开才允许跨层充电，否则只选同层桩；保留层最后 1 台车低于低电量线才跨层，见 ChargerReach.NoCross
 //        结束：满电电量（LeaveWhenFull，随后离桩）/ 100%（不离桩，或本次为强制充满）
 //      能量安全口径保留：Eneed = E到桩 + E排队上界；Eavail ≤ k安全×Eneed + E保底 → 不等空闲时间立即充；Eavail < Eneed → Unreachable。
 //      在途车：Eavail − k安全×(E剩余意图 + E意图终点到桩) − E保底 < 0 → EnergyRisk（只通知业务，不覆盖载货路线）。
@@ -51,6 +51,7 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
         var pending = new List<(StrategyVehicle V, ChargingLevel Level, double Eavail, double Soc, string Why, List<ChargerOption> Options)>();
         var capacity = new LayerCapacity(snap, _cfg.Layer);   // 跨层充电也受每层车数上限限制
         var chargerCells = snap.Chargers.Select(ch => (ch.Layer, ch.CellIdx)).ToHashSet();
+        var left = new HashSet<int>();                        // 这一轮已经安排去别的层充电的车
 
         foreach (var v in snap.Vehicles.OrderBy(v => v.RmsId))
         {
@@ -111,11 +112,10 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
                 : null;
 
             // 枚举正常可用桩（可达性/电量安全优先于层偏好）；本车停在桩上时可原地充电
-            bool cross = Cross(soc);
-            var options = ChargerReach.Options(snap, planner, v, c, capacity, cross);
+            var options = ChargerReach.Options(snap, planner, v, c, capacity, NoCross(v, soc) is null);
             if (options.Count == 0 && !low)
             {
-                if (why is not null) Warn(ChargingLevel.Unreachable, null, null, cross ? "无正常可达充电位（含别层车数已到上限的）" : "本层无正常可达充电位（当前不允许跨层充电）", WhyNone(v, soc));
+                if (why is not null) Warn(ChargingLevel.Unreachable, null, null, NoneText(v, soc), WhyNone(v, soc));
                 continue;
             }
             if (options.Count == 0)
@@ -123,18 +123,18 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
                 pending.Add((v, ChargingLevel.MustCharge, avail, soc, why!, options));   // 低电量：没有空桩也往下走，看能不能换桩
                 continue;
             }
-            var best = options[0];
-            bool inPlace = best.Charger.OccupiedByRmsId == v.RmsId;
-            double eneed = inPlace ? 0 : best.EtoWh + ChargerReach.QueueWh(best.Charger, c);
-            if (avail < eneed)
+            // 每个桩各算各的电量：开不到的不选，看下一个
+            var near = options.Where(o => avail >= o.NeedWh).ToList();
+            if (near.Count == 0)
             {
-                Warn(ChargingLevel.Unreachable, best.Charger.Code, eneed, "已无法保证到桩：安全停稳并人工", TaskWait.ChargeTooFar);
+                Warn(ChargingLevel.Unreachable, options[0].Charger.Code, options[0].NeedWh, "已无法保证到桩：安全停稳并人工", TaskWait.ChargeTooFar);
                 continue;
             }
-            bool risky = !inPlace && avail <= c.SafetyFactor * eneed + c.ReserveWh;
+            double eneed = near[0].NeedWh;
+            bool risky = near[0].Charger.OccupiedByRmsId != v.RmsId && avail <= c.SafetyFactor * eneed + c.ReserveWh;
             if (why is null && !risky) continue;
             pending.Add((v, low || risky ? ChargingLevel.MustCharge : ChargingLevel.ShouldCharge, avail, soc,
-                why ?? $"Eavail {avail:F1} ≤ k×Eneed+保底 {c.SafetyFactor * eneed + c.ReserveWh:F1}", options));
+                why ?? $"Eavail {avail:F1} ≤ k×Eneed+保底 {c.SafetyFactor * eneed + c.ReserveWh:F1}", near));
         }
 
         // 选车：MustCharge 先于 ShouldCharge；同级低电量优先；平局 RmsId。每桩 1 台 + 有界排队
@@ -144,7 +144,8 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
         {
             // 本车自己停着的桩不算被占
             var pick = p.Options.FirstOrDefault(o => load[o.Charger.Code] - (o.Charger.OccupiedByRmsId == p.V.RmsId ? 1 : 0) < 1 + c.MaxQueueLength
-                && capacity.FullLayer(p.V.RmsId, o.Charger.Layer) is null);
+                && capacity.FullLayer(p.V.RmsId, o.Charger.Layer) is null
+                && (o.Charger.Layer == p.V.Pose.Layer || NoCross(p.V, p.Soc) is null));   // 前面的车刚安排走，它可能成了保留层最后 1 台
             // 本层没有空桩：先看本层桩上的车能不能让，换桩比跨层快；正在让的就等它走
             if (p.Soc < c.ChargeThreshold && pick?.Charger.Layer != p.V.Pose.Layer && Swap(p.V, p.Soc) is { } swap)
             {
@@ -154,20 +155,22 @@ public sealed class DefaultChargingPolicy(StrategyConfig config) : IChargingPoli
             if (pick is null)
             {
                 advices.Add(new ChargingAdvice(p.V.RmsId, ChargingLevel.Unreachable, null, p.Eavail, null, Hint: p.Options.Count > 0 && p.Soc < c.WorkSoc ? TaskWait.ChargeFull : WhyNone(p.V, p.Soc),
-                    Reason: p.Options.Count > 0 ? "可用桩已满（有界排队）" : _cfg.Layer.AllowChangeLayer && c.CrossLayerCharge ? "无正常可达充电位（含别层车数已到上限的），桩上的车也还不能让" : "本层无正常可达充电位（当前不允许跨层充电），桩上的车也还不能让"));
+                    Reason: p.Options.Count > 0 ? "可用桩已满（有界排队）" : NoneText(p.V, p.Soc) + "，桩上的车也还不能让"));
                 continue;
             }
             load[pick.Charger.Code]++;
             capacity.Enter(p.V.RmsId, pick.Charger.Layer);
+            if (pick.Charger.Layer != p.V.Pose.Layer) left.Add(p.V.RmsId);
             bool full = !c.LeaveWhenFull || memory.ForceFull?.Contains(p.V.RmsId) == true;
-            advices.Add(new ChargingAdvice(p.V.RmsId, p.Level, pick.Charger.Code, p.Eavail, pick.EtoWh + ChargerReach.QueueWh(pick.Charger, c), p.Why, full));
+            advices.Add(new ChargingAdvice(p.V.RmsId, p.Level, pick.Charger.Code, p.Eavail, pick.NeedWh, p.Why, full));
         }
         return advices.OrderBy(a => a.RmsId).ToList();
 
-        bool Cross(double soc) => _cfg.Layer.AllowChangeLayer && c.CrossLayerCharge && soc < c.EffectiveSameLayerOnlySoc;
+        string? NoCross(StrategyVehicle v, double soc) => ChargerReach.NoCross(snap, v, soc, _cfg, left);
+        string NoneText(StrategyVehicle v, double soc) => NoCross(v, soc) is { } stay ? $"本层无正常可达充电位（{stay}）" : "无正常可达充电位（含别层车数已到上限的）";
 
         // 电量够干活的车（工作电量以上）不急着充，没有桩也不提示
-        string? WhyNone(StrategyVehicle v, double soc) => soc < c.WorkSoc ? ChargerReach.WhyNone(snap, v, c, capacity, Cross(soc)) : null;
+        string? WhyNone(StrategyVehicle v, double soc) => soc < c.WorkSoc ? ChargerReach.WhyNone(snap, v, c, capacity, NoCross(v, soc) is null) : null;
 
         // 来车低于保护线：桩上的车到 SwapUrgentSoc 就让；低于低电量线：到 SwapSoc 又充够时间才让，免得两台车来回换，强制充满的不让。返回 null = 换不了；Out 为 null = 桩上的车正要走，等着就行
         (ChargingAdvice? Out, int Rms)? Swap(StrategyVehicle v, double soc)

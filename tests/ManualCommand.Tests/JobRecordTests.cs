@@ -94,6 +94,9 @@ static class JobRecordTests
             check(s3.Get("RMS-5") is { Status: JobStatus.Dispatched, Version: 3 } && await s3.CompleteAsync("RMS-5", 1, 3) && row!.status == "Completed", "内存以库为准对齐，之后照常写库");
         }
 
+        foreach (bool fail in new[] { false, true }) await StuckAsync(check, New, fail);
+        await ReusedAsync(check);
+
         var mem = new InMemoryJobStore("s");
         await mem.AddAsync(New("RMS-1"));
         await mem.TryClaimAsync("RMS-1", 1, 1, 0);
@@ -126,7 +129,7 @@ static class JobRecordTests
         foreach (bool paused in new[] { true, false })
         {
             var kernelStore = new PersistentKernelStore(new WorkUnit<IKernelRuntimeRepository>(Fake.Of<IKernelRuntimeRepository>((name, _) =>
-                name == nameof(IKernelRuntimeRepository.GetSiteRuntimeForUpdateAsync) ? new SiteRuntimeModel { site_id = "s", fencing_token = 1, paused = paused } : null)), new KernelOptions());
+                name == nameof(IKernelRuntimeRepository.GetSiteRuntimeAsync) ? new SiteRuntimeModel { site_id = "s", fencing_token = 1, paused = paused } : null)), new KernelOptions());
             await kernelStore.AcquireWriterAsync("w");
             check(kernelStore.Paused == paused, $"重启后读出停机前的派车状态：{(paused ? "暂停" : "没暂停")}");
         }
@@ -168,6 +171,99 @@ static class JobRecordTests
         else
             await ((IRequestHandler<ManualDeleteCommand>)new ManualDeleteCommandHandler(NullLogger<ManualDeleteCommandHandler>.Instance, bus, devices, instructions, wms, tasks, cells, kernel)).Handle(new() { Id = id }, default);
         return (rejected, writes, status);
+    }
+
+    /// <summary>一张单的行在库里锁住：改它的一直等到有结果，别的单照改；认领先算占着单和车，别的改动写成了才算；fail = 最后没写进去</summary>
+    private static async Task StuckAsync(Action<bool, string> check, Func<string, JobRecord> create, bool fail)
+    {
+        var rows = new System.Collections.Concurrent.ConcurrentDictionary<string, KernelJobModel>();
+        var seqs = new System.Collections.Concurrent.ConcurrentQueue<long>();
+        using var free = new ManualResetEventSlim();
+        bool broken = fail;
+        var store = new PersistentJobStore(new WorkUnit<IKernelJobRepository>(Fake.Of<IKernelJobRepository>((name, args) =>
+        {
+            switch (name)
+            {
+                case nameof(IKernelJobRepository.GetJobForUpdateAsync): return rows.GetValueOrDefault((string)args[1]!);
+                case nameof(IKernelJobRepository.InsertOutboxBatchAsync): foreach (var m in (IReadOnlyList<OutboxMsgModel>)args[0]!) seqs.Enqueue(m.seq); return null;
+                case nameof(IKernelJobRepository.InsertJobAsync) or nameof(IKernelJobRepository.OverwriteFinishedJobAsync): var add = (KernelJobModel)args[0]!; rows[add.job_id] = add; return null;
+                case nameof(IKernelJobRepository.TryUpdateJobVersionAsync):
+                    var row = (KernelJobModel)args[0]!;
+                    if (row.job_id == "A") { free.Wait(); if (broken) throw new TimeoutException("测试：等锁超时"); }
+                    if (rows[row.job_id].job_version != (long)args[1]!) return false;
+                    rows[row.job_id] = row;
+                    return true;
+                default: return null;
+            }
+        })), new KernelOptions());
+        store.BindClock(t => DateTime.UnixEpoch.AddSeconds(t), u => (int)(u - DateTime.UnixEpoch).TotalSeconds);
+        foreach (string id in new[] { "A", "B", "C" }) await store.AddAsync(create(id));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var claiming = store.TryClaimAsync("A", 1, 1, 0);
+        bool taken = store.Get("A") is { Status: JobStatus.Claimed, ClaimedBy: 1 } && rows["A"].status == "New" && store.IsSaving("A");
+        bool again = (await store.TryClaimAsync("A", 1, 2, 0)).Success || (await store.TryClaimAsync("B", 1, 1, 0)).Success;
+        bool other = (await store.TryClaimAsync("B", 1, 2, 0)).Success && await store.TransitionAsync("B", 1, JobStatus.Claimed, JobStatus.Dispatched, 1);
+        await Task.Delay(400);
+        bool still0 = !claiming.IsCompleted;
+        check(still0 && taken && !again && other && sw.Elapsed.TotalSeconds < 2,
+            "认领卡在库里：没有结果就一直不说成没成（不再 0.2 秒就当没成），单和车都先算被占、不能再认领，别的单照样认领、下发");
+        free.Set();
+        var claim = await claiming;
+        check(claim.Success == !fail && (fail ? store.Get("A") is { Status: JobStatus.New, ClaimedBy: null, Version: 1 } && (await store.TryClaimAsync("C", 1, 1, 0)).Success : store.Get("A") is { Status: JobStatus.Claimed, ClaimedBy: 1 } && rows["A"].status == "Claimed"),
+            fail ? "认领最后没写进去：单放回，车可以接别的单" : "认领写成了：就是这台车的");
+
+        if (fail) { broken = false; await store.TryClaimAsync("A", 1, 3, 0); broken = true; }
+        free.Reset();
+        long version = store.Get("A")!.ClaimVersion;
+        var moving = store.TransitionAsync("A", version, JobStatus.Claimed, JobStatus.Dispatched, 2);
+        bool hidden = store.Get("A")!.Status == JobStatus.Claimed;
+        bool done = await store.CompleteAsync("B", 1, 3);
+        bool still = store.Get("A")!.Status == JobStatus.Claimed && store.Get("B")!.Status == JobStatus.Completed;
+        free.Set();
+        bool moved = await moving;
+        check(moved == !fail && hidden && done && still && store.Get("A")!.Status == (fail ? JobStatus.Claimed : JobStatus.Dispatched) && rows["A"].status == store.Get("A")!.Status.ToString(),
+            $"改状态卡在库里：写成前对外还是老样子，别的单写成也不把它带出去，{(fail ? "没写进去就退回原样" : "写成后才生效")}");
+        broken = false;
+        bool next = await store.CompleteAsync("A", version, 4);
+        check(next && seqs.Distinct().Count() == seqs.Count && (await store.DrainAsync()).Count == 0, $"之后照常改（出箱号 {string.Join("、", seqs)} 不重复）");
+
+        // 停机：等在写的有结果，没写成的说出是哪张单
+        free.Reset();
+        broken = fail;
+        await store.AddAsync(create("D"));
+        _ = store.TryClaimAsync("D", 1, 9, 5);
+        await store.AddAsync(new JobRecord { JobId = "A", Kind = IntentKind.Transport, Pickup = new PoseGoal(1, 1), Dropoff = new PoseGoal(1, 2), OrderTimeUtc = DateTime.UtcNow });
+        _ = store.TryClaimAsync("A", 1, 8, 5);
+        var drain = store.DrainAsync();
+        await Task.Delay(100);
+        bool waits = !drain.IsCompleted;
+        free.Set();
+        var left = await drain;
+        check(waits && left.SequenceEqual(fail ? ["作业 A"] : Array.Empty<string>()), $"停机：一直等到在写的有结果，没写成的说出是哪张单（{string.Join("、", left)}）");
+    }
+
+    /// <summary>库里留着同号、没派过车的旧单（以前建成了、回复丢了，业务单又取消了）：新单用自己的起点、终点，不沿用旧的</summary>
+    private static async Task ReusedAsync(Action<bool, string> check)
+    {
+        var old = new KernelJobModel
+        {
+            job_id = "RMS-9", kind = "Transport", status = "New", job_version = 3, claim_version = 2, segment = 1, pickup_layer = 1, pickup_cell_idx = 1, dropoff_layer = 1, dropoff_cell_idx = 2,
+            order_time_utc = DateTime.UtcNow.AddDays(-3), status_since_utc = DateTime.UtcNow.AddDays(-3),
+        };
+        KernelJobModel row = old;
+        var store = new PersistentJobStore(new WorkUnit<IKernelJobRepository>(Fake.Of<IKernelJobRepository>((name, args) =>
+        {
+            if (name == nameof(IKernelJobRepository.GetJobForUpdateAsync)) return row;
+            if (name != nameof(IKernelJobRepository.TryUpdateJobVersionAsync)) return null;
+            if (row.job_version != (long)args[1]!) return false;
+            row = (KernelJobModel)args[0]!;
+            return true;
+        })), new KernelOptions());
+        store.BindClock(t => DateTime.UnixEpoch.AddSeconds(t), u => (int)(u - DateTime.UnixEpoch).TotalSeconds);
+        await store.AddAsync(new JobRecord { JobId = "RMS-9", Kind = IntentKind.Transport, Pickup = new PoseGoal(1, 5), Dropoff = new PoseGoal(1, 6), Priority = 7, OrderTimeUtc = DateTime.UtcNow });
+        check(store.Get("RMS-9") is { Status: JobStatus.New, Priority: 7 } j && (j.Pickup.CellIdx, j.Dropoff.CellIdx) == (5, 6) && (row.pickup_cell_idx, row.dropoff_cell_idx) == (5, 6),
+            $"任务号复用、库里留着旧的待派单：按新单的起点 {store.Get("RMS-9")!.Pickup.CellIdx}、终点 {store.Get("RMS-9")!.Dropoff.CellIdx} 做，不去旧货位");
+        check((await store.TryClaimAsync("RMS-9", 1, 1, 0)).ClaimVersion == 3, "认领版本接着旧的往上加");
     }
 
     private sealed class WorkUnit<TRepo>(TRepo repo) : IBackgroundWorkUnit<TRepo>

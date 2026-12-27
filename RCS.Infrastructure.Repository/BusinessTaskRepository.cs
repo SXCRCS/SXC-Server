@@ -48,34 +48,28 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<List<BusinessTask>>(rows);
         }
 
+        /// <summary>业务单这一行的主键和进度，这几列任务号索引里都有，只读自己这一行。改的时候都按主键：按任务号改，表小时会整表扫一遍，别的单的行被锁住就得跟着等</summary>
+        private async Task<rms_tasks> RowAsync(long taskNo)
+        {
+            var r = await database.From<rms_tasks>().Where(t => t.Task_no == taskNo).Single(t => new { t.Task_id, t.status, t.Rms_Id, t.Rms_no, t.start_time }).ConfigureAwait(false);
+            return r == null ? null : new() { Task_id = r.Task_id, status = r.status ?? 0, Rms_Id = r.Rms_Id, Rms_no = r.Rms_no, start_time = r.start_time };
+        }
+
         /// <summary>条件绑定作业号（仅 job_id 为空时写入）</summary>
         public async Task<bool> TryBindJobAsync(long taskNo, string jobId, DateTime updateTime)
         {
+            if (await RowAsync(taskNo).ConfigureAwait(false) is not { Task_id: var id }) return false;
             int n = await database.From<rms_tasks>()
-                .Where(t => t.Task_no == taskNo && t.job_id == null)
+                .Where(t => t.Task_id == id && t.job_id == null)
                 .Update(new { job_id = jobId, update_time = updateTime })
                 .ConfigureAwait(false);
             return n > 0;
         }
 
-        /// <summary>单事务批量条件绑定作业号，返回真正绑定上的任务号</summary>
-        public async Task<HashSet<long>> BindJobsBatchAsync(IReadOnlyList<(long TaskNo, string JobId)> items, DateTime updateTime)
-        {
-            var bound = new HashSet<long>();
-            foreach (var (taskNo, jobId) in items ?? [])
-            {
-                if (await TryBindJobAsync(taskNo, jobId, updateTime).ConfigureAwait(false)) bound.Add(taskNo);
-            }
-            return bound;
-        }
-
         /// <summary>仅当状态或车号变化时更新进度（避免无意义刷新 update_time）；不覆盖业务刚写入的取消（900）/ 改车（600），只有改车处理完清回 0 时可以替换 600</summary>
         public async Task UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime)
         {
-            var cur = await database.From<rms_tasks>()
-                .Where(t => t.Task_no == taskNo)
-                .Single()
-                .ConfigureAwait(false);
+            var cur = await RowAsync(taskNo).ConfigureAwait(false);
             if (cur == null || (cur.status == status && cur.Rms_Id == rmsId && cur.Rms_no == rmsId))
             {
                 return;
@@ -83,29 +77,22 @@ namespace Kean.Infrastructure.Repository
 
             // 条件写在 UPDATE 里：上面读完之后业务才写入的取消 / 改车也不会被盖掉，留给下一轮扫描处理
             int replaceable = status == 0 ? 600 : 0;
+            long id = cur.Task_id;
             await database.From<rms_tasks>()
-                .Where(t => t.Task_no == taskNo && (t.status < 600 || t.status == replaceable))
+                .Where(t => t.Task_id == id && (t.status < 600 || t.status == replaceable))
                 .Update(new { status, Rms_Id = rmsId, Rms_no = rmsId, update_time = updateTime })
                 .ConfigureAwait(false);
         }
 
-        /// <summary>单事务批量更新进度（仅变更行实际写入）；业务已写入取消（900）/ 改车（600）的行不动，留给下一轮扫描处理</summary>
-        public async Task UpdateProgressBatchAsync(IReadOnlyList<(long TaskNo, int Status, int RmsId)> items, DateTime updateTime)
-        {
-            foreach (var (taskNo, status, rmsId) in items ?? [])
-            {
-                await database.From<rms_tasks>()
-                    .Where(t => t.Task_no == taskNo && t.status < 600 && (t.status != status || t.Rms_Id != rmsId || t.Rms_no != rmsId))
-                    .Update(new { status, Rms_Id = rmsId, Rms_no = rmsId, update_time = updateTime })
-                    .ConfigureAwait(false);
-            }
-        }
+        /// <summary>业务行还在、还没写过开始时间</summary>
+        public async Task<bool> IsNotStartedAsync(long taskNo) => await RowAsync(taskNo).ConfigureAwait(false) is { start_time: null };
 
         /// <summary>写开始时间：只在 start_time 还空着时写，每张任务只生效一次</summary>
         public async Task<bool> TryMarkStartedAsync(long taskNo, DateTime startTime)
         {
+            if (await RowAsync(taskNo).ConfigureAwait(false) is not { Task_id: var id }) return false;
             int n = await database.From<rms_tasks>()
-                .Where(t => t.Task_no == taskNo && t.start_time == null)
+                .Where(t => t.Task_id == id && t.start_time == null)
                 .Update(new { start_time = startTime })
                 .ConfigureAwait(false);
             return n > 0;
@@ -161,23 +148,21 @@ namespace Kean.Infrastructure.Repository
             return new CellBroadcastHint(true, cell.cell_code, loaded ? 1 : 0);
         }
 
-        /// <summary>完成任务：归档到 rms_tasks_his，删除小任务与 rms_tasks 行，并推进关联设备指令状态与路径负载</summary>
+        /// <summary>完成任务：归档到 rms_tasks_his，删除小任务与 rms_tasks 行，并推进关联设备指令状态与路径负载。指令组先读好再开始写：写了再去扫表，两张单同时收尾会互相等锁</summary>
         public async Task CompleteTaskAndAdvanceInstructionsAsync(BusinessTask task)
         {
             var model = Model(task);
+            var group = task.RelativeTaskNo == -1 ? [] : await GroupAsync(task).ConfigureAwait(false);
             await rmsTasksHis.ArchiveRmsTask(task.TaskNo, DateTime.Now, 999).ConfigureAwait(false);
             await rmsInstructions.CompleteInstructionsTask(model).ConfigureAwait(false);
             await rmsTasks.DeleteRmsTask(model).ConfigureAwait(false);
-            if (task.RelativeTaskNo == -1) return;
 
-            var group = await instructions.GetInstructions((nameof(Instruction.Task), Convert.ToInt32(task.RelativeTaskNo))).ConfigureAwait(false);
-            var cur = await instructions.GetInstruction((nameof(Instruction.Number), Convert.ToInt32(task.TaskNo))).ConfigureAwait(false);
-            if (group != null && cur != null)
+            var cur = group.FirstOrDefault(i => i.Number == task.TaskNo);
+            if (cur != null)
             {
                 await instructions.UpdateState(cur.Id, InstructionState.Completed).ConfigureAwait(false);
                 if (cur.Task > 0 && cur.Route > 0
-                    && !(await instructions.GetInstructions((nameof(Instruction.Task), cur.Task)).ConfigureAwait(false))
-                        .Any(i => i.Id != cur.Id && i.Route == cur.Route && i.State != InstructionState.Completed))
+                    && !group.Any(i => i.Id != cur.Id && i.Route == cur.Route && i.State != InstructionState.Completed))
                 {
                     await devices.LoadRoute(cur.Route, -1).ConfigureAwait(false);
                 }
@@ -193,7 +178,6 @@ namespace Kean.Infrastructure.Repository
         public async Task<List<OpenControl>> GetOpenControlsAsync()
         {
             var rows = await wms.From<IO_CONTROL>()
-                .Lock(Database.Lock.NoLock)
                 .Where(c => c.CONTROL_STATUS < 12)
                 .Select()
                 .ConfigureAwait(false);
@@ -204,45 +188,63 @@ namespace Kean.Infrastructure.Repository
         {
             foreach (var (taskNo, remark) in items ?? [])
             {
-                await database.From<rms_tasks>().Where(t => t.Task_no == taskNo).Update(new { remark }).ConfigureAwait(false);
+                if (await RowAsync(taskNo).ConfigureAwait(false) is { Task_id: var id })
+                    await database.From<rms_tasks>().Where(t => t.Task_id == id).Update(new { remark }).ConfigureAwait(false);
             }
         }
 
         public async Task ChangeEndAsync(BusinessTask task, string endCell)
         {
-            var cell = await cells.GetCellFromZXY(endCell).ConfigureAwait(false)
-                ?? throw new InvalidOperationException($"WCS_CELL 中没有货位 {endCell}");
-            await database.From<rms_tasks>()
-                .Where(t => t.Task_no == task.TaskNo)
-                .Update(new { End_Cell = cell.cell_code, End_Device = cell.lane_way, End_Z = cell.f_z, update_time = DateTime.Now })
-                .ConfigureAwait(false);
+            var cell = await EndCellAsync(endCell).ConfigureAwait(false);
+            if (await RowAsync(task.TaskNo).ConfigureAwait(false) is { Task_id: var id })
+                await database.From<rms_tasks>()
+                    .Where(t => t.Task_id == id)
+                    .Update(new { End_Cell = cell.cell_code, End_Device = cell.lane_way, End_Z = cell.f_z, update_time = DateTime.Now })
+                    .ConfigureAwait(false);
+        }
+
+        public async Task ChangeControlEndAsync(BusinessTask task, string endCell)
+        {
             if (task.RelativeTaskNo <= 0) return;
+            var cell = await EndCellAsync(endCell).ConfigureAwait(false);
             int controlId = Convert.ToInt32(task.RelativeTaskNo);
             await wms.From<IO_CONTROL>().Where(c => c.CONTROL_ID == controlId).Update(new { END_DEVICE_CODE = cell.cell_code }).ConfigureAwait(false);
         }
 
-        /// <summary>取消任务：删除所在指令组，归档到 rms_tasks_his（900 取消，901 人工完成），删除小任务与 rms_tasks 行；返回是否删了指令组</summary>
-        public async Task<bool> CancelTaskRecordsAsync(BusinessTask task)
+        private async Task<WCSCELL> EndCellAsync(string code) => await cells.GetCellFromZXY(code).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"WCS_CELL 中没有货位 {code}");
+
+        /// <summary>取消任务：删除所在指令组，归档到 rms_tasks_his（900 取消，901 人工完成），删除小任务与 rms_tasks 行</summary>
+        public async Task CancelTaskRecordsAsync(BusinessTask task)
         {
             var model = Model(task);
-            // 删指令前要记流程快照，快照从 rms_tasks 取作业号，所以先删指令组再删行
-            bool ended = await DeleteInstructionGroupAsync(task).ConfigureAwait(false);
+            // 要读的先读完再改别的表（原因同完成任务）。删指令前要记流程快照，快照从 rms_tasks 取作业号，所以先删指令组再删行
+            var group = await OpenGroupAsync(task).ConfigureAwait(false);
             await rmsTasksHis.ArchiveRmsTask(task.TaskNo, DateTime.Now, task.Status == 901 ? 901 : 900).ConfigureAwait(false);
+            await DeleteInstructionGroupAsync(group).ConfigureAwait(false);
             await rmsInstructions.DeleteInstructionsFinshTask(model).ConfigureAwait(false);
             await rmsTasks.DeleteRmsTask(model).ConfigureAwait(false);
-            return ended;
         }
 
-        /// <summary>
-        /// 删除任务所在的指令组，解锁设备、降低路径负载。
-        /// 四向车指令已不在或已完成时不动：那是人工删除 / 完成指令触发的取消，指令组已由人工处理，后续指令可能还要执行
-        /// </summary>
-        private async Task<bool> DeleteInstructionGroupAsync(BusinessTask task)
-        {
-            if (task.RelativeTaskNo <= 0) return false;
-            var group = (await instructions.GetInstructions((nameof(Instruction.Task), Convert.ToInt32(task.RelativeTaskNo))).ConfigureAwait(false)).ToList();
-            if (!group.Any(i => i.Number == task.TaskNo && i.Type == InstructionType.LanewayVirtual && i.State != InstructionState.Completed)) return false;
+        public async Task<bool> HasOpenGroupAsync(BusinessTask task) => (await OpenGroupAsync(task).ConfigureAwait(false)).Count > 0;
 
+        private async Task<List<Instruction>> GroupAsync(BusinessTask task) =>
+            (await instructions.GetInstructions((nameof(Instruction.Task), Convert.ToInt32(task.RelativeTaskNo))).ConfigureAwait(false)).ToList();
+
+        /// <summary>
+        /// 任务所在的指令组。四向车指令已不在或已完成时返回空：那是人工删除 / 完成指令触发的取消，指令组已由人工处理，后续指令可能还要执行
+        /// </summary>
+        private async Task<List<Instruction>> OpenGroupAsync(BusinessTask task)
+        {
+            if (task.RelativeTaskNo <= 0) return [];
+            var group = await GroupAsync(task).ConfigureAwait(false);
+            return group.Any(i => i.Number == task.TaskNo && i.Type == InstructionType.LanewayVirtual && i.State != InstructionState.Completed) ? group : [];
+        }
+
+        /// <summary>删除任务所在的指令组，解锁设备、降低路径负载</summary>
+        private async Task DeleteInstructionGroupAsync(List<Instruction> group)
+        {
+            if (group.Count == 0) return;
             await instructions.DeleteInstruction([.. group.Select(i => i.Id)]).ConfigureAwait(false);
             foreach (var items in group.GroupBy(i => i.OriginalDevice))
             {
@@ -253,7 +255,6 @@ namespace Kean.Infrastructure.Repository
             {
                 await devices.LoadRoute(route, -1).ConfigureAwait(false);
             }
-            return true;
         }
     }
 }

@@ -3,7 +3,7 @@ namespace Kean.Domain.Kernel.Runtime;
 
 
 // 重启重建入口（重建过程与恢复期结束判定见 RecoveryService）、拍号换算。
-// 原则只有一条——"扩大或保持占用"的输入先同步落库再生效，"缩小占用"的输入可异步；
+// 原则只有一条——放行写进库以后才告诉车，缩小占用的可以晚写；
 // 这样库里的每一项要么准确、要么偏大，重建出来的占用 ⊇ 崩溃前的真实占用（宁可多占，不能少占）。
 public sealed partial class SiteRuntime {
 

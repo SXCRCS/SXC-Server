@@ -74,6 +74,9 @@ namespace Kean.Domain.Kernel.Commands
         /// <summary>人工到现场确认的货物位置（ResendJob 必填）：true = 货在车上，false = 货不在车上</summary>
         public bool? Loaded { get; set; }
 
+        /// <summary>UnbindJob 用：true = 车释放，单子放回待派、重新派车（只在停在取货这一步时可以）；false = 只解绑，单子留着等人完成或取消</summary>
+        public bool Redispatch { get; set; }
+
         /// <summary>自恢复回退距离（毫米，SelfRecover 必填且 &gt; 0）</summary>
         public int? BackMm { get; set; }
 

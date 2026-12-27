@@ -97,14 +97,12 @@ namespace Kean.Infrastructure.Repository
         {
             // 先实时表后历史表：两次读之间刚好被归档的行会读到两次，不会漏；按 task_id 去重
             var live = await database.From<device_task>()
-                .Lock(Lock.NoLock)
                 .Where(t => t.site_id == siteId && t.job_id == jobId)
                 .OrderBy(t => t.task_id, Order.Descending)
                 .Take(limit)
                 .Select()
                 .ConfigureAwait(false);
             var archived = await database.From<device_task_his>()
-                .Lock(Lock.NoLock)
                 .Where(t => t.site_id == siteId && t.job_id == jobId)
                 .OrderBy(t => t.task_id, Order.Descending)
                 .Take(limit)

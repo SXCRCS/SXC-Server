@@ -607,11 +607,12 @@ namespace Kean.Infrastructure.Interface.Wms
                     .Update(new { INTERFACE1 = value });
         }
 
+        // 已取消、已完成（900 起）的不改回已送到
         public async Task VehicleCompleteTask(int id)
         {
 
             await database.From<IO_CONTROL>()
-                       .Where(c => c.CONTROL_ID == id)
+                       .Where(c => c.CONTROL_ID == id && c.CONTROL_STATUS < 900)
                        .Update(new { CONTROL_STATUS = 12, ERROR_TEXT = "" });
 
         }
@@ -631,6 +632,8 @@ namespace Kean.Infrastructure.Interface.Wms
          */
         public async Task CancelTask(int id, string cancelledBy)
         {
+            // 已经取消过的不再做：收尾中断后会重复通知，这时不一定还知道取消人，重新归档会把它盖掉
+            if (await database.From<IO_CONTROL>().Where(c => c.CONTROL_ID == id).Single() is { CONTROL_STATUS: 900 }) return;
             await database.From<IO_CONTROL>()
                 .Where(c => c.CONTROL_ID == id)
                 .Update(new
@@ -755,7 +758,6 @@ namespace Kean.Infrastructure.Interface.Wms
 
             var MANAGE_ID = parameter.Value<string>("taskId");
             var a = await database.From<IO_CONTROL>()
-                        .Where(c=>c.MANAGE_ID != MANAGE_ID || c.MANAGE_ID =="0")
                        .Add(new()
                        {
                            RELATIVE_CONTROL_ID = -1,

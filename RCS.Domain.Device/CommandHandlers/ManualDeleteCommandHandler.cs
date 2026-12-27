@@ -45,7 +45,7 @@ namespace Kean.Domain.Device.CommandHandlers
                 Output(nameof(command.Control), instruction.Task);
                 Output(nameof(command.Barcode), instruction.Barcode);
                 Output(nameof(command.Whole), command.Id < 0);
-                // shk：换层指令组（2026-12-18 换层重构）：删除指令组 = 结束换层（转内核，写 6），单条删除拒绝
+                // shk：换层指令组（2026-12-18 换层重构）：删除指令组 = 结束换层（转内核，不写 6），单条删除拒绝
                 if (Lifts.LiftChangeRows.Is(instruction))
                 {
                     await LiftChangeManual.EndAsync(instruction, command.Id < 0, false, kernelManual, instructionRepository, commandBus, logger, nameof(command.Id), cancellationToken);

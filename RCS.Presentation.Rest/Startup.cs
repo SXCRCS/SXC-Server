@@ -48,7 +48,7 @@ namespace Kean.Presentation.Rest
                     new Infrastructure.Repository.SimulationResetStore(configuration["Database:Default:ConnectionString"],
                         configuration["Kernel:Simulation:Database"]))
                 // shk：先按 appsettings 的 Kernel 节注册绑定好的内核配置（内核领域与仓储里的 TryAdd 默认值就不会生效）【迁移方案§2.3.12 E-1】
-                .AddSingleton(configuration.GetSection("Kernel").Get<Domain.Kernel.KernelOptions>() ?? new Domain.Kernel.KernelOptions())
+                .AddSingleton((configuration.GetSection("Kernel").Get<Domain.Kernel.KernelOptions>() ?? new Domain.Kernel.KernelOptions()).KeepEmptyList(configuration.GetSection("Kernel")))
                 .AddSingleton(configuration.GetSection("Kernel:Galaxis").Get<Infrastructure.Connection.Kernel.Galaxis.GalaxisOptions>() ?? new Infrastructure.Connection.Kernel.Galaxis.GalaxisOptions())
                 .AddSwaggerGen(options =>
                 {
@@ -127,6 +127,8 @@ namespace Kean.Presentation.Rest
                     options.RecurringJobs.Add<Jobs.InstructionCompleteJob>();
                     // 已结束的四向车设备任务迁入 device_task_his
                     options.RecurringJobs.Add<Jobs.DeviceTaskArchiveJob>();
+                    // 超过保留天数的内核历史每天清一次
+                    options.RecurringJobs.Add<Jobs.KernelHistoryCleanupJob>();
                     ////////ok
                     ////options.RecurringJobs.Add<Jobs.AutoEmptyApplyTaskJob>();
 

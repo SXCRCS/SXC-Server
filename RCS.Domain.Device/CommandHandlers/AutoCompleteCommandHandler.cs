@@ -36,7 +36,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
                 var Kun = await instructionRepository.GetInstructions();
 
-                // shk：换层指令组（2026-12-18 换层重构）由内核写 6 后自己删，不在这里报 WMS 完成
+                // shk：换层指令组（2026-12-18 换层重构）由内核收尾后自己删，不在这里报 WMS 完成
                 var instructions = Kun.Where(i => !Lifts.LiftChangeRows.Is(i) && (i.Task > 0 || i.State == InstructionState.Completed))
                     .GroupBy(i => i.Task)
                     .Where(i => i.All(i => i.State == InstructionState.Completed));

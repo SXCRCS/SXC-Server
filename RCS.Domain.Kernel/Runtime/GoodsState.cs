@@ -135,7 +135,8 @@ internal sealed class GoodsState
         if (m.LoadedNoEntry) return true;
         if (m.Type != CellType.Cell) return false;
         int startCell = v.Route != null ? v.Route.Poses[0].CellIdx : v.LastConfirmed.CellIdx;
-        if (cell == startCell || cell == v.LastConfirmed.CellIdx) return false;
+        // 起点格只在车还没走到新路线起点（还在走旧路线剩下的）时不拦；离开以后绕回来，里面放了货照样进不去
+        if (cell == v.LastConfirmed.CellIdx || v.Residual != null && cell == startCell) return false;
         if (Cells[cell]) return true;
         if (_normGroups[cell] is not { } grp || !_groupLoadedCount.ContainsKey(grp)) return false;
         int? goalCell = v.Route != null ? v.Route.Poses[v.Route.LastStep].CellIdx : v.Continuation?.GoalCell ?? v.Pending?.GoalCell;

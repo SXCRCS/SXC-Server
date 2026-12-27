@@ -5,6 +5,7 @@ namespace Kean.Domain.Kernel.Runtime;
 /// <summary>
 /// 段许可——唯一的硬门控。核心不变量：任意两车的占用（已确认步 ~ 已许可步）互不相交。
 /// EvaluatePermit 只做组织（Gate → Range → 逐格 → 结果映射 → Commit），判据拆到 CheckGate / ComputeRange / CheckStep / BottleneckBlocker / IsLegalStop / CommitGrant；
+/// 放行写进库以后才告诉车：当场写成的直接返回，没写成的先回"等"，写成后由 PushSaved 推送；没写成时不再放新的。
 /// Reevaluate = 事件驱动放行 + 预放行（唯一往推送缓冲 pushes 里加许可推送的地方之一，推送由消息循环收尾统一发布）。
 /// 解耦纪律：GrantedStep 只在 CommitGrant 里写；HoldBlocker 只在 VehicleFlags.SetHold 里写；判据方法只读。
 /// 只在循环线程上调用；只依赖资源租约、货位有货判据、冻结与等待标记、内核 IO / 日志 / 拍号，不回调上层领域服务。
@@ -17,10 +18,9 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     private readonly Dictionary<int, VehicleRuntime> _vehicles = ctx.Vehicles;
     private readonly ReservationTable _table = ctx.Table;
     private readonly ResourceLedger _ledger = ctx.Ledger;
-    private readonly IKernelStore _store = ctx.Store;
+    private readonly StoreQueue _saves = ctx.Saves;
     private readonly SiteState _state = ctx.State;
     private readonly SiteTicks _ticks = ctx.Ticks;
-    private readonly KernelIo _io = ctx.Io;
     private readonly KernelJournal _journal = ctx.Journal;
     private readonly StepGuard _guard = ctx.Guard;
     private readonly VehicleFlags _flags = flags;
@@ -28,26 +28,53 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     private readonly LiftZone _lifts = ctx.Lifts;
     private readonly LaneIndex _lanes = ctx.Lanes;
     private readonly GoodsState _goods = goods;
+    private readonly SpotMap _spots = ctx.Spots;
     private readonly List<PermitPush> _pushes = ctx.Pushes;
     // 单写者线程复用缓冲，减少 EvaluatePermit 高频调用时的临时集合分配
     private readonly List<OtherOcc> _othersBuf = new();
     private readonly List<ResourceClaim> _pendingBuf = new();
 
+    /// <summary>站台现在能取 / 能放的作业，由派车层更新；null = 不检测站台</summary>
+    public IReadOnlySet<string>? OpenPorts { get; set; }
+
+    /// <summary>
+    /// 作业从外面开进它的站台口：开到跟前（PreGrantCells）才判，那时站台能取 / 能放才放行，没有检测结果的不放（用户 2026-12-26 定：进层间线之前检测，进去以后不再查）。
+    /// 离得还远就先停在口外的合法停点，不然一路直行的车刚出发就把口里的格批走了，等于没查。
+    /// 站台口 = 终点那条层间线，没有配成通道的就是终点那一格。只管去取放货的那段路；人工移车、去等待点、临时让路、换层路过的不管
+    /// </summary>
+    private PermitBlocker? PortBlocker(VehicleRuntime v, Route r, int s) {
+        if (OpenPorts is not { } open || r.Job?.JobId is not { } job || v.ServiceClaim?.JobId != job || r.Purpose == RoutePurpose.TemporaryEvasion) return null;
+        int goal = r.Poses[r.LastStep].CellIdx;
+        if (_map.Cells[goal].Type is CellType.Cell or CellType.Charger) return null;
+        bool InPort(int c) => c == goal || _lanes.TryGet(goal, out var port, out _) && port.Cells.Contains(c);
+        if (!InPort(r.Poses[s].CellIdx) || LiftZone.Under(v).Any(InPort)) return null;
+        if (StepsToBlock(v, r, s, out _) > _cfg.PreGrantCells) return new PermitBlocker(null, s, WaitReason.Positional);
+        return open.Contains(job) ? null : new PermitBlocker(null, s, WaitReason.PortClosed);
+    }
+
+    /// <summary>从已确认步开到第 s 步所在的禁停块入口还有几步（含残余没走完的）；entry = 入口那一步，它前面一步是能停的</summary>
+    private int StepsToBlock(VehicleRuntime v, Route r, int s, out int entry) {
+        entry = s;
+        while (entry - 1 > v.ConfirmedStep && !IsLegalStop(v, r, entry - 1)) entry--;
+        return entry - v.ConfirmedStep + (v.Residual != null ? v.Residual.Granted - v.Residual.Confirmed : 0);
+    }
+
     /// <summary>
     /// 签发许可：A 前置校验 → B 算区间（从 g+1 起、补到合法停点）→ D 逐格判据链（0/①/②/③/④/⑤，任一不过即停）
-    /// → E 一步都发不出 → F 签发 + 落库（先库后生效）→ G 三态映射。ToStep 一律是绝对步序；fromStep 不信任（永远从 g+1 起）。
+    /// → E 一步都发不出 → F 签发（写进库才算数）→ G 三态映射。ToStep 一律是绝对步序；fromStep 不信任（永远从 g+1 起）。
     /// </summary>
-    public async Task<SegmentPermitResult> EvaluatePermitAsync(int rmsId, string routeId, int fromStep, int toStep) {
+    public SegmentPermitResult EvaluatePermit(int rmsId, string routeId, int fromStep, int toStep) {
         _vehicles.TryGetValue(rmsId, out var vv);
 
         // ---------- A. 前置校验（fail-closed）----------
         if (CheckGate(vv, routeId, out var cause) is { } gate) {
             if (gate.Reason == WaitReason.RouteExpired) return new SegmentPermitResult.Hold(gate);
-            // 请求的区间已在许可内 → 幂等返回 Grant(g)，不进待重评估
-            if (vv!.GrantedStep >= toStep) return new SegmentPermitResult.Grant(vv.GrantedStep);
+            // 请求的区间已在许可内 → 幂等返回，不进待重评估。只报已经写进库的
+            int saved = vv!.SavedGrant;
+            if (saved >= toStep) return new SegmentPermitResult.Grant(saved);
             // Defer：判不了 → 进待重评估（不记挂起、不进等待图），对外仍是 Hold(NotReady)，细分原因记在车上
             if (cause != DeferCause.None) _flags.EnterPendingReeval(vv, cause);
-            return new SegmentPermitResult.Hold(gate);
+            return vv.GrantUnsaved ? NotSaved(saved) : new SegmentPermitResult.Hold(gate);
         }
         var v = vv!;
         var r = v.Route!;
@@ -80,22 +107,22 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
             return fromStep <= g ? new SegmentPermitResult.Truncated(g, blocker) : new SegmentPermitResult.Hold(blocker);
         }
 
-        // ---------- F. 签发 + 落库（lastStop ≥ from = g+1，必然前进）----------
-        if (!await CommitGrantAsync(v, r, lastStop, pending).ConfigureAwait(false)) {
-            // 落库失败——不返回任何新增许可（已在冻结对账中）；适配层手里的旧许可仍有效
-            var nr = new PermitBlocker(null, g + 1, WaitReason.NotReady);
-            return fromStep <= g ? new SegmentPermitResult.Truncated(g, nr) : new SegmentPermitResult.Hold(nr);
-        }
+        // ---------- F. 签发（lastStop ≥ from = g+1，必然前进）----------
+        if (!CommitGrant(v, r, lastStop, pending)) return NotSaved(g);
 
         // ---------- G. 三态 ----------
-        if (blocker == null) {
-            // 一路通到区间末端，或只是段尾禁停格退回停点：普通许可，清挂起与待重评估
-            _flags.SetHold(v, null);
-            VehicleFlags.ClearPendingReeval(v);
-            return new SegmentPermitResult.Grant(lastStop);
+        // 一路通到区间末端，或只是段尾禁停格退回停点：普通许可，清挂起与待重评估
+        if (blocker == null) { _flags.SetHold(v, null); VehicleFlags.ClearPendingReeval(v); }
+        else Mark(blocker);
+        if (!_saves.Save(v)) return NotSaved(g);   // 还没写进库：先等，写成后推送
+        v.TellGrant(_ticks.Now);
+        return blocker == null ? new SegmentPermitResult.Grant(lastStop) : new SegmentPermitResult.Truncated(lastStop, blocker);
+
+        // 没有新增许可可以告诉车；车手里的旧许可仍有效
+        SegmentPermitResult NotSaved(int told) {
+            var nr = new PermitBlocker(null, told + 1, WaitReason.NotReady);
+            return fromStep <= told ? new SegmentPermitResult.Truncated(told, nr) : new SegmentPermitResult.Hold(nr);
         }
-        Mark(blocker);
-        return new SegmentPermitResult.Truncated(lastStop, blocker);
 
         // ①~④ 挡：记挂起。只被⑤挡：不是被谁挡，是"停不下来"，不算挂起、不进等待图，进待重评估
         void Mark(PermitBlocker b) {
@@ -107,7 +134,7 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     /// <summary>
     /// A. 前置校验。返回 null = 通过；否则返回阻塞信息：
     /// RouteExpired = 车不存在 / 无路线 / 路线号对不上；
-    /// NotReady（cause = None）= 场地非运行 / 车非作业 / 收尾中 / 取消中 / 新增许可冻结——不签，也不进待重评估；
+    /// NotReady（cause = None）= 场地非运行 / 车非作业 / 收尾中 / 取消中 / 新增许可冻结 / 上一次放行还没写进库——不签，也不进待重评估；
     /// NotReady（cause ≠ None）= 规划在途 / 下发未确认 / 预约表里没有该路线的窗口——判不了，进待重评估，cause 记细分原因。
     /// </summary>
     public PermitBlocker? CheckGate(VehicleRuntime? v, string routeId, out DeferCause cause) {
@@ -126,7 +153,7 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
 
     /// <summary>此刻能不能给这台车新增许可：场地在运行、车在作业、路线正常执行、没有冻结。已获许可不撤销</summary>
     private bool CanGrant(VehicleRuntime v) => _state.RunState == SiteRunState.Running && v.State == VehicleState.Working
-        && v.RouteRunning && !v.CancelRequested && v.Freeze == null && !v.AwaitsIdle && !v.PositionUnsure;
+        && v.RouteRunning && !v.CancelRequested && v.Freeze == null && !v.GrantUnsaved && !v.AwaitsIdle && !v.PositionUnsure;
 
     /// <summary>
     /// B. 算评估区间：from 永远 = g+1（不信任 fromStep）；
@@ -168,6 +195,9 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
                     if (o.Occ.Contains(c)) return new PermitBlocker(o.U.RmsId, s, WaitReason.Occupied);
 
         if (_lifts.ComingOut(v, cell) is int coming) return new PermitBlocker(coming, s, WaitReason.ResourceBusy);
+        if (_lifts.OnLine(v, cell) is int there) return new PermitBlocker(there, s, WaitReason.Occupied);   // 停着没事的按“被占着”处理，能叫它让开
+
+        if (PortBlocker(v, r, s) is { } port) return port;
 
         // ② 顺序让行：他车在该格的原计划窗口更早、还没走到该格 → 让行（数据源 = 预约表原窗口）。
         // 严格顺序：原窗口过期也照样让行。所有等待边都从计划时间晚的指向计划时间早的，等待图无环，晚点只造成等待；
@@ -196,11 +226,7 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     /// </summary>
     public PermitBlocker? BottleneckBlocker(VehicleRuntime v, Route r, int s) {
         if (IsLegalStop(v, r, s)) return null;
-        int entry = s;
-        while (entry - 1 > v.ConfirmedStep && !IsLegalStop(v, r, entry - 1)) entry--;   // 往回找块入口
-        int residual = v.Residual != null ? v.Residual.Granted - v.Residual.Confirmed : 0;
-        int dist = entry - v.ConfirmedStep + residual;
-        if (dist <= _cfg.PreGrantCells) return null;                                       // 近处必放
+        if (StepsToBlock(v, r, s, out int entry) <= _cfg.PreGrantCells) return null;                                       // 近处必放
         int exit = s;
         while (exit + 1 < r.LastStep && !IsLegalStop(v, r, exit + 1)) exit++;               // 往后找块出口
         if (StopCostTicks(v, r, entry) >= HoldCostTicks(v, r, entry, exit)) return null;   // 提前签发不亏
@@ -250,7 +276,7 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     }
 
     /// <summary>
-    /// 合法停点：末步总是合法；否则本格不是禁停格，且车尾格一直算占用（TailCells = AlwaysOn）时
+    /// 合法停点：末步总是合法；否则本格不是禁停格（层间线口对着的格也算），且车尾格一直算占用（TailCells = AlwaysOn）时
     /// Entry(s) 的每一格也都不是禁停格——车停在第 s 步时车尾可能还压在上一格，那格若是路口，路口等于没让出来。
     /// AlwaysOff / CrossAxisMovingOnly（停在段尾车尾即清空）停稳时没有车尾，不看 Entry。
     /// </summary>
@@ -263,8 +289,10 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     /// <summary>合法停点的现场计算。startEntry = 路线开头"还没换过格"那几步的 Entry（null 时取车当前车尾格 ∪ 本格）</summary>
     public bool IsLegalStopCore(VehicleRuntime v, Route r, int s, IReadOnlyCollection<int>? startEntry) {
         if (s >= r.LastStep) return true;
-        if (_map.Cells[r.Poses[s].CellIdx].NoStopFor(v.Load)) return false;
-        return _cfg.TailCells != TailCellMode.AlwaysOn || !EntryCells(v, r, s, startEntry).Any(c => _map.Cells[c].NoStopFor(v.Load));
+        if (NoStop(r.Poses[s].CellIdx)) return false;
+        return _cfg.TailCells != TailCellMode.AlwaysOn || !EntryCells(v, r, s, startEntry).Any(NoStop);
+
+        bool NoStop(int c) => _map.Cells[c].NoStopFor(v.Load) || _spots.IsMouth(c);   // 层间线口对着的格同禁停格
     }
 
     /// <summary>
@@ -291,13 +319,10 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     }
 
     /// <summary>
-    /// F. 签发：先申请 step ≤ grantTo 的巷道锁并同步落库，再同步落库 GrantedStep，最后内存生效。
-    /// 唯一写 GrantedStep 的地方（许可模块内）。无事务时保持"先资源后水位"的降级顺序：资源写了、水位没写只会偏多占。
-    /// 任一步抛异常 → ① 内存精确回退本次试占（释放本次 TryAcquire 登记的租约），已许可步不变；
-    /// ② 库里结果未知（租约 / 水位可能已写成）→ 不盲删资源，进 PersistFault 冻结：对账时先把内存水位写回，再把本次租约写成"已释放"，
-    /// 全部成功才解冻；③ 返回 false，调用方不返回任何新增许可
+    /// F. 签发：申请 step ≤ grantTo 的资源、改已许可步，内存马上生效（别的车从此绕开）；写库由调用方接着做，资源和已许可步在一个事务里。
+    /// 唯一写 GrantedStep 的地方（许可模块内）。返回 false = 一步都没签
     /// </summary>
-    public async Task<bool> CommitGrantAsync(VehicleRuntime v, Route r, int grantTo, List<ResourceClaim> pending) {
+    private bool CommitGrant(VehicleRuntime v, Route r, int grantTo, List<ResourceClaim> pending) {
         // 资源只登记到实际签发的步为止；一次 TryAcquire：归一化 → 按 (类型, 编码) 排序 → 全成或全败
         var acq = _ledger.TryAcquire(v.RmsId, pending.Where(p => p.Step <= grantTo), r.RouteId, _clock.UtcNow, v.OccupiedCells());
         if (!acq.Ok) {
@@ -306,22 +331,17 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
                   $"车{v.RmsId} 签发到第 {grantTo} 步时资源申请失败（{acq.Block}），试算与申请不一致；本次不签发");
             return false;
         }
-        try {
-            // 签发写组：已许可步 + 本次新登记租约，一次原子写，先落库后生效
-            var grantOp = _io.NewOp("Grant", v.RmsId, r.Job?.RequestId);
-            // 签发写组携带整行快照（Granted = 本次签发后的已许可步，其余为内存现值，含尚未落库的最新确认 / 车尾）
-            var grantSnap = _io.BuildSnapshot(v) with { Granted = new StepMark(r.RouteId, grantTo), LastOperationId = grantOp.OperationId };
-            await _io.WaitStoreAsync(_store.CommitGrantAsync(new GrantCommitGroup(grantSnap, acq.Acquired, grantOp)), "CommitGrantAsync").ConfigureAwait(false);
-            KernelIo.OnOpPersisted(v, grantOp);   // 签发写组写成：记下最近操作号
-        } catch (Exception ex) {
-            // 结果未知：内存精确回退本次申请；库里可能已写了租约（无事务后端先租约后水位），记下待写"已释放"，对账时先写回水位再写它们
-            foreach (var lease in acq.Acquired)
-                if (_ledger.Release(lease.LeaseId) is { } rel) v.PendingLeaseReleases.Add(rel);
-            _flags.EnterPersistFault(v, null, ex);
-            return false;
-        }
-        v.Grant(grantTo, _ticks.Now);
+        foreach (var lease in acq.Acquired) _saves.SaveLease(lease);
+        v.Grant(grantTo);
         v.Generation++;   // 已许可步变了，从旧 G 起的规划结果不得提交
+        return true;
+    }
+
+    /// <summary>写进库、还没告诉车的放行，推送给车。返回有没有推</summary>
+    public bool PushSaved(VehicleRuntime v) {
+        if (v.Route is not { } r || v.SavedGrant <= v.ToldGrant) return false;
+        v.TellGrant(_ticks.Now);
+        _pushes.Add(new PermitPush(v.RmsId, r.RouteId, v.ToldGrant));
         return true;
     }
 
@@ -356,9 +376,22 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
                 return new PermitBlocker(u.RmsId, s, WaitReason.YieldOrder);
             }
             bool earlier = res.FromTick < mine.FromTick || (res.FromTick == mine.FromTick && res.Key.CompareTo(myKey.Value) < 0);
-            if (earlier) return new PermitBlocker(u.RmsId, s, WaitReason.YieldOrder);
+            if (earlier && !NeedsMeFirst(u, res.Step, v, s)) return new PermitBlocker(u.RmsId, s, WaitReason.YieldOrder);
         }
         return null;
+    }
+
+    /// <summary>
+    /// 计划上 u 先过，其实它要等本车先走：中间不能停的一段要一次放行。u 走到第 step 步要放行的那一段里，有一格计划上是本车先过，
+    /// 而那一格就在本车第 s 步所在的这一段里，本车也得先等 u。让它就是互相等（两条层间线挨着，中间都不能停时会碰到）
+    /// </summary>
+    private bool NeedsMeFirst(VehicleRuntime u, int step, VehicleRuntime v, int s) {
+        var r = u.Route!;
+        while (step < r.LastStep && !IsLegalStop(u, r, step)) step++;
+        while (s - 1 > v.GrantedStep && !IsLegalStop(v, v.Route!, s - 1)) s--;
+        for (int k = u.GrantedStep + 1; k <= step; k++)
+            if (_table.At(r.Poses[k].CellIdx).Any(w => w.RouteId == v.Route!.RouteId && w.Step >= s && w.FromTick < r.Reservations[k].FromTick)) return true;
+        return false;
     }
 
     /// <summary>别的车计划要经过这一格、还没走到的窗口。冻结车不会来，只看物理占用；旧残余窗口不算；已越过的步不算</summary>
@@ -428,25 +461,25 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
 
     /// <summary>
     /// 重评估：事件驱动放行 + 预放行。候选 = 有挂起 / 在待重评估清单 / 剩余已许可格 ≤ PreGrantCells；
-    /// 按统一优先序评估到 PreGrantTo，已许可步前进才通过 PermitAvailable 推给适配层（唯一发推送的地方；绝对步序，重复推送无副作用）。
+    /// 按统一优先序评估到 PreGrantTo，已许可步前进才通过 PermitAvailable 推给适配层（绝对步序，重复推送无副作用）。
     /// </summary>
-    public async Task ReevaluateAsync() {
+    public void Reevaluate() {
         foreach (var v in _vehicles.Values.Where(v => v.State == VehicleState.Working && v.Route != null).OrderBy(KeyOf).ToList())
-            await _guard.RunAsync("放行", v.RmsId, () => ReevaluateAsync(v)).ConfigureAwait(false);
+            _guard.Run("放行", v.RmsId, () => Reevaluate(v));
     }
 
-    /// <summary>只重评估这一台车。返回有没有拿到新许可</summary>
-    public async Task<bool> ReevaluateAsync(VehicleRuntime v) {
+    /// <summary>只重评估这一台车。返回有没有拿到新许可（还没写进库的也算，写成后再推送）</summary>
+    public bool Reevaluate(VehicleRuntime v) {
         if (!CanGrant(v) || v.Route is not { } r || v.GrantedStep >= r.LastStep) return false;
         // 剩余已许可格数要算上旧路线残余段：车还在走残余段时，新路线不提前许可，避免多占格挡别人
         // 剩余许可步数按 c* / rc*（原地步推不动 c，按 c 算会让预放行触发偏晚）
         int remaining = v.GrantedStep - v.EffectiveConfirmedStep() + (v.Residual != null ? v.Residual.Granted - v.EffectiveResidualStep() : 0);
         if (v.HoldBlocker == null && !v.PendingReeval && remaining > _cfg.PreGrantCells) return false;
         int before = v.GrantedStep;
-        await EvaluatePermitAsync(v.RmsId, r.RouteId, before + 1, PreGrantTo(v, r)).ConfigureAwait(false);
+        EvaluatePermit(v.RmsId, r.RouteId, before + 1, PreGrantTo(v, r));
         if (v.GrantedStep <= before) return false;
         // 推送先记下，等本次操作（含收件箱）全部处理完再发布，订阅者不会在写者半途被回调
-        _pushes.Add(new PermitPush(v.RmsId, r.RouteId, v.GrantedStep));
+        if (!v.GrantUnsaved) _pushes.Add(new PermitPush(v.RmsId, r.RouteId, v.GrantedStep));
         return true;
     }
 }

@@ -17,7 +17,11 @@ static void Check(bool ok, string what)
     Console.WriteLine("通过 " + what);
 }
 
+if (args is ["port"]) { await EvasionTests.PortAsync(Check); return; }   // 只跑层间线口、放回和让位记忆这一组
+if (args is ["unbind"]) { await EvasionTests.UnbindAsync(Check); return; }   // 只跑“解绑重新派车先不派原来的车”这一组
+if (args is ["runtime"]) { await RuntimeRuleTests.RunAsync(Check); return; }   // 只跑内核运行时规则这一组
 if (args is ["dispatch"]) { DispatchTests.Run(Check); return; }   // 只跑派车这一组
+if (args is ["submit"]) { await KernelTests.SubmitAsync(Check); return; }   // 只跑“提交、对账出错时别的单照常派”
 if (args is ["canwork"]) { await KernelTests.CanWorkAsync(Check); return; }   // 只跑“本层有没有车能干活”
 if (args is ["fault"]) { foreach (var run in KernelTests.FaultAlarmCases(Check)) try { await run(); } catch (InvalidOperationException ex) { Console.WriteLine(ex.Message); } return; }   // 只跑“连续出错报警”
 if (args is ["retry"]) { try { await KernelTests.RetryAsync(Check); } catch (InvalidOperationException ex) { Console.WriteLine(ex.Message); } return; }   // 只跑“排队的行走请求会不会漏算”
@@ -28,6 +32,7 @@ if (args is ["jam"]) { foreach (var run in EvasionTests.JamCases(Check)) try { a
 if (args is ["isolate"]) { foreach (var run in EvasionTests.IsolationCases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 异常冲出来了：" + ex.Message); } return; }   // 只跑“一台车、一张单出错不带累别的”这一组
 if (args is ["scan"]) { foreach (var run in EvasionTests.ScanCases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 异常冲出来了：" + ex); } return; }   // 只跑“漏扫、误读、短暂离线”这一组
 if (args is ["evasion"]) { await EvasionTests.RunAsync(Check); return; }   // 只跑避让这一组
+if (args is ["reserve"]) { foreach (var run in KernelTests.ReserveCases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 异常冲出来了：" + ex); } return; }   // 只跑保留层和充电这一组
 // 卡住测试：random 起始种子 结束种子 每层几台车 拍数 载货比例，数有几组卡住
 if (args is ["random", ..])
 {
@@ -282,7 +287,10 @@ await ConfigTests.RunAsync(Check);
 DispatchTests.Run(Check);
 await KernelTests.CanWorkAsync(Check);
 await KernelTests.RunAsync(Check);
+foreach (var run in KernelTests.ReserveCases(Check)) await run();   // 保留层和充电
 await StandoffTests.RunAsync(Check);
 await EvasionTests.RunAsync(Check);
+await EvasionTests.PortAsync(Check);
+await RuntimeRuleTests.RunAsync(Check);
 Simulation.Run(Check, args.Contains("sim"));
 Console.WriteLine("换层策略检查通过。");

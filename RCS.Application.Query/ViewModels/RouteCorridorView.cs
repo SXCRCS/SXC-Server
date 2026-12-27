@@ -83,7 +83,7 @@ public sealed record CorridorNodeView(
     string DeviceType,
     string State,
     bool Enabled,
-    int ErrorCode,
+    long ErrorCode,
     string Status,
     string? ReasonCode,
     string? ReasonText);
@@ -107,5 +107,5 @@ public sealed record CorridorIssueView(
     string Severity,
     string ReasonCode,
     string Message,
-    int? ErrorCode = null,
+    long? ErrorCode = null,
     int? RouteId = null);

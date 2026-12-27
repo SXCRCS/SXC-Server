@@ -24,7 +24,7 @@ public static class RequestProgressRules
     };
 
     /// <summary>
-    /// 账本里还没有结局时按车辆视图判。顺序：完成 → 车上记着的最近结局 → 仍在做（收尾 / 取消中 → Closing，无路线有排队 → Queued，否则 Accepted）
+    /// 账本里还没有结局时按车辆视图判。顺序：完成 → 车上记着的最近结局 → 排在别的请求后面（Queued）→ 仍在做（收尾 / 取消中 → Closing，无路线有排队 → Queued，否则 Accepted）
     /// → 已请求撤销 → 推断（Ended / NotFound）。
     /// 取消以停稳证据为准：撤销后车仍在收尾 / 路线仍在，报 Closing 不报 Cancelled；车先走完（取消未生效）报 Completed（业务裁决）
     /// </summary>
@@ -32,6 +32,7 @@ public static class RequestProgressRules
     {
         if (v?.LastCompletedRequestId == requestId) return RequestState.Completed;
         if (v?.LastEndedRequestId == requestId && v.LastEndedOutcome is RequestOutcome t && v.RequestId != requestId) return Of(t);
+        if (v?.NextRequestId == requestId) return RequestState.Queued;   // 还排在车上别的请求后面
         bool holds = v is not null && v.RequestId == requestId;
         bool live = holds && (v!.RouteId is not null || v.PendingGoal is not null || v.ContinuationGoal is not null || v.Closing);
         if (live)

@@ -25,13 +25,14 @@ public sealed record MoveRequest(string SiteId, string RequestId, int RmsId, str
     RemainingIntentSpec RemainingIntent);
 
 public enum SubmitStatus { Accepted, Queued, Rejected, Unknown }
-/// <summary>NoPath = 地图上没有路；BlockedBy = 会和这台车在提升机口互相堵死</summary>
-public sealed record SubmitOutcome(SubmitStatus Status, string Reason, bool NoPath = false, int? BlockedBy = null);
+/// <summary>NoPath = 地图上没有路；BlockedBy = 会和这台车在提升机口互相堵死；Saved = 内核接下了、还在写库，写库有结果时的结论（拿着锁时不要直接等）</summary>
+public sealed record SubmitOutcome(SubmitStatus Status, string Reason, bool NoPath = false, int? BlockedBy = null, Task<SubmitOutcome>? Saved = null);
 
 // Ended = 内核仍记着该请求，但路线已结束（失败 / 停稳步 / 取消）且没有排队、续程，也没有完成证据——不会再自己推进
 // 增 Failed（事件确认：路线失败且未重排）、Closing（收尾中 / 取消中，等停稳证据）。
 // Failed / Rejected / Cancelled 为确定终态（可当拍收尾）；Ended / NotFound 只是快照推断（再确认一次才收尾）
-public enum RequestState { Accepted, Queued, Completed, Rejected, Cancelled, NotFound, Ended, Failed, Closing }
+// Saving = 内核刚接下、或刚结束，还没写进库：先等着，下一次再问
+public enum RequestState { Accepted, Queued, Completed, Rejected, Cancelled, NotFound, Ended, Failed, Closing, Saving }
 public enum ClaimCloseState { Closing, Closed }
 
 public interface IMoveGateway
@@ -52,8 +53,12 @@ public interface IMoveGateway
     Task<bool> CancelRequestAsync(string requestId);
     /// <summary>先持久关闭该版本所有段（fence 拦截迟到/未登记段），再安全收回已登记请求；全部收尾才 Closed。</summary>
     Task<ClaimCloseState> CloseClaimAsync(string siteId, string jobId, long claimVersion);
+    /// <summary>补关没人用的认领：不在 active（没结束的作业现在用的认领）里、也没有车拿着的；返回补关了几个</summary>
+    Task<int> CloseStaleClaimsAsync(IReadOnlyCollection<(string JobId, long ClaimVersion)> active);
     /// <summary>告诉内核任务占用了哪些格（选停点用）</summary>
     Task SetTrafficPlanAsync(TrafficPlan plan);
+    /// <summary>告诉内核哪些作业的站台现在能进</summary>
+    Task SetPortsAsync(IReadOnlySet<string> open);
     /// <summary>取走内核让不开的堵车</summary>
     Task<IReadOnlyList<JamReport>> TakeJamsAsync();
     /// <summary>取走内核攒下的避让统计（按路段）</summary>
@@ -90,12 +95,18 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
             // 统一时间键：传作业创建 UTC（OrderTimeUtc），不让内核用提交拍刷新年龄
             var res = await kernel.SubmitMoveAsync(admission, r.RmsId, r.Goal.CellIdx, r.Priority, r.JobId, false, r.OrderTimeUtc, r.RequestId,
                                                    r.ClaimVersion > 0 ? r.ClaimVersion : null).ConfigureAwait(false);   // 传业务认领版本（内部 / 人工移动无认领为 null）
-            return Classify(res);
+            return res.Outcome == CommitOutcome.InProgress ? Classify(res) with { Saved = SavedAsync(r.RmsId, res) } : Classify(res);
         }
         catch (Exception ex)
         {
             return new SubmitOutcome(SubmitStatus.Unknown, "提交异常：" + ex.Message);   // 结果未知：保留认领，按 RequestId 对账
         }
+    }
+
+    private async Task<SubmitOutcome> SavedAsync(int rms, MoveResult res)
+    {
+        try { return Classify(await kernel.MoveSavedAsync(rms, res).ConfigureAwait(false)); }
+        catch (Exception ex) { return new SubmitOutcome(SubmitStatus.Unknown, "等写库时出错：" + ex.Message); }
     }
 
     public async Task<RequestState> QueryRequestAsync(string requestId) =>
@@ -118,6 +129,7 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
     }
 
     public Task SetTrafficPlanAsync(TrafficPlan plan) => kernel.SetTrafficPlanAsync(plan);
+    public Task SetPortsAsync(IReadOnlySet<string> open) => kernel.SetPortsAsync(open);
     public Task<IReadOnlyList<JamReport>> TakeJamsAsync() => kernel.TakeJamsAsync();
     public Task<IReadOnlyList<SegmentStat>> DrainEvasionStatsAsync() => kernel.DrainEvasionStatsAsync();
     public Task SetOneWayAsync(IReadOnlyDictionary<int, bool> segments) => kernel.SetOneWayAsync(segments);
@@ -128,6 +140,8 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
     // 内核实例即场地，siteId 不再参与 fence 键
     public async Task<ClaimCloseState> CloseClaimAsync(string siteId, string jobId, long claimVersion) =>
         await kernel.CloseClaimAsync(jobId, claimVersion).ConfigureAwait(false) ? ClaimCloseState.Closed : ClaimCloseState.Closing;
+
+    public Task<int> CloseStaleClaimsAsync(IReadOnlyCollection<(string JobId, long ClaimVersion)> active) => kernel.CloseStaleClaimsAsync(active);
 
     /// <summary>策略用途 → 内核来源（内核不依赖策略层枚举）</summary>
     private static MoveAuthority AuthorityOf(DispatchPurpose p) => p switch
@@ -142,10 +156,10 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
     private static string PayloadHash(MoveRequest r) =>
         Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(r))));
 
-    /// <summary>把内核提交结果映射为网关结果（纯函数）；InProgress（同号请求正在规划）按结果未知、按请求号对账</summary>
+    /// <summary>把内核提交结果映射为网关结果（纯函数）；InProgress（正在规划、还在写库）按结果未知、按请求号对账</summary>
     private static SubmitOutcome Classify(MoveResult res)
     {
-        if (res.Outcome is CommitOutcome.DispatchUnknown or CommitOutcome.PersistFailed or CommitOutcome.InProgress)
+        if (res.Outcome is CommitOutcome.DispatchUnknown or CommitOutcome.InProgress)
             return new SubmitOutcome(SubmitStatus.Unknown, $"{res.Outcome}：{res.Message}");
         string msg = res.FailReason == RouteFailReason.None ? res.Message : $"{res.FailReason} {res.Message}";
         if (res.Accepted && !res.Queued) return new SubmitOutcome(SubmitStatus.Accepted, res.Message);
@@ -160,6 +174,7 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
     private static RequestState StateOf(KernelRequestStatus s)
     {
         if (!s.Known) return RequestState.NotFound;
+        if (s.Saving) return RequestState.Saving;
         if (s.State == MoveRequestState.Rejected) return RequestState.Rejected;
         if (s.Outcome is RequestOutcome o) return RequestProgressRules.Of(o);
         if (s.Planning) return s.CancelRequested ? RequestState.Closing : RequestState.Accepted;

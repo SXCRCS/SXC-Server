@@ -123,12 +123,12 @@ public record KernelConfig(
     int InvalidateAckTimeoutTicks = 20,
     // 同一台车连续多少条位置事件按排序键回退被丢弃 → Critical 告警一次（疑似设备重启未加会话号 / 设备时钟回拨，F1）；0 = 关闭
     int OrderRegressionAlarmCount = 10,
-    // 宿主异步模式开关；true = 上报事件只投递不等待、许可问询真异步、许可推送经单条有序通道发布（生产宿主用），
+    // 宿主异步模式开关；true = 上报事件只投递不等待、许可问询真异步、许可推送经自己的有序通道发布（生产宿主用），
     // false = 仿真 / 验收的同步语义（事件在调用内生效、推送在调用方线程发布），保证既有用例结果不变
     bool HostedAsyncMode = false,
     // 设备端口（下发 / 取消 / 补报 / 作废）在循环线程上的最长等待毫秒数；超时按"结果未知"处理（下发走同号重发），0 = 不限时
     int DevicePortTimeoutMs = 0,
-    // 同步落库在循环线程上的最长等待毫秒数；超时按写失败处理（走既有 PersistFault 冻结与对账），0 = 不限时
+    // 写库每条 SQL 的上限毫秒数，启动读库、关闭时等写完也按它；超时算没写成（只冻结这台车，一直重写），0 = 不限时
     int StoreTimeoutMs = 0,
     // 是否允许 ResetAll（只清内存、不清库）；生产必须关，防止误点把内存与库弄成两份
     bool AllowResetAll = true,
@@ -419,8 +419,10 @@ public record VehicleFaulted(int RmsId, string Code, string Message);
 /// GoodsAbove = 车上方有没有货（不管托板高低）
 /// </summary>
 public record VehicleIdleConfirmed(int RmsId, int Cell, bool Clean, bool? Carrying, bool GoodsAbove = false);
-// 换层结束：车已离开提升机格和层间线格并停稳（或路线终点就在层间线格），执行器已写出车完成 6 → 内核可释放该提升机租约
+// 换层结束：车已离开提升机格和层间线格并停稳（或路线终点就在层间线格） → 内核可释放该提升机租约
 public record VehicleLiftReleased(int RmsId, int LiftId);
+// 人工取消时，车还停在口外、这条路线没建换层组也没叫过梯，执行器已锁住不再叫 → 内核不用等车开出来，可以直接取消这条路线（2026-12-26）
+public record VehicleLiftNotCalled(int RmsId, string RouteId);
 // 重启后接着换层：执行器认领了重启前没做完的换层组，车停稳在 Cell（轿厢里或梯外），请内核从这一格重新算路到原目标；没有路线前约每秒报一次（2026-12-18）
 public record VehicleLiftResume(int RmsId, int Cell, int LiftId);
 public record VehicleOffline(int RmsId);

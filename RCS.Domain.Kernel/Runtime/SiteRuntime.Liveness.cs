@@ -8,6 +8,8 @@ public sealed partial class SiteRuntime {
 
     public Task SetTrafficPlanAsync(TrafficPlan plan) => RunAsync(() => { _evasion.Traffic = plan; return Task.CompletedTask; }, null, "SetTrafficPlan");
 
+    public Task SetPortsAsync(IReadOnlySet<string> open) => RunAsync(() => { _permits.OpenPorts = open; _permits.Reevaluate(); return Task.CompletedTask; }, null, "SetPorts");
+
     /// <summary>取走内核让不开的堵车</summary>
     public Task<IReadOnlyList<JamReport>> TakeJamsAsync() => RunAsync(() => Task.FromResult(_jams.Take()), null, "TakeJams");
 
@@ -23,10 +25,10 @@ public sealed partial class SiteRuntime {
         // 写权被新实例接管后，什么都不再做
         Task Step(string what, Func<Task> work) => _fence.IsFenced ? Task.CompletedTask : _guard.RunAsync(what, null, work);
         void Do(string what, Action work) { if (!_fence.IsFenced) _guard.Run(what, null, work); }
-        await Step("处理冻结", () => _dispatch.ServiceFreezesAsync(now)).ConfigureAwait(false);   // 同号重发 / 落库对账，恢复期也要做（冻结与对账不依赖软预约）
-        await Step("补写异步落库", _flags.ServiceAsyncWriteFaultsAsync).ConfigureAwait(false);   // 取出异步落库失败 → 告警 + 审计 + 同步补写（在写者线程内做，单写者不变）
+        Do("检查写库", _saves.Watch);
+        await Step("重发路线", () => _dispatch.ServiceDispatchUnknownAsync(now)).ConfigureAwait(false);   // 恢复期也要做（不依赖软预约）
         // 释放规则每拍兜底：释放判定只看执行期占用，事件后漏判最多晚一拍释放，不会永久泄漏（恢复期也做，只缩小）
-        await Step("释放资源", _leases.ReconcileAllLeasesAsync).ConfigureAwait(false);
+        Do("释放资源", _leases.ReconcileAllLeases);
         Do("检查人工登记", () => _life.ScanPendingRegistrations(now));   // 人工登记等作废确认超时 → 拒绝（恢复期也扫）
         // 恢复期不判环、不重试排队、不签发许可、不查不变量（库里 ConfirmedStep 可能偏旧，恢复期内占用允许暂时偏大甚至相交）。
         // 恢复期定时拍只判断能否结束恢复、更新顺延量——不再扫停滞：恢复期车的水位是库里的旧值、许可计时从重建时刻起算，
@@ -36,14 +38,14 @@ public sealed partial class SiteRuntime {
             if (_state.RunState == SiteRunState.Recovering) { Do("更新顺延", () => _exec.UpdateDelays(now)); return; }
         }
         Do("更新顺延", () => _exec.UpdateDelays(now));
-        await Step("检查离线", _life.ScanOfflineTimeoutAsync).ConfigureAwait(false);   // 定位中且失联超时 → 转维护（运行期才扫）
+        Do("检查离线", _life.ScanOfflineTimeout);   // 定位中且失联超时 → 转维护（运行期才扫）
         Do("离线报警", _exec.ScanOfflineAlarms);
-        await Step("检查停滞", () => _liveness.DetectStallsAsync(now)).ConfigureAwait(false);
+        Do("检查停滞", () => _liveness.DetectStalls(now));
         await Step("检查收尾", () => _exec.ScanClosingAsync(now)).ConfigureAwait(false);   // 收尾滞留：告警要证据 → 再超时转故障转人工（占用不缩）
         await Step("检查完成", () => _liveness.ScanFinishingAsync(now)).ConfigureAwait(false);   // 完成滞留：到了末步迟迟无终态 → 告警并要终态 → 再超时转故障（占用不缩）
         await Step("补做取消", RunHeldCancelsAsync).ConfigureAwait(false);
         await Step("重试排队", () => _liveness.RetryPendingMovesAsync(now)).ConfigureAwait(false);
-        await Step("放行", _permits.ReevaluateAsync).ConfigureAwait(false);         // 兜底重算（含待重评估清单里的车）
+        Do("放行", _permits.Reevaluate);         // 兜底重算（含待重评估清单里的车）
         await Step("处理堵车", _jams.ResolveAsync).ConfigureAwait(false);           // 堵车兜底：场上变了、上次没办法的再试
         Do("检查滞留", () => _liveness.ScanPendingReeval(now));   // 重算后仍在清单里、停在许可末端超时的 → 告警"无阻塞方滞留"
         Do("检查占用", _liveness.CheckInvariants);

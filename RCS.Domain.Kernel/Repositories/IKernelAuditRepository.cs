@@ -18,6 +18,8 @@ namespace Kean.Domain.Kernel.Repositories
     /// <summary>内核审计、告警与旧系统日志持久化仓储接口（对应 kernel_audit / vehicle_alarm / T_SYS_LOG）</summary>
     public interface IKernelAuditRepository
     {
+        /// <summary>这个工作单元里之后每条 SQL 最多跑多少秒</summary>
+        void SetCommandTimeout(int seconds);
         Task<long> GetFencingTokenAsync(string siteId);
         Task<bool> AuditExistsForUpdateAsync(string siteId, Guid operationId, string kind);
         Task InsertAuditAsync(KernelAuditModel model);

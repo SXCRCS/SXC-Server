@@ -46,12 +46,12 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         public decimal tick_ms { get; set; }
 
         /// <summary>
-        /// 内核参数 JSON
+        /// 内核参数 JSON（固定是 {}，没人读；参数在 appsettings 的 Kernel 节配）
         /// </summary>
         public string kernel_params_json { get; set; }
 
         /// <summary>
-        /// 避让参数 JSON
+        /// 避让参数 JSON（固定是 {}，没人读；参数在 appsettings 的 Kernel:Evasion 节配）
         /// </summary>
         public string evasion_params_json { get; set; }
 

@@ -20,7 +20,7 @@ public sealed class InMemoryJobStore(string siteId) : IJobStore
 
     public Task AddAsync(JobRecord job)
     {
-        lock (_tx) { _machine.Add(job); _machine.PublishSnapshot(); }
+        lock (_tx) { _machine.Add(job); _machine.Publish(job.JobId); }
         return Task.CompletedTask;
     }
 
@@ -30,32 +30,32 @@ public sealed class InMemoryJobStore(string siteId) : IJobStore
 
     public void Restore(JobRecord job)
     {
-        lock (_tx) { _machine.Restore(job); _machine.PublishSnapshot(); }
+        lock (_tx) { _machine.Restore(job); _machine.Publish(job.JobId); }
     }
 
     public bool Remove(string jobId)
     {
-        lock (_tx) { bool ok = _machine.Remove(jobId); _machine.PublishSnapshot(); return ok; }
+        lock (_tx) { bool ok = _machine.Remove(jobId); _machine.Publish(jobId); return ok; }
     }
 
     public Task<ClaimResult> TryClaimAsync(string jobId, long expectedVersion, int rmsId, int nowTick)
     {
-        lock (_tx) { var r = _machine.TryClaim(jobId, expectedVersion, rmsId, nowTick); if (r.Success) _machine.PublishSnapshot(); return Task.FromResult(r); }
+        lock (_tx) { var r = _machine.TryClaim(jobId, expectedVersion, rmsId, nowTick); if (r.Success) _machine.Publish(jobId); return Task.FromResult(r); }
     }
 
     public Task<bool> TransitionAsync(string jobId, long claimVersion, JobStatus from, JobStatus to, int nowTick, Action<JobRecord>? mutate = null)
     {
-        lock (_tx) { bool ok = _machine.Transition(jobId, claimVersion, from, to, nowTick, mutate); if (ok) _machine.PublishSnapshot(); return Task.FromResult(ok); }
+        lock (_tx) { bool ok = _machine.Transition(jobId, claimVersion, from, to, nowTick, mutate); if (ok) _machine.Publish(jobId); return Task.FromResult(ok); }
     }
 
     public Task<bool> ReleaseToPoolAsync(string jobId, long claimVersion, int nowTick, string reason)
     {
-        lock (_tx) { bool ok = _machine.ReleaseToPool(jobId, claimVersion, nowTick, reason); if (ok) _machine.PublishSnapshot(); return Task.FromResult(ok); }
+        lock (_tx) { bool ok = _machine.ReleaseToPool(jobId, claimVersion, nowTick, reason); if (ok) _machine.Publish(jobId); return Task.FromResult(ok); }
     }
 
     public Task<bool> CompleteAsync(string jobId, long claimVersion, int nowTick)
     {
-        lock (_tx) { bool ok = _machine.Complete(jobId, claimVersion, nowTick); if (ok) _machine.PublishSnapshot(); return Task.FromResult(ok); }
+        lock (_tx) { bool ok = _machine.Complete(jobId, claimVersion, nowTick); if (ok) _machine.Publish(jobId); return Task.FromResult(ok); }
     }
 
     /// <summary>充电结束的记录，先后顺序同发生顺序</summary>

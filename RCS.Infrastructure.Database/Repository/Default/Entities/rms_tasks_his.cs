@@ -82,7 +82,7 @@ namespace Kean.Infrastructure.Database.Repository.Default.Entities
         /// <summary>
         /// 回库和入库任务，四向车取货完成标志
         /// </summary>
-        public int deal_flag { get; set; }
+        public string deal_flag { get; set; }
 
         /// <summary>
         ///任务优先级，越大越高

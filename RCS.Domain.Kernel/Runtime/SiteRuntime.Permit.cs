@@ -9,6 +9,7 @@ public sealed partial class SiteRuntime {
     /// <summary>
     /// 段许可问询入口。作为"段许可请求"消息进单写者收件箱，由循环线程判许可（"检查不相交 + 登记许可"在一条消息内完成）；
     /// 调用线程等本条消息处理完后发布许可推送，返回已完成的 Task——端口契约"调用返回即有结果"（仿真车队据此单线程推进）。
+    /// 批下来但还没写进库的，先回"等"，写成后推送（PermitAvailable）。
     /// 实例已关闭或在内核回调中（循环线程上）同步重入时不判许可，回 Hold(NotReady)（不抛给适配层，它稍后重问）。
     /// ct 只表示调用方不再等结果；已批许可不因调用方超时 / 取消而撤销，重试按同一路线号与已许可水位幂等返回
     /// </summary>
@@ -16,7 +17,7 @@ public sealed partial class SiteRuntime {
         SegmentPermitResult NotReady() => new SegmentPermitResult.Hold(new PermitBlocker(null, Math.Max(0, fromStep), WaitReason.NotReady));
         if (_disposed || OnLoop || _recoveryFailed || _fence.IsFenced) return Task.FromResult(NotReady());   // 重建失败 fail-closed 时不判许可
         var pending = EnqueueAsync(KernelMessageKind.Permit, nameof(RequestPermitAsync), (rmsId, routeId, fromStep, toStep),
-                                   () => _permits.EvaluatePermitAsync(rmsId, routeId, fromStep, toStep), onDisposed: NotReady);
+                                   () => Task.FromResult(_permits.EvaluatePermit(rmsId, routeId, fromStep, toStep)), onDisposed: NotReady);
         return AwaitPermitAsync(pending, ct);
     }
 

@@ -15,11 +15,18 @@ static void Check(bool ok, string what)
     Console.WriteLine("通过 " + what);
 }
 
+if (args is ["hand"]) { await PickupTests.HandAsync(Check); return; }   // 只跑取放货核对位置、解绑、人工处置这一组
+if (args is ["jobs"]) { await JobRecordTests.RunAsync(Check); return; }   // 只跑作业记录这一组
 if (args is ["ports"]) { await PickupTests.PortsAsync(Check); return; }   // 只跑站台这一组
 if (args is ["walk"]) { await PickupTests.WalkAsync(Check); await PickupTests.SwitchTwiceAsync(Check); return; }   // 只跑行走指令丢失、换路线这一组
 if (args is ["lane"]) { await PickupTests.LaneAsync(Check); return; }   // 只跑通道这一组
+if (args is ["startup"]) { await StartupTests.RunAsync(Check); return; }   // 只跑启动、写库这一组
+if (args is ["start"]) { await PickupTests.StartReportAsync(Check); return; }   // 只跑回告 WMS“开始执行”这一组
 if (args is ["cancel"]) { await PickupTests.CancelAsync(Check); return; }   // 只跑取消这一组
+if (args is ["start-point"]) { await ExecutorRuleTests.StartPointAsync(Check); return; }   // 只跑发指令前核对起点这一组
+if (args is ["executor"]) { await ExecutorRuleTests.RunAsync(Check); return; }   // 只跑车辆执行器规则这一组
 if (args is ["crash"]) { await PickupTests.CrashAfterFinishAsync(Check); return; }   // 只跑“放完货断电重启”
+if (args is ["claims"]) { await PickupTests.StaleClaimsAsync(Check); return; }   // 只跑“认领没关完就断电”
 if (args is ["faults", var first, var many, var rate]) { await PickupTests.FaultsAsync(Check, int.Parse(first), int.Parse(many), double.Parse(rate)); return; }   // 随机故障：起始种子 个数 出错概率
 
 // ---------- 取货 / 放货的货位判据 ----------
@@ -113,7 +120,9 @@ Check((await View(6)) is { PendingRegisterCell: null } v6 && v6.State != Vehicle
     Check(Text(RouteFailReason.GoalOccupied).Contains("目标格被占用") && Text(RouteFailReason.None, "场地恢复中").Contains("场地恢复中"), "排队说明：目标被占用、其他原因照实写");
 }
 await JobRecordTests.RunAsync(Check);
+await PickupTests.HandAsync(Check);
 await PickupTests.CancelAsync(Check);
+await PickupTests.StartReportAsync(Check);
 await PickupTests.RunAsync(Check);
 await PickupTests.LaneAsync(Check);
 await PickupTests.PortsAsync(Check);
@@ -123,6 +132,8 @@ await PickupTests.FaultsAsync(Check, 1, 16, 0.3);
 PortTests.Run(Check);
 await RouteRestoreTests.Run(Check);
 await LaneTests.RunAsync(Check);
+await StartupTests.RunAsync(Check);
+await ExecutorRuleTests.RunAsync(Check);
 Console.WriteLine("人工命令检查通过。");
 
 sealed class FakeVehicles : IVehicleCommandPort, IVehicleEventPort

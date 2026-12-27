@@ -26,7 +26,7 @@ internal readonly record struct PositionInput(VehiclePositionEvent E, PositionOr
 internal sealed partial class ExecutionTracker
 {
     /// <summary>Confirmed 推进水位：唯一能缩小执行期占用的操作</summary>
-    public async Task AdvanceAsync(VehicleRuntime v, int step) {
+    private void Advance(VehicleRuntime v, int step) {
         var r = v.Route!;
         v.ConfirmStep(step, _ticks.Now);
         _requests.UpdateProgressOnConfirm(v, r.Poses[step].CellIdx);                    // 只有原目标静态距离创新低才算进展
@@ -36,20 +36,20 @@ internal sealed partial class ExecutionTracker
         _state.ChangeVersion++;                                                       // 占用缩小，排队请求可以重试
         // 本路线的位置确认是执行证据——已规划 / 已下发 → 执行中（经唯一入口；收尾中不变）
         if (v.RouteStatus is RouteStatus.Planned or RouteStatus.Dispatched)
-            await _routes.ChangeRouteStateAsync(v, RouteStatus.Executing, RouteStateCause.ExecutionEvidence, $"位置确认第 {step} 步").ConfigureAwait(false);
+            _routes.ChangeRouteState(v, RouteStatus.Executing, RouteStateCause.ExecutionEvidence, $"位置确认第 {step} 步");
         v.DispatchUnconfirmed = false;                                         // 新路线的位置确认 = 车已收到路线
-        await OnDispatchEvidenceAsync(v, r.RouteId).ConfigureAwait(false);                                       // 新路线的位置确认也是接收证据，下发结果未知就此对账
+        OnDispatchEvidence(v, r.RouteId);                                       // 新路线的位置确认也是接收证据，下发结果未知就此对账
         // 末步的位置确认不是停稳证据（本车型不报运动状态），按"仍在行进"算车尾、不清尾；清尾只在完成判据成立、路线结束时做
         v.UpdateTailCells(r, step, step < v.GrantedStep || step == r.LastStep, _cfg.TailCells);
         // 新 Route 已经走出第 0 步，说明旧 Route 的残余段一定走完了
         if (step >= 1) _routes.DropResidual(v);
-        await _io.SaveProgressAsync(v, sync: false).ConfigureAwait(false);   // 步号 / 车尾 / 残余清除同一组写；只缩小占用，可异步（带版本，旧写不会覆盖新写）
+        _saves.Mark(v);
         _leases.ReconcileLeases(v);
         // 走到末步也不直接结束路线（要等 Completed，见 TryFinishCompleted）；收尾中的路线只认停稳证据
     }
 
     /// <summary>推进旧 Route 的残余占用；走到旧许可末端（= 新 Route 第 0 步）时残余清除</summary>
-    public async Task AdvanceResidualAsync(VehicleRuntime v, int step, Pose pose) {
+    private void AdvanceResidual(VehicleRuntime v, int step, Pose pose) {
         var res = v.Residual!;
         v.ConfirmResidual(step, pose, _ticks.Now);
         _requests.UpdateProgressOnConfirm(v, pose.CellIdx);   // 残余段上的确认位置同样参与进展判定
@@ -57,48 +57,47 @@ internal sealed partial class ExecutionTracker
         bool resDone = v.EffectiveResidualStep() >= res.Granted;   // 残余走完按 rc* == rg（残余以原地步收尾时 rc 推不到 rg）
         if (resDone) _routes.DropResidual(v);
         v.UpdateTailCells(res.Route, step, !resDone, _cfg.TailCells);           // 残余推进也更新车尾格
-        await _io.SaveProgressAsync(v, sync: false).ConfigureAwait(false);   // 残余推进 / 清除与车尾同一组写，只缩小占用，可异步（带版本）
+        _saves.Mark(v);
         _leases.ReconcileLeases(v);
     }
 
     /// <summary>推进到第 step 步：onResidual = 还在走旧路线那段；落在当前路线段 = 残余已走完，Advance 内清残余</summary>
-    private Task AdvanceToAsync(VehicleRuntime v, bool onResidual, int step, Pose pose) =>
-        onResidual ? AdvanceResidualAsync(v, step, pose) : AdvanceAsync(v, step);
+    private void AdvanceTo(VehicleRuntime v, bool onResidual, int step, Pose pose) {
+        if (onResidual) AdvanceResidual(v, step, pose); else Advance(v, step);
+    }
 
     /// <summary>
     /// 越界（判据⑦）：没开自动恢复时，车上报了已许可范围之外的位置就转故障（开了的见 ApplyWorkingAsync，不转故障），占用冻结为"原范围 ∪ 上报格"，
     /// 软预约删除（不留幽灵占用），CRITICAL 告警等人工。
     /// </summary>
-    public async Task MarkOutOfRangeAsync(VehicleRuntime v, int cell) {
-        v.ExtraCells.Add(cell);
-        // 内存已加格（更保守）；落库失败不抛出，进 PersistFault 对账（对账会补写附加冻结格）
-        await _flags.TryPersistSyncAsync(v, () => _io.SaveProgressAsync(v, sync: true, "附加冻结格"), "附加冻结格").ConfigureAwait(false);   // 越界上报格扩大占用，同步落库再转故障
-        await EnterClosingAsync(v, RouteStateCause.OutOfRange, null, $"越界上报 Cell{cell}").ConfigureAwait(false);
-        // 转故障：出待重评估清单、删除该车全部软预约（含残余旧路线）、落库、审计
-        await _life.EnterFaultAsync(v, VehicleStateCause.OutOfRange, $"越界上报 Cell{cell}").ConfigureAwait(false);
+    private void MarkOutOfRange(VehicleRuntime v, int cell) {
+        AddExtraCell(v, cell);
+        EnterClosing(v, RouteStateCause.OutOfRange, null, $"越界上报 Cell{cell}");
+        // 转故障：出待重评估清单、删除该车全部软预约（含残余旧路线）、审计
+        _life.EnterFault(v, VehicleStateCause.OutOfRange, $"越界上报 Cell{cell}");
         _journal.Raise(AlarmLevel.Critical, AlarmKind.OutOfRange, v.RmsId,
             $"越界：车{v.RmsId} 上报 Cell{cell}，不在已许可范围（第 {v.ConfirmedStep}~{v.GrantedStep} 步）内，原范围与上报格均已封锁，需人工处理");
     }
 
     /// <summary>读到了路线上的格，刚才的是误读：放开多占的格，接着放行。返回有没有要放开的</summary>
-    private async Task<bool> PositionAgreesAsync(VehicleRuntime v, int cell) {
+    private bool PositionAgrees(VehicleRuntime v, int cell) {
         if (!v.PositionUnsure) return false;
         string wrong = string.Join("、", v.ExtraCells.Order().Select(c => $"Cell{c}"));
         v.StallMark = null;
-        await _life.ClearExtraCellsAsync(v).ConfigureAwait(false);
+        _life.ClearExtraCells(v);
         _state.ChangeVersion++;
         _journal.Raise(AlarmLevel.Info, AlarmKind.OutOfRange, v.RmsId, $"车{v.RmsId} 又读到路线上的 Cell{cell}，刚才的 {wrong} 是误读，接着走。同一格常出现请检查二维码");
         return true;
     }
 
     /// <summary>位置事件入口：过滤 → 定位 → 处置</summary>
-    public async Task OnPositionAsync(VehiclePositionEvent e) {
+    public void OnPosition(VehiclePositionEvent e) {
         if (!_vehicles.TryGetValue(e.RmsId, out var v)) return;
         if (FilterPosition(v, e) is not PositionInput input) return;
         var r = Locate(v, e, input.ProvenNewer);
-        if (await ApplyPositionAsync(v, input, r).ConfigureAwait(false) == ApplyOutcome.Changed) {
-            await TryFinishCompletedAsync(v).ConfigureAwait(false);   // Completed 先到的，确认 / 残余走完后重查完成判据
-            await _permits.ReevaluateAsync().ConfigureAwait(false);            // 事件驱动放行
+        if (ApplyPosition(v, input, r) == ApplyOutcome.Changed) {
+            TryFinishCompleted(v);   // Completed 先到的，确认 / 残余走完后重查完成判据
+            _permits.Reevaluate();            // 事件驱动放行
         }
     }
 
@@ -241,20 +240,15 @@ internal sealed partial class ExecutionTracker
     /// 处置表（车辆状态 × 定位结果）。
     /// 不对称是有意的：作业中窗外 = 越界 → 故障；空闲 / 定位中窗外 = 不自洽 → 维护。两者都只扩大占用、不缩小
     /// </summary>
-    public Task<ApplyOutcome> ApplyPositionAsync(VehicleRuntime v, PositionInput input, LocateResult r) {
+    private ApplyOutcome ApplyPosition(VehicleRuntime v, PositionInput input, LocateResult r) {
         if (r.Kind != LocateKind.Stale) v.LastReportedCell = input.E.Pose.CellIdx;   // 一键登记用：记下车自己报的位置
-        switch (v.State) {
-            case VehicleState.Fault or VehicleState.Maintenance:
-                return ApplyHandledAsync(v, input, r);
-            case VehicleState.Offline or VehicleState.Locating:
-                return ApplyLocatingAsync(v, input, r);
-            case VehicleState.Idle:
-                return ApplyIdleAsync(v, input, r);
-            case VehicleState.Working:
-                return ApplyWorkingAsync(v, input, r);
-            default:
-                return Task.FromResult(ApplyOutcome.Ignored);
-        }
+        return v.State switch {
+            VehicleState.Fault or VehicleState.Maintenance => ApplyHandled(v, input, r),
+            VehicleState.Offline or VehicleState.Locating => ApplyLocating(v, input, r),
+            VehicleState.Idle => ApplyIdle(v, input, r),
+            VehicleState.Working => ApplyWorking(v, input, r),
+            _ => ApplyOutcome.Ignored,
+        };
     }
 
     /// <summary>
@@ -262,14 +256,14 @@ internal sealed partial class ExecutionTracker
     /// 有效确认即证明在线：只清"不在线"标志。
     /// 每条留审计；报到冻结占用之外的格时 Warning（同一格只告警一次）——人工处置期间车被推走 / 自行移动要有证据
     /// </summary>
-    public async Task<ApplyOutcome> ApplyHandledAsync(VehicleRuntime v, PositionInput input, LocateResult r) {
+    private ApplyOutcome ApplyHandled(VehicleRuntime v, PositionInput input, LocateResult r) {
         if (r.Kind == LocateKind.Stale) return ApplyOutcome.Ignored;
-        await _life.SetOnlineAsync(v, true, VehicleStateCause.CameOnline, "上报有效确认").ConfigureAwait(false);
+        _life.SetOnline(v, true, VehicleStateCause.CameOnline, "上报有效确认");
         int cell = input.E.Pose.CellIdx;
         bool outside = !v.OccupiedCells().Contains(cell);
         // 自动恢复打开时：故障 / 自动转的维护期间车自己（或被人手动）走到别的格 → 把实际所在格一并占住，停稳空闲后由空闲证据收成一格
         if (outside && _cfg.AutoRecoverOnReconnect && v.StateCause != VehicleStateCause.ManualEnterMaintenance) {
-            await AddExtraCellAsync(v, cell).ConfigureAwait(false);
+            AddExtraCell(v, cell);
             AuditPosition(v, input, PositionEventOutcome.Inconsistent, $"{input.StateBefore}车上报 Cell{cell}，在冻结占用之外，已并入占用，等车空闲后自动恢复");
             return ApplyOutcome.Changed;
         }
@@ -288,16 +282,16 @@ internal sealed partial class ExecutionTracker
         return ApplyOutcome.Ignored;
     }
 
-    public async Task<ApplyOutcome> ApplyWorkingAsync(VehicleRuntime v, PositionInput input, LocateResult r) {
+    private ApplyOutcome ApplyWorking(VehicleRuntime v, PositionInput input, LocateResult r) {
         var e = input.E;
         int cell = e.Pose.CellIdx;
-        bool cleared = r.Kind is LocateKind.InPlace or LocateKind.Advance && await PositionAgreesAsync(v, cell).ConfigureAwait(false);
+        bool cleared = r.Kind is LocateKind.InPlace or LocateKind.Advance && PositionAgrees(v, cell);
         switch (r.Kind) {
             case LocateKind.InPlace:
                 // 重复上报：不推进，也不刷新停滞计时（停滞看的是推进）
                 return cleared ? ApplyOutcome.Changed : ApplyOutcome.Seen;
             case LocateKind.Advance:
-                await AdvanceToAsync(v, r.OnResidual, r.Step, e.Pose).ConfigureAwait(false);
+                AdvanceTo(v, r.OnResidual, r.Step, e.Pose);
                 return ApplyOutcome.Changed;
             case LocateKind.Stale:
                 return DropPosition(v, input, $"位置事件 Cell{cell} 已丢弃：{r.Why}", r.Why);
@@ -305,18 +299,18 @@ internal sealed partial class ExecutionTracker
             // 又读到路线上的格 = 误读，放开接着走；一直在外面的，车停稳后按它报的格登记（OnIdleConfirmedAsync）
             case var _ when _cfg.AutoRecoverOnReconnect:
                 if (v.ExtraCells.Contains(cell)) return ApplyOutcome.Seen;
-                await AddExtraCellAsync(v, cell).ConfigureAwait(false);
+                AddExtraCell(v, cell);
                 _journal.Raise(AlarmLevel.Info, AlarmKind.OutOfRange, v.RmsId, $"车{v.RmsId} 读到 Cell{cell}，不在已放行范围（第 {v.ConfirmedStep}~{v.GrantedStep} 步）内：先占住这一格、不再放行，以下次上报的位置为准");
                 AuditPosition(v, input, PositionEventOutcome.Inconsistent, $"作业中上报 Cell{cell}，不在 [{v.ConfirmedStep},{v.GrantedStep}] 与残余内：先占住、不放行，以下次上报的位置为准");
                 return ApplyOutcome.Changed;
             default:
-                await MarkOutOfRangeAsync(v, cell).ConfigureAwait(false);
+                MarkOutOfRange(v, cell);
                 AuditPosition(v, input, PositionEventOutcome.OutOfRange, $"作业中上报 Cell{cell}，不在 [{v.ConfirmedStep},{v.GrantedStep}] 与残余内");
                 return ApplyOutcome.Changed;
         }
     }
 
-    public async Task<ApplyOutcome> ApplyIdleAsync(VehicleRuntime v, PositionInput input, LocateResult r) {
+    private ApplyOutcome ApplyIdle(VehicleRuntime v, PositionInput input, LocateResult r) {
         int cell = input.E.Pose.CellIdx;
         switch (r.Kind) {
             case LocateKind.InPlace:
@@ -327,80 +321,79 @@ internal sealed partial class ExecutionTracker
                 return DropPosition(v, input, $"空闲车位置事件 Cell{cell} 已丢弃：{r.Why}", r.Why);
             default:
                 // 空闲车无路线却报了别的格：不搬占用（不改最后确认格，否则等于悄悄放掉原位置占用），上报格冻结，转维护
-                await MarkInconsistentAsync(v, cell, $"空闲车{v.RmsId} 无路线却上报 Cell{cell}（最后确认 Cell{v.LastConfirmed.CellIdx}）").ConfigureAwait(false);
+                MarkInconsistent(v, cell, $"空闲车{v.RmsId} 无路线却上报 Cell{cell}（最后确认 Cell{v.LastConfirmed.CellIdx}）");
                 AuditPosition(v, input, PositionEventOutcome.Inconsistent, "空闲车上报原地集之外的格");
                 return ApplyOutcome.Changed;
         }
     }
 
     /// <summary>定位中 / 离线：原地或推进 = 自洽；窗外 = 不自洽；迟到 = 无结论（不算隐式上线）</summary>
-    public async Task<ApplyOutcome> ApplyLocatingAsync(VehicleRuntime v, PositionInput input, LocateResult r) {
+    private ApplyOutcome ApplyLocating(VehicleRuntime v, PositionInput input, LocateResult r) {
         var e = input.E;
         int cell = e.Pose.CellIdx;
         if (r.Kind == LocateKind.Stale) return DropPosition(v, input, $"定位中的位置事件 Cell{cell} 已丢弃，不作自洽结论：{r.Why}", $"定位中：{r.Why}（不作自洽结论）");
         // 有效确认 = 隐式上线（只改在线性）
-        if (await _life.SetOnlineAsync(v, true, VehicleStateCause.CameOnline, "失联期间上报有效确认（隐式上线）").ConfigureAwait(false))
+        if (_life.SetOnline(v, true, VehicleStateCause.CameOnline, "失联期间上报有效确认（隐式上线）"))
             _journal.Raise(AlarmLevel.Info, AlarmKind.VehicleOnline, v.RmsId, $"车{v.RmsId} 失联期间上报位置，按重新上线处理");
         if (r.Kind == LocateKind.Outside) {
             if (_cfg.AutoRecoverOnReconnect) {   // 车可能还在动：先把上报格并入占用、保持定位中，等空闲证据再登记
-                await AddExtraCellAsync(v, cell).ConfigureAwait(false);
+                AddExtraCell(v, cell);
                 AuditPosition(v, input, PositionEventOutcome.Inconsistent, $"定位中上报 Cell{cell}，在冻结占用之外，已并入占用，等车空闲后自动恢复");
                 return ApplyOutcome.Changed;
             }
-            await MarkInconsistentAsync(v, cell, $"车{v.RmsId} 上报 Cell{cell}，不在冻结占用范围内").ConfigureAwait(false);
+            MarkInconsistent(v, cell, $"车{v.RmsId} 上报 Cell{cell}，不在冻结占用范围内");
             AuditPosition(v, input, PositionEventOutcome.Inconsistent, "定位中上报冻结占用之外的格");
             return ApplyOutcome.Changed;
         }
         // 自洽：车已证明在水位范围内 → 清附加冻结格，转可调度（有活跃路线即作业中、否则空闲，由路线派生）
-        await _life.ClearExtraCellsAsync(v).ConfigureAwait(false);
+        _life.ClearExtraCells(v);
         bool onResidual = r.OnResidual || (r.Kind == LocateKind.InPlace && v.Residual != null);
-        await _life.TransitAsync(v, VehicleLife.Schedulable, VehicleStateCause.SelfConsistent,
-                v.Route == null ? "定位自洽，空闲" : onResidual ? "定位自洽（旧路线残余段），恢复作业" : "定位自洽，恢复作业").ConfigureAwait(false);
+        _life.Transit(v, VehicleLife.Schedulable, VehicleStateCause.SelfConsistent,
+                v.Route == null ? "定位自洽，空闲" : onResidual ? "定位自洽（旧路线残余段），恢复作业" : "定位自洽，恢复作业");
         if (v.Route == null) {
             v.TouchConfirmed(_ticks.Now);
             AuditPosition(v, input, PositionEventOutcome.SelfConsistent, "原地自洽，空闲");
             return ApplyOutcome.Changed;
         }
         _journal.Raise(AlarmLevel.Info, AlarmKind.VehicleOnline, v.RmsId, $"车{v.RmsId} 位置自洽（Cell{cell}），自动恢复作业");
-        if (r.Kind == LocateKind.Advance) await AdvanceToAsync(v, r.OnResidual, r.Step, e.Pose).ConfigureAwait(false);
+        if (r.Kind == LocateKind.Advance) AdvanceTo(v, r.OnResidual, r.Step, e.Pose);
         else v.RestartStallTimer(_ticks.Now);   // 恢复后停滞从此刻起算
         AuditPosition(v, input, PositionEventOutcome.SelfConsistent,
                       r.Kind == LocateKind.Advance ? $"推进自洽（{(r.OnResidual ? "残余" : "当前路线")}第 {r.Step} 步）{(input.ProvenNewer ? "" : "，排序基准为空（不能证明更新）")}" : "原地自洽");
         return ApplyOutcome.Changed;
     }
 
-    /// <summary>位置不自洽（空闲 / 定位中窗外）：上报格同步落库为附加冻结格，车转维护，严重告警；最后确认格不动</summary>
-    public async Task MarkInconsistentAsync(VehicleRuntime v, int cell, string what) {
-        await AddExtraCellAsync(v, cell).ConfigureAwait(false);   // 附加冻结格扩大占用，同步落库
-        await _life.TransitAsync(v, VehicleLife.Maintenance, VehicleStateCause.PositionInconsistent, $"位置不自洽：上报 Cell{cell}").ConfigureAwait(false);
+    /// <summary>位置不自洽（空闲 / 定位中窗外）：上报格并入附加冻结格，车转维护，严重告警；最后确认格不动</summary>
+    private void MarkInconsistent(VehicleRuntime v, int cell, string what) {
+        AddExtraCell(v, cell);
+        _life.Transit(v, VehicleLife.Maintenance, VehicleStateCause.PositionInconsistent, $"位置不自洽：上报 Cell{cell}");
         if (_cfg.AutoRecoverOnReconnect) _journal.Raise(AlarmLevel.Warning, AlarmKind.PositionInconsistent, v.RmsId, $"{what}，原占用与上报格一起封锁，等车空闲后自动恢复");
         else _journal.Raise(AlarmLevel.Critical, AlarmKind.PositionInconsistent, v.RmsId, $"{what}，转维护，原占用与上报格一起封锁，需人工到现场确认");
     }
 
-    /// <summary>上报格并入附加冻结格（只扩大占用）。内存先加（更保守），同步落库失败不抛出，进 PersistFault 对账</summary>
-    private async Task AddExtraCellAsync(VehicleRuntime v, int cell) {
+    /// <summary>上报格并入附加冻结格（只扩大占用）</summary>
+    private void AddExtraCell(VehicleRuntime v, int cell) {
         if (!v.ExtraCells.Add(cell)) return;
         _state.ChangeVersion++;
-        await _flags.TryPersistSyncAsync(v, () => _io.SaveProgressAsync(v, sync: true, "附加冻结格"), "附加冻结格").ConfigureAwait(false);
+        _saves.Mark(v);
     }
 
     /// <summary>
     /// 已完成步：推进取放等"不换格"的步（占格含别的格的同格步，c* 不计，只能靠它推进）。
     /// 校验：须在 (c, g]（残余为 (rc, rg]）内，且第 c 步到该步全部同格；不过 → 不采信，Warning（每车每种原因一次）+ 审计。
     /// 只对作业中的车生效（冻结车的占用不因进度缩小）；同格推进不换车尾格（UpdateTailCells 同格步不变）。
-    /// 推进只缩小占用 → 位置组异步写（Advance / AdvanceResidual 内）。不在这里重评估（OnTaskProgress 可能处在下发调用里重入），下一拍兜底。
-    /// 返回是否推进了水位
+    /// 不在这里重评估（OnTaskProgress 可能处在下发调用里重入），下一拍兜底
     /// </summary>
-    public async Task<bool> ApplyCompletedStepAsync(VehicleRuntime v, VehicleTaskProgress e) {
-        if (e.CompletedStep is not int s || v.State != VehicleState.Working) return false;
+    private void ApplyCompletedStep(VehicleRuntime v, VehicleTaskProgress e) {
+        if (e.CompletedStep is not int s || v.State != VehicleState.Working) return;
         var state = v.State;
         int cBefore = v.ConfirmedStep;
         bool onResidual = v.Residual != null && e.RouteId == v.Residual.Route.RouteId;
-        if (!onResidual && v.Route?.RouteId != e.RouteId) return false;   // 已结束路线：由任务进度的路线号规则处理
+        if (!onResidual && v.Route?.RouteId != e.RouteId) return;   // 已结束路线：由任务进度的路线号规则处理
         var route = onResidual ? v.Residual!.Route : v.Route!;
         int c = onResidual ? v.Residual!.Confirmed : v.ConfirmedStep;
         int g = onResidual ? v.Residual!.Granted : v.GrantedStep;
-        if (s <= c) return false;   // 重复 / 已被位置确认覆盖的已完成步（迟到）：无事可做，不算违约（与位置事件 L3 迟到同理）
+        if (s <= c) return;   // 重复 / 已被位置确认覆盖的已完成步（迟到）：无事可做，不算违约（与位置事件 L3 迟到同理）
         if (!VehicleRuntime.IsValidCompletedStep(route, c, g, s)) {
             string why = s > g ? $"已完成步 {s} 超出已许可步 {g}" : $"已完成步 {s}：第 {c} 步到第 {s} 步跨格";
             AuditPositionRaw(v, PositionEventOutcome.CompletedStepRejected, null, e.RouteId, PositionOrderKey.Empty, v.OrderBasis, state, cBefore,
@@ -408,12 +401,11 @@ internal sealed partial class ExecutionTracker
             if (v.ViolationAlarmed.Add($"completed:{why.Split(' ')[0]}"))
                 _journal.Raise(AlarmLevel.Warning, AlarmKind.AdapterContractViolation, v.RmsId,
                       $"车{v.RmsId} 路线 {e.RouteId} 上报{why}，不采信（已完成步须在 (c, g] 内且不跨格），占用不变");
-            return false;
+            return;
         }
-        await AdvanceToAsync(v, onResidual, s, route.Poses[s]).ConfigureAwait(false);
+        AdvanceTo(v, onResidual, s, route.Poses[s]);
         AuditPositionRaw(v, PositionEventOutcome.CompletedStepAccepted, route.Poses[s].CellIdx, e.RouteId, PositionOrderKey.Empty, v.OrderBasis, state, cBefore,
                          $"{(onResidual ? "残余" : "当前路线")}已完成步 {s} 通过校验，水位推进");
-        return true;
     }
 
     /// <summary>单车顺延量。有效位置确认后立即刷新（不等下一拍），规划前也整体刷新一次，投影按实际进度</summary>

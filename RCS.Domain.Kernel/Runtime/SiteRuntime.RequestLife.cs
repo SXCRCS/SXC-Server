@@ -11,16 +11,26 @@ namespace Kean.Domain.Kernel.Runtime;
 // · 同一次操作里先离开又回到槽里（失败后自动重排、续程接上）不算结束，声明随操作收尾丢弃。
 public sealed partial class SiteRuntime {
 
-    /// <summary>门锁内每次操作（写入口 / 上行事件 / 许可问询）的收尾：先处理收件箱；有车刚停下来等就当场处理堵车；再做请求清扫（已关闭实例不做）</summary>
+    /// <summary>
+    /// 门锁内每次操作（写入口 / 上行事件 / 许可问询）的收尾：先处理收件箱；有车刚停下来等就当场处理堵车；再做请求清扫，有改动的开始写库（已关闭实例不做）。
+    /// 当场写成、又把等着的发出去的（内存库重试成功），再收一遍尾
+    /// </summary>
     private async Task FinishOperationAsync(bool query) {
-        await DrainInboxAsync().ConfigureAwait(false);
-        if (!query && !_disposed && _jams.AnyNewlyWaiting()) {
-            _depth++;
-            try { await _guard.RunAsync("处理堵车", null, _jams.ResolveAsync).ConfigureAwait(false); }   // 多半是别的车的事，出错不算到这次操作头上，下一拍再试
-            finally { _depth--; }
+        bool again;
+        do {
             await DrainInboxAsync().ConfigureAwait(false);
-        }
-        if (!_disposed) await _requests.SweepRequestsAsync().ConfigureAwait(false);
+            if (!query && !_disposed && _jams.AnyNewlyWaiting()) {
+                _depth++;
+                try { await _guard.RunAsync("处理堵车", null, _jams.ResolveAsync).ConfigureAwait(false); }   // 多半是别的车的事，出错不算到这次操作头上，下一拍再试
+                finally { _depth--; }
+                await DrainInboxAsync().ConfigureAwait(false);
+            }
+            if (_disposed) return;
+            _requests.SweepRequests();
+            _depth++;
+            try { again = await _saves.FlushAsync().ConfigureAwait(false); }
+            finally { _depth--; }
+        } while (again);
     }
 
     // ==================== 请求撤销 / 认领关闭 / 按请求号查询 ====================
@@ -29,9 +39,16 @@ public sealed partial class SiteRuntime {
     /// <summary>撤销单个请求（写消息）：账本记撤销 → 规划途中由第③段作废；在槽位上 → 只取消持有它的槽位。账本里没有返回 false</summary>
     public Task<bool> CancelRequestAsync(string requestId) => RunAsync(() => CancelRequestCoreAsync(requestId), requestId, "CancelRequest");
 
-    /// <summary>关闭认领（写消息）：先同步落 fence，再取消持有该认领的槽位；全部收尾返回 true，否则 false（取消中的路线等停稳证据，稍后重调）</summary>
+    /// <summary>关闭认领（写消息）：先记 fence，再取消持有该认领的槽位；fence 写进库、全部收尾返回 true，否则 false（稍后重调）</summary>
     public Task<bool> CloseClaimAsync(string jobId, long claimVersion) =>
         RunAsync(() => CloseClaimCoreAsync(jobId, claimVersion), (jobId, claimVersion), "CloseClaim");
+
+    /// <summary>补关没人用的认领（写消息）：没有关闭记录的、关了但请求没结束的；active = 没结束的作业现在用的认领。车上还拿着的不动。返回补关了几个</summary>
+    public Task<int> CloseStaleClaimsAsync(IReadOnlyCollection<(string JobId, long ClaimVersion)> active) => RunAsync(async () => {
+        var stale = _requests.OpenClaims().Where(c => !active.Contains(c) && !_requests.ClaimHeld(c.JobId, c.ClaimVersion)).ToList();
+        foreach (var (job, cv) in stale) await CloseClaimCoreAsync(job, cv).ConfigureAwait(false);
+        return stale.Count;
+    }, active, "CloseStaleClaims");
 
     /// <summary>按请求号批量查询（查询消息：排在它前面的输入全部生效后的一致视图；循环上 / 已关闭时直接构造）</summary>
     public Task<IReadOnlyDictionary<string, KernelRequestStatus>> QueryRequestsAsync(IReadOnlyCollection<string> requestIds) {
@@ -49,15 +66,10 @@ public sealed partial class SiteRuntime {
 
     private async Task<bool> CloseClaimCoreAsync(string jobId, long claimVersion) {
         _state.ChangeVersion++;
-        bool fenced = await _requests.CloseFenceAsync(jobId, claimVersion).ConfigureAwait(false);   // 先落 fence：此后该认领任何新段在准入处被拦下
+        _requests.CloseFence(jobId, claimVersion);   // 先记 fence：此后该认领任何新段在准入处被拦下
         _requests.MarkCancelClaim(jobId, claimVersion);
-        bool Match(JobContext? j) => j != null && j.JobId == jobId && j.ClaimVersion == claimVersion;
-        foreach (var v in _vehicles.Values.ToList()) await CancelSlotsAsync(v, Match, "认领关闭").ConfigureAwait(false);
-        // 收尾判定：fence 已落库、该认领没有规划在途、没有任何车在任一槽位持有它（取消中的路线仍在槽上，等停稳证据后才算）
-        bool settled = fenced && !_requests.ClaimPlanning(jobId, claimVersion)
-                       && !_vehicles.Values.Any(v => Match(v.Route?.Job) || Match(v.Pending?.Job) || Match(v.Continuation?.Job));
-        if (settled) _requests.ClaimSettled(jobId, claimVersion);
-        return settled;
+        foreach (var v in _vehicles.Values.ToList()) await CancelSlotsAsync(v, j => RequestTracker.IsClaim(j, jobId, claimVersion), "认领关闭").ConfigureAwait(false);
+        return _requests.TrySettle(jobId, claimVersion);
     }
 
     /// <summary>
@@ -69,11 +81,11 @@ public sealed partial class SiteRuntime {
         if (_lifts.CancelWaits(v) && match(v.Route?.Job ?? v.Pending?.Job ?? v.Continuation?.Job)) return;
         if (v.Continuation is { } c && match(c.Job)) {
             RequestTracker.DeclareEnd(v, c.Job.RequestId, RequestOutcome.Cancelled, null, detail);
-            if (!await _requests.ClearContinuationAsync(v, detail).ConfigureAwait(false)) return;   // 落库失败（已告警）：不继续，关闭未收尾，调用方稍后重调
+            _requests.ClearContinuation(v, detail);
         }
         if (v.Pending is { } p && match(p.Job)) {
             RequestTracker.DeclareEnd(v, p.Job.RequestId, RequestOutcome.Cancelled, null, detail);
-            await _requests.SetPendingAsync(v, null).ConfigureAwait(false);
+            _requests.SetPending(v, null);
         }
         if (v.Route is { } r && match(r.Job) && !v.CancelRequested) {
             // 收尾中的路线也要打取消属性（只是不再通知适配层，它已在停车）：否则停稳证据合法化时按"未取消"把已撤销的请求重新排队
@@ -84,7 +96,7 @@ public sealed partial class SiteRuntime {
         }
         // 进展记账只剩已离开全部槽位的请求 → 一并结束（同人工取消）
         if (v.ReqProgress is { } q && !RequestTracker.SlotRequestIds(v).Contains(q.RequestId))
-            await _requests.SetReqProgressAsync(v, null).ConfigureAwait(false);
+            _requests.SetReqProgress(v, null);
     }
 
     /// <summary>补做当时因为车在层间线、轿厢里没执行的取消：车开出来了，就取消它身上已经撤销的请求（重启后也接着做）</summary>
@@ -106,13 +118,17 @@ public sealed partial class SiteRuntime {
                 res[id] = holder == null
                     ? new KernelRequestStatus(id, false, MoveRequestState.Admitted, null, null, null, null, false, false, null)
                     : new KernelRequestStatus(id, true, MoveRequestState.Admitted, null, null, null, null, false, false,
-                                              views.TryGetValue(holder.RmsId, out var hv) ? hv : (views[holder.RmsId] = ViewOf(holder)));
+                                              views.TryGetValue(holder.RmsId, out var hv) ? hv : (views[holder.RmsId] = ViewOf(holder)), Saving(holder, id));
                 continue;
             }
             VehicleView? view = null;
             if (_vehicles.TryGetValue(r.RmsId, out var v) && !views.TryGetValue(r.RmsId, out view)) views[r.RmsId] = view = ViewOf(v);
-            res[id] = new KernelRequestStatus(id, true, r.State, r.Reason, r.Outcome, r.RouteId, r.Detail, r.CancelRequested, _requests.IsPlanning(id), view);
+            res[id] = new KernelRequestStatus(id, true, r.State, r.Reason, r.Outcome, r.RouteId, r.Detail, r.CancelRequested, _requests.IsPlanning(id), view, v is not null && Saving(v, id));
         }
         return res;
     }
+
+    /// <summary>这个请求刚接下、或刚结束，还没写进库</summary>
+    private static bool Saving(VehicleRuntime v, string id) => RequestTracker.HeldRequestGoal(v, id).Held ? !v.RequestSaved(id)
+        : v.LastEndedRequestId == id && v.Saved?.LastEndedRequestId != id;
 }

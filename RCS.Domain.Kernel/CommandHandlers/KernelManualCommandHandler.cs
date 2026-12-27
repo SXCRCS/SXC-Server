@@ -59,7 +59,14 @@ namespace Kean.Domain.Kernel.CommandHandlers
 
             var opId = Guid.NewGuid();
             var requested = DateTime.UtcNow;
-            var r = await ExecuteAsync(command).ConfigureAwait(false);
+            ManualOutcome r;
+            try { r = await ExecuteAsync(command).ConfigureAwait(false); }
+            catch (Exception ex)   // 库慢、连不上、车没连着：告诉点的人原因，照常记操作
+            {
+                logger.LogError(DomainParameter.LogEventId, ex, "内核人工命令 {Action} 执行出错。", command.Action);
+                string why = $"执行出错：{ex.GetBaseException().Message}；请核对现在的状态，再决定要不要重试";
+                r = ManualOutcome.Reject(nameof(command.Action), ErrorEnum.内核拒绝, why, why);
+            }
             Output(nameof(command.Done), r.Done);
             Output(nameof(command.Message), r.Message);
             Output(nameof(command.OperationId), opId);
@@ -122,6 +129,11 @@ namespace Kean.Domain.Kernel.CommandHandlers
                     return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.车辆未登记, id, $"车 {id} 未在内核登记", nameof(ErrorCode.Gone));
             }
             int rms = c.Vehicle ?? 0;
+            if (c.Action is KernelManualAction.Move or KernelManualAction.MoveToLayer or KernelManualAction.CancelRoute or KernelManualAction.SelfRecover or KernelManualAction.RegisterPosition && Serving(s, rms))
+            {
+                string why = $"车 {rms} 正在原地取放货，请等它做完再操作";
+                return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, why, why, nameof(ErrorCode.Conflict));
+            }
 
             switch (c.Action)
             {
@@ -143,6 +155,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
                         : Result(b, nameof(c.Vehicle), rms);
                 }
                 case KernelManualAction.CancelRoute:
+                    s.Gateway.MarkLiftByHand(rms);   // 先记下是人取消的，再取消
                     return Result(await rt.ManualAsync(new ManualCommand.CancelRoute(rms)).ConfigureAwait(false),
                         nameof(c.Vehicle), rms);
                 case KernelManualAction.SelfRecover:
@@ -169,7 +182,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 }
                 case KernelManualAction.RegisterAllPositions:
                 {
-                    var moving = (await rt.QueryAsync().ConfigureAwait(false)).Vehicles.Select(x => x.RmsId).Where(id => s.Gateway.View(id)?.Moving == true).ToList();
+                    var moving = (await rt.QueryAsync().ConfigureAwait(false)).Vehicles.Select(x => x.RmsId).Where(id => s.Gateway.View(id)?.Moving == true || Serving(s, id)).ToList();
                     var r = await rt.ManualAsync(new ManualCommand.RegisterAllPositions(op, moving)).ConfigureAwait(false);
                     // 内核说明里是全局格号 Cell{n}，换成格码给操作员看
                     string msg = System.Text.RegularExpressions.Regex.Replace(r.Message, @"Cell(\d+)",
@@ -199,7 +212,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
                         return NoCoordinator(c);
                     if (string.IsNullOrWhiteSpace(c.JobId))
                         return ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.请求号不允许空, c.JobId, "作业号不允许空");
-                    var (done, message) = c.Action == KernelManualAction.ChangeEnd ? await s.Bridge.ChangeEndAsync(c.JobId!, c.Cell).ConfigureAwait(false) : await s.Bridge.ManualStepAsync(c.Action, c.JobId!, c.Loaded).ConfigureAwait(false);
+                    var (done, message) = c.Action == KernelManualAction.ChangeEnd ? await s.Bridge.ChangeEndAsync(c.JobId!, c.Cell).ConfigureAwait(false) : await s.Bridge.ManualStepAsync(c.Action, c.JobId!, c.Loaded, c.Redispatch).ConfigureAwait(false);
                     return done ? ManualOutcome.Ok(message) : ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.内核拒绝, $"{c.JobId}：{message}", message, nameof(ErrorCode.Conflict));
                 }
                 case KernelManualAction.GoCharge:
@@ -257,15 +270,16 @@ namespace Kean.Domain.Kernel.CommandHandlers
             if (disabled) return ManualOutcome.Ok($"充电位 {charger.Code} 已经是停用状态");
             if (s.Coordinator == null)
                 return NoCoordinator(c);
-            var (result, lowSoc, redirected) = await s.Coordinator.DisableChargerAsync(charger,
-                () => s.Runtime.ManualAsync(new ManualCommand.QuarantineResource(res, reason)), s.NowTick, reason).ConfigureAwait(false);
+            var disable = new ManualCommand.QuarantineResource(res, reason);
+            var (result, lowSoc, redirected) = await s.Coordinator.DisableChargerAsync(charger, () => s.Runtime.StartManualAsync(disable), s.NowTick, reason).ConfigureAwait(false);
+            if (result is not null) result = await s.Runtime.ManualSavedAsync(disable, result).ConfigureAwait(false);   // 放开派车锁再等写库
             if (lowSoc.Count > 0)
             {
                 string why = $"车 {string.Join("、", lowSoc)} 正在去充电位 {charger.Code}，电量过低或未知，取消后会停在半路；请等它到桩后再停用";
                 return ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.内核拒绝, why, why, nameof(ErrorCode.Conflict));
             }
             if (result is not { Accepted: true }) return Result(result!, nameof(c.Cell), c.Cell);
-            return ManualOutcome.Ok($"已停用充电位 {charger.Code}" + (redirected.Count == 0 ? ""
+            return ManualOutcome.Ok($"已停用充电位 {charger.Code}" + (result.Message.Contains("没写进库") ? "（没写进库，后台接着重写，不要重复点）" : "") + (redirected.Count == 0 ? ""
                 : $"；车 {string.Join("、", redirected)} 正在去该桩，已取消，停稳后重新选桩"));
         }
 
@@ -300,7 +314,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
             bool isPickUp = c.Action == KernelManualAction.PickUp;
             string label = isPickUp ? "取货（顶升）" : "放货（放下）";
             if (ClaimedReject(s, v.RmsId, "执行" + label) is { } busy) return busy;
-            if (v.State != VehicleState.Idle)
+            if (v.State != VehicleState.Idle || !v.IdleConfirmed)
             {
                 var stateLabel = v.State switch
                 {
@@ -309,6 +323,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
                     VehicleState.Working => "作业中",
                     VehicleState.Fault => "故障",
                     VehicleState.Maintenance => "维护",
+                    VehicleState.Idle => "还没报空闲的",
                     _ => v.State.ToString(),
                 };
                 var msg = $"车 {v.RmsId} 当前处于{stateLabel}状态，需空闲且停稳后才能执行{label}";
@@ -319,8 +334,9 @@ namespace Kean.Domain.Kernel.CommandHandlers
             bool wasCarrying = ManualCargo.IsCarrying(v);
             if (ManualCargo.RejectReason(isPickUp, wasCarrying) is { } bad)
                 return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, $"{v.RmsId}：{bad}", $"车 {v.RmsId} 不能{label}：{bad}", nameof(ErrorCode.Conflict));
+            bool hadGoods = (await s.Runtime.QueryAsync().ConfigureAwait(false)).LoadedCells?.Contains(at) == true;
             var kind = isPickUp ? MoveKind.PickUp : MoveKind.DropOff;
-            Task<VehicleServiceResult> Service() => s.Gateway.ServiceAsync(v.RmsId, kind);
+            Task<VehicleServiceResult> Service() => s.Gateway.ServiceAsync(v.RmsId, kind, at);
             var res = await (s.Coordinator?.ServiceByHandAsync(v.RmsId, Service) ?? Service()).ConfigureAwait(false);
             if (!res.Ok)
                 return ManualOutcome.Reject(nameof(c.Vehicle), ErrorEnum.内核拒绝, res.Reason, $"车 {v.RmsId} 原地{label}失败：{res.Reason}");
@@ -331,6 +347,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
             if (cellType != CellType.Cell)
                 return ManualOutcome.Ok(done + (loaded ? "，但此处不是货位，系统不会记录这里有货，请尽快人工处理" : ""));
             string note = await SyncCellLoadedAsync(s, at, loaded).ConfigureAwait(false);
+            if (hadGoods == loaded) note += $"；操作前系统记的是{(hadGoods ? "有货" : "无货")}，和实际对不上，请核对这个货位的账";
             return ManualOutcome.Ok(done + note);
         }
 
@@ -342,18 +359,16 @@ namespace Kean.Domain.Kernel.CommandHandlers
             if (string.IsNullOrWhiteSpace(c.JobId))
                 return ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.请求号不允许空, c.JobId, "作业号不允许空");
             s.Bridge?.NoteCancelledBy(c.JobId!, op);   // 先记：作业一作废，桥接随时会结束业务单
-            var res = await s.Coordinator.CancelJobAsync(c.JobId!, s.NowTick, false, reason).ConfigureAwait(false);
+            var res = await s.Coordinator.CancelByHandAsync(c.JobId!, s.NowTick, reason, () => s.Bridge?.MarkCancelledAsync(c.JobId!) ?? Task.CompletedTask).ConfigureAwait(false);
             if (res.State == CancelJobState.Rejected) s.Bridge?.NoteCancelledBy(c.JobId!, null);
-            else if (s.Bridge is { } bridge) await bridge.MarkCancelledAsync(c.JobId!).ConfigureAwait(false);
             return res.State != CancelJobState.Rejected
                 ? ManualOutcome.Ok($"{res.State}：{res.Reason}")
                 : ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.内核拒绝, $"{c.JobId}：{res.Reason}", $"{res.State}：{res.Reason}");
         }
 
-        /// <summary>人工取 / 放货后同步货位有货状态：内核内存先改（影响载货车通行），再回写 WCS_CELL；写库失败不影响已完成的动作，但要提示人工核对</summary>
+        /// <summary>人工取 / 放货后同步货位有货状态：先回写 WCS_CELL，再告诉内核（影响载货车通行）；写库失败照样告诉内核，但要提示人工核对</summary>
         private async Task<string> SyncCellLoadedAsync(KernelSession s, int cell, bool loaded)
         {
-            await s.Runtime.SetGoodsStateAsync(cell, loaded).ConfigureAwait(false);
             string code = s.Publication.Codes.CodeOf(cell) ?? $"Cell{cell}";
             string state = loaded ? "有货" : "无货";
             try
@@ -366,12 +381,16 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 logger.LogError(DomainParameter.LogEventId, ex, "人工取放货后回写货位 {Cell} = {State} 失败，需人工核对。", code, state);
                 return $"，但货位 {code} 的{state}状态写库失败，请人工核对并修改货位状态";
             }
+            finally { await s.Runtime.SetGoodsStateAsync(cell, loaded).ConfigureAwait(false); }
         }
 
         private static ManualOutcome NoCoordinator(KernelManualCommand c, string message = "派车执行器未运行") =>
             ManualOutcome.Reject(nameof(c.Action), ErrorEnum.派车执行器未运行, c.Action, message, nameof(ErrorCode.Precondition));
 
         private static ManualOutcome BadCell(KernelManualCommand c, string why) => ManualOutcome.Reject(nameof(c.Cell), ErrorEnum.目标格不合法, c.Cell, why);
+
+        /// <summary>在线的车正在原地取放货（作业的，或人工点的）：这时不能移车、取消路线、登记位置。断线的查不到做没做完，不拦</summary>
+        private static bool Serving(KernelSession s, int rms) => s.Gateway.View(rms) is { Online: true } x && (x.InService || s.Coordinator?.ServingByHand(rms) == true);
 
         /// <summary>车有作业认领时不许人工移车、取放货（先取消作业），避免与派车执行器抢车</summary>
         private static ManualOutcome? ClaimedReject(KernelSession s, int rms, string what = "移车")
@@ -387,6 +406,9 @@ namespace Kean.Domain.Kernel.CommandHandlers
         {
             // 人工移车同样经内核准入（来源 Manual：不要求认领、可去充电位、不校验依据）
             var m = await rt.SubmitMoveAsync(MoveAdmission.Manual, rms, cell, requestId: $"MAN-{rms}-{Guid.NewGuid():N}").ConfigureAwait(false);
+            m = await rt.MoveSavedAsync(rms, m).ConfigureAwait(false);
+            // 没写进库、或还没有结论：不是拒绝，内核已经接下
+            if (m.Outcome == CommitOutcome.InProgress) return ManualOutcome.Ok($"还没写进库：车 {rms} 移到 {label}，后台接着写，写成后自动执行，不要重复点");
             // 排队时尚未下发（Accepted=false），内核会自动重试，不能提示操作员重复提交。
             if (m.Queued) return ManualOutcome.Ok(QueuedText(m, rms, label));
             if (m.Accepted) return ManualOutcome.Ok($"已下发移车到 {label}");

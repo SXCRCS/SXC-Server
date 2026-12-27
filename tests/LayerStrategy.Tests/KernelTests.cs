@@ -12,7 +12,7 @@ using Kean.Domain.Kernel.Strategies.Trial;
 using Kean.Infrastructure.Connection.Kernel.FourWay;
 
 /// <summary>真实内核 + 派车执行器 + 内存作业库：上限从快照、派车、提交整条链路都生效。1、2 号车在第 1 层，3 号车停在第 2 层维护。</summary>
-static class KernelTests
+static partial class KernelTests
 {
     /// <summary>提升机格在主通道中间：同层的路绕开它，没有别的路就不走；换层照常乘梯</summary>
     private static async Task LiftCellAsync(Action<bool, string> check)
@@ -65,7 +65,7 @@ static class KernelTests
     }
 
     /// <summary>认领以后没走完提交（写库失败、提交前出错），不能把车和单锁死；充电位全被占时，电量够的车照常派</summary>
-    private static async Task SubmitAsync(Action<bool, string> check)
+    public static async Task SubmitAsync(Action<bool, string> check)
     {
         var failed = new List<string>();
         Func<Task>[] cases =
@@ -158,19 +158,14 @@ static class KernelTests
             await s.TickAsync(() => s.Store.Get("A")!.ClaimVersion == 2);
             check(true, "真实内核：读得出来以后，出错的单自动收回重派");
         },
-        // A 转了待人工、车已空闲，同样读不出指令记录
+        // 移位转了待人工、车已空闲，解绑写不进库
         async () =>
         {
             await using var s = await Site.CreateAsync(cap: null);
-            await s.AddJobAsync("A");
-            await s.TickAsync(() => s.Store.Get("A")!.Status == JobStatus.Dispatched);
-            int car = s.Store.Get("A")!.ClaimedBy!.Value;
-            await s.Coordinator.HoldForManualAsync("A", 0, "测试");
-            s.Unreadable.Add("A");
-            await s.Runtime.ManualAsync(new ManualCommand.CancelRoute(car));
+            await s.ManualMoveAsync();
             await s.AddJobAsync("B");
-            await s.TickAsync(() => { s.Vehicles.Idle(car, World.Cell(1, car == 1 ? 100 : 140)); return s.Store.Get("B")!.Status == JobStatus.Dispatched; }, ignoreErrors: true);
-            check(s.Store.Get("A") is { Status: JobStatus.ManualRequired }, "真实内核：一张待人工的单解绑时一直出错，别的单照常派");
+            await s.TickAsync(() => { s.Vehicles.Idle(2, World.Cell(1, 140)); return s.Store.Get("B")!.Status == JobStatus.Dispatched; }, ignoreErrors: true);
+            check(s.Store.Get("MOVE") is { Status: JobStatus.ManualRequired }, "真实内核：一张待人工的移位解绑时一直出错，别的单照常派");
         },
         .. FaultAlarmCases(check),
         .. ChargingCases(check),
@@ -231,13 +226,9 @@ static class KernelTests
         {
             await using var s = await Site.CreateAsync(cap: null);
             s.Now = DateTime.UtcNow;
-            await s.AddJobAsync("A");
-            await s.TickAsync(() => s.Store.Get("A")!.Status == JobStatus.Dispatched);
-            await s.Coordinator.HoldForManualAsync("A", 0, "测试", alarm: false);
-            int car = s.Store.Get("A")!.ClaimedBy!.Value;
-            await s.Runtime.ManualAsync(new ManualCommand.CancelRoute(car));
-            s.Unreadable.Add("A");
-            async Task PassAsync(double seconds) { s.Now = s.Now!.Value.AddSeconds(seconds); int n = s.Reads; await s.TickAsync(() => { s.Vehicles.Idle(car, World.Cell(1, car == 1 ? 100 : 140)); return s.Reads > n + 2; }); }
+            await s.ManualMoveAsync();
+            const int car = 2;
+            async Task PassAsync(double seconds) { s.Now = s.Now!.Value.AddSeconds(seconds); int n = s.Reads; await s.TickAsync(() => { s.Vehicles.Idle(car, World.Cell(1, 140)); return s.Reads > n + 2; }); }
             await PassAsync(0);
             // 车转维护，解绑这一步 5 分钟没再做；没做的时间不算连续出错
             await s.Runtime.ManualAsync(new ManualCommand.EnterMaintenance(car, "检修", "测试"));
@@ -246,29 +237,24 @@ static class KernelTests
             s.Now = s.Now!.Value.AddSeconds(300);
             await s.TickAsync(() => ticks++ > 15);
             await s.Runtime.ManualAsync(new ManualCommand.ExitMaintenance(car, "测试"));
-            s.Vehicles.Report(car, 1, World.Cell(1, car == 1 ? 100 : 140));
+            s.Vehicles.Report(car, 1, World.Cell(1, 140));
             await PassAsync(0); await PassAsync(30);
             check(s.ManualChecks.Count == 0, "出错报警：隔了很久又出一次错，不算连续，不报");
         },
-        // 待人工的单：对账每拍都成功，解绑每拍都出错
+        // 待人工的移位：对账每拍都成功，解绑每拍都出错
         async () =>
         {
             await using var s = await Site.CreateAsync(cap: null);
             s.Now = DateTime.UtcNow;
-            await s.AddJobAsync("A");
-            await s.TickAsync(() => s.Store.Get("A")!.Status == JobStatus.Dispatched);
-            int car = s.Store.Get("A")!.ClaimedBy!.Value;
-            await s.Coordinator.HoldForManualAsync("A", 0, "测试", alarm: false);
-            s.Unreadable.Add("A");
-            await s.Runtime.ManualAsync(new ManualCommand.CancelRoute(car));
-            async Task PassAsync(double seconds) { s.Now = s.Now!.Value.AddSeconds(seconds); int n = s.Reads; await s.TickAsync(() => { s.Vehicles.Idle(car, World.Cell(1, car == 1 ? 100 : 140)); return s.Reads > n + 2; }); }
+            await s.ManualMoveAsync();
+            async Task PassAsync(double seconds) { s.Now = s.Now!.Value.AddSeconds(seconds); int n = s.Reads; await s.TickAsync(() => { s.Vehicles.Idle(2, World.Cell(1, 140)); return s.Reads > n + 2; }); }
             await PassAsync(0); await PassAsync(30); await PassAsync(29);
-            check(s.ManualChecks.Count == 0, "出错报警：待人工的单解绑出错 59 秒还不报");
+            check(s.ManualChecks.Count == 0, "出错报警：待人工的移位解绑出错 59 秒还不报");
             await PassAsync(1); await PassAsync(90);
             check(s.ManualChecks.Count == 1 && s.ManualChecks[0].Text.Contains("解绑"), "出错报警：对账一直成功、解绑一直出错，照样满 1 分钟报一次");
-            s.Unreadable.Clear();
-            await s.TickAsync(() => { s.Vehicles.Idle(car, World.Cell(1, car == 1 ? 100 : 140)); return s.Store.Get("A")!.ClaimVersion == 2; });
-            check(s.ManualChecks.Count == 1, "出错报警：读得出来以后自动解绑重派，不再报");
+            s.Jobs.BreakRelease = null;
+            await s.TickAsync(() => { s.Vehicles.Idle(2, World.Cell(1, 140)); return s.Store.Get("MOVE")!.Status == JobStatus.Cancelled; });
+            check(s.ManualChecks.Count == 1, "出错报警：写得进库以后自动解绑、移位作废，不再报");
         },
     ];
 
@@ -498,10 +484,13 @@ static class KernelTests
             var (rt, io, store) = await StartAsync();
             await using var _ = rt;
             store.LateCommit = true;
-            var lost = await GoAsync(rt, io, 3, "R1");
+            var lost = await rt.SubmitMoveAsync(new MoveAdmission(MoveAuthority.Business, "R1", 1), 1, 3, jobId: "J", requestId: "R1", claimVersion: 1);
+            bool sentEarly = io.Routes.ContainsKey(1);
+            for (int i = 0; i < 5; i++) { await Task.Delay(100); await rt.PumpAsync(); }
             store.ApplyLate();
             var again = await GoAsync(rt, io, 3, "R1");
-            Check(lost.Outcome == CommitOutcome.PersistFailed && again.Accepted && !(await rt.QueryAsync()).Alarms.Any(a => a.Message.Contains("按已提交继续")), $"真实内核：写库超时、迟到才写成，重发的路线照常写库，不误判为已写成（{again.Message}）");
+            Check(lost.Outcome == CommitOutcome.InProgress && !sentEarly && again.Accepted && io.Routes.ContainsKey(1) && store.Inner.Vehicles[1].Route?.RouteId == io.Routes[1].RouteId,
+                $"真实内核：新路线写库超时：没写成前不发给车，回“还在写”；迟到才写进去的旧内容不盖掉新的，重写成了就发（{lost.Outcome}，{again.Message}）");
         }
         // 1 号车要去的格先被 2 号车占着，排队；2 号车让开了，这几秒库正好取不到路线号
         {
@@ -554,6 +543,31 @@ static class KernelTests
         }
         static async Task PumpAsync(SiteRuntime rt, StepClock clock, int ticks) { for (int i = 0; i < ticks; i++) { clock.Step(100); try { await rt.PumpAsync(); } catch (TimeoutException) { } } }   // 出错同正式宿主：下一拍照常
         static async Task<VehicleView> CarAsync(SiteRuntime rt, int id) => (await rt.QueryAsync()).Vehicles.Single(v => v.RmsId == id);
+
+        // 新路线还没写进库、没发给车，库刚好、还没重写，这时来了取消或别的单：那次写库把路线一起写进去了，路线照样要发，取消才收得了尾
+        foreach (bool slow in new[] { false, true })   // slow = 写库过一会儿才有结果，同真库
+            foreach (bool cancel in new[] { true, false })
+            {
+                var (io, clock) = (new FakeVehicles(), new StepClock());
+                var store = FlakyStore.Create(out var port);
+                await using var rt = new SiteRuntime(map, [new FourWayModelAdapter("m")], io, io, clock, port);
+                await rt.RegisterVehicleAsync(1, "m", new Pose(1, 0, TravelAxis.Main));
+                io.Report(1, 1, 0);
+                await rt.QueryAsync();
+                Task<MoveResult> Go(string id, int goal) => rt.SubmitMoveAsync(new MoveAdmission(MoveAuthority.Business, id, 1), 1, goal, jobId: "J" + id, requestId: id, claimVersion: 1);
+                store.NoCommit = true;
+                await Go("R1", 5);
+                bool early = io.Routes.ContainsKey(1);
+                store.NoCommit = false;
+                store.Fault = slow ? (m, _) => m == nameof(IKernelStore.SaveVehicleAsync) ? Task.Delay(5) : null : null;
+                clock.Step(5000);   // 该重写了，还没有别的消息
+                if (cancel) await rt.CancelRequestAsync("R1"); else await Go("R2", 8);
+                if (io.Routes.TryGetValue(1, out var sent) && !cancel) io.Accept(1, sent.RouteId);
+                for (int i = 0; i < 10; i++) { await Task.Delay(10); await PumpAsync(rt, clock, 1); }
+                var car = await CarAsync(rt, 1);
+                Check(!early && io.Routes.ContainsKey(1) && (!cancel || car is { State: VehicleState.Idle, RouteId: null, CancelPending: false }),
+                    $"真实内核：路线没写进库时来了{(cancel ? "取消" : "新单")}（写库{(slow ? "要等一会儿" : "当场写完")}）：路线照样发给车，{(cancel ? "取消收得了尾" : "不会一直不发")}（发了 {io.Routes.ContainsKey(1)}，{car.State}，取消中 {car.CancelPending}）");
+            }
 
         {
             var (rt, _, clock) = await StuckAsync();
@@ -768,6 +782,20 @@ static class KernelTests
             await s.Runtime.ManualAsync(new ManualCommand.ReleaseResourceQuarantine(Resource.ChargingPoint(target.CellIdx)));
             check((await s.Builder.BuildAsync()).Chargers.All(c => c.Healthy), "真实内核：启用后该充电位重新参与选桩");
         }
+        // 停用写进库、取消还没做就重启：重启后照样取消，去另一个桩
+        await using (var s = await Site.CreateAsync(cap: null, chargers: two, charging: Fast))
+        {
+            await s.TickAsync(() => s.Store.All().Any(j => j.Kind == IntentKind.Charging && j.Status == JobStatus.Dispatched));
+            var old = s.Store.All().Single(j => j.Kind == IntentKind.Charging);
+            var target = two.Single(c => c.Code == old.ChargerCode);
+            await s.Runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.ChargingPoint(target.CellIdx), "坏桩"));
+            await s.DisposeAsync();
+            await using var again = await Site.CreateAsync(cap: null, chargers: two, charging: Fast, before: s);
+            bool going = again.Store.Get(old.JobId)!.Status == JobStatus.Dispatched;
+            await again.TickAsync(() => again.Store.All().Any(j => j.ChargerCode != target.Code && j.Kind == IntentKind.Charging && j.Status == JobStatus.Dispatched));   // 不比作业号：同一秒内重启会取到一样的号
+            check(going && !again.Store.All().Any(j => j.ChargerCode == target.Code && JobRules.IsActive(j.Status)) && again.Coordinator.AlarmsSnapshot().All(a => !a.Contains("没有路能到")),
+                "真实内核：停用充电位后还没取消就重启，重启后取消去该桩，派去另一个充电位");
+        }
         // 车已经在桩上充电：停用不打断
         await using (var s = await Site.CreateAsync(cap: null, charger: new ChargerConfig("C1", 1, World.Cell(1, 100))))
         {
@@ -850,20 +878,23 @@ static class KernelTests
         public int Reads;   // 读指令记录失败了几次
         public DateTime? Now;   // 执行器看到的时间，不设就用真实时间
         public readonly List<(int? Rms, string Text)> ManualChecks = [];   // 写进报警记录的“需人工核对”
+        public required InMemoryKernelStore Kernel;
         public required TelemetryStore Telemetry; public required List<string> Charges; public required FakeVehicles Vehicles; public required ChargeLog Jobs;
         private int _n;
 
-        public static async Task<Site> CreateAsync(int? cap, bool auto = false, ChargerConfig? charger = null, ChargerConfig[]? chargers = null, ChargingConfig? charging = null, int debounce = 0)
+        public static async Task<Site> CreateAsync(int? cap, bool auto = false, ChargerConfig? charger = null, ChargerConfig[]? chargers = null, ChargingConfig? charging = null, int debounce = 0, Site? before = null)
         {
             chargers ??= charger == null ? [] : [charger];
             var map = World.Map(3) with { TickMs = 100, Config = new KernelConfig(AutoRecoverOnReconnect: false) };
             map = map with { Cells = map.Cells.Select(c => chargers.Any(x => x.CellIdx == c.CellIdx) ? c with { Type = CellType.Charger } : c).ToArray() };
-            var io = new FakeVehicles();
+            var io = before?.Vehicles ?? new FakeVehicles();
             var model = new FourWayModelAdapter("m");
-            var rt = new SiteRuntime(map, [model], io, io, new SystemClock());
+            var kernel = before?.Kernel ?? new InMemoryKernelStore();   // before = 重启前的：库和车接着用
+            var rt = new SiteRuntime(map, [model], io, io, new SystemClock(), kernel);
+            if (before is not null) await rt.RecoverAsync();
             foreach (var (id, cell) in new[] { (1, World.Cell(1, 100)), (2, World.Cell(1, 140)), (3, World.Cell(2, 190)) })
             {
-                await rt.RegisterVehicleAsync(id, "m", new Pose(map.LayerOf(cell), cell, TravelAxis.Main));
+                if (before is null) await rt.RegisterVehicleAsync(id, "m", new Pose(map.LayerOf(cell), cell, TravelAxis.Main));
                 io.Report(id, map.LayerOf(cell), cell);
             }
             await rt.ManualAsync(new ManualCommand.EnterMaintenance(3, "检修", "测试"));
@@ -877,7 +908,7 @@ static class KernelTests
             var telemetry = new TelemetryStore();
             foreach (int id in new[] { 1, 2, 3 }) telemetry.Report(id, chargers.Length > 0 && id == 1 ? 25 : 80, DateTime.UtcNow, 1);
             if (chargers.Length > 0) cfg = cfg with { Charging = charging ?? new ChargingConfig(Enabled: true) };
-            var memory = new InMemoryJobStore("s");
+            var memory = before?.Store ?? new InMemoryJobStore("s");
             var charges = new List<string>();
             var store = new ChargeLog(memory, charges);
             var builder = new StrategySnapshotBuilder("s", rt, map, () => cfg, store, telemetry, [], chargers, () => DateTime.UtcNow);
@@ -888,7 +919,7 @@ static class KernelTests
                 TasksOfJob = id => { if (!site.Unreadable.Contains(id)) return Task.FromResult<IReadOnlyList<DeviceTask>>([]); site.Reads++; throw new InvalidOperationException(site.Reason); },
                 OnManualCheck = (car, text) => { site.ManualChecks.Add((car, text)); return Task.CompletedTask; },
             };
-            return site = new Site { Runtime = rt, Coordinator = co, Builder = builder, Store = memory, Config = cfg, Telemetry = telemetry, Charges = charges, Vehicles = io, Jobs = store };
+            return site = new Site { Kernel = kernel, Runtime = rt, Coordinator = co, Builder = builder, Store = memory, Config = cfg, Telemetry = telemetry, Charges = charges, Vehicles = io, Jobs = store };
         }
 
         public async Task<(ManualResult? Result, IReadOnlyList<int> LowSoc, IReadOnlyList<int> Redirected)> DisableAsync(ChargerConfig c) =>
@@ -903,6 +934,16 @@ static class KernelTests
             var at = new PoseGoal(1, ks.Vehicles.Single(v => v.RmsId == rms).LastConfirmed.CellIdx);
             Store.Restore(JobRecord.Rehydrate(new JobRecord { JobId = $"CHG-{rms}-0-1", Kind = IntentKind.Charging, Pickup = at, Dropoff = at, ChargerCode = "C1", OrderTimeUtc = DateTime.UtcNow },
                 JobStatus.InService, 4, 1, 1, rms, $"s:CHG-{rms}-0-1:S1:C1", ks.NowTick, null, null, null));
+        }
+
+        /// <summary>2 号车手上有一张待人工的移位（作业 MOVE），解绑时写不进库，出错次数记在 Reads。1 号车离提升机近，不用绕过它</summary>
+        public async Task ManualMoveAsync()
+        {
+            var at = new PoseGoal(1, World.Cell(1, 140));
+            await Store.AddAsync(new JobRecord { JobId = "MOVE", Kind = IntentKind.Relocation, Pickup = at, Dropoff = at, OrderTimeUtc = DateTime.UtcNow });
+            await Store.TryClaimAsync("MOVE", 1, 2, 0);
+            await Coordinator.HoldForManualAsync("MOVE", 0, "测试", alarm: false);
+            Jobs.BreakRelease = id => { if (id != "MOVE") return false; Reads++; return true; };
         }
 
         public Task AddJobAsync(string id) => Store.AddAsync(new JobRecord
@@ -935,6 +976,7 @@ static class KernelTests
         public Func<JobStatus, bool>? LoseWrite;   // 返回 true = 这次没写进库
         public bool BreakAfterClaim, BreakRecord;
         public bool LoseClaim;   // 下一次认领没写进库
+        public Func<string, bool>? BreakRelease;   // 返回 true = 放这张单时抛错
         public Func<string, bool>? BreakAdd;   // 返回 true = 建这个作业时抛错
         private bool _broken;
         public Task AddAsync(JobRecord job) => BreakAdd?.Invoke(job.JobId) == true ? Task.FromException(new InvalidOperationException("测试：作业写不进库")) : inner.AddAsync(job);
@@ -953,7 +995,7 @@ static class KernelTests
         }
         public Task<bool> TransitionAsync(string jobId, long claimVersion, JobStatus from, JobStatus to, int nowTick, Action<JobRecord>? mutate = null) =>
             LoseWrite?.Invoke(to) == true ? Task.FromResult(false) : inner.TransitionAsync(jobId, claimVersion, from, to, nowTick, mutate);
-        public Task<bool> ReleaseToPoolAsync(string jobId, long claimVersion, int nowTick, string reason) => inner.ReleaseToPoolAsync(jobId, claimVersion, nowTick, reason);
+        public Task<bool> ReleaseToPoolAsync(string jobId, long claimVersion, int nowTick, string reason) => BreakRelease?.Invoke(jobId) == true ? Task.FromException<bool>(new InvalidOperationException("测试：放单写不进库")) : inner.ReleaseToPoolAsync(jobId, claimVersion, nowTick, reason);
         public Task<bool> CompleteAsync(string jobId, long claimVersion, int nowTick) => inner.CompleteAsync(jobId, claimVersion, nowTick);
         public Task AppendOutboxAsync(OutboxEvent e) => inner.AppendOutboxAsync(e);
         public Task ChargeStartedAsync(JobRecord job, double? soc) { log.Add($"开始 {job.JobId} 车{job.ClaimedBy} {job.ChargerCode} {soc}"); return Task.CompletedTask; }
@@ -967,26 +1009,37 @@ static class KernelTests
         }
     }
 
-    /// <summary>会出错的内核存储：Broken = 车辆行写不进；NoCommit = 路线提交不了（没写进去）；LateCommit = 下一次提交路线报超时，之后 ApplyLate 才真正写成；RouteIds = 还能取几个路线号</summary>
+    /// <summary>会出错的内核存储：Broken = 车写不进；BrokenCar = 只有这台车写不进；NoCommit = 新路线写不进；LateCommit = 下一条新路线报超时，之后 ApplyLate 才真正写进去；RouteIds = 还能取几个路线号</summary>
     public class FlakyStore : System.Reflection.DispatchProxy
     {
-        private readonly InMemoryKernelStore _inner = new();
-        private RouteCommitGroup? _late;
-        public volatile bool Broken, LateCommit, NoCommit; public int RouteIds = int.MaxValue; public int BrokenCar;   // BrokenCar = 只有这台车写不进
+        public readonly InMemoryKernelStore Inner = new();
+        private VehicleWrite? _late;
+        public volatile bool Broken, LateCommit, NoCommit; public int RouteIds = int.MaxValue; public int BrokenCar;
         public static FlakyStore Create(out IKernelStore port) => (FlakyStore)(object)(port = Create<IKernelStore, FlakyStore>());
-        public void ApplyLate() => _inner.CommitRouteGroupAsync(_late!);
+        public void ApplyLate() => Inner.SaveVehicleAsync(_late!);
         /// <summary>（接口名，车号）→ 这次写库怎么样：返回空照常；Task 出错或一直没结果由用例给</summary>
         public Func<string, int, Task?>? Fault;
-        private static int CarOf(object? arg) => arg switch { VehicleWrite w => w.RmsId, RouteCommitGroup g => g.RmsId, GrantCommitGroup g => g.RmsId, Lease l => l.OwnerRmsId, int id => id, _ => 0 };
+        private static int CarOf(object? arg) => arg switch { VehicleWrite w => w.RmsId, Lease l => l.OwnerRmsId, int id => id, _ => 0 };
         protected override object? Invoke(System.Reflection.MethodInfo? m, object?[]? args)
         {
-            if (m!.ReturnType == typeof(Task) && args is { Length: > 0 } && Fault?.Invoke(m.Name, CarOf(args[0])) is { } fault) return fault;
-            if (m.Name == nameof(IKernelStore.GetCommitVersionAsync) && Fault?.Invoke(m.Name, CarOf(args![0])) is not null) return Task.FromException<long>(new TimeoutException("测试：读不出提交版本"));
-            if (m!.Name == nameof(IKernelStore.SaveVehicleAsync) && (Broken || BrokenCar > 0 && ((VehicleWrite)args![0]!).Snapshot.RmsId == BrokenCar)) return Task.FromException(new TimeoutException("测试：库写不进"));
-            if (m!.Name == nameof(IKernelStore.NextRouteSeqAsync) && RouteIds-- <= 0) return Task.FromException<long>(new TimeoutException("测试：取不到路线号"));
-            if (NoCommit && m!.Name == nameof(IKernelStore.CommitRouteGroupAsync)) return Task.FromException(new TimeoutException("测试：路线写不进"));
-            if (LateCommit && m!.Name == nameof(IKernelStore.CommitRouteGroupAsync)) { LateCommit = false; _late = (RouteCommitGroup)args![0]!; return Task.FromException(new TimeoutException("测试：写库超时")); }
-            return m!.Invoke(_inner, args);
+            if (m!.ReturnType == typeof(Task) && args is { Length: > 0 } && Fault?.Invoke(m.Name, CarOf(args[0])) is { } fault) return After(fault, m, args);
+            if (args is [VehicleWrite w])
+            {
+                if (Broken || w.RmsId == BrokenCar) return Task.FromException(new TimeoutException("测试：库写不进"));
+                bool commit = w.Snapshot.Route is { } r && Inner.Vehicles.GetValueOrDefault(w.RmsId)?.Route?.RouteId != r.RouteId;   // 带着库里还没有的路线
+                if (NoCommit && commit) return Task.FromException(new TimeoutException("测试：路线写不进"));
+                if (LateCommit && commit) { LateCommit = false; _late = w; return Task.FromException(new TimeoutException("测试：写库超时")); }
+            }
+            if (m.Name == nameof(IKernelStore.TakeRouteSeqAsync) && RouteIds != int.MaxValue)
+                return RouteIds-- <= 0 ? Task.FromException<(long, int)>(new TimeoutException("测试：取不到路线号")) : Task.FromResult((++Inner.RouteSeq, 1));
+            lock (Inner) return m.Invoke(Inner, args);
+        }
+
+        /// <summary>卡住的写放开以后真正写进去</summary>
+        private async Task After(Task fault, System.Reflection.MethodInfo m, object?[] args)
+        {
+            await fault;
+            lock (Inner) m.Invoke(Inner, args);
         }
     }
 
