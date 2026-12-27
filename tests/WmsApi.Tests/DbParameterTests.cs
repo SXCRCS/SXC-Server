@@ -39,7 +39,7 @@ static class DbParameterTests
         check(alarm.CommandText.Contains("rms_tasks") && !alarm.CommandText.Contains("NOLOCK"), "写告警时查车上的任务：业务查询不用 NOLOCK");
         // 业务流程的查询一律不用 NOLOCK（用户 2026-12-26 定），只有前端显示的可以
         var tasks = (IDbContext db) => new DeviceTaskRepository(null, new Db(db), NullLogger<DeviceTaskRepository>.Instance);
-        var runtime = (IDbContext db) => new KernelRuntimeRepository(null, new Db(db), NullLogger<KernelRuntimeRepository>.Instance);
+        var runtime = (IDbContext db) => new KernelRuntimeRepository(null, new Db(db), new Db(db), NullLogger<KernelRuntimeRepository>.Instance);
         var jobs = (IDbContext db) => new KernelJobRepository(null, new Db(db), NullLogger<KernelJobRepository>.Instance);
         var business = (IDbContext db) => new BusinessTaskRepository(null, new Db(db), new Db(db), NullLogger<BusinessTaskRepository>.Instance, null, null, null, null, null, null);
         foreach (var (what, run) in new (string, Func<IDbContext, Task>)[]
@@ -47,7 +47,7 @@ static class DbParameterTests
             ("按车取活动作业号", db => tasks(db).GetActiveJobIdAsync("SXC", 1)), ("按作业号读设备任务", db => tasks(db).GetByJobAsync("SXC", "RMS-1", 20)),
             ("读车的意图", db => runtime(db).GetActiveIntentAsync("SXC", 1, "Pending")), ("查路线在不在", db => runtime(db).RouteExistsAsync("SXC", "R-1")),
             ("清理结束的记录", db => runtime(db).DeleteFinishedAsync("SXC", DateTime.UtcNow, 10)), ("读历史认领版本", db => jobs(db).GetArchivedClaimVersionAsync("SXC", "RMS-1")),
-            ("读充电记录", db => jobs(db).GetChargeEndsAsync("SXC", DateTime.UtcNow)), ("读业务单", db => business(db).IsNotStartedAsync(1)), ("读 WMS 控制单", db => business(db).GetOpenControlsAsync()),
+            ("读充电记录", db => jobs(db).GetChargeEndsAsync("SXC")), ("读业务单", db => business(db).IsNotStartedAsync(1)), ("读 WMS 控制单", db => business(db).GetOpenControlsAsync()),
         })
             check(await SentAsync(run) is { CommandText: var sql } && sql.Contains("SELECT") && !sql.Contains("NOLOCK"), $"{what}：不用 NOLOCK");
         var row = await SentAsync(db => business(db).IsNotStartedAsync(1));

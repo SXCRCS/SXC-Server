@@ -223,19 +223,28 @@ public enum AlarmKind {
 }
 
 /// <summary>
-/// 内核历史表，清理时按这个顺序。作业放最后：任务号会再用，新作业的认领版本接着作业历史往下排，
-/// 作业历史先没了、指令历史还在，新单会把以前的取货记录当成自己的
+/// 按 Kernel:HistoryKeepDays 清理的历史表，各删各的，只有作业排在设备指令、行走请求之后：换图后同一张单重新入池时，认领版本接着作业历史往上加，
+/// 作业历史先没了、指令历史还在，会把以前的取货记录当成这次的。每张表按哪一列算过期见 KernelRuntimeRepository.DeleteHistoryAsync
 /// </summary>
-public enum KernelHistory
+public enum HistoryTable
 {
-    /// <summary>kernel_audit_his</summary>
-    Audit,
-    /// <summary>outbox_msg_his</summary>
-    Outbox,
-    /// <summary>device_task_his</summary>
-    DeviceTask,
-    /// <summary>move_request_his</summary>
-    MoveRequest,
-    /// <summary>kernel_job_his</summary>
-    Job,
+    Audit,          // kernel_audit_his
+    Outbox,         // outbox_msg_his
+    DeviceTask,     // device_task_his
+    MoveRequest,    // move_request_his
+    Job,            // kernel_job_his
+    Alarm,          // vehicle_alarm
+    Charge,         // vehicle_charge
+    TickEpoch,      // tick_epoch
+    UserOp,         // wcs_user_op
+    Evasion,        // evasion_stat
+    VehicleOrder,   // rms_tasks_his
+    Control,        // IO_CONTROL_HIS
+    Apply,          // IO_CONTROL_APPLY_HIS
+    FlowTrace,      // business_flow_trace
+    FlowSegment,    // business_flow_segment
+    SysLog,         // T_SYS_LOG
+    SecurityLog,    // T_SYS_SECURITY_LOG
+    InterfaceLog,   // T_INF_HIS
+    DeviceError,    // T_DEVICE_ERROR
 }

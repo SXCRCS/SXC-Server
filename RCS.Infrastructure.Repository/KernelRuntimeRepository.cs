@@ -4,6 +4,8 @@ using Kean.Domain.Kernel.Models;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
+using Kean.Infrastructure.Database.Repository.Wms;
+using Kean.Infrastructure.Database.Repository.Wms.Entities;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
@@ -19,6 +21,7 @@ namespace Kean.Infrastructure.Repository
     public class KernelRuntimeRepository(
         IMapper mapper,     // 模型映射
         IDefaultDb database, // 默认数据库
+        IWmsDb wms,         // WMS 库（IO_CONTROL，清留痕时看单子结束没有）
         ILogger<KernelRuntimeRepository> logger
     ) : Domain.Kernel.Repositories.IKernelRuntimeRepository
     {
@@ -103,13 +106,34 @@ namespace Kean.Infrastructure.Repository
 
         public async Task ClearForNewMapAsync(string siteId)
         {
-            // 作业要留在历史表里：同一张业务单重新入池时，认领版本从历史接着往上加，不会和以前的设备任务对上号
+            var now = DateTime.UtcNow;
             var jobs = (await database.From<kernel_job>().Where(j => j.site_id == siteId).Select().ConfigureAwait(false)).ToList();
-            if (jobs.Count > 0)
+            var tasks = (await database.From<device_task>().Where(t => t.site_id == siteId).Select().ConfigureAwait(false)).ToList();
+            var moves = (await database.From<move_request>().Where(m => m.site_id == siteId).Select().ConfigureAwait(false)).ToList();
+
+            // 业务单和旧作业解开，不然作业没了、单子还挂着车，页面上取消、完成都做不了。
+            // 发过取货指令的不能自动重派（货可能在车上），留着等人完成或取消；其余的放回待派，按新图重新入池
+            var picked = jobs.Where(j => j.segment != 1).Select(j => j.job_id).Concat(tasks.Where(t => t.kind == nameof(DeviceTaskKind.PickUp)).Select(t => t.job_id)).ToHashSet();
+            foreach (var row in (await database.From<rms_tasks>().Where(t => t.job_id != null && t.status < 600).Select().ConfigureAwait(false)).ToList())
             {
-                await database.From<kernel_job_his>().AddRange(mapper.Map<List<kernel_job_his>>(jobs)).ConfigureAwait(false);
-                await database.From<kernel_job>().Where(j => j.site_id == siteId).Delete().ConfigureAwait(false);
+                long id = row.Task_id;
+                await database.From<rms_tasks>().Where(t => t.Task_id == id)
+                    .Update(new { status = row.status <= 1 && !picked.Contains(row.job_id) ? 0 : row.status, job_id = default(string), Rms_Id = 0, Rms_no = 0 })
+                    .ConfigureAwait(false);
             }
+            await database.From<vehicle_charge>().Where(c => c.site_id == siteId && c.end_utc == null).Update(new { end_utc = now }).ConfigureAwait(false);
+
+            // 没做完的记成已取消，和做完了还没归档的一起进历史。作业必须留在历史里：同一张单重新入池时，认领版本从历史接着往上加，不会和以前的设备任务对上号
+            foreach (var j in jobs.Where(j => j.status is not ("Completed" or "Cancelled"))) (j.status, j.active, j.status_since_utc, j.updated_at_utc) = ("Cancelled", false, now, now);
+            foreach (var t in tasks.Where(t => t.active)) (t.state, t.active, t.finished_at_utc, t.updated_at_utc) = (nameof(DeviceTaskStatus.Cancelled), false, now, now);
+            foreach (var m in moves.Where(m => m.state == nameof(MoveRequestState.Admitted))) (m.state, m.outcome, m.updated_at_utc) = (nameof(MoveRequestState.Ended), nameof(RequestOutcome.Cancelled), now);
+            foreach (var part in tasks.Select(t => t.task_id).Chunk(1000)) await database.From<device_task_his>().Where(h => part.Contains(h.task_id)).Delete().ConfigureAwait(false);
+            foreach (var part in moves.Select(m => m.request_id).Chunk(1000)) await database.From<move_request_his>().Where(h => h.site_id == siteId && part.Contains(h.request_id)).Delete().ConfigureAwait(false);
+            if (jobs.Count > 0) await database.From<kernel_job_his>().AddRange(mapper.Map<List<kernel_job_his>>(jobs)).ConfigureAwait(false);
+            if (tasks.Count > 0) await database.From<device_task_his>().AddRange(mapper.Map<List<device_task_his>>(tasks)).ConfigureAwait(false);
+            if (moves.Count > 0) await database.From<move_request_his>().AddRange(mapper.Map<List<move_request_his>>(moves)).ConfigureAwait(false);
+
+            await database.From<kernel_job>().Where(j => j.site_id == siteId).Delete().ConfigureAwait(false);
             await database.From<device_task>().Where(t => t.site_id == siteId).Delete().ConfigureAwait(false);
             await database.From<move_request>().Where(m => m.site_id == siteId).Delete().ConfigureAwait(false);
             await database.From<claim_fence>().Where(f => f.site_id == siteId).Delete().ConfigureAwait(false);
@@ -120,6 +144,7 @@ namespace Kean.Infrastructure.Repository
             await database.From<vehicle_occupancy>().Where(o => o.site_id == siteId).Delete().ConfigureAwait(false);
             await database.From<evasion_stat>().Where(e => e.site_id == siteId).Delete().ConfigureAwait(false);
             int vehicles = await database.From<vehicle_runtime>().Where(v => v.site_id == siteId).Delete().ConfigureAwait(false);
+            // 换层指令组（T_DEVICE_TASK）不动：记的是层号，换图后照样有效，车可能还在提升机里，重启后由车辆执行器接着收尾
             logger.LogInformation("换了地图，旧格号的运行记录已清：车 {Vehicles} 台，作业 {Jobs} 个迁入历史", vehicles, jobs.Count);
         }
 
@@ -275,41 +300,56 @@ namespace Kean.Infrastructure.Repository
         }
 
         /// <summary>
-        /// 挑出一批，再按主键删，不挡归档。作业、行走请求、消息按最后更新时间算，审计按发生时间，设备任务按创建时间（只有这一列有索引）。
+        /// 每张表按哪一列算过期、哪些没结束的不删，只写在这里。没有时间索引的表靠整表扫描，一天几遍，不值得为它加索引。
+        /// 内核的表和留痕存 UTC；老表存本地时间，其中控制单、扫码申请的时间是文本（yyyy-MM-dd HH:mm:ss），直接比先后
         /// </summary>
-        public async Task<int> DeleteHistoryAsync(KernelHistory table, string siteId, DateTime beforeUtc, int batch)
+        public async Task<int> DeleteHistoryAsync(HistoryTable table, string siteId, DateTime before, int batch)
         {
-            switch (table)
+            DateTime utc = before.ToUniversalTime();
+            string text = before.ToString("yyyy-MM-dd HH:mm:ss");
+            return await (table switch
             {
-                case KernelHistory.Audit:
-                    var audits = (await database.From<kernel_audit_his>()
-                        .Where(a => a.site_id == siteId && a.at_utc < beforeUtc)
-                        .Take(batch).Select(a => new { a.audit_id }).ConfigureAwait(false)).Select(a => (Guid)a.audit_id).ToList();
-                    return audits.Count == 0 ? 0 : await database.From<kernel_audit_his>().Where(a => audits.Contains(a.audit_id)).Delete().ConfigureAwait(false);
-                case KernelHistory.Outbox:
-                    var messages = (await database.From<outbox_msg_his>()
-                        .Where(o => o.site_id == siteId && o.updated_at_utc < beforeUtc)
-                        .Take(batch).Select(o => new { o.outbox_id }).ConfigureAwait(false)).Select(o => (Guid)o.outbox_id).ToList();
-                    return messages.Count == 0 ? 0 : await database.From<outbox_msg_his>().Where(o => messages.Contains(o.outbox_id)).Delete().ConfigureAwait(false);
-                case KernelHistory.DeviceTask:
-                    var tasks = (await database.From<device_task_his>()
-                        .Where(t => t.site_id == siteId && t.created_at_utc < beforeUtc)
-                        .Take(batch).Select(t => new { t.task_id }).ConfigureAwait(false)).Select(t => (long)t.task_id).ToList();
-                    return tasks.Count == 0 ? 0 : await database.From<device_task_his>().Where(t => tasks.Contains(t.task_id)).Delete().ConfigureAwait(false);
-                case KernelHistory.MoveRequest:
-                    var moves = (await database.From<move_request_his>()
-                        .Where(m => m.site_id == siteId && m.updated_at_utc < beforeUtc)
-                        .Take(batch).Select(m => new { m.request_id }).ConfigureAwait(false)).Select(m => (string)m.request_id).ToList();
-                    return moves.Count == 0 ? 0 : await database.From<move_request_his>().Where(m => m.site_id == siteId && moves.Contains(m.request_id)).Delete().ConfigureAwait(false);
-                case KernelHistory.Job:
-                    var jobs = (await database.From<kernel_job_his>()
-                        .Where(j => j.site_id == siteId && j.updated_at_utc < beforeUtc)
-                        .Take(batch).Select(j => new { j.job_id }).ConfigureAwait(false)).Select(j => (string)j.job_id).Distinct().ToList();
-                    // 任务号会再用：同一个作业号近期的那几行不删
-                    return jobs.Count == 0 ? 0 : await database.From<kernel_job_his>().Where(j => j.site_id == siteId && jobs.Contains(j.job_id) && j.updated_at_utc < beforeUtc).Delete().ConfigureAwait(false);
-                default:
-                    throw new ArgumentOutOfRangeException(nameof(table), table, null);
+                HistoryTable.Audit => database.From<kernel_audit_his>().Where(a => a.site_id == siteId && a.at_utc < utc).Take(batch).Delete(),
+                HistoryTable.Outbox => database.From<outbox_msg_his>().Where(o => o.site_id == siteId && o.updated_at_utc < utc).Take(batch).Delete(),
+                HistoryTable.DeviceTask => database.From<device_task_his>().Where(t => t.site_id == siteId && t.created_at_utc < utc).Take(batch).Delete(),
+                HistoryTable.MoveRequest => database.From<move_request_his>().Where(m => m.site_id == siteId && m.updated_at_utc < utc).Take(batch).Delete(),
+                HistoryTable.Job => database.From<kernel_job_his>().Where(j => j.site_id == siteId && j.updated_at_utc < utc).Take(batch).Delete(),
+                // 没复位的告警、没结束的充电、正在用的启动记录，这一列是空的，不会删到
+                HistoryTable.Alarm => database.From<vehicle_alarm>().Where(a => a.site_id == siteId && a.cleared_at_utc < utc).Take(batch).Delete(),
+                HistoryTable.Charge => database.From<vehicle_charge>().Where(c => c.site_id == siteId && c.end_utc < utc).Take(batch).Delete(),
+                HistoryTable.TickEpoch => database.From<tick_epoch>().Where(e => e.site_id == siteId && e.ended_at_utc < utc).Take(batch).Delete(),
+                HistoryTable.UserOp => database.From<wcs_user_op>().Where(u => u.site_id == siteId && u.requested_at_utc < utc).Take(batch).Delete(),
+                HistoryTable.Evasion => database.From<evasion_stat>().Where(e => e.site_id == siteId && e.stat_date < before).Take(batch).Delete(),
+                HistoryTable.VehicleOrder => database.From<rms_tasks_his>().Where(h => h.end_time < before).Take(batch).Delete(),
+                // 没有结束时间的看开始时间，两个都空的留着
+                HistoryTable.Control => database.From<IO_CONTROL_HIS>().Where(h => h.CONTROL_END_TIME != "" && h.CONTROL_END_TIME.CompareTo(text) < 0
+                    || (h.CONTROL_END_TIME == null || h.CONTROL_END_TIME == "") && h.CONTROL_BEGIN_TIME != "" && h.CONTROL_BEGIN_TIME.CompareTo(text) < 0).Take(batch).Delete(),
+                HistoryTable.Apply => database.From<IO_CONTROL_APPLY_HIS>().Where(h => h.CREATE_TIME != "" && h.CREATE_TIME.CompareTo(text) < 0).Take(batch).Delete(),
+                HistoryTable.FlowTrace => DeleteTraceAsync(),
+                HistoryTable.FlowSegment => DeleteSegmentAsync(),
+                HistoryTable.SysLog => database.From<T_SYS_LOG>().Where(l => l.LOG_TIME < before).Take(batch).Delete(),
+                HistoryTable.SecurityLog => database.From<T_SYS_SECURITY_LOG>().Where(l => l.LOG_TIME < before).Take(batch).Delete(),
+                HistoryTable.InterfaceLog => database.From<T_INF_HIS>().Where(i => i.INF_TIME < before).Take(batch).Delete(),
+                HistoryTable.DeviceError => database.From<T_DEVICE_ERROR>().Where(e => e.ERROR_END < before).Take(batch).Delete(),
+                _ => throw new ArgumentOutOfRangeException(nameof(table), table, null)
+            }).ConfigureAwait(false);
+
+            async Task<int> DeleteTraceAsync()
+            {
+                var open = await OpenAsync().ConfigureAwait(false);
+                return await database.From<business_flow_trace>().Where(t => t.updated_at_utc < utc && !open.Contains(t.control_id)).Take(batch).Delete().ConfigureAwait(false);
             }
+
+            async Task<int> DeleteSegmentAsync()
+            {
+                var open = await OpenAsync().ConfigureAwait(false);
+                return await database.From<business_flow_segment>().Where(s => s.updated_at_utc < utc && !open.Contains(s.control_id)).Take(batch).Delete().ConfigureAwait(false);
+            }
+
+            // 放了这么久还没结束的控制单，留痕不删（正常一张都没有）
+            async Task<List<int>> OpenAsync() => (await wms.From<IO_CONTROL>()
+                .Where(c => c.CONTROL_STATUS < 900 && (c.CONTROL_BEGIN_TIME == null || c.CONTROL_BEGIN_TIME < before))
+                .Select(c => new { c.CONTROL_ID }).ConfigureAwait(false)).Select(c => (int)c.CONTROL_ID).ToList();
         }
 
         /// <summary>写行走请求；库里的版本不小于这次的（晚到的旧写）就不写，返回是否写了</summary>

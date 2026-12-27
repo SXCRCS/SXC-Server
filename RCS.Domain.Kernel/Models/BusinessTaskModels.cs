@@ -20,6 +20,12 @@ public sealed record BusinessTask(
     string? JobId,
     string? Remark = null)
 {
+    /// <summary>rms_tasks 主键，一直往上加，不会重复（任务号会循环使用）</summary>
+    public long RowId { get; init; }
+
+    /// <summary>备注里取消人的开头。取消人和 900 一起写进业务单，重启也不丢，收尾时照抄进历史</summary>
+    public const string CancelNote = "取消人：";
+
     /// <summary>业务已要求结束：900 取消，901 人工完成；内核都是作废作业、归档删行</summary>
     public bool Ended => Status is 900 or 901;
 }

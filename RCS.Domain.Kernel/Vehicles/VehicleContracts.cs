@@ -133,8 +133,8 @@ public interface ILiftTaskLog {
     Task<(LiftTaskGroup? Group, string? Busy)> CreateAsync(int rmsId, int liftId, int fromLayer, int toLayer, CancellationToken ct = default);
     /// <summary>改一步的状态（note = 故障 / 说明，写进错误信息列）</summary>
     Task MarkAsync(LiftTaskGroup group, LiftStep step, LiftStepState state, string? note = null, CancellationToken ct = default);
-    /// <summary>换层结束：删除整组</summary>
-    Task FinishAsync(LiftTaskGroup group, CancellationToken ct = default);
+    /// <summary>换层结束：删除整组。exited = 车正常开出来了，留痕里最后一步记成完成</summary>
+    Task FinishAsync(LiftTaskGroup group, bool exited, CancellationToken ct = default);
     /// <summary>台账里全部还没结束的换层组，新的在前（重启后执行器按车号认领、接着做）；行不全或参数读不出的组不返回</summary>
     Task<IReadOnlyList<LiftOpenGroup>> LoadOpenAsync(CancellationToken ct = default);
 }

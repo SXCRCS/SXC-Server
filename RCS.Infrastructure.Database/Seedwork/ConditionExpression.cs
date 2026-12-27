@@ -181,6 +181,16 @@ namespace Kean.Infrastructure.Database
 
         protected override Expression VisitBinary(BinaryExpression node)
         {
+            // 文本比先后：C# 的字符串不能直接用 < >，写成 列.CompareTo(值) < 0
+            if (node.Left is MethodCallExpression { Method.Name: nameof(string.CompareTo), Object: { } text } compare && text.Type == typeof(string))
+            {
+                _sql.Append('(');
+                Visit(text);
+                _sql.AppendFormat(" {0} ", Operator.Get(node.NodeType));
+                Visit(compare.Arguments[0]);
+                _sql.Append(')');
+                return node;
+            }
             _sql.Append('(');
             Visit(node.Left);
             if (node.Right is ConstantExpression ce && ce.Value == null)

@@ -12,6 +12,35 @@ static class RuntimeRuleTests
     {
         foreach (var run in StandoffTests.RuntimeCases(check).Concat(EvasionTests.RuntimeCases(check))) await run();
         await OutboxAsync(check);
+        await SinkDownAsync(check);
+    }
+
+    /// <summary>库断了一阵：告警、复位留着，下一条来时按原来的次序补上；审计丢掉，不越积越多</summary>
+    private static async Task SinkDownAsync(Action<bool, string> check)
+    {
+        var sink = new SlowSink { Down = true };
+        sink.Gate.SetResult();
+        int faults = 0;
+        var type = typeof(SiteRuntime).Assembly.GetType("Kean.Domain.Kernel.Runtime.HostOutbox")!;
+        var box = Activator.CreateInstance(type, sink, (Action<PermitPush>)(_ => { }), (Action<object, int?, string>)((_, _, _) => faults++))!;
+        Call(box, "Start", false);
+        Call(box, "EmitAudit", new TestAudit(1));
+        Call(box, "EmitAlarm", new Alarm(DateTime.UtcNow, AlarmLevel.Warning, AlarmKind.InvariantViolated, 1, "测试"));
+        Call(box, "EmitAlarmClear", 1, null, DateTime.UtcNow);
+        await UntilAsync(() => sink.Tries >= 3);
+        await Task.Delay(50);
+        sink.Down = false;
+        Call(box, "EmitAudit", new TestAudit(2));
+        await UntilAsync(() => sink.Done.Count == 3);
+        check(sink.Done.SequenceEqual(["告警1", "复位1", "审计2"]) && faults == 1, $"库断了一阵：告警、复位没丢，恢复后先补上（{string.Join("，", sink.Done)}，提示 {faults} 次）");
+        sink.Down = true;
+        Call(box, "EmitAlarmClear", 2, null, DateTime.UtcNow);
+        int tries = sink.Tries;
+        await UntilAsync(() => sink.Tries > tries);
+        sink.Down = false;
+        Call(box, "Complete");
+        await UntilAsync(() => sink.Done.Count == 4);
+        check(sink.Done[^1] == "复位2", "停机前没写进去的：停的时候再补一次");
     }
 
     /// <summary>写审计卡住，放行照样马上推给车；推送、审计各自的先后不乱，关闭时排队的都发完</summary>
@@ -50,7 +79,9 @@ static class RuntimeRuleTests
         public readonly TaskCompletionSource Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly List<string> Done = [];
         public Func<int, string?>? CodeOf { set { } }
-        private async Task WriteAsync(string what) { await Gate.Task; lock (Done) Done.Add(what); }
+        public volatile bool Down;
+        public volatile int Tries;
+        private async Task WriteAsync(string what) { await Gate.Task; bool down = Down; Tries++; if (down) throw new TimeoutException("库断了"); lock (Done) Done.Add(what); }
         public Task WriteAuditAsync(KernelAuditEvent e) => WriteAsync($"审计{e.Seq}");
         public Task WriteAlarmAsync(Alarm a) => WriteAsync($"告警{a.RmsId}");
         public Task ClearAlarmsAsync(int? rmsId, AlarmKind? kind, DateTime utc) => WriteAsync($"复位{rmsId}");

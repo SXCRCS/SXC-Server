@@ -11,7 +11,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
     /// </summary>
     public sealed class DeleteKernelRecordCommandHandler(
         IKernelRuntimeRepository runtimeRepository, // 内核运行态仓库
-        KernelOptions options                       // Kernel 配置（场地号、历史保留天数）
+        KernelOptions options                       // Kernel 配置（场地号）
     ) : CommandHandler<DeleteKernelRecordCommand>
     {
         /// <summary>结束后保留的时长</summary>
@@ -33,11 +33,8 @@ namespace Kean.Domain.Kernel.CommandHandlers
         {
             if (command.History is { } table)
             {
-                if (options.HistoryKeepDays <= 0) return;
                 runtimeRepository.SetCommandTimeout(HistoryTimeoutSeconds);
-                // 按整天算：同一次清理里各张表删到同一个时间
-                var before = DateTime.UtcNow.Date.AddDays(-options.HistoryKeepDays);
-                Output(nameof(command.Deleted), await runtimeRepository.DeleteHistoryAsync(table, options.SiteId, before, HistoryBatch).ConfigureAwait(false));
+                Output(nameof(command.Deleted), await runtimeRepository.DeleteHistoryAsync(table, options.SiteId, command.Before, HistoryBatch).ConfigureAwait(false));
                 return;
             }
             Output(nameof(command.Deleted), await runtimeRepository.DeleteFinishedAsync(options.SiteId, DateTime.UtcNow - Grace, Batch).ConfigureAwait(false));

@@ -132,7 +132,7 @@ public sealed class JobStateMachine
         j.Version++;
         j.StatusSinceTick = nowTick;
         mutate?.Invoke(j);
-        _outbox.Add(new OutboxEvent($"Job{to}", jobId, claimVersion, j.ClaimedBy, j.RequestId, $"{from}->{to}"));
+        if (to != from) _outbox.Add(new OutboxEvent($"Job{to}", jobId, claimVersion, j.ClaimedBy, j.RequestId, $"{from}->{to}"));   // 只改优先级、终点等的不算换状态
         return true;
     }
 

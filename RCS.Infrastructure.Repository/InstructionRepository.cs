@@ -124,49 +124,35 @@ namespace Kean.Infrastructure.Repository
 
         private async Task SnapshotBusinessFlowSegmentsAsync(int[] ids)
         {
-            try
+            foreach (int id in ids)
             {
-                foreach (int id in ids)
+                var task = await database.From<T_DEVICE_TASK>().Where(t => t.TASK_ID == id && t.TASK_GROUP > 0).Single();
+                if (task == null) continue;
+                string jobId = null;
+                if (task.TASK_NUMBER > 0 && task.TASK_TYPE == nameof(InstructionType.LanewayVirtual))
                 {
-                    var task = await database.From<T_DEVICE_TASK>().Where(t => t.TASK_ID == id && t.TASK_GROUP > 0).Single();
-                    if (task == null) continue;
-                    string jobId = null;
-                    if (task.TASK_NUMBER > 0)
-                    {
-                        long number = task.TASK_NUMBER, group = task.TASK_GROUP;
-                        jobId = (await database.From<rms_tasks>().Where(t => t.Task_no == number && t.Relative_task_no == group).Select())
-                            .Max(t => t.job_id) ?? (task.TASK_TYPE == nameof(InstructionType.LanewayVirtual) ? $"RMS-{task.TASK_NUMBER}" : null);
-                    }
-                    var saved = await database.From<business_flow_segment>().Where(s => s.control_id == task.TASK_GROUP && s.task_id == task.TASK_ID).Single();
-                    var segment = new business_flow_segment
-                    {
-                        control_id = task.TASK_GROUP,
-                        task_id = task.TASK_ID,
-                        task_order = task.TASK_ORDER,
-                        task_type = task.TASK_TYPE ?? "Unknown",
-                        start_device = task.TASK_START_DEVICE,
-                        end_device = task.TASK_END_DEVICE,
-                        task_number = task.TASK_NUMBER,
-                        job_id = jobId ?? saved?.job_id,
-                        status = task.TASK_STATUS ?? "Unknown",
-                        created_at_local = task.TASK_TIME,
-                        started_at_local = task.START_TIME ?? saved?.started_at_local,
-                        ended_at_local = task.END_TIME ?? saved?.ended_at_local,
-                        updated_at_utc = DateTime.UtcNow
-                    };
-                    if (saved == null)
-                    {
-                        await database.From<business_flow_segment>().Add(segment);
-                    }
-                    else
-                    {
-                        await database.From<business_flow_segment>().Update(segment);
-                    }
+                    // 四向车单做完就转历史，指令要等整组做完才删，所以两张表都要查
+                    long number = task.TASK_NUMBER, group = task.TASK_GROUP;
+                    jobId = (await database.From<rms_tasks>().Where(t => t.Task_no == number && t.Relative_task_no == group).Single())?.job_id
+                        ?? (await database.From<rms_tasks_his>().Where(t => t.Relative_task_no == group && t.Task_no == number).Single())?.job_id;
                 }
-            }
-            catch
-            {
-                // 追溯快照失败不得阻塞设备任务清理主流程
+                await database.From<business_flow_segment>().Where(s => s.control_id == task.TASK_GROUP && s.task_id == task.TASK_ID).Delete();
+                await database.From<business_flow_segment>().Add(new()
+                {
+                    control_id = task.TASK_GROUP,
+                    task_id = task.TASK_ID,
+                    task_order = task.TASK_ORDER,
+                    task_type = task.TASK_TYPE ?? "Unknown",
+                    start_device = task.TASK_START_DEVICE,
+                    end_device = task.TASK_END_DEVICE,
+                    task_number = task.TASK_NUMBER,
+                    job_id = jobId,
+                    status = task.TASK_STATUS ?? "Unknown",
+                    created_at_local = task.TASK_TIME,
+                    started_at_local = task.START_TIME,
+                    ended_at_local = task.END_TIME,
+                    updated_at_utc = DateTime.UtcNow
+                });
             }
         }
 

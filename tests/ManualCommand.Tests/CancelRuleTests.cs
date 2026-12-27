@@ -40,6 +40,12 @@ static partial class PickupTests
                 check(at == JobStatus.Dispatched && r != CancelJobState.Rejected, $"人工取消：写 900 时作业还没动，写成了才收车（写 900 时 {at}，{r}）");
                 await s.RunUntilAsync(() => s.Job is { Status: JobStatus.Cancelled } && !s.Table.Has(1));
                 check(s.Car.Goods.SetEquals([Start]), "取消完：货留在起点，业务单结束");
+                check(s.Table.CancelNotes is ["取消人：tester"], $"取消人和 900 一起写进业务单，收尾时带进历史（{string.Join("，", s.Table.CancelNotes)}）");
+                // 取消做到一半重启：业务单上记着是谁取消的，不靠内存
+                s.Table.Add(2, Start, End, 900);
+                s.Table.Set(2, r => r with { Remark = "取消人：wang" });
+                await s.RunUntilAsync(() => !s.Table.Has(2));
+                check(s.Table.CancelNotes[^1] == "取消人：wang", "重启后接着取消：取消人从业务单上取，不会丢");
             },
             async () =>
             {
@@ -97,7 +103,8 @@ static partial class PickupTests
                 s.Table.Add(1, Far, End);
                 s.Table.Set(1, r => r with { CreateTime = DateTime.Now.AddMinutes(5) });
                 await s.RunAsync(30);
-                check(s.Table.Job(1) is null && s.Job!.Pickup.CellIdx == Start && s.Events.Any(e => e.Contains("同号的上一张单")), $"同号的上一张单没结束：新单不绑到它上面，写日志说明（绑了 {s.Table.Job(1)}）");
+                check(s.Table.Job(1) == "RMS-1-100001" && s.Job is { Status: JobStatus.New } && s.Store.Get("RMS-1-1") is { Segment: 2 } old && old.Pickup.CellIdx == Start,
+                    $"同号的上一张单没结束：新单建自己的作业，不绑到旧作业上、也不用等它（绑了 {s.Table.Job(1)}）");
             },
             // 解绑时要先关旧认领，关闭记录写得慢
             async () =>

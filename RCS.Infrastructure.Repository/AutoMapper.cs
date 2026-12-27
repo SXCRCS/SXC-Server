@@ -312,7 +312,7 @@ namespace Kean.Infrastructure.Repository
                     entity.create_time,
                     entity.Rms_Id,
                     string.IsNullOrWhiteSpace(entity.job_id) ? null : entity.job_id.Trim(),
-                    entity.remark))
+                    entity.remark) { RowId = entity.Task_id })
                 .ForAllMembers(options => options.Ignore());
         }
 

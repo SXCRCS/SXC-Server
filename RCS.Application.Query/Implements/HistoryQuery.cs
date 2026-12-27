@@ -135,10 +135,9 @@ internal sealed class HistoryQuery(IDefaultDb database, IMapper mapper) : IHisto
             .Where(c => c.site_id == site && c.build_id == build)
             .Select(c => new { c.layer, c.cell_idx, c.cell_code }).ConfigureAwait(false))
             .ToDictionary(c => ((int)c.layer, (int)c.cell_idx), c => (string?)c.cell_code);
-        // 作业号 RMS-任务号：还在做的查 rms_tasks，做完的查历史表
-        static long Number(string? job) => job?.StartsWith("RMS-") == true && long.TryParse(job.AsSpan(4), out var no) ? no : 0;
-        var live = (await QueryHelper.SelectIn(rows.Select(d => Number(d.job_id)).Where(n => n > 0), part => database.From<rms_tasks>().Lock(Infrastructure.Database.Lock.NoLock)
-            .Where(t => part.Contains(t.Task_no)).Select()).ConfigureAwait(false)).GroupBy(t => t.Task_no).ToDictionary(g => g.Key, g => g.First());
+        // 还在做的查 rms_tasks，做完的查历史表
+        var live = (await QueryHelper.SelectIn(rows.Select(d => d.job_id), part => database.From<rms_tasks>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(t => part.Contains(t.job_id)).Select()).ConfigureAwait(false)).GroupBy(t => t.job_id).ToDictionary(g => g.Key, g => g.First());
         var done = (await QueryHelper.SelectIn(rows.Select(d => d.job_id), part => database.From<rms_tasks_his>().Lock(Infrastructure.Database.Lock.NoLock)
             .Where(t => part.Contains(t.job_id)).Select()).ConfigureAwait(false)).GroupBy(t => t.job_id).ToDictionary(g => g.Key, g => g.First());
         stop.ThrowIfCancellationRequested();
@@ -146,7 +145,7 @@ internal sealed class HistoryQuery(IDefaultDb database, IMapper mapper) : IHisto
         string? Local(DateTime? utc) => QueryHelper.TimeText(utc?.AddMinutes(offset));
         return Batch(rows.Select(d =>
         {
-            var task = live.GetValueOrDefault(Number(d.job_id));
+            var task = d.job_id == null ? null : live.GetValueOrDefault(d.job_id);
             var his = task == null && d.job_id != null ? done.GetValueOrDefault(d.job_id) : null;
             return new TaskSegment
             {

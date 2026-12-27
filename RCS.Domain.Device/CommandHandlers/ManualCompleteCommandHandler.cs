@@ -62,6 +62,7 @@ namespace Kean.Domain.Device.CommandHandlers
                 var group = instruction.Task > 0
                     ? (await instructionRepository.GetInstructions((nameof(Instruction.Task), instruction.Task))).ToList()
                     : [instruction];
+                var note = "完成人：" + command.Operator;
                 async Task Reject(string why) =>
                     await commandBus.Notify(nameof(command.Id), ErrorEnum.指令状态不合法, $"控制单 {instruction.Task} {why}", cancellationToken: cancellationToken);
 
@@ -84,7 +85,7 @@ namespace Kean.Domain.Device.CommandHandlers
                     await InstructionSteps.EndGroupAsync(instructionRepository, deviceRepository, group);
                     if (instruction.Task > 0)
                     {
-                        await interfaceService.SyncOutput("WMS", "Complete", instruction.Task.ToString(), null, null);
+                        await interfaceService.SyncOutput("WMS", "Complete", instruction.Task.ToString(), note, null);
                     }
                     // 日志
                     foreach (var item in command.Id < 0 ? group : [instruction])
@@ -115,7 +116,7 @@ namespace Kean.Domain.Device.CommandHandlers
                     log(instruction);
                 }
                 async Task<bool> EndOrderAsync(Instruction item) =>
-                    await VehicleOrderManual.EndAsync(rMSTaskRepository, cellCommonRepository, logger, await rMSTaskRepository.GetRmsTaskByTaskNo(item.Number), true, $"完成人：{command.Operator}");
+                    await VehicleOrderManual.EndAsync(rMSTaskRepository, cellCommonRepository, logger, await rMSTaskRepository.GetRmsTaskByTaskNo(item.Number), true, note);
                 void log(Instruction i) => logger.LogInformation(DomainParameter.LogEventId,
                     "手动完成指令 #{Id}：设备【{Device}】，命令【{Type}】，目标设备【{Forward}】，起点坐标【{Original}】，终点坐标【{Destination}】，条码【{Barcode}】。",
                     i.Id,

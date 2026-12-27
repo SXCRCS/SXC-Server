@@ -88,8 +88,7 @@ namespace Kean.Domain.Kernel.Services
 
         public async Task<IReadOnlyDictionary<int, int>> LoadChargeCountsAsync()
         {
-            var since = DateTime.UtcNow.AddDays(-90);
-            var ends = await uow.Execute(repo => repo.GetChargeEndsAsync(_site, since)).ConfigureAwait(false);
+            var ends = await uow.Execute(repo => repo.GetChargeEndsAsync(_site)).ConfigureAwait(false);   // 表里只留 Kernel:HistoryKeepDays 天
             return ends.GroupBy(e => e.RmsId).ToDictionary(g => g.Key, g => g.OrderByDescending(e => e.EndUtc).TakeWhile(e => !(e.Soc >= 100)).Count(e => e.Finished));
         }
 

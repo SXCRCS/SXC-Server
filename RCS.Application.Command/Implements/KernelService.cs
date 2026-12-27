@@ -3,7 +3,9 @@ using Kean.Application.Command.ViewModels;
 using Kean.Domain;
 using Kean.Domain.Kernel.Commands;
 using Kean.Domain.Kernel.Enums;
+using Microsoft.Extensions.Logging;
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,6 +18,8 @@ namespace Kean.Application.Command.Implements
     public sealed class KernelService(
         ICommandBus commandBus,                 // 命令总线
         INotification notification,             // 总线通知
+        Domain.Kernel.KernelOptions options,    // Kernel 配置（历史保留天数）
+        ILogger<KernelService> logger,          // 日志
         Domain.Kernel.KernelHost host           // shk：内核持有者（状态查询只读当前会话）【迁移方案§2.3.12 E-4】
     ) : IKernelService
     {
@@ -67,20 +71,35 @@ namespace Kean.Application.Command.Implements
 
         /*
          * 实现 Kean.Application.Command.Interfaces.IKernelService.DeleteHistory 方法
-         * 每批一个工作单元，一张表删完再删下一张；一张表单次最多 1000 批，没删完就停下，后面的表也不删（先后顺序有讲究，见 KernelHistory），下一天接着删
+         * 每批一个工作单元，一张表删到没有为止。一张表出错只记日志，接着删别的，下一天再删它；设备指令或行走请求没删成时，这次不删作业（原因见 HistoryTable）
          */
         public async Task DeleteHistory(CancellationToken cancellationToken = default)
         {
-            foreach (var table in Enum.GetValues<KernelHistory>())
+            if (options.HistoryKeepDays <= 0) return;
+            var before = DateTime.Today.AddDays(-options.HistoryKeepDays);
+            var failed = new HashSet<HistoryTable>();
+            foreach (var table in Enum.GetValues<HistoryTable>())
             {
-                int deleted = int.MaxValue;
-                for (int round = 0; round < 1000 && deleted >= Domain.Kernel.CommandHandlers.DeleteKernelRecordCommandHandler.HistoryBatch; round++)
+                if (table == HistoryTable.Job && (failed.Contains(HistoryTable.DeviceTask) || failed.Contains(HistoryTable.MoveRequest))) continue;
+                long total = 0;
+                try
                 {
-                    var command = new DeleteKernelRecordCommand { History = table };
-                    await commandBus.Execute(command, cancellationToken);
-                    deleted = command.Deleted;
+                    DeleteKernelRecordCommand command;
+                    do
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        command = new DeleteKernelRecordCommand { History = table, Before = before };
+                        await commandBus.Execute(command, cancellationToken);
+                        total += command.Deleted;
+                    }
+                    while (command.Deleted >= Domain.Kernel.CommandHandlers.DeleteKernelRecordCommandHandler.HistoryBatch);
                 }
-                if (deleted >= Domain.Kernel.CommandHandlers.DeleteKernelRecordCommandHandler.HistoryBatch) return;
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    failed.Add(table);
+                    logger.LogError(ex, "清理历史表 {Table} 出错，明天接着清。", table);
+                }
+                if (total > 0) logger.LogInformation("清理历史表 {Table}：{Before:yyyy-MM-dd} 以前的 {Total} 条已删除。", table, before, total);
             }
         }
 

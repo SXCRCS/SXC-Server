@@ -337,7 +337,7 @@ sealed class TaskTable : IBusinessTaskPort
             return Task.FromResult(true);
         }
     }
-    public Task<bool> UpdateProgressAsync(long no, int status, int rms)
+    public Task<bool> UpdateProgressAsync(long no, int status, int rms, string? remark = null)
     {
         lock (_lock)
         {
@@ -353,7 +353,7 @@ sealed class TaskTable : IBusinessTaskPort
     public Task FailedAsync(BusinessTask t, string reason) => Task.CompletedTask;
     public Task SetCellLoadedAsync(string code, bool loaded) => Task.CompletedTask;
     public Task FinishAsync(BusinessTask t, int rms) => Do(() => { if (_rows.Remove(t.TaskNo)) Done.Add((t, rms)); });
-    public Task CancelledAsync(BusinessTask t, string? by = null) => Do(() => _rows.Remove(t.TaskNo));
+    public Task CancelledAsync(BusinessTask t) => Do(() => _rows.Remove(t.TaskNo));
 }
 
 /// <summary>内存里的 T_DEVICE_TASK，只实现换层台账用到的方法</summary>

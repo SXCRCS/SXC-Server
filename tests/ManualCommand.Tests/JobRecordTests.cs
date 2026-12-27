@@ -52,6 +52,20 @@ static class JobRecordTests
         claim = await store2.TryClaimAsync("RMS-1001", 1, 1, 0);
         check(inserted?.claim_version == 6 && claim is { Success: true, ClaimVersion: 7 }, "旧作业已转历史再复用任务号：认领版本接着历史里的往上加");
 
+        // 只改优先级，状态没变：不记“变成某状态”，时间线不重复
+        int events = 0;
+        var quiet = new PersistentJobStore(new WorkUnit<IKernelJobRepository>(Fake.Of<IKernelJobRepository>((name, args) =>
+        {
+            if (name == nameof(IKernelJobRepository.InsertOutboxBatchAsync)) events += ((IReadOnlyList<OutboxMsgModel>)args[0]!).Count;
+            return name == nameof(IKernelJobRepository.TryUpdateJobVersionAsync) ? true : name == nameof(IKernelJobRepository.GetArchivedClaimVersionAsync) ? 0L : null;
+        })), new KernelOptions());
+        quiet.BindClock(t => DateTime.UnixEpoch.AddSeconds(t), u => (int)(u - DateTime.UnixEpoch).TotalSeconds);
+        await quiet.AddAsync(New("RMS-7"));
+        bool changed = await quiet.TransitionAsync("RMS-7", 0, JobStatus.New, JobStatus.New, 1, j => j.Priority = 9);
+        int same = events;
+        await quiet.TryClaimAsync("RMS-7", 2, 1, 1);
+        check(changed && same == 0 && events == 1 && quiet.Get("RMS-7")!.Priority == 9, $"改优先级：写成了，不多记事件；真的换状态才记（{same}、{events}）");
+
         // 重启后重数每台车“上次充到 100% 之后正常充完几次”，和运行中同一口径：看结束电量，不看作业号
         DateTime Hour(int h) => new(2026, 12, 25, h, 0, 0, DateTimeKind.Utc);
         ChargeEnd[] ends = [new(1, Hour(1), true, 95), new(1, Hour(2), true, 100), new(1, Hour(3), true, 95), new(1, Hour(4), false, 70), new(1, Hour(5), true, 96),

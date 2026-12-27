@@ -28,13 +28,12 @@ namespace Kean.Infrastructure.Repository
                 DateTime? startTime = task.start_time;
                 if (task.job_id != null)
                 {
-                    var since = DateTime.UtcNow.AddDays(-30);
                     var live = await database.From<device_task>()
-                        .Where(d => d.job_id == task.job_id && d.rms_id == task.Rms_Id && d.created_at_utc >= since)
+                        .Where(d => d.job_id == task.job_id && d.rms_id == task.Rms_Id)
                         .OrderBy(d => d.created_at_utc, Order.Ascending)
                         .Single();
                     var archived = await database.From<device_task_his>()
-                        .Where(d => d.job_id == task.job_id && d.rms_id == task.Rms_Id && d.created_at_utc >= since)
+                        .Where(d => d.job_id == task.job_id && d.rms_id == task.Rms_Id)
                         .OrderBy(d => d.created_at_utc, Order.Ascending)
                         .Single();
                     var firstAt = new[] { live?.created_at_utc, archived?.created_at_utc }.Where(t => t.HasValue).Min();
@@ -63,7 +62,7 @@ namespace Kean.Infrastructure.Repository
                         origin_pallet_barcode = task.origin_pallet_barcode,
                         deal_flag = task.deal_flag,
                         task_level = task.task_level,
-                        remark = task.remark,
+                        remark = task.remark?.StartsWith('{') == true ? "-" : task.remark,   // 等待原因（JSON）只对没结束的单有意义
                         task_kind = task.task_kind,
                         br_back = task.br_back,
                         start_time = startTime,

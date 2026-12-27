@@ -78,19 +78,33 @@ internal sealed class HostOutbox(IKernelAuditSink? sink, Action<PermitPush> publ
 
     private async Task PublishAuditsAsync(IKernelAuditSink sink)
     {
+        // 没写进库的告警、复位留在这里，下一条来的时候先补它们，次序不变；审计只供排查，写不进就丢
+        var left = new Queue<AuditItem>();
         await foreach (var item in _audits.Reader.ReadAllAsync().ConfigureAwait(false))
         {
-            try
+            left.Enqueue(item);
+            await WriteLeftAsync().ConfigureAwait(false);
+        }
+        await WriteLeftAsync().ConfigureAwait(false);   // 要停了，剩下的最后补一次
+
+        async Task WriteLeftAsync()
+        {
+            while (left.TryPeek(out var next))
             {
-                if (item.AuditEvent is { } e) await sink.WriteAuditAsync(e).ConfigureAwait(false);
-                else if (item.AlarmItem is { } a) await sink.WriteAlarmAsync(a).ConfigureAwait(false);
-                else if (item.Clear is { } c) await sink.ClearAlarmsAsync(c.RmsId, c.Kind, c.Utc).ConfigureAwait(false);
-                _sinkFailStreak = 0;
-            }
-            catch (Exception ex)
-            {
-                if (_sinkFailStreak++ == 0)
-                    _reportFault(item, null, $"审计外发端口写入失败（已隔离，后续连续失败不再重复告警）：{ex.Message}");
+                try
+                {
+                    if (next.AuditEvent is { } e) await sink.WriteAuditAsync(e).ConfigureAwait(false);
+                    else if (next.AlarmItem is { } a) await sink.WriteAlarmAsync(a).ConfigureAwait(false);
+                    else if (next.Clear is { } c) await sink.ClearAlarmsAsync(c.RmsId, c.Kind, c.Utc).ConfigureAwait(false);
+                    _sinkFailStreak = 0;
+                }
+                catch (Exception ex)
+                {
+                    if (_sinkFailStreak++ == 0)
+                        _reportFault(next, null, $"审计外发端口写入失败（已隔离，后续连续失败不再重复告警；告警和复位留着，下一条来时先补）：{ex.Message}");
+                    if (next.AuditEvent is null) return;
+                }
+                left.Dequeue();
             }
         }
     }

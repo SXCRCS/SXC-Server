@@ -68,7 +68,7 @@ namespace Kean.Infrastructure.Repository
         }
 
         /// <summary>仅当状态或车号变化时更新进度（避免无意义刷新 update_time）；不覆盖业务刚写入的取消（900）/ 改车（600），只有改车处理完清回 0 时可以替换 600。返回库里现在是不是这个进度了</summary>
-        public async Task<bool> UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime)
+        public async Task<bool> UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime, string remark = null)
         {
             var cur = await RowAsync(taskNo).ConfigureAwait(false);
             if (cur == null) return false;
@@ -77,10 +77,10 @@ namespace Kean.Infrastructure.Repository
             // 条件写在 UPDATE 里：上面读完之后业务才写入的取消 / 改车也不会被盖掉，留给下一轮扫描处理
             int replaceable = status == 0 ? 600 : 0;
             long id = cur.Task_id;
-            return await database.From<rms_tasks>()
-                .Where(t => t.Task_id == id && (t.status < 600 || t.status == replaceable))
-                .Update(new { status, Rms_Id = rmsId, Rms_no = rmsId, update_time = updateTime })
-                .ConfigureAwait(false) > 0;
+            var row = database.From<rms_tasks>().Where(t => t.Task_id == id && (t.status < 600 || t.status == replaceable));
+            return await (remark == null
+                ? row.Update(new { status, Rms_Id = rmsId, Rms_no = rmsId, update_time = updateTime })
+                : row.Update(new { status, Rms_Id = rmsId, Rms_no = rmsId, update_time = updateTime, remark })).ConfigureAwait(false) > 0;
         }
 
         /// <summary>业务行还在、还没写过开始时间</summary>

@@ -32,7 +32,7 @@ namespace Kean.Domain.Kernel.Repositories
         Task CloseOpenEpochsAsync(string siteId, DateTime endedAtUtc);
         Task<long> InsertTickEpochAsync(TickEpochModel model);
         Task DeleteOrphanRoutesAsync(string siteId);
-        /// <summary>换了地图、格号对不上了：清掉按旧格号存的运行记录（车、路线、意图、占用、请求、设备任务、避让统计），作业迁入历史表</summary>
+        /// <summary>换了地图、格号对不上了：清掉按旧格号存的运行记录（车、路线、意图、占用、避让统计）；作业、设备任务、行走请求进历史，没做完的记成已取消；业务单和旧作业解开</summary>
         Task ClearForNewMapAsync(string siteId);
 
         Task<bool> VehicleExistsAsync(string siteId, int rmsId);
@@ -54,8 +54,8 @@ namespace Kean.Domain.Kernel.Repositories
         Task UpdateLeaseAsync(LeaseModel model);
         /// <summary>永久删除 beforeUtc 之前的操作回执（kernel_operation，2026-12-25 起不再写，只清旧的）、已结束的行走意图、已释放的资源占用（每张表一次最多 batch 条），返回删得最多的那张表的条数</summary>
         Task<int> DeleteFinishedAsync(string siteId, DateTime beforeUtc, int batch);
-        /// <summary>永久删除一张历史表里 beforeUtc 之前的记录，一次最多 batch 条，返回删了几条</summary>
-        Task<int> DeleteHistoryAsync(KernelHistory table, string siteId, DateTime beforeUtc, int batch);
+        /// <summary>永久删除一张历史表里 before（本地时间）之前结束的记录，一次最多 batch 条，返回删了几条；没结束的不删</summary>
+        Task<int> DeleteHistoryAsync(HistoryTable table, string siteId, DateTime before, int batch);
 
         // 移动请求账本 + 认领关闭 fence
         /// <summary>按版本单调写账本行：库里没有则插入；库里 version 小于入参才覆盖；返回是否写入</summary>

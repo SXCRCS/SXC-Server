@@ -75,7 +75,7 @@ namespace Kean.Domain.Device
             }
             else
             {
-                await interfaceService.SyncOutput("WMS", "DeleteIO", null, "WMS", task);
+                await interfaceService.SyncOutput("WMS", "DeleteIO", null, "取消人：WMS", task);
             }
             return notification.FirstOrDefault() == null;
         }

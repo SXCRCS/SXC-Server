@@ -103,10 +103,7 @@ namespace Kean.Infrastructure.Database
 
         private string BuildDelete()
         {
-            return string.Format("DELETE FROM {0}{1}",
-                _schema,
-                _where == null ? string.Empty : $" WHERE {_where}"
-            ); ;
+            return $"DELETE{(_take > 0 ? $" TOP ({_take})" : string.Empty)} FROM {_schema}{(_where == null ? string.Empty : $" WHERE {_where}")}";
         }
 
         /// <summary>

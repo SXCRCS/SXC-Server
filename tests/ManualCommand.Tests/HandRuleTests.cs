@@ -27,7 +27,7 @@ static partial class PickupTests
         /// <summary>作业库每次读写之前先做的事（要用带 Faults 的场地）</summary>
         public Func<Task>? JobWrites { set => _jobTable!.Before = value; }
         public VehicleView Vehicle => _rt.QueryAsync().Result.Vehicles[0];
-        public Task<(bool Done, string Message)> UnbindAsync(bool redispatch) => _bridge.ManualStepAsync(KernelManualAction.UnbindJob, "RMS-1", redispatch: redispatch);
+        public Task<(bool Done, string Message)> UnbindAsync(bool redispatch) => _bridge.ManualStepAsync(KernelManualAction.UnbindJob, "RMS-1-1", redispatch: redispatch);
         /// <summary>取完一次指令记录、又没用上的旧结果</summary>
         public void StaleRecords(string job)
         {
@@ -64,7 +64,7 @@ static partial class PickupTests
             await ((MediatR.IRequestHandler<KernelManualCommand>)handler).Handle(command, default);
             return (command.Done, command.Message ?? "");
         }
-        public Task<(bool Done, string Message)> HandleAsync(KernelManualAction action) => HandleAsync(new KernelManualCommand { Action = action, Cell = _codes.CodeOf(Other), Layer = 2, BackMm = 10, JobId = "RMS-1" });
+        public Task<(bool Done, string Message)> HandleAsync(KernelManualAction action) => HandleAsync(new KernelManualCommand { Action = action, Cell = _codes.CodeOf(Other), Layer = 2, BackMm = 10, JobId = "RMS-1-1" });
     }
 
     private static string? CodeOf(Site s, long no = 1) => s.Table.Has(no) && s.Table.Remark(no) is { } t && t.StartsWith('{') ? System.Text.Json.JsonDocument.Parse(t).RootElement.GetProperty("code").GetString() : null;
@@ -185,7 +185,7 @@ static partial class PickupTests
                 s.Car.Hold = null;
                 await s.RunUntilAsync(() => s.Job is { Status: JobStatus.PickedUp });
                 await s.RunAsync(60);
-                check(s.Car.Cell != Out && s.Table.Dropped.Count == 0 && s.Coordinator.IsHolding("RMS-1"), $"{(scan ? "业务表读不到" : "站台检测出错")}：不凭以前的结果进层间线（车在 {s.Car.Cell}）");
+                check(s.Car.Cell != Out && s.Table.Dropped.Count == 0 && s.Coordinator.IsHolding("RMS-1-1"), $"{(scan ? "业务表读不到" : "站台检测出错")}：不凭以前的结果进层间线（车在 {s.Car.Cell}）");
                 s.Table.ScanFails = station.Fails = false;
                 await s.RunUntilAsync(() => s.Table.Done.Contains(1));
                 check(s.Car.Goods.SetEquals([Out]), "检测恢复：接着送完");
@@ -257,7 +257,7 @@ static partial class PickupTests
                 if (status == 900) await s.CancelByHandAsync(); else s.Table.Set(1, r => r with { Status = status });
                 await s.RunAsync(40);
                 int n = asked.Count;
-                check(status == 900 ? n > 1 && asked.All(x => x == "1 RMS-1") : n == 0, $"业务行 {status}：{(status == 900 ? "人点的取消，没取消完一直问" : "不是人点的取消，不问")}（{n} 次，{s.Job?.Status}）");
+                check(status == 900 ? n > 1 && asked.All(x => x == "1 RMS-1-1") : n == 0, $"业务行 {status}：{(status == 900 ? "人点的取消，没取消完一直问" : "不是人点的取消，不问")}（{n} 次，{s.Job?.Status}）");
                 s.Car.Hold = null;
                 if (status != 600) await s.RunUntilAsync(() => s.Job is { Status: JobStatus.Cancelled });
             });
@@ -331,7 +331,7 @@ static partial class PickupTests
             s.Table.Add(1, Start, End);
             s.Car.Hold = t => t is not (Types.Lift or Types.Lower);
             await s.RunUntilAsync(() => s.Car.Holding);
-            await s.Coordinator.HoldForManualAsync("RMS-1", 0, "测试", alarm: false);
+            await s.Coordinator.HoldForManualAsync("RMS-1-1", 0, "测试", alarm: false);
             var walking = await s.UnbindAsync(false);
             check(!walking.Done && walking.Message.Contains("还没报空闲，请等车停稳") && s.Job is { ClaimedBy: 1 }, $"车正常、还在走：先不解绑（{walking.Message}）");
             s.Car.Hold = null;
@@ -443,7 +443,7 @@ static partial class PickupTests
             s.BridgeOff = true;
             var free = new TaskCompletionSource();
             s.JobWrites = () => free.Task;
-            await s.Coordinator.HoldForManualAsync("RMS-1", 0, "测试原因");
+            await s.Coordinator.HoldForManualAsync("RMS-1-1", 0, "测试原因");
             free.SetResult();
             await s.RunUntilAsync(() => s.Job is { Status: JobStatus.ManualRequired });
             int told = s.Runtime.QueryAsync().Result.Alarms.Count(a => a.Kind == AlarmKind.ManualCheckRequired && a.Message.Contains("测试原因"));
@@ -476,7 +476,7 @@ static partial class PickupTests
             await using var s = new Site();
             await s.StartAsync();
             s.Table.Add(1, Empty, End);   // 起点没货：顶升完停在取货这一步
-            s.BeforeService = () => { s.StaleRecords("RMS-1"); return Task.CompletedTask; };
+            s.BeforeService = () => { s.StaleRecords("RMS-1-1"); return Task.CompletedTask; };
             await s.RunUntilAsync(() => s.Job is { Status: JobStatus.ManualRequired });
             var r = await s.CancelOnlyAsync();
             check(r.State == CancelJobState.Rejected && s.Job is { Status: JobStatus.ManualRequired, ClaimedBy: 1 }, $"发取货指令前读的旧记录不再用：取货发过就不能直接取消（{r.State} {r.Reason}）");

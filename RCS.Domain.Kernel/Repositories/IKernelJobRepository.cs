@@ -25,8 +25,8 @@ namespace Kean.Domain.Kernel.Repositories
         void SetCommandTimeout(int seconds);
         /// <summary>启动时要读的作业：没结束的，加上已作废、业务行却还在的（取消做到一半就停机了，要接着取消，不能当新单再派）</summary>
         Task<List<KernelJobModel>> GetActiveJobsAsync(string siteId);
-        /// <summary>sinceUtc 之后结束的充电（充电次数统计用）</summary>
-        Task<List<ChargeEnd>> GetChargeEndsAsync(string siteId, DateTime sinceUtc);
+        /// <summary>已经结束的充电（充电次数统计用）</summary>
+        Task<List<ChargeEnd>> GetChargeEndsAsync(string siteId);
         /// <summary>避让统计加到这一天各路段的行上，没有就建一行</summary>
         Task AddEvasionStatsAsync(string siteId, DateTime day, IReadOnlyList<SegmentDay> rows);
         /// <summary>更新这一天各路段的建议，不在 rows 里的清掉</summary>

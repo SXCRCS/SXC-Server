@@ -23,7 +23,7 @@ namespace Kean.Domain.Kernel.Services
 {
     /// <summary>
     /// 内核审计与告警持久化服务（IKernelAuditSink）：
-    /// 将审计事件写入 kernel_audit（幂等 operation_id），告警写入 vehicle_alarm 并按 WriteSysLog 同步写 T_SYS_LOG。
+    /// 将审计事件写入 kernel_audit，告警写入 vehicle_alarm 并按 WriteSysLog 同步写 T_SYS_LOG。
     /// </summary>
     public sealed class PersistentKernelAuditSink(IBackgroundWorkUnit<IKernelAuditRepository> uow, KernelOptions options) : IKernelAuditSink
     {
@@ -45,29 +45,18 @@ namespace Kean.Domain.Kernel.Services
         public Task ClearAlarmsAsync(int? rmsId, AlarmKind? kind, DateTime utc) =>
             WriteAsync(repo => repo.ClearAlarmsAsync(_site, rmsId, kind?.ToString(), utc));
 
-        public Task WriteAuditAsync(KernelAuditEvent e) => WriteAsync(async repo =>
+        public Task WriteAuditAsync(KernelAuditEvent e) => WriteAsync(repo => repo.InsertAuditAsync(new KernelAuditModel
         {
-            string kind = Trunc(e.GetType().Name, 32);
-            long token = await repo.GetFencingTokenAsync(_site).ConfigureAwait(false);
-            var opId = AuditOperationId(_site, token, e.Seq);
-            if (await repo.AuditExistsForUpdateAsync(_site, opId, kind).ConfigureAwait(false)) return;
-            await repo.InsertAuditAsync(new KernelAuditModel
-            {
-                audit_id = Guid.NewGuid(),
-                site_id = _site,
-                operation_id = opId,
-                user_op_id = null,
-                actor = "kernel",
-                kind = kind,
-                before_json = "{}",
-                after_json = JsonSerializer.Serialize(e, e.GetType()),
-                at_utc = e.Utc,
-            }).ConfigureAwait(false);
-        }, replayable: true);   // 可能与定时归档撞上死锁，自动重放
-
-        /// <summary>审计操作号：SHA-256("audit|场地|写权令牌|审计序号") 的前 16 字节</summary>
-        public static Guid AuditOperationId(string site, long token, long seq) =>
-            new(Sha256($"audit|{site}|{token}|{seq}").AsSpan(0, 16));
+            audit_id = Guid.NewGuid(),
+            site_id = _site,
+            operation_id = Guid.NewGuid(),
+            user_op_id = null,
+            actor = "kernel",
+            kind = Trunc(e.GetType().Name, 32),
+            before_json = "{}",
+            after_json = JsonSerializer.Serialize(e, e.GetType()),
+            at_utc = e.Utc,
+        }), replayable: true);   // 可能与定时归档撞上死锁，自动重放
 
         public Task WriteAlarmAsync(Alarm a) => WriteAsync(async repo =>
         {
@@ -88,8 +77,7 @@ namespace Kean.Domain.Kernel.Services
                 cell_code = a.CellIdx is int cell ? CodeOf?.Invoke(cell) : null,
                 axis = a.Axis?.ToString(),
                 at_utc = a.UtcAt,
-                // 提示类（Info / Debug）是一次性事件，没有“未复位”的说法
-                cleared_at_utc = a.Level is AlarmLevel.Warning or AlarmLevel.Critical ? null : a.UtcAt,
+                cleared_at_utc = CanClear(a) ? null : a.UtcAt,
                 version = 1,
                 updated_at_utc = a.UtcAt,
             }).ConfigureAwait(false);
@@ -108,6 +96,9 @@ namespace Kean.Domain.Kernel.Services
                 UPDATE_TIME = localNow,
             }).ConfigureAwait(false);
         });
+
+        /// <summary>以后会不会有复位：车的警告、严重告警在车恢复正常时复位，场地的只有占用冲突会（见 KernelJournal）；其余是一次性的事，写的时候就算已复位，不然永远显示没复位</summary>
+        private static bool CanClear(Alarm a) => a.Level is AlarmLevel.Warning or AlarmLevel.Critical && (a.RmsId is not null || a.Kind == AlarmKind.InvariantViolated);
 
         private static string Trunc(string s, int n) => s.Length > n ? s[..n] : s;
     }

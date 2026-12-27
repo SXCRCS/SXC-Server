@@ -20,8 +20,6 @@ namespace Kean.Domain.Kernel.Repositories
     {
         /// <summary>这个工作单元里之后每条 SQL 最多跑多少秒</summary>
         void SetCommandTimeout(int seconds);
-        Task<long> GetFencingTokenAsync(string siteId);
-        Task<bool> AuditExistsForUpdateAsync(string siteId, Guid operationId, string kind);
         Task InsertAuditAsync(KernelAuditModel model);
         /// <summary>把 beforeUtc 之前的内核审计迁入历史表，返回迁移条数</summary>
         Task<int> ArchiveAuditAsync(string siteId, DateTime beforeUtc, int batch);

@@ -46,10 +46,10 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<List<KernelJobModel>>(rows.AsUtc());
         }
 
-        public async Task<List<Domain.Kernel.Repositories.ChargeEnd>> GetChargeEndsAsync(string siteId, DateTime sinceUtc)
+        public async Task<List<Domain.Kernel.Repositories.ChargeEnd>> GetChargeEndsAsync(string siteId)
         {
             var rows = await database.From<vehicle_charge>()
-                .Where(c => c.site_id == siteId && c.end_utc != null && c.end_utc >= sinceUtc)
+                .Where(c => c.site_id == siteId && c.end_utc != null)
                 .Select()
                 .ConfigureAwait(false);
             return rows.Select(c => new Domain.Kernel.Repositories.ChargeEnd(c.rms_id, c.end_utc.Value, c.finished, c.end_soc)).ToList();

@@ -523,14 +523,14 @@ namespace Kean.Infrastructure.Interface.Wms
         private async Task<bool> AdvanceAsync(int id, int max, object values) =>
             await database.From<IO_CONTROL>().Where(c => c.CONTROL_ID == id && c.CONTROL_STATUS <= max).Update(values) > 0;
 
-        /// <summary>控制单结束（900 取消 / 999 完成）并归档；已经结束过的不再改，也不重写历史（重写会把取消人盖掉）</summary>
-        private async Task<bool> EndAsync(int id, int status, string cancelledBy = null)
+        /// <summary>控制单结束（900 取消 / 999 完成）并归档；已经结束过的不再改，也不重写历史（重写会把操作人盖掉）。note = 谁取消、谁完成的</summary>
+        private async Task<bool> EndAsync(int id, int status, string note)
         {
             if (!await AdvanceAsync(id, 899, new { CONTROL_STATUS = status, CONTROL_END_TIME = DateTime.Now }))
             {
                 return false;
             }
-            await ArchiveTask(id, cancelledBy);
+            await ArchiveTask(id, note);
             return true;
         }
 
@@ -584,10 +584,10 @@ namespace Kean.Infrastructure.Interface.Wms
 
 
 
-        public async Task<int> DeleteIO(int id, string cancelledBy)
+        public async Task<int> DeleteIO(int id, string note)
         {
             // 还没拆分指令就取消的任务直接走这里删行：先按取消（900）归档，历史里不缺单；已经结束的不再归档
-            await CancelTask(id, cancelledBy);
+            await CancelTask(id, note);
             var res = await database.From<IO_CONTROL>()
                           .Where(c => c.CONTROL_ID == id)
                           .Delete();
@@ -625,12 +625,12 @@ namespace Kean.Infrastructure.Interface.Wms
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.CancelTask 方法
          */
-        public Task<bool> CancelTask(int id, string cancelledBy) => EndAsync(id, 900, cancelledBy);
+        public Task<bool> CancelTask(int id, string note) => EndAsync(id, 900, note);
 
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.CompleteTask 方法
          */
-        public Task<bool> CompleteTask(int id) => EndAsync(id, 999);
+        public Task<bool> CompleteTask(int id, string note) => EndAsync(id, 999, note);
 
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.ApplyTask 方法
@@ -772,46 +772,42 @@ namespace Kean.Infrastructure.Interface.Wms
             int controlId, int taskKind, string barcode, string manageId,
             DateTime? plcScanAtLocal, string plcScanDevice, DateTime? wmsReceivedAtLocal)
         {
-            try
-            {
-                barcode = string.IsNullOrWhiteSpace(barcode) ? null : barcode.Trim();
-                manageId = string.IsNullOrWhiteSpace(manageId) ? null : manageId.Trim();
-                plcScanDevice = string.IsNullOrWhiteSpace(plcScanDevice) ? null : plcScanDevice.Trim();
+            barcode = Cut(barcode, 80);
+            manageId = Cut(manageId, 100);
+            plcScanDevice = Cut(plcScanDevice, 40);
 
-                var trace = await local.From<business_flow_trace>().Where(t => t.control_id == controlId).Single();
-                if (trace == null)
-                {
-                    await local.From<business_flow_trace>()
-                        .Add(new()
-                        {
-                            control_id = controlId,
-                            task_kind = taskKind,
-                            barcode = barcode,
-                            manage_id = manageId,
-                            plc_scan_at_local = plcScanAtLocal,
-                            plc_scan_device = plcScanDevice,
-                            wms_received_at_local = wmsReceivedAtLocal,
-                            created_at_utc = DateTime.UtcNow,
-                            updated_at_utc = DateTime.UtcNow
-                        });
-                }
-                else
-                {
-                    // 没传的字段保留原值
-                    trace.task_kind = taskKind;
-                    trace.barcode = barcode ?? trace.barcode;
-                    trace.manage_id = manageId ?? trace.manage_id;
-                    trace.plc_scan_at_local = plcScanAtLocal ?? trace.plc_scan_at_local;
-                    trace.plc_scan_device = plcScanDevice ?? trace.plc_scan_device;
-                    trace.wms_received_at_local = wmsReceivedAtLocal ?? trace.wms_received_at_local;
-                    trace.updated_at_utc = DateTime.UtcNow;
-                    await local.From<business_flow_trace>().Update(trace);
-                }
-            }
-            catch
+            var trace = await local.From<business_flow_trace>().Where(t => t.control_id == controlId).Single();
+            if (trace == null)
             {
-                // 追溯辅助留痕失败不得阻塞主业务入库/出库建单
+                await local.From<business_flow_trace>()
+                    .Add(new()
+                    {
+                        control_id = controlId,
+                        task_kind = taskKind,
+                        barcode = barcode,
+                        manage_id = manageId,
+                        plc_scan_at_local = plcScanAtLocal,
+                        plc_scan_device = plcScanDevice,
+                        wms_received_at_local = wmsReceivedAtLocal,
+                        created_at_utc = DateTime.UtcNow,
+                        updated_at_utc = DateTime.UtcNow
+                    });
             }
+            else
+            {
+                // 没传的字段保留原值
+                trace.task_kind = taskKind;
+                trace.barcode = barcode ?? trace.barcode;
+                trace.manage_id = manageId ?? trace.manage_id;
+                trace.plc_scan_at_local = plcScanAtLocal ?? trace.plc_scan_at_local;
+                trace.plc_scan_device = plcScanDevice ?? trace.plc_scan_device;
+                trace.wms_received_at_local = wmsReceivedAtLocal ?? trace.wms_received_at_local;
+                trace.updated_at_utc = DateTime.UtcNow;
+                await local.From<business_flow_trace>().Update(trace);
+            }
+
+            // 留痕表的列比控制单窄，超长的截断，不能因此建不了单
+            static string Cut(string text, int max) => string.IsNullOrWhiteSpace(text) ? null : text.Trim() is { } t && t.Length > max ? t[..max] : text.Trim();
         }
 
 
@@ -826,7 +822,7 @@ namespace Kean.Infrastructure.Interface.Wms
         /// 把 IO_CONTROL 当前行记到 IO_CONTROL_HIS。历史表以 CONTROL_ID 为主键：已有就覆盖，所以完成、异常完成先后各归档一次也只留一行。
         /// 开始时间 = 接单时间，结束时间 = 写 900 / 999 的时刻；历史表的时间列是文本，固定写 yyyy-MM-dd HH:mm:ss，日报和业务留痕按它解析
         /// </summary>
-        private async Task<int> ArchiveTask(int id, string cancelledBy = null)
+        private async Task<int> ArchiveTask(int id, string note = null)
         {
             var task = await database.From<IO_CONTROL>().Where(c => c.CONTROL_ID == id).Single();
             if (task == null)
@@ -834,9 +830,9 @@ namespace Kean.Infrastructure.Interface.Wms
                 return 0;
             }
             var remark = task.CONTROL_REMARK;
-            if (!string.IsNullOrEmpty(cancelledBy))
+            if (!string.IsNullOrEmpty(note))
             {
-                remark = (string.IsNullOrWhiteSpace(remark) || remark == "-" ? "" : remark + "；") + "取消人：" + cancelledBy;
+                remark = (string.IsNullOrWhiteSpace(remark) || remark == "-" ? "" : remark + "；") + note;
             }
             await local.From<IO_CONTROL_HIS>().Where(c => c.CONTROL_ID == id).Delete();
             await local.From<IO_CONTROL_HIS>()

@@ -229,7 +229,7 @@ namespace Kean.Domain.Kernel
         /// <summary>重启后全场最多等几拍再开始派车：没上报的车照旧占着自己的格，不拖住别的车；写入 KernelConfig.RecoveryTimeoutTicks，0 = 不等</summary>
         public int RecoveryTimeoutTicks { get; set; } = 2;
 
-        /// <summary>内核历史表（kernel_job_his、move_request_his、outbox_msg_his、kernel_audit_his、device_task_his）保留多少天，超过的每天清一次、永久删除；0 = 不清</summary>
+        /// <summary>所有历史表（见 HistoryTable，含老程序的日志、控制单历史）保留多少天，超过的每天清一次、永久删除；0 = 不清。避让建议要用近 14 天的统计，不要配到 14 以下</summary>
         public int HistoryKeepDays { get; set; } = 90;
 
         /// <summary>连续多少毫秒收不到车的心跳判离线（TCP 适配器用）</summary>

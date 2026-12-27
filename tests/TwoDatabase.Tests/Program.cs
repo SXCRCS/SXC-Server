@@ -93,7 +93,9 @@ try
     }
     foreach (var (table, key) in new[] { ("IO_CONTROL_HIS", "CONTROL_ID"), ("IO_CONTROL_APPLY_HIS", null), ("business_flow_trace", "control_id"), ("business_flow_segment", "control_id, task_id"), ("T_DEVICE_TASK", "TASK_ID"),
         ("T_DEVICE_MAIN", "DEVICE_ID"), ("T_DEVICE_ROUTE", "ROUTE_ID"), ("rms_tasks", "Task_id"), ("rms_tasks_his", "Task_id"), ("rms_instructions", null), ("WCS_CELL", "cell_Id"), ("device_task", null), ("device_task_his", null),
-        ("kernel_job", null), ("kernel_job_his", null), ("move_request", null), ("route", null), ("route_step", null) })
+        ("kernel_job", null), ("kernel_job_his", null), ("move_request", null), ("route", null), ("route_step", null),
+        ("move_request_his", null), ("claim_fence", null), ("lease", null), ("vehicle_intent", null), ("vehicle_occupancy", null), ("vehicle_runtime", null), ("evasion_stat", null), ("vehicle_charge", null), ("vehicle_alarm", null),
+        ("wcs_user_op", null), ("tick_epoch", null), ("T_SYS_LOG", null), ("T_INF_HIS", null), ("T_DEVICE_ERROR", null), ("T_SYS_SECURITY_LOG", null), ("kernel_audit", null), ("kernel_audit_his", null), ("outbox_msg", null), ("outbox_msg_his", null) })
         await CopyAsync(localDb, table, key);
     await SqlAsync($"CREATE UNIQUE INDEX IX_no ON [{localDb}].dbo.rms_tasks (Task_no)");
     await SqlAsync($"EXEC [{localDb}].sys.sp_executesql N'{((string)await SqlAsync($"SELECT definition FROM [{origin.InitialCatalog}].sys.sql_modules WHERE object_id = OBJECT_ID('[{origin.InitialCatalog}].dbo.V_IO_CONTROL_HIS')")).Replace("'", "''")}'");
@@ -107,6 +109,7 @@ try
     _ = new Kean.Infrastructure.Interface.DependencyInjection(services);
     _ = new Kean.Domain.Interface.DependencyInjection(services);
     _ = new Kean.Domain.Device.DependencyInjection(services);
+    _ = new Kean.Domain.Kernel.DependencyInjection(services);
     _ = new Kean.Application.Query.DependencyInjection(services);
     services.AddSingleton(DispatchProxy.Create<IKernelManualPort, Stopped>());
     await using var sp = services.BuildServiceProvider();
@@ -138,7 +141,7 @@ try
     Task<List<T_DEVICE_TASK>> Legs(int id) => InAsync(async s => (await s.GetRequiredService<IDefaultDb>().From<T_DEVICE_TASK>().Where(t => t.TASK_GROUP == id).Select()).OrderBy(t => t.TASK_ORDER).ToList());
     Task<List<rms_tasks>> Cars(int id) => InAsync(async s => (await s.GetRequiredService<IDefaultDb>().From<rms_tasks>().Where(t => t.Relative_task_no == id).Select()).ToList());
     async Task<string> State(int id) => $"控制单 {(await Order(id))?.CONTROL_STATUS}，指令 {string.Join("/", (await Legs(id)).Select(l => l.TASK_STATUS))}，历史 {(await History(id))?.CONTROL_STATUS}，四向车单 {string.Join("/", (await Cars(id)).Select(c => c.status))}";
-    BusinessTask Car(rms_tasks r) => new(r.Task_no, r.Relative_task_no, r.task_kind, r.status, r.Start_cell, r.End_Cell, r.pallet_barcode, r.task_level, r.create_time, 7, "RMS-" + r.Task_no);
+    BusinessTask Car(rms_tasks r) => new(r.Task_no, r.Relative_task_no, r.task_kind, r.status, r.Start_cell, r.End_Cell, r.pallet_barcode, r.task_level, r.create_time, 7, $"RMS-{r.Task_no}-{r.Task_id}", r.remark) { RowId = r.Task_id };
     // 写到某一步就抛错：在临时库的表上临时加一个触发器
     async Task<IAsyncDisposable> BreakAsync(string db, string table, string when)
     {
@@ -186,7 +189,7 @@ try
     async Task<bool> Tell(Func<IWmsClient, Task<bool>> tell) => await WriteAsync(s => tell(s.GetRequiredService<IWmsClient>()));
     var ended = (await History(a)).CONTROL_END_TIME;
     await Task.Delay(1100);
-    Check(!await Tell(w => w.CancelTask(a, "zhang")) && !await Tell(w => w.CompleteTask(a)) && !await Tell(w => w.VehicleCompleteTask(a)) && !await Tell(w => w.VehicleExecuteTask(a)) && !await Tell(w => w.ExecuteTask(a)) && !await Tell(w => w.AcceptTask(a))
+    Check(!await Tell(w => w.CancelTask(a, "zhang")) && !await Tell(w => w.CompleteTask(a, null)) && !await Tell(w => w.VehicleCompleteTask(a)) && !await Tell(w => w.VehicleExecuteTask(a)) && !await Tell(w => w.ExecuteTask(a)) && !await Tell(w => w.AcceptTask(a))
         && (await Order(a)).CONTROL_STATUS == 999 && await History(a) is { CONTROL_STATUS: 999 } h && h.CONTROL_END_TIME == ended && !h.CONTROL_REMARK.Contains("zhang"), "已经完成的控制单：再写什么状态都不动，历史也不重写");
     int f = await AddOrder("F", 7);
     Check(await Tell(w => w.VehicleExecuteTask(f)) && !await Tell(w => w.ExecuteTask(f)) && await Tell(w => w.VehicleCompleteTask(f)) && !await Tell(w => w.VehicleExecuteTask(f)) && await Tell(w => w.CancelTask(f, "li")) && !await Tell(w => w.CancelTask(f, null))
@@ -213,8 +216,8 @@ try
     await Generate(); await Send(); await Take();
     var cCar = Car((await Cars(c1))[0]);
     await using (await BreakAsync(localDb, "rms_tasks", "EXISTS (SELECT 1 FROM deleted) AND NOT EXISTS (SELECT 1 FROM inserted)"))
-        Check(await Fails(() => kernel.CancelledAsync(cCar, "zhao")) && await State(c1) == "控制单 7，指令 Running，历史 ，四向车单 0", $"内核取消写到一半出错：两边都没留下（{await State(c1)}）");
-    await kernel.CancelledAsync(cCar, "zhao");
+        Check(await Fails(() => kernel.CancelledAsync(cCar with { Remark = "取消人：zhao" })) && await State(c1) == "控制单 7，指令 Running，历史 ，四向车单 0", $"内核取消写到一半出错：两边都没留下（{await State(c1)}）");
+    await kernel.CancelledAsync(cCar with { Remark = "取消人：zhao" });
     Check(await State(c1) == "控制单 900，指令 ，历史 900，四向车单 " && (await History(c1)).CONTROL_REMARK.Contains("zhao"), $"内核取消重做：一次收完（{await State(c1)}）");
 
     int d = await AddOrder("D");
@@ -231,7 +234,7 @@ try
     await Generate();
     var cut = await Fails(() => WriteAsync(async s =>
     {
-        await s.GetRequiredService<IWmsClient>().CompleteTask(e);
+        await s.GetRequiredService<IWmsClient>().CompleteTask(e, null);
         await s.GetRequiredService<Kean.Domain.Device.Repositories.IInstructionRepository>().DeleteInstruction((await Legs2(s, e)).Select(l => l.TASK_ID).ToArray());
         short spid = (short)(await s.GetRequiredService<IDefaultDb>().Context.QueryAsync<short>("SELECT @@SPID")).Single();
         await SqlAsync($"KILL {spid}");
@@ -265,7 +268,7 @@ try
         works.Add(() => Do("人工完成", () => RunAsync(new ManualCompleteCommand { Id = -legId, Operator = "x" })));
         works.Add(() => Do("取消整单", () => RunAsync(new ManualDeleteCommand { Id = -legId, Operator = "y" })));
         works.Add(() => Do("回告开始", () => Try(() => kernel.StartedAsync(row))));
-        works.Add(() => Do(i % 2 == 0 ? "放货收尾" : "内核取消", () => Try(() => i % 2 == 0 ? kernel.FinishAsync(row, 7) : kernel.CancelledAsync(row, "z"))));
+        works.Add(() => Do(i % 2 == 0 ? "放货收尾" : "内核取消", () => Try(() => i % 2 == 0 ? kernel.FinishAsync(row, 7) : kernel.CancelledAsync(row))));
     }
     works.Add(() => Finish()); works.Add(() => Finish());
     await Task.WhenAll(works.Select(w => Task.Run(w)));
@@ -297,6 +300,70 @@ try
         Check(waits && await waiting == null && await State(g) == "控制单 7，指令 Ready，历史 ，四向车单 ", $"WMS 锁着这一行：等它放开，两边一起写成（{await State(g)}）");
     }
 
+    // ---------- 写到一半撞上死锁：整件事都不留下，不会只留后半截（R6-01） ----------
+    int dl = await AddOrder("DL");
+    await Generate(); await Send(); await Take();
+    var dlCar = Car((await Cars(dl))[0]);
+    await using (var other = new SqlConnection(To(localDb)))
+    {
+        await other.OpenAsync();
+        async Task Run(string sql, SqlTransaction t) { await using var c = new SqlCommand(sql, other, t); await c.ExecuteNonQueryAsync(); }
+        await Run("SET DEADLOCK_PRIORITY HIGH", null);
+        await using var tx = (SqlTransaction)await other.BeginTransactionAsync();
+        await Run("SELECT TOP 1 1 FROM dbo.IO_CONTROL_HIS WITH (TABLOCKX, HOLDLOCK)", tx);
+        var cancelling = Task.Run(() => Fails(() => kernel.CancelledAsync(dlCar)));
+        await Task.Delay(700);   // 它已经改了控制单，在等历史表
+        await Run($"UPDATE [{wmsDb}].dbo.IO_CONTROL SET CONTROL_BATCH = 'x' WHERE CONTROL_ID = {dl}", tx);
+        await tx.RollbackAsync();
+        Check(await cancelling && await State(dl) == "控制单 7，指令 Running，历史 ，四向车单 0", $"内核取消写到一半被选为死锁牺牲者：两边都没留下（{await State(dl)}）");
+    }
+    await kernel.CancelledAsync(dlCar);
+    Check(await State(dl) == "控制单 900，指令 ，历史 900，四向车单 ", $"再做一遍就收完（{await State(dl)}）");
+    int sg = await AddOrder("SG");
+    await Generate();
+    int sgLeg = (await Legs(sg))[0].TASK_ID;
+    await using (await BreakAsync(localDb, "business_flow_segment", "1 = 1"))
+        Check(await RunAsync(new ManualDeleteCommand { Id = -sgLeg, Operator = "w" }) != null && await State(sg) == "控制单 7，指令 Ready，历史 ，四向车单 ", $"留痕写不进：整件事不做，说明原因，不吞掉（{await State(sg)}）");
+
+    await HistoryChecks.MapAsync(sp, Check, AddOrder, async () => { await Generate(); await Send(); await Take(); }, async id => (await Cars(id))[0], async id => (await Legs(id))[0].TASK_ID, id => RunAsync(new ManualDeleteCommand { Id = -id, Operator = "map" }));
+
+    int mc = await AddOrder("MC");
+    await Generate(); await Send(); await Take();
+    await RunAsync(new ManualCompleteCommand { Id = -(await Legs(mc))[0].TASK_ID, Operator = "sun" });
+    Check((await History(mc)).CONTROL_REMARK == "完成人：sun", $"人工完成整单：控制单历史里有完成人（{(await History(mc)).CONTROL_REMARK}）");
+    int mx = await AddOrder("MX");
+    await Generate(); await Send(); await Take();
+    await RunAsync(new ManualDeleteCommand { Id = -(await Legs(mx))[0].TASK_ID, Operator = "li" });
+    var mxCar = Car((await Cars(mx))[0]);
+    await kernel.CancelledAsync(mxCar);
+    var vehicleHis = await InAsync(async s => (await s.GetRequiredService<IDefaultDb>().From<rms_tasks_his>().Select()).ToList());
+    Check(vehicleHis.Single(h => h.Relative_task_no == mx) is { status: 900, remark: "取消人：li" }, "取消整单：四向车任务历史里也有取消人");
+    // 同一个任务号用两次：第二张单的开始时间、留痕里的作业号都是自己的
+    var again = new List<(DateTime? Start, string Job, string Kept)>();
+    for (int turn = 0; turn < 2; turn++)
+    {
+        int id = await AddOrder("RE" + turn);
+        await Generate(); await Send(); await Take();
+        var one = (await Cars(id))[0];
+        long rowId = one.Task_id; int legId = (await Legs(id))[0].TASK_ID; string job = Kean.Domain.Kernel.Legacy.BusinessBridge.JobIdOf(Car(one) with { TaskNo = 7777 });
+        await WriteAsync(async s =>
+        {
+            var db = s.GetRequiredService<IDefaultDb>();
+            await db.From<rms_tasks>().Where(t => t.Task_id == rowId).Update(new { Task_no = 7777L, job_id = job, Rms_Id = 7, remark = "{\"code\":\"lane.blocked\"}" });
+            await db.From<T_DEVICE_TASK>().Where(t => t.TASK_ID == legId).Update(new { TASK_NUMBER = 7777 });
+            var at = DateTime.UtcNow.AddHours(turn - 5);
+            await db.From<device_task_his>().Add(new() { task_id = 7000 + turn, site_id = "SXC", rms_id = 7, route_id = "R", kind = "Straight", state = "Completed", wire_command_id = "W", command_payload_json = "{}", payload_hash = [1], job_id = job, created_at_utc = at, updated_at_utc = at });
+            return 0;
+        });
+        await kernel.FinishAsync(Car((await Cars(id))[0]), 7);
+        await Finish();
+        var h2 = (await InAsync(async s => (await s.GetRequiredService<IDefaultDb>().From<rms_tasks_his>().Select()).ToList())).Single(h => h.Task_id == rowId);
+        var kept = (await InAsync(async s => (await s.GetRequiredService<IDefaultDb>().From<business_flow_segment>().Select()).ToList())).Single(x => x.control_id == id);
+        again.Add((h2.start_time, h2.job_id == job && h2.remark == "-" ? "对" : "错", kept.job_id == job ? "对" : "错"));
+    }
+    Check(again.All(x => x is { Job: "对", Kept: "对" }) && (again[1].Start - again[0].Start)?.TotalHours is > 0.9 and < 1.1, $"任务号用两次：开始时间、留痕的作业号都是自己的，不带走上一张的（{string.Join("、", again)}）");
+
+
     // ---------- 申请、建单留痕、页面查询 ----------
     await WriteAsync(async s =>
     {
@@ -324,6 +391,9 @@ try
         Check(flow.Items.Count > 0, $"业务任务流：两个库拼起来（{flow.Items.Count} 张）");
         return 0;
     });
+
+    // ---------- 按保留天数清理 ----------
+    await HistoryChecks.CleanAsync(sp, Check, AddOrder, table => BreakAsync(localDb, table, "EXISTS (SELECT 1 FROM deleted)"));
 }
 catch (Exception ex) { failed++; Console.WriteLine($"未通过，中途出错：{ex.GetBaseException().Message}\n{string.Join("\n", ex.StackTrace!.Split((char)10).Where(l => l.Contains("Program.cs")).Take(3))}"); }
 finally

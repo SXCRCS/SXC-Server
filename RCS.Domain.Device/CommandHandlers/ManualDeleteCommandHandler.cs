@@ -93,10 +93,11 @@ namespace Kean.Domain.Device.CommandHandlers
                             cancellationToken: cancellationToken);
                         return;
                     }
+                    var note = string.IsNullOrEmpty(command.Operator) ? null : "取消人：" + command.Operator;
                     foreach (var task in tasks)
                     {
                         // 标 900 由内核作废作业（还没派车的也要标，否则指令删了车还会去做），再清车锁
-                        if (!await VehicleOrderManual.EndAsync(rMSTaskRepository, cellCommonRepository, logger, task, false))
+                        if (!await VehicleOrderManual.EndAsync(rMSTaskRepository, cellCommonRepository, logger, task, false, note))
                         {
                             await commandBus.Notify(nameof(command.Id), ErrorEnum.指令取消被拒, $"控制单 {instruction.Task} 的四向车任务 {task.Task_no} 刚刚已经结束，请刷新后再看",
                                 cancellationToken: cancellationToken);
@@ -106,7 +107,7 @@ namespace Kean.Domain.Device.CommandHandlers
                     await InstructionSteps.EndGroupAsync(instructionRepository, deviceRepository, group);
                     if (instruction.Task > 0)
                     {
-                        await interfaceService.SyncOutput("WMS", "Cancel", instruction.Task.ToString(), command.Operator, null);
+                        await interfaceService.SyncOutput("WMS", "Cancel", instruction.Task.ToString(), note, null);
                     }
                     foreach (var item in group)
                     {

@@ -11,8 +11,8 @@ namespace Kean.Domain.Kernel.Legacy;
 
 /// <summary>
 /// 业务桥接：rms_tasks ⇄ 内核作业库。独立循环（Kernel:Bridge:TickMs），不在内核 Pump 线程上，业务库读写不拖慢内核；所有写入可重复执行，失败只告警、下一轮重试。
-/// ① 入池：status = 0、job_id 空、task_kind ∈ {0,1,2,3} → 格码换全局格 → JobRecord（作业号 RMS-{Task_no}，优先级 = task_level，下单时间 = create_time）→ 作业库 Add → 条件回写 job_id；
-/// 作业号由 Task_no 决定，Add 成功、回写失败的下一轮直接补回写（幂等，重启不重复入池；补上之前作业可能已派出，按“业务行还在”处理，不作废、不写进度）。task_kind 5 / 97～100 不进内核、指定车任务不入池，只告警。
+/// ① 入池：status = 0、job_id 空、task_kind ∈ {0,1,2,3} → 格码换全局格 → JobRecord（作业号 RMS-{Task_no}-{Task_id}，优先级 = task_level，下单时间 = create_time）→ 作业库 Add → 条件回写 job_id；
+/// 作业号由业务行决定，Add 成功、回写失败的下一轮直接补回写（幂等，重启不重复入池；补上之前作业可能已派出，按“业务行还在”处理，不作废、不写进度）。task_kind 5 / 97～100 不进内核、指定车任务不入池，只告警。
 /// ② 进度回写（按作业状态推出、不一致才写）：认领 → 1 + 车号；段 1 到起点 → 2；取货确认写成后 → 3；段 2 到终点 → 4；回池 → 0、清车号。
 /// ③ 取放：段完成后经网关原地服务顶升 / 放下；做没做完只认本次认领那条指令的结果（任务号一致、taskResult = 0、托板到位），
 /// 重启后先查指令台账，没有完成记录就转人工，不按车上有没有货推断；
@@ -27,7 +27,7 @@ namespace Kean.Domain.Kernel.Legacy;
 /// </summary>
 public sealed class BusinessBridge
 {
-    /// <summary>业务作业号前缀（内核作业号 = 前缀 + rms_tasks.Task_no）</summary>
+    /// <summary>业务作业号前缀，见 JobIdOf</summary>
     public const string JobPrefix = "RMS-";
 
     private readonly SiteMap _map;
@@ -56,7 +56,6 @@ public sealed class BusinessBridge
     private readonly Dictionary<string, TaskWait> _notAt = new(StringComparer.Ordinal);   // 该发取放货指令、车却不在起点 / 终点的作业 → 任务上的提示，每拍重算
     private readonly Dictionary<long, StartReport> _starts = new();               // 业务任务号 → 回告 WMS“开始执行”到哪了（本进程去重；跨重启由仓储 start_time 条件写入去重）
     private readonly Dictionary<string, string> _failed = new(StringComparer.Ordinal);   // 已写给 WMS 的待人工原因（作业号 → 原因），变了才再写
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _cancelledBy = new(StringComparer.Ordinal);   // 人工取消的作业 → 取消人，结束业务单时写进控制单历史
     private readonly Dictionary<string, DateTime> _warned = new(StringComparer.Ordinal);
     private readonly List<string> _events = new();
     private readonly Func<int, bool, Task>? _onGoodsChanged;
@@ -86,16 +85,10 @@ public sealed class BusinessBridge
         }, ex => Warn("again", $"等库以后接着做时出错（下一轮重试）：{ex.GetBaseException().Message}"));
     }
 
-    /// <summary>记下作业的取消人；null = 取消没成，清掉</summary>
-    public void NoteCancelledBy(string jobId, string? cancelledBy)
+    /// <summary>人点了取消：先把业务行写成 900、记上取消人，之后再收车、作废作业，中途重启也会接着取消。job_id 还没写上的，按任务号找。返回没写成的原因，null = 写成了，或没有业务行（充电、移位作业）</summary>
+    public async Task<string?> MarkCancelledAsync(string jobId, string cancelledBy)
     {
-        if (cancelledBy is null) _cancelledBy.TryRemove(jobId, out _);
-        else _cancelledBy[jobId] = cancelledBy;
-    }
-
-    /// <summary>人点了取消：先把业务行写成 900，之后再收车、作废作业，中途重启也会接着取消。job_id 还没写上的，按任务号找。返回没写成的原因，null = 写成了，或没有业务行（充电、移位作业）</summary>
-    public async Task<string?> MarkCancelledAsync(string jobId)
-    {
+        string note = BusinessTask.CancelNote + cancelledBy;
         if (!jobId.StartsWith(JobPrefix, StringComparison.Ordinal)) return null;
         try
         {
@@ -107,7 +100,7 @@ public sealed class BusinessBridge
                 {
                     if (!_scanned) return "刚启动，业务表还没读到，没有取消，请过一会儿再点";
                     if (RowOf(jobId) is not { Status: < 600 } r) return null;   // 业务行没了，或已写成取消
-                    if (await WriteAsync(jobId, "取消标记", () => SaveProgressAsync(r.TaskNo, 900, r.RmsId), keep: true).ConfigureAwait(false)) { Remember(r with { Status = 900 }); return null; }
+                    if (await WriteAsync(jobId, "取消标记", () => SaveProgressAsync(r.TaskNo, 900, r.RmsId, note), keep: true).ConfigureAwait(false)) { Remember(r with { Status = 900, Remark = note }); return null; }
                     writing = PendingOf(r);
                 }
                 finally { _gate.Release(); }
@@ -121,8 +114,8 @@ public sealed class BusinessBridge
         }
     }
 
-    /// <summary>作业号 ↔ Task_no</summary>
-    public static string JobIdOf(long taskNo) => JobPrefix + taskNo;
+    /// <summary>业务单的作业号：RMS-任务号-主键。任务号会循环使用，带上主键才不会和以前的单同号，两张单的历史也就不会混在一起</summary>
+    public static string JobIdOf(BusinessTask r) => $"{JobPrefix}{r.TaskNo}-{r.RowId}";
 
     /// <summary>最近的桥接事件（诊断 / 验收用，最多保留 2000 条）</summary>
     public IReadOnlyList<string> Events { get { lock (_events) return _events.ToList(); } }
@@ -210,7 +203,7 @@ public sealed class BusinessBridge
     private async Task AgainAsync(string order)
     {
         if (_coordinator.Stopping) return;
-        if (long.TryParse(order.AsSpan(JobPrefix.Length), out long taskNo) && _rows.TryGetValue(taskNo, out var r)) await RowAsync(r).ConfigureAwait(false);
+        if (RowOf(order) is { } r) await RowAsync(r).ConfigureAwait(false);
         if (_jobs.Get(order) is { } j && !_jobs.IsSaving(order)) await FollowOneAsync(j, VehicleNow()).ConfigureAwait(false);
         _coordinator.ForgetTasks(order);
     }
@@ -225,7 +218,7 @@ public sealed class BusinessBridge
 
     /// <summary>这张单在等的那件事：正在写的一步，或正在回告的“开始执行”；写不成的会抛错。不能拿着锁等</summary>
     private Task PendingOf(BusinessTask r) =>
-        _writes.TryGetValue(r.JobId ?? JobIdOf(r.TaskNo), out var w) && w.Now is { } now ? now.Task
+        _writes.TryGetValue(r.JobId ?? JobIdOf(r), out var w) && w.Now is { } now ? now.Task
             : _starts.TryGetValue(r.TaskNo, out var s) && s.Task is { } report ? Task.WhenAny(report) : Task.CompletedTask;
 
     /// <summary>停机：等在写的都有结果，不另设时限（SQL 有自己的限时），返回没写成的单。人工处理写完一步会接着写下一步，所以等到没有新的为止</summary>
@@ -239,7 +232,7 @@ public sealed class BusinessBridge
             try
             {
                 left = [.. _writes.Where(x => x.Value.Now is not null).Select(x => ($"{x.Key} 的“{x.Value.Now!.Value.Step}”", x.Value.Now!.Value.Task)),
-                    .. _starts.Where(x => x.Value.Task is not null).Select(x => ($"{JobIdOf(x.Key)} 的“开始执行”", x.Value.Task!))];
+                    .. _starts.Where(x => x.Value.Task is not null).Select(x => ($"{JobPrefix}{x.Key} 的“开始执行”", x.Value.Task!))];
             }
             finally { _gate.Release(); }
             left.RemoveAll(x => !seen.Add(x.Write));
@@ -344,12 +337,12 @@ public sealed class BusinessBridge
         foreach (var r in _rows.Values.ToList())
         {
             await RowAsync(r).ConfigureAwait(false);
-            _coordinator.ForgetTasks(r.JobId ?? JobIdOf(r.TaskNo));
+            _coordinator.ForgetTasks(r.JobId ?? JobIdOf(r));
         }
     }
 
     /// <summary>处理一行：已入池的看取消、改车、改终点；没入池的建作业，再回写 job_id</summary>
-    private Task RowAsync(BusinessTask r) => OrderAsync(r.JobId ?? JobIdOf(r.TaskNo), $"row:{r.TaskNo}", $"rms_tasks {r.TaskNo} 处理失败（下一轮重试）", async () =>
+    private Task RowAsync(BusinessTask r) => OrderAsync(r.JobId ?? JobIdOf(r), $"row:{r.TaskNo}", $"rms_tasks {r.TaskNo} 处理失败（下一轮重试）", async () =>
     {
         if (r.JobId is not null) { if (!await EndPendingAsync(r).ConfigureAwait(false)) await BoundRowAsync(r).ConfigureAwait(false); }
         else if (await PrepareIntakeAsync(r).ConfigureAwait(false) is { } jobId) await BindAsync(r, jobId).ConfigureAwait(false);
@@ -434,6 +427,7 @@ public sealed class BusinessBridge
         var changed = new List<(BusinessTask Row, string Remark)>();
         foreach (var r in _rows.Values.Where(r => r.JobId != null))
         {
+            if (r.Ended && r.Remark is { Length: > 1 } note && note[0] != '{') continue;   // 备注里是谁取消、谁完成的，要带进历史，不盖掉
             string want = _notAt.TryGetValue(r.JobId!, out var w) || waits.TryGetValue(r.JobId!, out w) ? RemarkOf(w) : "-";
             if (want != r.Remark && (want != "-" || r.Remark?.StartsWith('{') == true)) changed.Add((r, want));
         }
@@ -505,22 +499,14 @@ public sealed class BusinessBridge
     /// <summary>校验未入池行并在作业库建作业，返回待批量回写 rms_tasks.job_id 的作业号（不合格返回 null）；作业已建、上次没绑上的直接补绑</summary>
     private async Task<string?> PrepareIntakeAsync(BusinessTask r)
     {
-        string jobId = JobIdOf(r.TaskNo);
-        // 作业已建但 job_id 没写上：不再看业务状态，先补绑（期间作业可能已派出，业务也可能已取消 / 改车，绑上后按已入池的行处理）
-        bool open = _jobs.Get(jobId) is { Status: not (JobStatus.Completed or JobStatus.Cancelled) }, same = SameOrder(jobId, r);
-        if (open && same) return jobId;
+        string jobId = JobIdOf(r);
+        // 作业已建但 job_id 没写上：不再看业务状态，先补绑（期间作业可能已派出、已结束，业务也可能已取消 / 改车，绑上后按已入池的行处理）
+        if (_jobs.Get(jobId) is not null) return jobId;
         if (r.Ended)   // 还没入池就取消或人工完成：没有作业要收，直接删行
         {
-            string? by = _cancelledBy.GetValueOrDefault(jobId);
-            if (!await WriteAsync(jobId, "取消", () => _repo.CancelledAsync(r, by)).ConfigureAwait(false)) return null;
-            NoteCancelledBy(jobId, null);
+            if (!await WriteAsync(jobId, "取消", () => _repo.CancelledAsync(r)).ConfigureAwait(false)) return null;
             Forget(r);
             Event($"取消 rms_tasks {r.TaskNo}：还没入池，业务行已删除");
-            return null;
-        }
-        if (open)   // 任务号会循环使用：同号的上一张单还没结束（业务行已删），不能绑到它上面，不然会按旧的起终点走
-        {
-            Warn($"same:{r.TaskNo}", $"rms_tasks {r.TaskNo} 先不入内核：同号的上一张单 {jobId} 还没结束，请先处理它，结束后这张单自动入内核");
             return null;
         }
         if (r.TaskKind is not (0 or 1 or 2 or 3))
@@ -534,7 +520,7 @@ public sealed class BusinessBridge
             if (r.Status == 1 && r.RmsId != 0)
                 Warn($"fixed:{r.TaskNo}", $"rms_tasks {r.TaskNo} 是指定车任务（车 {r.RmsId}），Active 下不入内核，请人工处理或改为普通任务");
             else if (r.Status < 600)
-                Warn($"legacy:{r.TaskNo}", $"rms_tasks {r.TaskNo} 状态 {r.Status} 且未入内核（Active 前旧调度已开始的任务），内核不接管，请人工处理");
+                Warn($"legacy:{r.TaskNo}", $"rms_tasks {r.TaskNo} 状态 {r.Status}，但没有内核作业（换过地图，或启用内核前就开始的），内核不接管：请核对货物，在设备指令页完成或取消整单");
             return null;
         }
         if (!TryCells(r, out int from, out int to))
@@ -542,13 +528,8 @@ public sealed class BusinessBridge
             Warn($"cell:{r.TaskNo}", $"rms_tasks {r.TaskNo} 起点 {r.StartCell} 或终点 {r.EndCell} 不在已发布地图上，不入内核");
             return null;
         }
-        // 任务号会循环使用：同号的旧作业已结束，下单时间对不上就是新单，重建作业；对得上的是同一单（没绑上就结束了），补绑后按已结束处理
-        return same || await AddJobAsync(NewJob(jobId, r, from, to)).ConfigureAwait(false) ? jobId : null;
+        return await AddJobAsync(NewJob(jobId, r, from, to)).ConfigureAwait(false) ? jobId : null;
     }
-
-    /// <summary>内核里这个号的作业是不是这张业务单建的：下单时间（作业库只存到毫秒）和起点都一样。业务单没写下单时间的，作业还没结束就算是</summary>
-    private bool SameOrder(string jobId, BusinessTask r) => _jobs.Get(jobId) is { } j && (OrderTimeOf(r) is not { } at ? !JobRules.IsFinished(j.Status)
-        : Math.Abs((at - j.OrderTimeUtc).TotalMilliseconds) <= 1 && _codes.TryGetCell(r.StartCell ?? "", out int from) && from == j.Pickup.CellIdx);
 
     /// <summary>业务单的下单时间，按本地时间转 UTC</summary>
     private static DateTime? OrderTimeOf(BusinessTask r) =>
@@ -588,9 +569,7 @@ public sealed class BusinessBridge
             if (j is null || j.Status == JobStatus.Cancelled)
             {
                 if (!StopStart(r)) return;   // 正在回告“开始执行”：两边各锁着业务行、控制单互相等，等它完了下一轮再取消
-                string? by = _cancelledBy.GetValueOrDefault(r.JobId!);
-                if (!await WriteAsync(r.JobId!, "取消", () => _repo.CancelledAsync(r, by)).ConfigureAwait(false)) return;
-                NoteCancelledBy(r.JobId!, null);
+                if (!await WriteAsync(r.JobId!, "取消", () => _repo.CancelledAsync(r)).ConfigureAwait(false)) return;
                 Forget(r);
                 Event($"{(r.Status == 901 ? "人工完成" : "取消")} {r.JobId}：作业已作废，业务行已删除");
             }
@@ -693,9 +672,9 @@ public sealed class BusinessBridge
     }
 
     /// <summary>写业务行的进度和车号；没改到就抛错，内存里不当成已写，下一轮扫描读到新的状态再定</summary>
-    private async Task SaveProgressAsync(long taskNo, int status, int rms)
+    private async Task SaveProgressAsync(long taskNo, int status, int rms, string? remark = null)
     {
-        if (!await _repo.UpdateProgressAsync(taskNo, status, rms).ConfigureAwait(false)) throw new InvalidOperationException("业务行已删除，或刚被取消、人工完成");
+        if (!await _repo.UpdateProgressAsync(taskNo, status, rms, remark).ConfigureAwait(false)) throw new InvalidOperationException("业务行已删除，或刚被取消、人工完成");
     }
 
     /// <summary>变化的进度回写 rms_tasks；已回池（New）的作业把业务行的状态和车号清回 0。arrived = 车已到位</summary>
@@ -1026,7 +1005,7 @@ public sealed class BusinessBridge
     /// <summary>作业的业务行是否还在：已绑定的，或作业已建但 job_id 还没写上的（回写失败 / 没更新到，等下一轮补绑）。只有都不是才算“业务行已删除”</summary>
     private bool HasRow(string jobId) => RowOf(jobId) is not null;
     private BusinessTask? RowOf(string jobId) => _byJob.TryGetValue(jobId, out var bound) ? bound
-        : long.TryParse(jobId.AsSpan(JobPrefix.Length), out long taskNo) && _rows.TryGetValue(taskNo, out var r) && r.JobId is null && SameOrder(jobId, r) ? r : null;
+        : jobId.Split('-') is [_, var no, _] && long.TryParse(no, out long taskNo) && _rows.TryGetValue(taskNo, out var r) && r.JobId is null && JobIdOf(r) == jobId ? r : null;
 
     private void Remember(BusinessTask r)
     {

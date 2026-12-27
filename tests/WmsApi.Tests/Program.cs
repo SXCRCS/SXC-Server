@@ -237,7 +237,7 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
             if (legs[i].Car && sent && legs[i].State != InstructionState.Completed) rms[5001 + i] = new RMSTasks { Task_no = 5001 + i, Rms_Id = vehicle };
         }
     }
-    bool Ended() => instructions.Count == 0 && rejected.Count == 0 && log.SequenceEqual([$"WMS.Cancel {Order}"]) && operatorName == "admin";
+    bool Ended() => instructions.Count == 0 && rejected.Count == 0 && log.SequenceEqual([$"WMS.Cancel {Order}"]) && operatorName == "取消人：admin";
     const InstructionState Created = InstructionState.Created, Ready = InstructionState.Ready, Sent = InstructionState.Sent, Finished = InstructionState.Completed;
 
     Group(0, (false, Ready), (true, Created));

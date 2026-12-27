@@ -340,7 +340,7 @@ internal sealed partial class VehicleExecutor
         var finish = Task.Run(async () => {
             if (g == null) return new LiftStepResult(true);
             var r = lr.Unsent || !write ? new LiftStepResult(true) : await lift.ExitDoneAsync(lr.LiftId, _h.ShutdownToken).ConfigureAwait(false);
-            if (r.Ok) await log.FinishAsync(g).ConfigureAwait(false);
+            if (r.Ok) await log.FinishAsync(g, lr.Out).ConfigureAwait(false);
             return r;
         });
         _h.PostWhenDone(RmsId, finish, () => {

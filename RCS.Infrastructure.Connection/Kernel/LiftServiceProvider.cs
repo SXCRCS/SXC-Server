@@ -186,12 +186,16 @@ namespace Kean.Infrastructure.Connection.Kernel
             }, cancellationToken: ct).ConfigureAwait(false);
         }
 
-        public async Task FinishAsync(LiftTaskGroup group, CancellationToken ct = default)
+        public async Task FinishAsync(LiftTaskGroup group, bool exited, CancellationToken ct = default)
         {
             await instructions.Execute(async repo =>
             {
-                var rows = (await repo.GetInstructions((nameof(Instruction.Task), group.Group)).ConfigureAwait(false)).Select(i => i.Id).ToArray();
-                await repo.DeleteInstruction(rows).ConfigureAwait(false);
+                var rows = (await repo.GetInstructions((nameof(Instruction.Task), group.Group)).ConfigureAwait(false)).ToList();
+                if (exited && rows.FirstOrDefault(i => i.Index == (int)LiftStep.Exit) is { } exit)   // 删的时候留痕按现在的状态记
+                {
+                    await repo.UpdateState(exit.Id, InstructionState.Completed, [exit.State]).ConfigureAwait(false);
+                }
+                await repo.DeleteInstruction([.. rows.Select(i => i.Id)]).ConfigureAwait(false);
             }, cancellationToken: ct).ConfigureAwait(false);
             logger.LogInformation(DomainParameter.LogEventId, "换层指令组 {Group} 完成，已删除。", group.Group);
         }

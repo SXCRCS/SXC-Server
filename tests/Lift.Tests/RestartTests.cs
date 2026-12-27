@@ -29,6 +29,7 @@ static class RestartTests
             await w.SubmitAsync();
             check(await w.Until(() => w.Arrived), "重启对照：不重启，换层做完" + w.Why());
             check(w.Plc.Text == "取车1,写5,送车2,写6", $"重启对照：PLC 命令顺序正确（{w.Plc.Text}）");
+            check(w.Repo.LastDeleted == "Completed/Completed/Completed/Completed", $"换层做完：留痕里四步都是完成（{w.Repo.LastDeleted}）");
         }
 
         // 换层途中每条指令写库都先失败一次（一半其实写进去了）：重试后做完，不停在轿厢里
@@ -618,6 +619,8 @@ static class RestartTests
     {
         private int _id;
         public readonly List<Row> Rows = [];
+        /// <summary>最近删的那组，删时各步的状态（留痕按它记）</summary>
+        public string LastDeleted = "";
         public sealed class Row : Instruction { public string Error = ""; }
 
         private IInstructionRepository Open()
@@ -676,7 +679,11 @@ static class RestartTests
                             return Task.FromResult(true);
                         }
                     case nameof(IInstructionRepository.DeleteInstruction):
-                        lock (Owner.Rows) Owner.Rows.RemoveAll(r => ((int[])a![0]!).Contains(r.Id));
+                        lock (Owner.Rows)
+                        {
+                            Owner.LastDeleted = string.Join("/", Owner.Rows.Where(r => ((int[])a![0]!).Contains(r.Id)).OrderBy(r => r.Index).Select(r => r.State));
+                            Owner.Rows.RemoveAll(r => ((int[])a![0]!).Contains(r.Id));
+                        }
                         return Task.CompletedTask;
                     default:
                         throw new NotSupportedException(m.Name);

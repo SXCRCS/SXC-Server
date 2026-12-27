@@ -97,6 +97,7 @@ internal sealed class RecoveryService(RuntimeContext ctx, LeaseService leases, V
         _state.RunState = SiteRunState.Recovering;
         RecoveryStartTick = null;
         _state.ChangeVersion++;
+        _journal.ClearSite(AlarmKind.InvariantViolated);   // 上次运行留下的到此为止，还有冲突的会重新报
         _journal.Raise(AlarmLevel.Warning, AlarmKind.KernelRecovery, null,
             $"重启重建：载入 {_vehicles.Count} 台车（带 Route {_vehicles.Values.Count(x => x.Route != null)} 台，" +
             $"带残余 {_vehicles.Values.Count(x => x.Residual != null)} 台，收尾中 {_vehicles.Values.Count(x => x.IsClosing)} 台，带附加冻结格 {_vehicles.Values.Count(x => x.ExtraCells.Count > 0)} 台）、" +

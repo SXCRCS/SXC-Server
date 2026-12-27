@@ -127,7 +127,7 @@ namespace Kean.Presentation.Rest
                     options.RecurringJobs.Add<Jobs.InstructionCompleteJob>();
                     // 已结束的四向车设备任务迁入 device_task_his
                     options.RecurringJobs.Add<Jobs.DeviceTaskArchiveJob>();
-                    // 超过保留天数的内核历史每天清一次
+                    // 超过保留天数的历史每天清一次
                     options.RecurringJobs.Add<Jobs.KernelHistoryCleanupJob>();
                     ////////ok
                     ////options.RecurringJobs.Add<Jobs.AutoEmptyApplyTaskJob>();

@@ -157,7 +157,7 @@ namespace Kean.Domain.Interface.RemoteClients
 
 
 
-        Task<int> DeleteIO(int id, string cancelledBy);
+        Task<int> DeleteIO(int id, string note);
 
         /// <summary>
         /// 四向车执行
@@ -189,16 +189,17 @@ namespace Kean.Domain.Interface.RemoteClients
         /// 取消任务
         /// </summary>
         /// <param name="id">任务号</param>
-        /// <param name="cancelledBy">取消人，记入历史表备注；空 = 不记</param>
+        /// <param name="note">谁取消的，记入历史表备注；空 = 不记</param>
         /// <returns>改到没有：已经结束（900 起）的不再改，也不重写历史</returns>
-        Task<bool> CancelTask(int id, string cancelledBy);
+        Task<bool> CancelTask(int id, string note);
 
         /// <summary>
         /// 完成任务
         /// </summary>
         /// <param name="id">任务号</param>
+        /// <param name="note">人工完成时是谁完成的，记入历史表备注；空 = 自动完成</param>
         /// <returns>同取消</returns>
-        Task<bool> CompleteTask(int id);
+        Task<bool> CompleteTask(int id, string note);
 
         /// <summary>
         /// 申请任务：写 IO_CONTROL_APPLY，同时记一条到 IO_CONTROL_APPLY_HIS

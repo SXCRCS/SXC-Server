@@ -61,20 +61,28 @@ namespace Kean.Infrastructure.Database
         public Task<IEnumerable<TRow>> QueryAsync<TRow>(string sql, object param = null) =>
             QueryAsync<TRow>(sql, param, Transaction);
 
+        /// <summary>
+        /// 执行用的事务。事务被数据库撤销以后（如被选为死锁牺牲者），接着执行的 SQL 不属于任何事务，会写一条生效一条：
+        /// 前面的错误就算被谁接住了，也不许再往下写，整件事一起失败
+        /// </summary>
+        private IDbTransaction Live(IDbTransaction transaction) => (transaction ?? Transaction) is { Connection: null }
+            ? throw new InvalidOperationException("前面的步骤出错，事务已被数据库撤销，不能接着写。")
+            : transaction ?? Transaction;
+
         internal Task<int> ExecuteAsync(string sql, object param = null, IDbTransaction transaction = null) =>
-            Connection.ExecuteAsync(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
+            Connection.ExecuteAsync(sql, NormalizeParam(param), Live(transaction), CommandTimeout);
 
         internal Task<object> ExecuteScalarAsync(string sql, object param = null, IDbTransaction transaction = null) =>
-            Connection.ExecuteScalarAsync(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
+            Connection.ExecuteScalarAsync(sql, NormalizeParam(param), Live(transaction), CommandTimeout);
 
         internal Task<TResult> ExecuteScalarAsync<TResult>(string sql, object param = null, IDbTransaction transaction = null) =>
-            Connection.ExecuteScalarAsync<TResult>(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
+            Connection.ExecuteScalarAsync<TResult>(sql, NormalizeParam(param), Live(transaction), CommandTimeout);
 
         internal Task<IEnumerable<TRow>> QueryAsync<TRow>(string sql, object param = null, IDbTransaction transaction = null) =>
-            Connection.QueryAsync<TRow>(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
+            Connection.QueryAsync<TRow>(sql, NormalizeParam(param), Live(transaction), CommandTimeout);
 
         internal Task<IEnumerable<dynamic>> QueryAsync(string sql, object param = null, IDbTransaction transaction = null) =>
-            Connection.QueryAsync<dynamic>(sql, NormalizeParam(param), transaction ?? Transaction, CommandTimeout);
+            Connection.QueryAsync<dynamic>(sql, NormalizeParam(param), Live(transaction), CommandTimeout);
 
         private static object NormalizeParam(object param)
         {

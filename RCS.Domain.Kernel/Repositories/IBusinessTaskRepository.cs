@@ -21,7 +21,7 @@ namespace Kean.Domain.Kernel.Repositories
         Task<List<BusinessTask>> ScanTasksAsync();
         Task<bool> TryBindJobAsync(long taskNo, string jobId, DateTime updateTime);
         /// <summary>写进度和车号；业务行没了，或业务已取消、人工完成的不改。返回库里现在是不是这个进度了</summary>
-        Task<bool> UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime);
+        Task<bool> UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime, string? remark = null);
         /// <summary>业务行还在、还没写过开始时间</summary>
         Task<bool> IsNotStartedAsync(long taskNo);
         /// <summary>条件写开始时间（仅 start_time 为空时写入），返回是否首次写入</summary>

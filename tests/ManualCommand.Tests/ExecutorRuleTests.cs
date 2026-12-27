@@ -662,7 +662,7 @@ static class ExecutorRuleTests
             return Task.FromResult<(LiftTaskGroup?, string?)>((new LiftTaskGroup(901, 21, 22), null));
         }
         public Task MarkAsync(LiftTaskGroup group, LiftStep step, LiftStepState state, string? note = null, CancellationToken ct = default) => MarkFails ? Task.FromException(new TimeoutException("测试：标行超时")) : Task.CompletedTask;
-        public Task FinishAsync(LiftTaskGroup group, CancellationToken ct = default) { Call("删组"); return Task.CompletedTask; }
+        public Task FinishAsync(LiftTaskGroup group, bool exited, CancellationToken ct = default) { Call("删组"); return Task.CompletedTask; }
         public Task<IReadOnlyList<LiftOpenGroup>> LoadOpenAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<LiftOpenGroup>>(Open);
     }
 }

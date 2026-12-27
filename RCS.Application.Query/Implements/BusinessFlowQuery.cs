@@ -65,11 +65,14 @@ public sealed class BusinessFlowQuery(IWmsDb wms, IDefaultDb database) : IBusine
     private static bool IsVehicleSegment(TraceRow row) =>
         row.TaskType == "LanewayVirtual" || row.JobId != null;
 
+    // 作业号 RMS-任务号-主键；2026-12-27 以前的没有主键
+    private static bool IsJobOf(string? jobId, long number) => $"{jobId}-".StartsWith($"RMS-{number.ToString(CultureInfo.InvariantCulture)}-", StringComparison.Ordinal);
+
     // 实时 rms_tasks 仍在时按配置时区复核同代；已归档快照（rms_tasks 已按机制清理）核验 job_id/kind/claim 一致性。
     private static bool ValidJobLink(TraceRow row, TimeZoneInfo zone)
     {
         if (row.JobKind != "Transport" || row.Claim is null or < 0 || row.Number is null or <= 0 ||
-            row.JobId != "RMS-" + row.Number.Value.ToString(CultureInfo.InvariantCulture))
+            !IsJobOf(row.JobId, row.Number.Value))
             return false;
 
         if (row.FromSnapshot == 1 || (row.Bindings == 0 && row.DeviceState == "Completed"))

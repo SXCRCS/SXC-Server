@@ -93,9 +93,12 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
         var segments = await SegmentsAsync(page).ConfigureAwait(false);
         var bindings = (await QueryHelper.SelectIn(segments.Where(s => s.FromSnapshot == 0 && s.Number > 0).Select(s => (long)s.Number),
             part => database.From<rms_tasks>().Lock(Infrastructure.Database.Lock.NoLock).Where(t => part.Contains(t.Task_no)).Select()).ConfigureAwait(false)).ToLookup(t => t.Task_no);
+        // 四向车段做完、整单还没做完的：任务行已转历史
+        var ended = (await QueryHelper.SelectIn(segments.Where(s => s is { FromSnapshot: 0, State: "Completed", TaskType: "LanewayVirtual", Number: > 0 }).Select(s => (long)s.OrderId),
+            part => database.From<rms_tasks_his>().Lock(Infrastructure.Database.Lock.NoLock).Where(t => part.Contains(t.Relative_task_no)).Select()).ConfigureAwait(false)).ToLookup(t => (t.Relative_task_no, t.Task_no), t => t.job_id);
         stop.ThrowIfCancellationRequested();
 
-        // 设备段对应哪个作业：实时段看 rms_tasks 的绑定，任务行已清理的按任务号推，快照段用存下来的作业号
+        // 设备段对应哪个作业：实时段看 rms_tasks 的绑定，任务行已转历史的看历史，快照段用存下来的作业号
         string? JobId(Segment s, bool unique)
         {
             if (!unique) return null;
@@ -104,7 +107,7 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
             return bound.Count switch
             {
                 1 when bound[0].Relative_task_no == s.OrderId => bound[0].job_id,
-                0 when s is { State: "Completed", TaskType: "LanewayVirtual", Number: > 0 } => "RMS-" + s.Number,
+                0 => ended[(s.OrderId, s.Number)].FirstOrDefault(),
                 _ => null
             };
         }

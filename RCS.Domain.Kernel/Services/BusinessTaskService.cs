@@ -42,8 +42,8 @@ namespace Kean.Domain.Kernel.Services
         public Task<bool> BindJobAsync(long taskNo, string jobId) =>
             RunAsync((repo, _) => repo.TryBindJobAsync(taskNo, jobId, DateTime.Now));
 
-        public Task<bool> UpdateProgressAsync(long taskNo, int status, int rmsId) =>
-            RunAsync((repo, _) => repo.UpdateProgressIfChangedAsync(taskNo, status, rmsId, DateTime.Now));
+        public Task<bool> UpdateProgressAsync(long taskNo, int status, int rmsId, string? remark = null) =>
+            RunAsync((repo, _) => repo.UpdateProgressIfChangedAsync(taskNo, status, rmsId, DateTime.Now, remark));
 
         /// <summary>首次开始：回告 WMS VehicleExecute（RelativeTaskNo>0 才回告，与旧 AutoReceiveFourEventHandler_Status 一致）+ 写 start_time（仅首次）</summary>
         public Task StartedAsync(BusinessTask task) => RunAsync(async (repo, interfaces) =>
@@ -96,10 +96,11 @@ namespace Kean.Domain.Kernel.Services
         });
 
         /// <summary>取消收尾：通知 WMS，本地归档删行、删指令组</summary>
-        public Task CancelledAsync(BusinessTask task, string? cancelledBy = null) => RunAsync(async (repo, interfaces) =>
+        public Task CancelledAsync(BusinessTask task) => RunAsync(async (repo, interfaces) =>
         {
+            string? note = task.Remark?.StartsWith(BusinessTask.CancelNote, StringComparison.Ordinal) == true ? task.Remark : null;
             if (await repo.HasOpenGroupAsync(task).ConfigureAwait(false))
-                await interfaces.SyncOutput("WMS", "Cancel", task.RelativeTaskNo.ToString(), cancelledBy!, null!).ConfigureAwait(false);
+                await interfaces.SyncOutput("WMS", "Cancel", task.RelativeTaskNo.ToString(), note!, null!).ConfigureAwait(false);
             await repo.CancelTaskRecordsAsync(task).ConfigureAwait(false);
         });
 

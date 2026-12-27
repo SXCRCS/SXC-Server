@@ -22,27 +22,6 @@ namespace Kean.Infrastructure.Repository
     {
         public void SetCommandTimeout(int seconds) => database.CommandTimeout = seconds;
 
-        /// <summary>查询场地当前写权令牌</summary>
-        public async Task<long> GetFencingTokenAsync(string siteId)
-        {
-            var sr = await database.From<site_runtime>()
-                .Where(s => s.site_id == siteId)
-                .Single()
-                .ConfigureAwait(false);
-            return sr?.fencing_token ?? 0L;
-        }
-
-        /// <summary>加更新范围锁检查审计幂等记录是否已存在</summary>
-        public async Task<bool> AuditExistsForUpdateAsync(string siteId, Guid operationId, string kind)
-        {
-            var row = await database.From<kernel_audit>()
-                .Lock(Lock.UHoldLock)
-                .Where(a => a.site_id == siteId && a.operation_id == operationId && a.kind == kind)
-                .Single()
-                .ConfigureAwait(false);
-            return row != null;
-        }
-
         /// <summary>插入一条内核审计记录</summary>
         public async Task InsertAuditAsync(KernelAuditModel model)
         {

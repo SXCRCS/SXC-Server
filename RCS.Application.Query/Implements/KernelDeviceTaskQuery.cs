@@ -97,9 +97,10 @@ namespace Kean.Application.Query.Implements
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             if (!string.IsNullOrWhiteSpace(jobId))
             {
+                var jobs = JobsOf(jobId);
                 schema = routesOfJob.Count == 0
-                    ? schema.Where(x => x.job_id == jobId)
-                    : schema.Where(x => x.job_id == jobId || routesOfJob.Contains(x.route_id));
+                    ? schema.Where(x => x.job_id == jobId || x.job_id.StartsWith(jobs))
+                    : schema.Where(x => x.job_id == jobId || x.job_id.StartsWith(jobs) || routesOfJob.Contains(x.route_id));
             }
             if (!string.IsNullOrWhiteSpace(routeId)) schema = schema.Where(x => x.route_id == routeId);
             if (rmsId.HasValue) schema = schema.Where(x => x.rms_id == rmsId.Value);
@@ -118,9 +119,10 @@ namespace Kean.Application.Query.Implements
             if (!string.IsNullOrWhiteSpace(siteId)) schema = schema.Where(x => x.site_id == siteId);
             if (!string.IsNullOrWhiteSpace(jobId))
             {
+                var jobs = JobsOf(jobId);
                 schema = routesOfJob.Count == 0
-                    ? schema.Where(x => x.job_id == jobId)
-                    : schema.Where(x => x.job_id == jobId || routesOfJob.Contains(x.route_id));
+                    ? schema.Where(x => x.job_id == jobId || x.job_id.StartsWith(jobs))
+                    : schema.Where(x => x.job_id == jobId || x.job_id.StartsWith(jobs) || routesOfJob.Contains(x.route_id));
             }
             if (!string.IsNullOrWhiteSpace(routeId)) schema = schema.Where(x => x.route_id == routeId);
             if (rmsId.HasValue) schema = schema.Where(x => x.rms_id == rmsId.Value);
@@ -131,11 +133,15 @@ namespace Kean.Application.Query.Implements
                 .Select();
         }
 
+        /// <summary>业务作业号是 RMS-任务号-主键，只输 RMS-任务号 也能查到：用过这个任务号的单都列出来</summary>
+        private static string JobsOf(string jobId) => jobId + "-";
+
         private async Task<List<string>> RoutesOf(string jobId)
         {
-            var live = await database.From<route>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId).Select();
-            var requested = await database.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId).Select();
-            var archived = await database.From<move_request_his>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId).Select();
+            var jobs = JobsOf(jobId);
+            var live = await database.From<route>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId || x.job_id.StartsWith(jobs)).Select();
+            var requested = await database.From<move_request>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId || x.job_id.StartsWith(jobs)).Select();
+            var archived = await database.From<move_request_his>().Lock(Infrastructure.Database.Lock.NoLock).Where(x => x.job_id == jobId || x.job_id.StartsWith(jobs)).Select();
             return live.Select(x => x.route_id).Concat(requested.Concat(archived).Select(x => x.current_route_id).Where(x => x != null)).Distinct().ToList();
         }
 
