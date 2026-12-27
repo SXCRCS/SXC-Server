@@ -36,6 +36,7 @@ static partial class KernelTests
         () => EndBeforeConfirmAsync(check),
         () => KeepClosingAsync(check),
         () => InPlaceLogAsync(check),
+        () => CrossLayerAsync(check),
         () => UnknownSocAsync(check),
         () => EvasionTests.ChargeLeaveAsync(check),
     ];
@@ -313,6 +314,20 @@ static partial class KernelTests
         await s.RunAsync(() => s.Store.Get("A") is { ClaimedBy: 2, Status: JobStatus.Dispatched });
         await s.RunAsync(null, 500);
         check(s.Hold == 0 && s.Store.Get(job)!.Status == JobStatus.Cancelled && s.Store.Log.SequenceEqual(["打断 " + job]), $"充电中被叫走，认领一时关不掉：车马上去干活，认领接着关到关掉为止（还差 {s.Hold} 次），充电结束只记一次：{string.Join("，", s.Store.Log)}");
+    }
+
+    /// <summary>起点、终点不在同一层的单：载货车不能乘提升机，不派车，马上提示改终点；改终点也不许选别的层；改到同一层以后照常派</summary>
+    private static async Task CrossLayerAsync(Action<bool, string> check)
+    {
+        await using var s = await Rig.CreateAsync([], Fast);
+        await s.Store.AddAsync(new JobRecord { JobId = "A", Kind = IntentKind.Transport, Pickup = new PoseGoal(1, World.Cell(1, 60)), Dropoff = new PoseGoal(2, World.Cell(2, 80)), OrderTimeUtc = DateTime.UtcNow });
+        s.Coordinator.SetPlanned(new Dictionary<int, PlannedCargo>(), new Dictionary<int, PlannedCargo>());
+        await s.RunAsync(() => s.Coordinator.WaitsSnapshot().ContainsKey("A"));
+        await s.RunAsync(null, 400);
+        check(s.Coordinator.WaitsSnapshot()["A"] is { Code: TaskWait.NoRoute } && s.Store.Get("A")!.Status == JobStatus.New, "跨层的搬运单：不派车，提示没有路、请改终点");
+        await s.Coordinator.ChangeDropoffAsync("A", new PoseGoal(1, World.Cell(1, 80)), 0);
+        await s.RunAsync(() => s.Store.Get("A") is { Status: JobStatus.Dispatched });
+        check(true, "终点改到同一层以后：照常派车");
     }
 
     /// <summary>停在桩上的车原地充电：日志里看得到</summary>

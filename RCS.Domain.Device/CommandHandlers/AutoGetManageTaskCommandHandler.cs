@@ -375,6 +375,12 @@ namespace Kean.Domain.Device.CommandHandlers
         public async Task<bool> ObtainDoubleForkTask(RMSTasks rMSTasks)
         {
 
+            // 任务号不能重复（唯一索引）：同号的上一张单还没收尾，这张先不取，下一轮再取，不能报错挡住后面的单
+            if ((await rMSTaskRepository.GetRMSTaskNoAlreadyExist(rMSTasks.Task_no)).Any())
+            {
+                logger.LogWarning(1, "任务号 {TaskNo} 先不取：rms_tasks 里同号的上一张单还没结束，结束后自动再取。条码：{Barcode}", rMSTasks.Task_no, rMSTasks.pallet_barcode);
+                return false;
+            }
             var result = await rMSTaskRepository.RMSInsertDeviceTask(rMSTasks);
             logger.LogInformation(1,"AutoGetManageTaskCommand" + "获取任务,任务号:" + rMSTasks.Task_no.ToString() + "**** 条码：" + rMSTasks.pallet_barcode.ToString() + "**** RmsTask创建时间:" +DateTime.Now.ToString());
             return result;

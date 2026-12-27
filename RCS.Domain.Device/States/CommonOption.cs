@@ -3293,34 +3293,14 @@ namespace Kean.Domain.Device.States
 
 
         /// <summary>
-        /// 判断RMS任务号在队列中是否存在，true已经存在；false不存在
+        /// 判断RMS任务号在队列中是否存在，true已经存在；false不存在。查不了就抛错：不能当成没人用，不然会插进两张同号的单
         /// </summary>
         /// <param name="rmsTaskNo"></param>
         /// <returns></returns>
         public async Task<bool> IFExitRmsTaskNo(int rmsTaskNo,IServiceProvider serviceProvider)
         {
-            try
-            {
-                IRMSTaskRepository irmstaskRepository = serviceProvider.GetService<IRMSTaskRepository>();
-                var count =await irmstaskRepository.GetRMSTaskNoAlreadyExist(rmsTaskNo);
-                if (count.Count() > 0)
-                {
-                    return true;
-                }
-                else
-                {
-                    return false;
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogInformation("IFExitRmsTaskNo*****异常:"+ ex.Message);
-                return false;
-            }
-            finally
-            {
-
-            }
+            IRMSTaskRepository irmstaskRepository = serviceProvider.GetService<IRMSTaskRepository>();
+            return (await irmstaskRepository.GetRMSTaskNoAlreadyExist(rmsTaskNo)).Any();
         }
 
         /// <summary>

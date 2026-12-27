@@ -80,6 +80,11 @@ namespace Kean.Domain.Device.CommandHandlers
                                 return;
                             }
                             var rmsId = await com.GetRmsTaskNo(serviceProvider);
+                            if (rmsId <= 0)   // 库读不到，没取到任务号：不建单
+                            {
+                                await commandBus.Notify(nameof(command.Id), ErrorEnum.数据读取失败, "没有取到任务号，请稍后再试", cancellationToken: cancellationToken);
+                                return;
+                            }
                             var rmsTask = new RMSTasks
                             {
                                 Task_no = rmsId,

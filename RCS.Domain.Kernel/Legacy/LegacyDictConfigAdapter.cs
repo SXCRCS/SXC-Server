@@ -234,6 +234,7 @@ public sealed class LegacyDictConfigAdapter(
         Dictionary<int, IReadOnlyList<int>> Parking()
         {
             var parking = new Dictionary<int, IReadOnlyList<int>>();
+            var spots = new SpotMap(map);
             foreach (var ly in layers)
             {
                 if (ParkingDictName(ly) is not { } key)
@@ -245,8 +246,9 @@ public sealed class LegacyDictConfigAdapter(
                 int unknown = 0;
                 foreach (var code in (Raw(key) ?? "").Split(new[] { ';', ',', '；', '，', '\r', '\n', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
-                    if (codes.TryGetCell(code, out int cell) && map.LayerOf(cell) == ly) { if (!cells.Contains(cell)) cells.Add(cell); }
-                    else unknown++;
+                    if (!codes.TryGetCell(code, out int cell) || map.LayerOf(cell) != ly) unknown++;
+                    else if (spots.IsLiftLine(cell) || spots.IsMouth(cell)) logger.LogWarning(DomainParameter.LogEventId, "旧字典 {Key} 的 {Code} 是层间线，或正对着层间线口，车停在那里会挡住进出，已忽略。", key, code);
+                    else if (!cells.Contains(cell)) cells.Add(cell);
                 }
                 if (unknown > 0) logger.LogWarning(DomainParameter.LogEventId, "层均衡：旧字典 {Key} 有 {Count} 个格码不在第 {Layer} 层地图上，已忽略。", key, unknown, ly);
                 if (cells.Count == 0) logger.LogWarning(DomainParameter.LogEventId, "旧字典 {Key} 没有可用的格：层均衡不会向第 {Layer} 层调车，该层满电的车也不能自动离桩。", key, ly);

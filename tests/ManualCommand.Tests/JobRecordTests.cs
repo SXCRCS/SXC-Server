@@ -15,6 +15,7 @@ using Kean.Domain.Kernel.Strategies;
 using Kean.Domain.Shared;
 using MediatR;
 using Microsoft.Extensions.Logging.Abstractions;
+using Newtonsoft.Json.Linq;
 
 /// <summary>作业记录：同号复用、内存清理；内核停着时，已派车的单不能在设备指令页完成 / 取消。仓库都是假的，不连数据库。</summary>
 static class JobRecordTests
@@ -124,6 +125,24 @@ static class JobRecordTests
             : Fake.Of<IDictDataRepRepository>((name, _) => name == nameof(IDictDataRepRepository.GetDictionaryValue) ? "2998" : null));
         var take = new Kean.Domain.Device.States.CommonOption(NullLogger<Kean.Domain.Device.States.CommonOption>.Instance).GetRmsTaskNo(numbers);
         check(await Task.WhenAny(take, Task.Delay(5000)) == take && take.Result == 1002, "旧流程取任务号：连着两个重号，到上限回头接着找");
+
+        // 取四向车单：前一张和还没收尾的旧单同号，先不取，不挡住后面的单
+        JObject Sent(int id, int number) => new() { ["TASK_ID"] = id, ["TASK_STATUS"] = nameof(InstructionState.Sent), ["TASK_NUMBER"] = number, ["TASK_START_DEVICE"] = "1801", ["TASK_END_DEVICE"] = "12006",
+            ["TASK_START_COORD"] = "01-08-03", ["TASK_END_COORD"] = "01-08-05", ["TASK_BARCODE"] = "B" + id, ["TASK_LEVEL"] = 0, ["TASK_GROUP"] = id, ["TASK_ORDER"] = 0 };
+        var (taken, running) = (new List<long>(), new List<int>());
+        IRequestHandler<AutoGetManageTaskCommand> Intake() => new AutoGetManageTaskCommandHandler(NullLogger<AutoGetManageTaskCommandHandler>.Instance,
+            Fake.Of<IInstructionRepository>((name, a) =>
+            {
+                if (name == nameof(IInstructionRepository.UpdateState)) running.Add((int)a[0]!);
+                return name == nameof(IInstructionRepository.GetFourVehicleInstruction) ? new[] { Sent(1, 3001), Sent(2, 3002) } : null;
+            }), Fake.Of<IInterfaceService>((_, _) => null),
+            Fake.Of<IRMSTaskRepository>((name, a) =>
+            {
+                if (name == nameof(IRMSTaskRepository.RMSInsertDeviceTask)) { taken.Add(((RMSTasks)a[0]!).Task_no); return true; }
+                return name == nameof(IRMSTaskRepository.GetRMSTaskNoAlreadyExist) ? ((long)a[0]! == 3001 ? new[] { new RMSTasks() } : Array.Empty<RMSTasks>()) : null;
+            }));
+        for (var c = new AutoGetManageTaskCommand(); c != null; c = c.Next) await Intake().Handle(c, default);
+        check(taken.SequenceEqual([3002L]) && running.SequenceEqual([2]), $"取四向车单：同号旧单还在的先不取，后面的照常取（取了 {string.Join("、", taken)}）");
 
         // 暂停派车：启动时读出停机前的状态
         foreach (bool paused in new[] { true, false })

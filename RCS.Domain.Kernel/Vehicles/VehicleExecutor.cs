@@ -224,7 +224,7 @@ internal sealed partial class VehicleExecutor {
         _cancelling = false;
         _askRoute = null;
         DropWaitTask();
-        if (_task == null && _service is { } unsent) EndService(unsent.Task.TaskId, false, "作废全部命令");   // 还没写进库、没发给车的取放货
+        if (_task == null && _service is { } unsent && !_unsaved.ContainsKey(unsent.Task.TaskId)) EndService(unsent.Task.TaskId, false, "作废全部命令");   // 还没写进库、没发给车的取放货
         if (_task is { Kind: not DeviceTaskKind.Wait } && _stopping == null)
             BeginStop("Invalidate", "作废全部命令（车不支持急停，等走完当前段）");
         await AdvanceAsync().ConfigureAwait(false);
@@ -292,25 +292,28 @@ internal sealed partial class VehicleExecutor {
         await SendServiceAsync(byHand: claim is null).ConfigureAwait(false);
     }
 
-    /// <summary>原地服务的指令：写进库再发。人工点的没写进就直接告诉人；作业的由定时器接着写（库里可能已经写进去了，另起一条会被当成发过两次）</summary>
+    /// <summary>原地服务的指令：写进库再发。写库这一会儿车走开了、出故障了，这条没发出去，撤回，交回调用方稍后重来。没写进库的，人工点的直接告诉人；作业的由定时器接着写（库里可能已经写进去了，另起一条会被当成发过两次）</summary>
     private Task SendServiceAsync(bool byHand) {
         var (kind, t, tcs) = _service!.Value;
         if (_retryNew?.TaskId != t.TaskId) DropRetry();
-        if (_unsaved.Count > 0 || Held(t.FromCell)) { _retryNew = t; return Task.CompletedTask; }   // 库里一台车只能有一条在用的指令：旧的状态写进去、车也在位以后，由定时器接着写这条
-        return SaveNewAsync(t, () => _service?.Task.TaskId == t.TaskId, async () => {
+        if (_unsaved.Count > 0) { _retryNew = t; return Task.CompletedTask; }   // 库里一台车只能有一条在用的指令：旧的状态写进去以后，由定时器接着写这条
+        if (Held(t.FromCell)) { if (_retryNew != null) DropRetry(); GiveBack(_heldWhy!); return Task.CompletedTask; }
+        return SaveNewAsync(t, () => _service?.Task.TaskId == t.TaskId && !Held(t.FromCell), async () => {
             NoteSent(t.WireTaskNo!.Value);
             _h.Log(RmsId, $"原地{(kind == MoveKind.PickUp ? "取货（顶升）" : "放货（放下）")}：任务 {t.WireTaskNo}，格 {t.ToCell}");
             await SendTaskAsync(t).ConfigureAwait(false);
-        }, () => {
-            if (!byHand && !_fenced || _service?.Task.TaskId != t.TaskId) return;
+        }, saved => { if (saved) GiveBack(_heldWhy ?? "不用发了"); else if (byHand || _fenced) GiveBack("设备任务落库失败，未下发"); });
+
+        void GiveBack(string why) {
+            if (_service?.Task.TaskId != t.TaskId) return;
             _service = null;
-            tcs.TrySetResult(new VehicleServiceResult(false, "设备任务落库失败，未下发"));
-        });
+            tcs.TrySetResult(new VehicleServiceResult(false, why));
+        }
     }
 
-    /// <summary>结束原地服务（成功 / 失败）并清状态；当前活动任务不是它时忽略</summary>
+    /// <summary>结束原地服务（成功 / 失败）并清状态；当前活动任务不是它时忽略。做完了的，等台账写成“完成”再交回（见 Flushed）：业务先记了账、台账还没写就重启，会对不上</summary>
     private void EndService(long taskId, bool ok, string reason) {
-        if (_service is not { } sv || sv.Task.TaskId != taskId) return;
+        if (_service is not { } sv || sv.Task.TaskId != taskId || ok && _unsaved.ContainsKey(taskId)) return;
         _service = null;
         sv.Tcs.TrySetResult(new VehicleServiceResult(ok, reason, ok && sv.Kind == MoveKind.PickUp && _last?.Load != LoadState.Loaded, NeedManual: !ok));
     }
@@ -809,7 +812,7 @@ internal sealed partial class VehicleExecutor {
         }
         foreach (var w in enc.Warnings) _h.Warn(RmsId, w);
         var t = task with { WireTaskNo = no, Payload = Convert.ToHexString(enc.Frame) };
-        return await SaveNewAsync(t, () => OnRouteStill(t), async () => {
+        return await SaveNewAsync(t, () => OnRouteStill(t) && !Held(t.FromCell), async () => {   // 写库这一会儿车走开了、出故障了：没发出去，撤回，好了、回来了再发
             NoteSent(no);
             ReportExecuting(task.RouteId);
             await SendTaskAsync(t).ConfigureAwait(false);
@@ -848,10 +851,10 @@ internal sealed partial class VehicleExecutor {
     }
 
     /// <summary>
-    /// 新任务先写库、写成了才发。当场写成的当场发，返回发了没有。写成时已经不该发了（wanted = false）的补记取消；
+    /// 新任务先写库、写成了才发。当场写成的当场发，返回发了没有。写成时已经不该发、发不了（wanted = false）的补记取消；failed 的参数：写成了没有；
     /// 没写成的不发、稍后重试：可能是"已提交但结果不明"，记下这条任务，同一段重试沿用原 TaskId
     /// </summary>
-    private async Task<bool> SaveNewAsync(DeviceTask t, Func<bool> wanted, Func<Task> send, Action? failed = null) {
+    private async Task<bool> SaveNewAsync(DeviceTask t, Func<bool> wanted, Func<Task> send, Action<bool>? failed = null) {
         _newTask = t;
         var save = Save(t);
         if (!save.IsCompleted) { WhenSaved(save, Done); return false; }
@@ -864,7 +867,7 @@ internal sealed partial class VehicleExecutor {
                 if (_retryNew?.TaskId == t.TaskId) _retryNew = null;
                 DbWritten();
                 if (SendBlocked) return;   // 写权被接管、网关正在关闭：留给重启后对账
-                if (!wanted()) { EndUnsent(t); return; }
+                if (!wanted()) { EndUnsent(t); failed?.Invoke(true); return; }
                 _task = t;
                 _taskSeq = t.Seq;
                 await send().ConfigureAwait(false);
@@ -877,7 +880,7 @@ internal sealed partial class VehicleExecutor {
                 DbFailed(ex);
                 _h.Warn(RmsId, $"设备任务落库失败，不下发，稍后按原任务号 {t.TaskId} 重试：{ex.Message}");
             }
-            failed?.Invoke();
+            failed?.Invoke(false);
         }
     }
 
@@ -920,6 +923,7 @@ internal sealed partial class VehicleExecutor {
     private bool Flushed(DeviceTask t, Task save) {
         if (save.IsCompletedSuccessfully) {
             if (_unsaved.TryGetValue(t.TaskId, out var latest) && ReferenceEquals(latest, t)) _unsaved.Remove(t.TaskId);   // 写的这一会儿又变过的，再写一次
+            if (t.Status == DeviceTaskStatus.Completed) EndService(t.TaskId, true, "完成");
             DbWritten();
             return true;
         }
@@ -974,7 +978,7 @@ internal sealed partial class VehicleExecutor {
     // 发送口栅栏：写权被新会话接管（_fenced）或网关正在关闭时一律不发；链路已封口（ObjectDisposedException）只记一次说明，不当成"回执超时后重发"
     private bool SendBlocked => _fenced || _h.IsDisposing;
 
-    // 写库、等回执这一会儿车出了故障或被开走的也不发，照样按没回执计次：次数用完报故障，由内核按车停稳的位置收尾，不会一直等
+    // 发过一次、等回执这一会儿车出了故障或被开走的不再补发，照样按没回执计次：车收没收到说不清，次数用完报故障，由内核按车停稳的位置收尾，不会一直等
     private async Task SendTaskAsync(DeviceTask t) {
         if (SendBlocked) { _h.Log(RmsId, "本实例已被接管或网关正在关闭，不发帧"); return; }
         if (Held(t.FromCell)) return;

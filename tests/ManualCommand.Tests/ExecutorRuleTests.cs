@@ -79,6 +79,45 @@ static class ExecutorRuleTests
             await Stay(r, G(1, 3, 1));
             check(held && r.Sent.Count == 2, $"等放行时被开走：放行来了也不发，回到起点自动接着发（发了 {r.Sent.Count} 条）");
         }
+        // 写库这一会儿车被开走：没发过的撤回，不算没回执，回来再发
+        await using (var r = await Rig.StartAsync(G(1, 1, 1)))
+        {
+            await r.DispatchAsync("A", turn);
+            var gate = new TaskCompletionSource();
+            r.Slow = t => t is { Seq: 2, Status: DeviceTaskStatus.Sent } ? gate.Task : null;
+            await Stay(r, G(1, 3, 1));
+            await Stay(r, G(1, 6, 1));
+            r.Slow = null;
+            gate.SetResult();
+            await Stay(r, G(1, 6, 1), frames: 60);   // 半分钟，够原来补发 3 次再报故障
+            bool held = r.Sent.Count == 1 && r.Faults.Count == 0 && r.Active.Count == 0 && r.Rows.Values.Any(t => t is { Seq: 2, NeverSent: true });
+            await Stay(r, G(1, 3, 1));
+            check(held && r.Sent.Count == 2 && r.Active.Count == 1 && r.Clashes == 0, $"写库时车被开走：指令没发，撤回，不报故障；回到起点再发（发了 {r.Sent.Count} 条，故障 {r.Faults.Count} 条）");
+        }
+        await using (var r = await Rig.StartAsync(G(1, 1, 1)))
+        {
+            var gate = new TaskCompletionSource();
+            r.Slow = _ => gate.Task;
+            var pick = r.Gateway.ServiceAsync(1, MoveKind.PickUp, G(1, 1, 1), 1);
+            await Stay(r, G(1, 6, 1));
+            r.Slow = null;
+            gate.SetResult();
+            await Stay(r, G(1, 6, 1));
+            var res = await pick;
+            check(!res.Ok && !res.NeedManual && r.Sent.Count == 0 && r.Active.Count == 0 && r.Rows.Values.All(t => !t.IsServiceOf(DeviceTaskKind.PickUp, 1)), $"写取货指令时车被开走：没发，撤回，不转人工，也不算下发过（{res.Reason}）");
+        }
+        await using (var r = await Rig.StartAsync(G(1, 1, 1)))
+        {
+            var gate = new TaskCompletionSource();
+            var drop = r.Gateway.ServiceAsync(1, MoveKind.DropOff, G(1, 1, 1), 1);
+            await r.FlushAsync();
+            r.Slow = t => t.Status == DeviceTaskStatus.Completed ? gate.Task : null;
+            await Stay(r, G(1, 1, 1));
+            bool early = drop.IsCompleted;
+            gate.SetResult();
+            await Stay(r, G(1, 1, 1));
+            check(r.Sent.Count == 1 && !early && drop.IsCompleted && (await drop).Ok, $"放货做完：台账写成“完成”以后才告诉业务（写成前交回了没有：{early}）");
+        }
         await using (var r = await Rig.StartAsync(G(1, 1, 1)))
         {
             r.Fails = t => t.Seq == 2;
@@ -576,8 +615,14 @@ static class ExecutorRuleTests
         public readonly Dictionary<long, DeviceTask> Rows = [];
         public Func<DeviceTask, bool>? Late, Fails;   // Late = 报了超时，其实写进去了；Fails = 没写进
         public int Clashes;
+        public Func<DeviceTask, Task?>? Slow;   // 写得慢：给的任务完成时才写进去
         public IReadOnlyList<DeviceTask> Active { get { lock (Rows) return Rows.Values.Where(t => t.IsActive).ToList(); } }
         public Task SaveAsync(DeviceTask t)
+        {
+            return Slow?.Invoke(t) is { } wait ? LaterAsync() : Write(t);
+            async Task LaterAsync() { await wait; await Write(t); }
+        }
+        private Task Write(DeviceTask t)
         {
             lock (Rows)
             {

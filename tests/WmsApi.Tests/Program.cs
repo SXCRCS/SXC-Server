@@ -159,7 +159,9 @@ var finding = slowFind = new TaskCompletionSource();
 var first = Create("TWICE", 2, "030801", "12006");
 var second = await Create("TWICE", 2, "030801", "12006");
 finding.SetResult();
-Check(await first is (0, _) && second is (0, _) && inserted == 1, $"同一单同时推两次：只建一张控制单（建了 {inserted} 张）");
+Check(await first is (0, _) && second is (1, var again) && again.Contains("重发") && inserted == 1, $"同一单同时推两次：只建一张控制单，后到的回“请重发”（建了 {inserted} 张）");
+slowFind = null;
+Check(await Create("TWICE", 2, "030801", "12006") is (0, _) && inserted == 1, "重发时已经建好了：回成功，不再建");
 
 // ---------- 取消 / 改优先级 ----------
 void Accepted(string id, long no, int rmsId = 0)
@@ -346,8 +348,9 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
     await Cancel();
     Check(freed.Count == 0 && log.Count == 0, "指令组已被整组删除：不重复通知 WMS");
 
+    int starts = 0;
     // 回告“开始执行”：先告诉 WMS 再写开始时间，WMS 卡住时不锁业务行；写过开始时间的不再回告
-    bool notStarted = true;
+    bool notStarted = true, wmsDown = false;
     var startRepo = Fake<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository>((m, a) =>
     {
         if (m == "IsNotStartedAsync") return Task.FromResult(notStarted);
@@ -355,11 +358,16 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
         return Task.FromResult(true);
     });
     var starting = new Kean.Domain.Kernel.Services.BusinessTaskService(Fake<Kean.Domain.IBackgroundWorkUnit<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService>>((m, a) =>
-        ((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0])(startRepo, wms)), null!);
+        wmsDown && log.Count == 0 && ++starts == 2 ? Task.FromException<object>(new TimeoutException("测试：WMS 提交不了")) : ((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0])(startRepo, wms)), null!);
     log.Clear();
     await starting.StartedAsync(cancelled);
     Check(log.SequenceEqual([$"WMS.VehicleExecute {control}", "TryMarkStartedAsync"]), $"回告开始执行：先告诉 WMS，再写开始时间（{string.Join("，", log)}）");
-    notStarted = false;
+    (wmsDown, starts) = (true, 0);
+    log.Clear();
+    bool failed = false;
+    try { await starting.StartedAsync(cancelled); } catch (TimeoutException) { failed = true; }
+    Check(failed && log.Count == 0, "回告开始执行：WMS 没提交成，本地不写开始时间，下次接着回告");
+    (wmsDown, notStarted) = (false, false);
     log.Clear();
     await starting.StartedAsync(cancelled);
     Check(log.Count == 0, "回告开始执行：写过开始时间的不再回告");

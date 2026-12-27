@@ -359,7 +359,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
             if (string.IsNullOrWhiteSpace(c.JobId))
                 return ManualOutcome.Reject(nameof(c.JobId), ErrorEnum.请求号不允许空, c.JobId, "作业号不允许空");
             s.Bridge?.NoteCancelledBy(c.JobId!, op);   // 先记：作业一作废，桥接随时会结束业务单
-            var res = await s.Coordinator.CancelByHandAsync(c.JobId!, s.NowTick, reason, () => s.Bridge?.MarkCancelledAsync(c.JobId!) ?? Task.CompletedTask).ConfigureAwait(false);
+            var res = await s.Coordinator.CancelByHandAsync(c.JobId!, s.NowTick, reason, () => s.Bridge?.MarkCancelledAsync(c.JobId!) ?? Task.FromResult<string?>(null)).ConfigureAwait(false);
             if (res.State == CancelJobState.Rejected) s.Bridge?.NoteCancelledBy(c.JobId!, null);
             return res.State != CancelJobState.Rejected
                 ? ManualOutcome.Ok($"{res.State}：{res.Reason}")

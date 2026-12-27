@@ -45,21 +45,16 @@ namespace Kean.Domain.Kernel.Services
             RunAsync((repo, _) => repo.UpdateProgressIfChangedAsync(taskNo, status, rmsId, DateTime.Now));
 
         /// <summary>
-        /// 首次开始：回告 WMS VehicleExecute（RelativeTaskNo>0 才回告，与旧 AutoReceiveFourEventHandler_Status 一致）+ 写 start_time（仅首次），一起提交，一个没成都不算。
-        /// 先回告再写：它和取货同时进行，先写的话 WMS 卡住时一直锁着业务行，取货进度写不进去
+        /// 首次开始：回告 WMS VehicleExecute（RelativeTaskNo>0 才回告，与旧 AutoReceiveFourEventHandler_Status 一致）+ 写 start_time（仅首次）。
+        /// 两个库分两次提交，先 WMS，成了再写本地：本地记了开始就说明 WMS 也收到了；中间断了重新回告，重复回告不要紧（WMS 上已送到、已取消的不改回）
         /// </summary>
-        public Task StartedAsync(BusinessTask task) =>
-            RunAsync(async (repo, interfaces) =>
-            {
-                if (!await repo.IsNotStartedAsync(task.TaskNo).ConfigureAwait(false)) return;
-                if (task.RelativeTaskNo > 0)
-                {
-                    await interfaces
-                        .SyncOutput("WMS", "VehicleExecute", task.RelativeTaskNo.ToString(), null!, null!)
-                        .ConfigureAwait(false);
-                }
-                await repo.TryMarkStartedAsync(task.TaskNo, DateTime.Now).ConfigureAwait(false);
-            });
+        public async Task StartedAsync(BusinessTask task)
+        {
+            if (!await RunAsync((repo, _) => repo.IsNotStartedAsync(task.TaskNo)).ConfigureAwait(false)) return;
+            if (task.RelativeTaskNo > 0)
+                await RunAsync((_, interfaces) => interfaces.SyncOutput("WMS", "VehicleExecute", task.RelativeTaskNo.ToString(), null!, null!)).ConfigureAwait(false);
+            await RunAsync((repo, _) => repo.TryMarkStartedAsync(task.TaskNo, DateTime.Now)).ConfigureAwait(false);
+        }
 
         public async Task PickedUpAsync(BusinessTask task)
         {

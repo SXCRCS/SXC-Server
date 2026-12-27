@@ -598,7 +598,7 @@ static partial class PickupTests
             await s.RunUntilAsync(() => s.Table.Done.Count == 1);
             s.Table.Add(1, End, Start);
             await s.RunUntilAsync(() => s.Table.Done.Count == 2);
-            check(s.Car.Goods.SetEquals([Start]) && s.Job!.ClaimVersion == 2 && s.Car.Rejected == 0, "任务号复用，旧单已完成：新单照常派车送到");
+            check(s.Car.Goods.SetEquals([Start]) && s.Job!.ClaimVersion == 2 && s.Car.Rejected == 0, $"任务号复用，旧单已完成：新单照常派车送到（货在 {string.Join(",", s.Car.Goods)}，认领版本 {s.Job?.ClaimVersion}，车拒收 {s.Car.Rejected} 次）");
         },
         async () =>
         {
@@ -660,8 +660,9 @@ static partial class PickupTests
             s.Car.Goods.Add(Start);
             s.Car.Hold = _ => true;
             s.Table.Add(1, Start, End);
-            await s.RunUntilAsync(() => s.Car.Holding);
-            check(await s.CancelByHandAsync() == CancelJobState.Closing, "去取货路上人工取消：车没停稳，先收尾");
+            await s.RunUntilAsync(() => s.Car.Holding && s.Job is { Status: JobStatus.Dispatched });   // 先收到的可能是从轨道让开的移车
+            var asked = await s.CancelByHandAsync();
+            check(asked == CancelJobState.Closing, $"去取货路上人工取消：车没停稳，先收尾（{asked}：{s.CancelReason}，作业 {s.Job?.Status}，车在 {s.Car.Cell}，收到 {s.Car.Holding}）");
             await s.RestartAsync();
             s.Car.Hold = null;
             await s.RunUntilAsync(() => s.Job is { Status: JobStatus.Cancelled } && !s.Table.Has(1));
@@ -1406,12 +1407,13 @@ static partial class PickupTests
         /// <summary>桥接还记着几张单的回告</summary>
         public int StartsLeft => ((System.Collections.IDictionary)typeof(BusinessBridge).GetField("_starts", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(_bridge)!).Count;
         public Task<(bool Done, string Message)> StepAsync(KernelManualAction action) => _bridge.ManualStepAsync(action, "RMS-1");
+        public string CancelReason = "";
         /// <summary>界面上点取消作业</summary>
         public async Task<CancelJobState> CancelByHandAsync(string id = "RMS-1")
         {
-            var r = await Coordinator.CancelJobAsync(id, _now, false, "测试", byHand: true);
-            if (r.State != CancelJobState.Rejected) await _bridge.MarkCancelledAsync(id);
-            return r.State;
+            var res = await Coordinator.CancelByHandAsync(id, _now, "测试", () => _bridge.MarkCancelledAsync(id));
+            CancelReason = res.Reason;
+            return res.State;
         }
         /// <summary>只撤作业，还没来得及写业务行</summary>
         public Task<CancelJobResult> CancelOnlyAsync() => Coordinator.CancelJobAsync("RMS-1", _now, false, "测试");
@@ -1434,6 +1436,7 @@ static partial class PickupTests
         public Func<DeviceTask, bool>? TaskWriteLate { set => _tasks.Late = value; }   // 哪些报了超时、其实写进去了
         public int TaskClashes => _tasks.Clashes;   // 旧指令还没写完就写新的，被库挡回几次
         public Func<DeviceTask, Task?>? TaskWriteHangs { set => _tasks.Hangs = value; }   // 哪些卡住不返回，给的任务完成时才写进去
+        public Func<string, Task?>? KernelHangs;   // 内核哪些写要等一会儿（参数：存储的方法名）
         public bool Silent;   // 断线：车的状态送不上来
         public bool NoProgress => _rt.QueryAsync().Result.Alarms.Any(a => a.Message.Contains("无进展"));
 
@@ -1475,7 +1478,7 @@ static partial class PickupTests
             var (map, codes) = (_map, _codes);
             var model = new FourWayModelAdapter("m");
             _gateway = new TcpVehicleGateway(map, model, Codec, Car, _tasks, _clock, new VehicleGatewayOptions { TimerMs = 2, MailboxWarnDepth = 0, AckTimeoutMs = 3000, OfflineMs = _offlineMs });
-            _rt = new SiteRuntime(map, [model], _gateway, _gateway, _clock, _faults is { } f ? FlakyKernelStore.Of(_kernel, f.Hit) : _kernel);
+            _rt = new SiteRuntime(map, [model], _gateway, _gateway, _clock, SlowKernelStore.Of(_faults is { } f ? FlakyKernelStore.Of(_kernel, f.Hit) : _kernel, name => KernelHangs?.Invoke(name)));
             _gateway.AttachPermitPort(_rt.PermitPort);
             if (_jobTable is not null)
             {
@@ -1648,7 +1651,7 @@ static partial class PickupTests
     /// <summary>假业务表 rms_tasks</summary>
     private sealed class Table(CellCodeIndex codes) : IBusinessTaskPort
     {
-        private readonly Dictionary<long, BusinessTask> _rows = [];
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<long, BusinessTask> _rows = new();   // 桥接在后台写，用例同时在读
         public readonly List<long> Picked = [], Dropped = [], Done = [];
         public readonly List<OpenControl> Controls = [];
         public volatile bool ScanFails;   // 读业务表一直报错
@@ -1664,13 +1667,14 @@ static partial class PickupTests
         public int Status(long no) => _rows.TryGetValue(no, out var r) ? r.Status : -1;
         public readonly Dictionary<long, string> Failed = [];
         public void Add(long no, int from, int to, int status = 0) => _rows[no] = new(no, no, 3, status, codes.CodeOf(from)!, codes.CodeOf(to)!, "C", 0, DateTime.Now, 0, null);
-        public void Set(long no, Func<BusinessTask, BusinessTask> change) => _rows[no] = change(_rows[no]);
+        public void Set(long no, Func<BusinessTask, BusinessTask> change) { if (_rows.TryGetValue(no, out var r)) _rows[no] = change(r); }   // 同真库：行没了就不更新
         public bool Has(long no) => _rows.ContainsKey(no);
-        public void Drop(long no) => _rows.Remove(no);
-        public string? Job(long no) => _rows[no].JobId;
+        public void Drop(long no) => _rows.TryRemove(no, out _);
+        public string? Job(long no) => _rows.TryGetValue(no, out var r) ? r.JobId : null;
         public int Rms(long no) => _rows[no].RmsId;
         public Task<IReadOnlyList<BusinessTask>> ScanAsync() => ScanFails ? throw new TimeoutException("业务表读不到") : Task.FromResult<IReadOnlyList<BusinessTask>>(_rows.Values.ToList());
-        public async Task<bool> BindJobAsync(long no, string jobId) { await Write(() => Set(no, r => r with { JobId = jobId })); return true; }
+        public volatile bool BindFails;   // 作业号写不进业务单
+        public async Task<bool> BindJobAsync(long no, string jobId) { if (BindFails) return false; await Write(() => Set(no, r => r with { JobId = jobId })); return true; }
         public readonly Dictionary<long, string> DroppedAt = [];   // 放货按哪个终点记的账
         public Func<Task>? BeforeProgress;    // 回写进度之前：让它变慢
         public Func<int, Task>? OnProgress;   // 回写进度时顺带做的事（参数：新状态）
@@ -1691,8 +1695,8 @@ static partial class PickupTests
         public Task FailedAsync(BusinessTask t, string reason) { Failed[t.TaskNo] = reason; return Task.CompletedTask; }
         public Task SetCellLoadedAsync(string code, bool loaded) => Task.CompletedTask;
         public bool CrashAfterFinish;   // 业务收尾写完了，后面的没做成（同后端刚好这时断电）
-        public async Task FinishAsync(BusinessTask t, int rms) { await Write(() => { _rows.Remove(t.TaskNo); Done.Add(t.TaskNo); }); if (CrashAfterFinish) throw new TimeoutException("测试：收尾后断电"); }
-        public Task CancelledAsync(BusinessTask t, string? by = null) => Write(() => _rows.Remove(t.TaskNo));
+        public async Task FinishAsync(BusinessTask t, int rms) { await Write(() => { _rows.TryRemove(t.TaskNo, out _); Done.Add(t.TaskNo); }); if (CrashAfterFinish) throw new TimeoutException("测试：收尾后断电"); }
+        public Task CancelledAsync(BusinessTask t, string? by = null) => Write(() => _rows.TryRemove(t.TaskNo, out _));
     }
 
     private sealed class Clock : IClock

@@ -22,7 +22,7 @@ if (args is ["walk"]) { await PickupTests.WalkAsync(Check); await PickupTests.Sw
 if (args is ["lane"]) { await PickupTests.LaneAsync(Check); return; }   // 只跑通道这一组
 if (args is ["startup"]) { await StartupTests.RunAsync(Check); return; }   // 只跑启动、写库这一组
 if (args is ["start"]) { await PickupTests.StartReportAsync(Check); return; }   // 只跑回告 WMS“开始执行”这一组
-if (args is ["cancel"]) { await PickupTests.CancelAsync(Check); return; }   // 只跑取消这一组
+if (args is ["cancel"]) { await PickupTests.CancelAsync(Check); await PickupTests.CancelOrderAsync(Check); return; }   // 只跑取消这一组
 if (args is ["start-point"]) { await ExecutorRuleTests.StartPointAsync(Check); return; }   // 只跑发指令前核对起点这一组
 if (args is ["executor"]) { await ExecutorRuleTests.RunAsync(Check); return; }   // 只跑车辆执行器规则这一组
 if (args is ["crash"]) { await PickupTests.CrashAfterFinishAsync(Check); return; }   // 只跑“放完货断电重启”
@@ -122,6 +122,7 @@ Check((await View(6)) is { PendingRegisterCell: null } v6 && v6.State != Vehicle
 await JobRecordTests.RunAsync(Check);
 await PickupTests.HandAsync(Check);
 await PickupTests.CancelAsync(Check);
+await PickupTests.CancelOrderAsync(Check);
 await PickupTests.StartReportAsync(Check);
 await PickupTests.RunAsync(Check);
 await PickupTests.LaneAsync(Check);

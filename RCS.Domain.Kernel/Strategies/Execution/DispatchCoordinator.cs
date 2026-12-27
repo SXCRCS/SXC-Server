@@ -1,3 +1,4 @@
+using Kean.Domain.Kernel.Enums;
 using Kean.Domain.Kernel.Models;
 using Kean.Domain.Kernel.Connections;
 using Kean.Domain.Kernel.Runtime;
@@ -87,6 +88,7 @@ public sealed partial class DispatchCoordinator
         _charging = new ChargingService(this, siteId, _cfg, store, gateway, builder, charging, nowUtc, chargeCounts);
         _evasion = new EvasionAdvisor(this, _cfg, map, models, store, gateway, nowUtc);
         _laneOrder = new LaneOrder(map, _cfg.Layer.FreeParkingCells?.Values.SelectMany(x => x));
+        _loadedByLift = map.Facilities?.Any(f => f is { Kind: ResourceKind.Lift, CarriesLoaded: true }) == true;
         foreach (var lane in map.Lanes ?? Array.Empty<Lane>()) foreach (int c in lane.Cells) _laneOf[c] = lane.Cells;
         _layer = layerRebalance ?? new DefaultLayerRebalancePolicy(_cfg, map);   // 层均衡策略随执行器创建
     }

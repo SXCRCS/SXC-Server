@@ -7,7 +7,7 @@ public interface IBusinessTaskPort
     Task<IReadOnlyList<BusinessTask>> ScanAsync();
     Task<bool> BindJobAsync(long taskNo, string jobId);
     Task UpdateProgressAsync(long taskNo, int status, int rmsId);
-    /// <summary>业务任务首次开始执行：写开始时间并回告 WMS VehicleExecute（仅首次生效，幂等）。没成功就抛错、什么都没写，由桥接隔几秒重试，不挡取货</summary>
+    /// <summary>业务任务首次开始执行：写开始时间并回告 WMS VehicleExecute（仅首次生效，幂等）。先 WMS 后本地，没成功就抛错、本地不记，由桥接隔几秒重试，不挡取货</summary>
     Task StartedAsync(BusinessTask task);
     Task PickedUpAsync(BusinessTask task);
     Task DroppedAsync(BusinessTask task);

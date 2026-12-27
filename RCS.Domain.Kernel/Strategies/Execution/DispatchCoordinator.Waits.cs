@@ -257,7 +257,8 @@ public sealed partial class DispatchCoordinator
         _gated.Clear();
         foreach (var j in jobs.Where(j => j.Status == JobStatus.New).OrderByDescending(j => Rank(j).Priority).ThenBy(j => Rank(j).Order).ThenBy(j => j.JobId, StringComparer.Ordinal))
         {
-            if (_cancelPending.ContainsKey(j.JobId)) { _gated.Add(j.JobId); continue; }   // 要取消、作废还没写进库
+            if (_cancelPending.ContainsKey(j.JobId) || _cancelAsked.Contains(j.JobId)) { _gated.Add(j.JobId); continue; }   // 要取消，900 或作废还没写进库
+            if (!_loadedByLift && j.Pickup.Layer != j.Dropoff.Layer) { waits[j.JobId] = new TaskWait(TaskWait.NoRoute, j.Dropoff.CellIdx); _gated.Add(j.JobId); continue; }   // 载货车不能换层：等人改终点
             if (_putBack.Stopped(j.JobId)) { waits[j.JobId] = JamWait(_putBack.BlockedBy(j.JobId)); _gated.Add(j.JobId); continue; }
             bool slot = _map.Cells[j.Pickup.CellIdx].Type == CellType.Cell;
             var pick = PickWait(j, jobs, goods, ks);

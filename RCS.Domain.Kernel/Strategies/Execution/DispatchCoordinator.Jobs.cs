@@ -46,9 +46,7 @@ public sealed partial class DispatchCoordinator
         await _sync.WaitAsync().ConfigureAwait(false);
         try
         {
-            // 充电作业：电量低于低电量线时取消，车会停在半路。已经转人工的除外（车本来就停着，要能清掉）
-            if (_store.Get(jobId) is { Kind: IntentKind.Charging, ClaimedBy: int rms, Status: not JobStatus.ManualRequired } j && JobRules.IsActive(j.Status) && _charging.LowSoc(rms) is { } low)
-                return new CancelJobResult(CancelJobState.Rejected, $"{low}，不能取消充电");
+            if (LowSocRefusal(jobId) is { } low) return new CancelJobResult(CancelJobState.Rejected, low);
             var res = await CancelJobCoreAsync(jobId, now, reassign, reason, byHand).ConfigureAwait(false);
             ForgetTasks(jobId);
             return res;
@@ -56,35 +54,75 @@ public sealed partial class DispatchCoordinator
         finally { TrimDiagnostics(); _sync.Release(); }
     }
 
-    /// <summary>人工取消作业：同上，等写库有结果再说取消了没有；marked = 取消接下以后、等结果之前先做的事</summary>
-    public async Task<CancelJobResult> CancelByHandAsync(string jobId, int now, string reason, Func<Task> marked)
+    /// <summary>充电作业：电量低于低电量线时取消，车会停在半路，不让取消。已经转人工的除外（车本来就停着，要能清掉）</summary>
+    private string? LowSocRefusal(string jobId) =>
+        _store.Get(jobId) is { Kind: IntentKind.Charging, ClaimedBy: int rms, Status: not JobStatus.ManualRequired } j && JobRules.IsActive(j.Status) && _charging.LowSoc(rms) is { } low ? $"{low}，不能取消充电" : null;
+
+    // 人点了取消、业务单正在写成 900 的作业：不派出去，也不再发取货指令，免得 900 写好了却取消不了
+    private readonly HashSet<string> _cancelAsked = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 人工取消作业：先核对能不能取消，能的先把业务单写成 900（mark，返回没写成的原因），写成了再收车、作废，等写库有结果再说取消了没有。
+    /// 900 在前，之后不管做到哪一步程序退出，重启都接着取消，不会当新单再派；900 没写成就不取消，请人再点
+    /// </summary>
+    public async Task<CancelJobResult> CancelByHandAsync(string jobId, int now, string reason, Func<Task<string?>> mark)
     {
-        CancelJobResult res;
-        while (true)
+        try
         {
-            try { res = await CancelJobAsync(jobId, now, false, reason, byHand: true).ConfigureAwait(false); break; }
-            catch (NotReadYetException x) { await Task.WhenAny(x.Read).ConfigureAwait(false); }
+            if (await ReadThenAsync(() => LockedAsync(async () =>
+            {
+                string? no = LowSocRefusal(jobId) ?? await CancelRefusalAsync(jobId, false).ConfigureAwait(false);
+                ForgetTasks(jobId);
+                if (no is null) _cancelAsked.Add(jobId);
+                return no;
+            })).ConfigureAwait(false) is { } refused) return new CancelJobResult(CancelJobState.Rejected, refused);
+            if (await mark().ConfigureAwait(false) is { } bad) return new CancelJobResult(CancelJobState.Rejected, bad);
+            var res = await ReadThenAsync(() => CancelJobAsync(jobId, now, false, reason, byHand: true)).ConfigureAwait(false);
+            if (res.State == CancelJobState.Rejected) return res;
+            await WhenDoneAsync(jobId).ConfigureAwait(false);
+            return res.State == CancelJobState.Closing && _store.Get(jobId)?.Status == JobStatus.Cancelled ? new CancelJobResult(CancelJobState.Cancelled, "已作废") : res;
         }
-        if (res.State == CancelJobState.Rejected) return res;
-        await marked().ConfigureAwait(false);
-        await WhenDoneAsync(jobId).ConfigureAwait(false);
-        return res.State == CancelJobState.Closing && _store.Get(jobId)?.Status == JobStatus.Cancelled ? new CancelJobResult(CancelJobState.Cancelled, "已作废") : res;
+        finally { await LockedAsync(() => Task.FromResult(_cancelAsked.Remove(jobId))).ConfigureAwait(false); }
+
+        static async Task<T> ReadThenAsync<T>(Func<Task<T>> work)   // 指令记录还在读的，读完从头再来
+        {
+            while (true)
+            {
+                try { return await work().ConfigureAwait(false); }
+                catch (NotReadYetException x) { await Task.WhenAny(x.Read).ConfigureAwait(false); }
+            }
+        }
     }
 
     // 取消中的作业（作业号 → 原因）：关闭认领完成回池后再作废；只在内存，重启丢失由调用方（桥接每轮复核业务行）再次取消兜底
     private readonly Dictionary<string, string> _cancelPending = new(StringComparer.Ordinal);
 
+    /// <summary>现在能不能取消、改车（已在执行器信号量内）：返回不能的原因，null = 能</summary>
+    private async Task<string?> CancelRefusalAsync(string jobId, bool reassign)
+    {
+        if (_stop.IsCancellationRequested) return "调度内核正在停止";
+        if (_store.Get(jobId) is not { } j) return "作业不存在";
+        if (j.Status == JobStatus.Completed) return "作业已完成";
+        // 已与车解绑的待人工作业（货不在车上）：没有车、没有路线要收，业务取消即作废
+        if (j.Status is JobStatus.Cancelled or JobStatus.New || j.Status == JobStatus.ManualRequired && j.ClaimedBy is null && !reassign) return null;
+        string what = reassign ? "改车" : "取消";
+        // 载货中（已取货 / 段 2）不能放弃：只拒绝，不改作业状态
+        if (j.Status == JobStatus.PickedUp || (j.Kind == IntentKind.Transport && j.Segment == 2))
+            return j.Status == JobStatus.ManualRequired ? $"货在车上，不能{what}，请先核对货物、确认解绑" : $"货在车上，不能{what}，作业继续送货";
+        // 取货指令已经下发：货可能已在车上，不能撤销认领
+        if (j.ClaimedBy is not null && await PickupSentAsync(j).ConfigureAwait(false))
+            return j.Status == JobStatus.ManualRequired ? "取货结果要人工核对，请先确认解绑再" + what : "正在取货，取完货再处理" + what;
+        return null;
+    }
+
     /// <summary>CancelJob 的实现（已在执行器信号量内）</summary>
     internal async Task<CancelJobResult> CancelJobCoreAsync(string jobId, int now, bool reassign, string reason, bool byHand = false)
     {
-        if (_stop.IsCancellationRequested) return new CancelJobResult(CancelJobState.Rejected, "调度内核正在停止");
-        var j = _store.Get(jobId);
-        if (j is null) return new CancelJobResult(CancelJobState.Rejected, "作业不存在");
+        if (await CancelRefusalAsync(jobId, reassign).ConfigureAwait(false) is { } refused) return new CancelJobResult(CancelJobState.Rejected, refused);
+        var j = _store.Get(jobId)!;
         string what = reassign ? "改车" : "取消";
         switch (j.Status)
         {
-            case JobStatus.Completed:
-                return new CancelJobResult(CancelJobState.Rejected, "作业已完成");
             case JobStatus.Cancelled:
                 return new CancelJobResult(CancelJobState.Cancelled, "作业已作废");
             case JobStatus.New:
@@ -98,7 +136,6 @@ public sealed partial class DispatchCoordinator
                     return Task.CompletedTask;
                 }).ConfigureAwait(false) ? new CancelJobResult(CancelJobState.Cancelled, "未认领，已作废") : new CancelJobResult(CancelJobState.Closing, "作废还没写进库，写成前不再派车");
         }
-        // 已与车解绑的待人工作业（货不在车上）：没有车、没有路线要收，业务取消即作废
         if (j.Status == JobStatus.ManualRequired && j.ClaimedBy is null && !reassign)
         {
             return await SavedAsync(jobId, "作废", _store.TransitionAsync(jobId, j.ClaimVersion, JobStatus.ManualRequired, JobStatus.Cancelled, now), () =>
@@ -107,12 +144,6 @@ public sealed partial class DispatchCoordinator
                 return Task.CompletedTask;
             }).ConfigureAwait(false) ? new CancelJobResult(CancelJobState.Cancelled, "已与车解绑，已作废") : new CancelJobResult(CancelJobState.Closing, "作废还没写进库");
         }
-        // 载货中（已取货 / 段 2）不能放弃：只拒绝，不改作业状态
-        if (j.Status == JobStatus.PickedUp || (j.Kind == IntentKind.Transport && j.Segment == 2))
-            return new CancelJobResult(CancelJobState.Rejected, j.Status == JobStatus.ManualRequired ? $"货在车上，不能{what}，请先核对货物、确认解绑" : $"货在车上，不能{what}，作业继续送货");
-        // 取货指令已经下发：货可能已在车上，不能撤销认领
-        if (j.ClaimedBy is not null && await PickupSentAsync(j).ConfigureAwait(false))
-            return new CancelJobResult(CancelJobState.Rejected, j.Status == JobStatus.ManualRequired ? "取货结果要人工核对，请先确认解绑再" + what : "正在取货，取完货再处理" + what);
         if (reassign) _cancelPending.Remove(jobId); else _cancelPending[jobId] = reason;
         if (byHand && j.ClaimedBy is int car) DropLiftWait?.Invoke(car, jobId);   // 先告诉车是人取消的，再撤销请求：车收尾时不写 6
         if (j.Status != JobStatus.Closing && j.RequestId is not null) await _gateway.CancelRequestAsync(j.RequestId).ConfigureAwait(false);
@@ -258,7 +289,7 @@ public sealed partial class DispatchCoordinator
     {
         bool same = await LockedAsync(() =>
         {
-            bool ok = !_stop.IsCancellationRequested && _store.Get(j.JobId) is { } cur && (cur.Status, cur.Segment, cur.ClaimVersion) == (j.Status, j.Segment, j.ClaimVersion);
+            bool ok = !_stop.IsCancellationRequested && !_cancelAsked.Contains(j.JobId) && _store.Get(j.JobId) is { } cur && (cur.Status, cur.Segment, cur.ClaimVersion) == (j.Status, j.Segment, j.ClaimVersion);
             if (ok) _serving[j.JobId] = j.ClaimVersion;
             return Task.FromResult(ok);
         }).ConfigureAwait(false);
@@ -437,7 +468,7 @@ public sealed partial class DispatchCoordinator
     /// <summary>载货停着的车能不能下发下一条：上一条指令有完成记录、车停在它的终点、托板在上位（不看有货开关）。true = 能；false = 对不上，已转人工；null = 指令还在走，先等</summary>
     private async Task<bool?> ReadyToMoveLoadedAsync(JobRecord j, VehicleView v, int now, string why)
     {
-        var last = (await TasksAsync(j.JobId).ConfigureAwait(false)).FirstOrDefault(t => t.Kind != DeviceTaskKind.Wait && t is not { Status: DeviceTaskStatus.Cancelled, WireTaskNo: null });   // 没发给过车的不算
+        var last = (await TasksAsync(j.JobId).ConfigureAwait(false)).FirstOrDefault(t => t.Kind != DeviceTaskKind.Wait && !t.NeverSent);
         if (last is { Status: DeviceTaskStatus.Sent or DeviceTaskStatus.Accepted }) return null;
         string? bad = last is not { Status: DeviceTaskStatus.Completed } ? "上一条指令没有完成记录"
             : last.ToCell != v.LastConfirmed.CellIdx ? "车不在上一条指令的终点"
@@ -478,22 +509,36 @@ public sealed partial class DispatchCoordinator
     private static Task<(string? No, Task<bool>? Save, Action? Then)> Refuse(string no) => Task.FromResult<(string?, Task<bool>?, Action?)>((no, null, null));
     private static Task<(string? No, Task<bool>? Save, Action? Then)> Start(Task<bool> save, Action? then = null) => Task.FromResult<(string?, Task<bool>?, Action?)>((null, save, then));
 
+    /// <summary>有能载着货乘的提升机（现场的都不能）：没有的话，起点、终点不在同一层的单做不了</summary>
+    private readonly bool _loadedByLift;
+
     /// <summary>这一格能不能当新终点：返回不能的原因，null = 能</summary>
     public async Task<string?> RejectNewDropoffAsync(JobRecord j, int cell)
     {
         if (_map.Cells[cell].Type != CellType.Cell) return "不是货位";
         if (_cfg.Layer.FreeParkingCells?.Values.Any(x => x.Contains(cell)) == true) return "是自由避让点，不能放货";
-        if (j.Segment == 2 && _map.LayerOf(cell) != j.Dropoff.Layer) return "货已在车上，载货车不能换层，请选同一层的货位";
+        int layer = j.Segment == 2 ? j.Dropoff.Layer : j.Pickup.Layer;
+        if (!_loadedByLift && _map.LayerOf(cell) != layer) return $"载货车不能换层，请选第 {layer} 层的货位";
         if (cell == j.Dropoff.CellIdx) return "和现在的终点相同";
         if ((await _builder.CaptureAsync().ConfigureAwait(false)).LoadedCells?.Contains(cell) == true) return "已经有货";
         if (Volatile.Read(ref _planned)?.In.ContainsKey(cell) == true || _store.All().Any(x => x.JobId != j.JobId && x.Status is not (JobStatus.Completed or JobStatus.Cancelled) && x.Dropoff.CellIdx == cell)) return "已分配给别的入库任务";
         return null;
     }
 
+    private const string NotClosed = "车的上一条路线还没收尾";
+
+    /// <summary>要先关掉旧认领的人工操作：关闭记录这次才写、还没进库的，等它写完马上再做一遍，不用人点第二次；车真的还没收尾的照样拒绝。不能拿着锁调用</summary>
+    private async Task<string?> ClosedThenAsync(string jobId, Func<Task<string?>> work)
+    {
+        string? no = await work().ConfigureAwait(false);
+        if (no?.StartsWith(NotClosed, StringComparison.Ordinal) != true || _store.Get(jobId) is not { } j) return no;
+        return await _gateway.CloseClaimSavedAsync(jobId, j.ClaimVersion).ConfigureAwait(false) ? await work().ConfigureAwait(false) : no;
+    }
+
     /// <summary>换新认领版本，同一台车重新提交当前段（段 1 = 到起点取货，段 2 = 送货）；旧请求、旧指令的结果从此不再作数。返回不能提交的原因，null = 已提交或还在写库；写成以后才被拒的告诉 failed</summary>
     private async Task<string?> RestartSegmentAsync(JobRecord j, int now, Action<string>? failed = null)
     {
-        if (await _gateway.CloseClaimAsync(_siteId, j.JobId, j.ClaimVersion).ConfigureAwait(false) != ClaimCloseState.Closed) return "车的上一条路线还没收尾，请稍后再试";
+        if (await _gateway.CloseClaimAsync(_siteId, j.JobId, j.ClaimVersion).ConfigureAwait(false) != ClaimCloseState.Closed) return NotClosed + "，请稍后再试";
         long cv = j.ClaimVersion + 1;
         string rid = JobRules.RequestIdOf(_siteId, j.JobId, j.Segment, cv);
         var to = j.Segment == 2 ? JobStatus.PickedUp : JobStatus.Claimed;
@@ -659,12 +704,12 @@ public sealed partial class DispatchCoordinator
     {
         string? late = null;
         long cv = -1;
-        string? no = await LockedAsync(async () =>
+        string? no = await ClosedThenAsync(jobId, () => LockedAsync(async () =>
         {
             if (_stop.IsCancellationRequested || _store.Get(jobId) is not { Status: JobStatus.ManualRequired, ClaimedBy: not null } j) return "作业不在待人工状态，或没有绑定车";
             cv = j.ClaimVersion;
             return await RestartSegmentAsync(j, now, bad => late = bad).ConfigureAwait(false);
-        }).ConfigureAwait(false);
+        })).ConfigureAwait(false);
         if (no is not null) return no;
         await WhenDoneAsync(jobId).ConfigureAwait(false);
         return late ?? (_store.Get(jobId)?.ClaimVersion == cv ? "没写进库，请再点一次" : null);
@@ -674,11 +719,11 @@ public sealed partial class DispatchCoordinator
     /// 人工：确认解绑，车可以接别的任务。redispatch = 单子放回待派、马上重新派车（只在停在取货这一步时可以，以前解绑过的也行）；
     /// 否则作业仍待人工，不再派车，之后由人取消或完成。返回不能做的原因，null = 已解绑
     /// </summary>
-    public Task<string?> UnbindAsync(string jobId, int now, bool redispatch) => ByHandAsync(jobId, "解绑", async () =>
+    public Task<string?> UnbindAsync(string jobId, int now, bool redispatch) => ClosedThenAsync(jobId, () => ByHandAsync(jobId, "解绑", async () =>
     {
         if (_stop.IsCancellationRequested || _store.Get(jobId) is not { Status: JobStatus.ManualRequired } j || j.ClaimedBy is null && !redispatch) return await Refuse("作业不在待人工状态，或没有绑定车").ConfigureAwait(false);
         if (redispatch && j.Segment == 2) return await Refuse("货已经取走，不能重新派车，请完成或取消").ConfigureAwait(false);
-        if (await _gateway.CloseClaimAsync(_siteId, jobId, j.ClaimVersion).ConfigureAwait(false) != ClaimCloseState.Closed) return await Refuse("车的上一条路线还没收尾，请等车停稳，或先登记车的位置").ConfigureAwait(false);
+        if (await _gateway.CloseClaimAsync(_siteId, jobId, j.ClaimVersion).ConfigureAwait(false) != ClaimCloseState.Closed) return await Refuse(NotClosed + "，请等车停稳，或先登记车的位置").ConfigureAwait(false);
         if (j.ClaimedBy is int rms) _putBack.Unbind(jobId, rms);
         return await Start(redispatch ? _store.ReleaseToPoolAsync(jobId, j.ClaimVersion, now, "人工解绑，重新派车")
             : _store.TransitionAsync(jobId, j.ClaimVersion, JobStatus.ManualRequired, JobStatus.ManualRequired, now, x => { x.ClaimedBy = null; x.RequestId = null; }), () =>
@@ -687,7 +732,7 @@ public sealed partial class DispatchCoordinator
             IsDirty = true;
             AddAlarm($"[{now}] {jobId} 人工确认与车{j.ClaimedBy} 解绑{(redispatch ? "，重新派车" : "")}");
         }).ConfigureAwait(false);
-    });
+    }));
 
     /// <summary>人工：把已解绑的待人工作业重新绑到车上（车况由业务桥接先核对），绑定后还要人点重发。返回不能做的原因，null = 已绑定</summary>
     public Task<string?> RebindAsync(string jobId, int rms, int now) => ByHandAsync(jobId, "重新绑定车", () =>

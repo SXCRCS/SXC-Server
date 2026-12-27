@@ -23,10 +23,13 @@ public sealed record DeviceTask(
     /// <summary>车不换格的动作（取货、放货、换层）</summary>
     public bool IsInPlace => Kind is DeviceTaskKind.InPlace or DeviceTaskKind.PickUp or DeviceTaskKind.DropOff;
 
+    /// <summary>写了库、没发给车就撤回的，不算发过</summary>
+    public bool NeverSent => Status == DeviceTaskStatus.Cancelled && WireTaskNo is null;
+
     /// <summary>原地取放货的路线号；claim = 作业认领版本，人工单步取放没有作业、不带</summary>
     public static string ServiceRouteId(int rmsId, long taskId, long? claim) => $"SVC-{rmsId}-{taskId}" + (claim is long c ? $"-C{c}" : "");
 
     /// <summary>是不是这次认领下发的取 / 放货指令（认领换版本后，旧指令的结果不再作数）</summary>
-    public bool IsServiceOf(DeviceTaskKind kind, long claim) => Kind == kind && RouteId == ServiceRouteId(RmsId, TaskId, claim);
+    public bool IsServiceOf(DeviceTaskKind kind, long claim) => Kind == kind && !NeverSent && RouteId == ServiceRouteId(RmsId, TaskId, claim);
 }
 

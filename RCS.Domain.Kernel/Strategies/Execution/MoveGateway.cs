@@ -53,6 +53,8 @@ public interface IMoveGateway
     Task<bool> CancelRequestAsync(string requestId);
     /// <summary>先持久关闭该版本所有段（fence 拦截迟到/未登记段），再安全收回已登记请求；全部收尾才 Closed。</summary>
     Task<ClaimCloseState> CloseClaimAsync(string siteId, string jobId, long claimVersion);
+    /// <summary>同上，关闭记录还在写库的，等写完再看一次；返回关完了没有</summary>
+    Task<bool> CloseClaimSavedAsync(string jobId, long claimVersion);
     /// <summary>补关没人用的认领：不在 active（没结束的作业现在用的认领）里、也没有车拿着的；返回补关了几个</summary>
     Task<int> CloseStaleClaimsAsync(IReadOnlyCollection<(string JobId, long ClaimVersion)> active);
     /// <summary>告诉内核任务占用了哪些格（选停点用）</summary>
@@ -140,6 +142,8 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
     // 内核实例即场地，siteId 不再参与 fence 键
     public async Task<ClaimCloseState> CloseClaimAsync(string siteId, string jobId, long claimVersion) =>
         await kernel.CloseClaimAsync(jobId, claimVersion).ConfigureAwait(false) ? ClaimCloseState.Closed : ClaimCloseState.Closing;
+
+    public Task<bool> CloseClaimSavedAsync(string jobId, long claimVersion) => kernel.CloseClaimSavedAsync(jobId, claimVersion);
 
     public Task<int> CloseStaleClaimsAsync(IReadOnlyCollection<(string JobId, long ClaimVersion)> active) => kernel.CloseStaleClaimsAsync(active);
 

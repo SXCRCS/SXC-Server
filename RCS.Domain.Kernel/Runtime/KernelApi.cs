@@ -237,6 +237,9 @@ public interface ISiteRuntime {
     /// <summary>关闭一次认领：先记认领 fence（拦截该版本尚未登记的段），再取消持有该认领的路线 / 排队 / 续程；fence 写进库、全部收尾返回 true，否则 false（稍后重调）</summary>
     Task<bool> CloseClaimAsync(string jobId, long claimVersion);
 
+    /// <summary>同上，关闭记录还在写库的，等写完再看一次；返回关完了没有</summary>
+    Task<bool> CloseClaimSavedAsync(string jobId, long claimVersion);
+
     /// <summary>补关没人用的认领：账本里还没收尾、不在 active（没结束的作业现在用的认领）里、也没有车拿着的；返回补关了几个</summary>
     Task<int> CloseStaleClaimsAsync(IReadOnlyCollection<(string JobId, long ClaimVersion)> active);
 

@@ -128,7 +128,8 @@ namespace Kean.Presentation.Rest.Controllers.Public
                 if (await _sdeviceCommandService.CheckTransport(start, end) is { } reason) return Reply(1, reason);
 
                 // 先占住单号再查有没有：先查后占的话，同一单同时推两次会建两张控制单
-                if (!_processing.TryAdd(task.taskId, true)) continue;
+                // 同一单号的上一次还没处理完：这一次不能回成功，上一次要是没存成，WMS 就不会再发了
+                if (!_processing.TryAdd(task.taskId, true)) return Reply(1, $"任务 {task.taskId} 正在处理，请稍后重发");
                 try
                 {
                     if ((await _interfaceService.Output("WCS", "GetByManageId", null, null, task.taskId, false)).Response is JObject) continue;

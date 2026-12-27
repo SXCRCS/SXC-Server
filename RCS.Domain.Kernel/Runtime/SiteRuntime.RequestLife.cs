@@ -43,6 +43,10 @@ public sealed partial class SiteRuntime {
     public Task<bool> CloseClaimAsync(string jobId, long claimVersion) =>
         RunAsync(() => CloseClaimCoreAsync(jobId, claimVersion), (jobId, claimVersion), "CloseClaim");
 
+    /// <summary>关闭认领，关闭记录还在写库的等写完再看一次；还有车拿着它的返回 false</summary>
+    public async Task<bool> CloseClaimSavedAsync(string jobId, long claimVersion) =>
+        await CloseClaimAsync(jobId, claimVersion).ConfigureAwait(false) || await SavedAsync(null).ConfigureAwait(false) && await CloseClaimAsync(jobId, claimVersion).ConfigureAwait(false);
+
     /// <summary>补关没人用的认领（写消息）：没有关闭记录的、关了但请求没结束的；active = 没结束的作业现在用的认领。车上还拿着的不动。返回补关了几个</summary>
     public Task<int> CloseStaleClaimsAsync(IReadOnlyCollection<(string JobId, long ClaimVersion)> active) => RunAsync(async () => {
         var stale = _requests.OpenClaims().Where(c => !active.Contains(c) && !_requests.ClaimHeld(c.JobId, c.ClaimVersion)).ToList();
