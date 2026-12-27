@@ -20,16 +20,19 @@ sealed class FakeClock : IClock
     public void Advance(int ms) => Interlocked.Add(ref _ticks, ms * TimeSpan.TicksPerMillisecond);
 }
 
-/// <summary>jobOf：车当前认领的作业；同正式台账，建行时记下作业号</summary>
+/// <summary>jobOf：车当前认领的作业；同正式台账，建行时记下作业号，同一条路线的序号不能重复（库里的唯一索引）</summary>
 sealed class TaskStore(Func<int, string?> jobOf) : IDeviceTaskStore
 {
     private readonly Dictionary<long, DeviceTask> _rows = [];
     private readonly Dictionary<string, List<long>> _byJob = [];
+    private readonly Dictionary<(string, int), long> _bySeq = [];
     public Task SaveAsync(DeviceTask t)
     {
         var job = jobOf(t.RmsId);
         lock (_rows)
         {
+            if (_bySeq.TryGetValue((t.RouteId, t.Seq), out long same) && same != t.TaskId) return Task.FromException(new InvalidOperationException($"路线 {t.RouteId} 的序号 {t.Seq} 已经有了，写不进库"));
+            _bySeq[(t.RouteId, t.Seq)] = t.TaskId;
             if (!_rows.ContainsKey(t.TaskId) && job != null) { if (!_byJob.TryGetValue(job, out var ids)) _byJob[job] = ids = []; ids.Add(t.TaskId); }
             _rows[t.TaskId] = t;
         }
@@ -38,7 +41,7 @@ sealed class TaskStore(Func<int, string?> jobOf) : IDeviceTaskStore
     public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_byJob.TryGetValue(jobId, out var ids) ? ids.Select(i => _rows[i]).OrderByDescending(t => t.TaskId).Take(20).ToList() : []); }
     public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.RmsId == rmsId).ToList()); }
     public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.IsActive).ToList()); }
-    public Task ClearAsync() { lock (_rows) _rows.Clear(); return Task.CompletedTask; }
+    public Task ClearAsync() { lock (_rows) { _rows.Clear(); _bySeq.Clear(); } return Task.CompletedTask; }
 }
 
 sealed class Codec : IVehicleCodec

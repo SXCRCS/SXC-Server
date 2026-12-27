@@ -279,8 +279,8 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             if (_offline > 0 && s % (_offline * 120) == 60 && _fleet.Cars.Values.ElementAt(_hand.Next(13)) is var lost) { lost.Lost = true; _back[lost.Id] = s + 30; }
             foreach (var (id, until) in _back.Where(x => s >= x.Value).ToList()) { _fleet.Cars[id].Lost = false; _back.Remove(id); }
             if (_cancel > 0 && s % (_cancel * 2) == 0 && s > 60 && store.All().Where(j => j.ClaimedBy is not null && JobRules.IsActive(j.Status)).ToList() is { Count: > 0 } live)
-                Log($"业务取消、改车 {(await co.CancelJobAsync(live[_hand.Next(live.Count)].JobId, now, _hand.Next(2) == 0, "测试")).State}");
-            if (_manual > 0 && s % (_manual * 2) == 0 && s > 60) await ByHandAsync(co, rt, builder, now);
+                await HandAsync(async () => Log($"业务取消、改车 {(await co.CancelJobAsync(live[_hand.Next(live.Count)].JobId, now, _hand.Next(2) == 0, "测试")).State}"));
+            if (_manual > 0 && s % (_manual * 2) == 0 && s > 60) { int at = now; await HandAsync(() => ByHandAsync(co, rt, builder, at)); }
             _fleet.Step();
             stations?.Watch(_fleet.Cars.Values, t => { if (!_fleet.Violations.Contains(t)) _fleet.Bad(t); });
             foreach (var p in _plcs) p.Step();
@@ -500,6 +500,16 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
 
     private readonly Dictionary<int, int> _back = [];   // 断线的车 → 第几步连回来
 
+    /// <summary>
+    /// 人点一下。写库会失败的场景不原地等结果：失败的要等时钟往前走才重写，停着时钟等就永远等不到。没写成的正式也是报错给点的人，记一笔
+    /// </summary>
+    private async Task HandAsync(Func<Task> click)
+    {
+        async Task Run() { try { await click(); } catch (Exception ex) when (_dbFail > 0 || _kfail > 0) { Log($"人工操作没成：{ex.GetBaseException().Message}"); } }
+        var doing = Run();
+        if (_dbFail == 0 && _kfail == 0) await doing;
+    }
+
     /// <summary>随机一次人工操作：和派车、充电、调车抢同一台车。规则同 KernelManualCommandHandler：有作业的车不能人工换层</summary>
     private async Task ByHandAsync(DispatchCoordinator co, SiteRuntime rt, StrategySnapshotBuilder builder, int now)
     {
@@ -513,7 +523,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                 var ch = snap.Chargers[_hand.Next(snap.Chargers.Count)];
                 var res = Resource.ChargingPoint(ch.CellIdx);
                 if (!ch.Healthy) await rt.ManualAsync(new ManualCommand.ReleaseResourceQuarantine(res));
-                else if (snap.Chargers.Count(c => !c.Healthy) < 3) Log($"人工停用充电位 {(await co.DisableChargerAsync(new ChargerConfig(ch.Code, ch.Layer, ch.CellIdx, ch.EntryAxis), () => rt.ManualAsync(new ManualCommand.QuarantineResource(res, "测试")), now, "测试")).Result?.Accepted}");
+                else if (snap.Chargers.Count(c => !c.Healthy) < 3) Log($"人工停用充电位 {(await co.DisableChargerAsync(new ChargerConfig(ch.Code, ch.Layer, ch.CellIdx, ch.EntryAxis), () => rt.StartManualAsync(new ManualCommand.QuarantineResource(res, "测试")), now, "测试")).Result?.Accepted}");
                 break;
             case 4:
                 if (snap.Vehicles.First(v => v.RmsId == rms).ActiveClaimJobId is null && await co.LayerParkingGoalAsync(1 + _hand.Next(11)) is { } goal) Log($"人工换层 {(await rt.SubmitMoveAsync(MoveAdmission.Manual, rms, goal.CellIdx)).Accepted}");
@@ -583,14 +593,18 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         Console.WriteLine($"场景 {scenario}，种子 {seed}：{rows.Count} 单（每层 {string.Join("/", counts)}），每层约 {laneCount} 条货位巷道，初始有货 {_fleet.Goods.Count} 格");
     }
 
-    /// <summary>到时间的单放进业务表。同一货位前一张出库单还没做完，后一张先不下：WMS 不会给还没入库的货下出库单；dup=1 不管这条</summary>
+    /// <summary>
+    /// 到时间的单放进业务表。同一货位前一张出库单还没做完，后一张先不下：WMS 不会给还没入库的货下出库单；dup=1 不管这条。
+    /// 模拟站台时，同一个站台前一托还没取走，后一张入库单先不下：现场是货到了站台才有四向车单（同起点两张都没派车的单，规则是都不派）
+    /// </summary>
     private void AddDue()
     {
-        var open = _table.All().Select(r => r.StartCell).ToHashSet();
+        bool Station(string code) => _map.Cells[Cell(code)].Type != CellType.Cell;
+        var open = _table.All().Where(r => !Station(r.StartCell) || r.Status < 3).Select(r => r.StartCell).ToHashSet();
         for (int i = 0; i < _future.Count;)
         {
             var (at, row) = _future[i];
-            if (at <= _clock.UtcNow && (open.Add(row.StartCell) || _dup || _map.Cells[Cell(row.StartCell)].Type != CellType.Cell)) { _table.Add(row); _future.RemoveAt(i); }
+            if (at <= _clock.UtcNow && (open.Add(row.StartCell) || (Station(row.StartCell) ? _stationSeconds == 0 : _dup))) { _table.Add(row); _future.RemoveAt(i); }
             else i++;
         }
     }
