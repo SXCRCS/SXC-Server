@@ -1,4 +1,5 @@
-﻿using Kean.Infrastructure.Database;
+﻿using Kean.Domain.Device.Repositories;
+using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using System;
@@ -11,7 +12,8 @@ namespace Kean.Infrastructure.Repository
     /// 车任务历史仓库
     /// </summary>
     public class RMSTaskHisRepository(
-        IDefaultDb database // 默认数据库
+        IDefaultDb database,            // 默认数据库
+        IRMSTaskRepository rmsTasks     // 四向车任务仓库
     ) : Domain.Device.Repositories.IRMSTaskHisRepository
     {
         /*
@@ -23,7 +25,8 @@ namespace Kean.Infrastructure.Repository
          */
         public async Task ArchiveRmsTask(long taskNo, DateTime endTime, int status)
         {
-            foreach (var task in (await database.From<rms_tasks>().Where(t => t.Task_no == taskNo).Select()).ToList())
+            // 先占住业务单这一行再写历史：人工完成、取消也是先改业务单，同一张单两边同时收尾就一个等一个，不会互相等
+            if (await rmsTasks.GetTaskId(taskNo) is { } id && await database.From<rms_tasks>().Lock(Lock.Ulock).Where(t => t.Task_id == id).Single() is { } task)
             {
                 DateTime? startTime = task.start_time;
                 if (task.job_id != null)

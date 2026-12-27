@@ -252,8 +252,17 @@ namespace Kean.Infrastructure.Repository
         /// </summary>
         public async Task<RMSTasks> GetRmsTaskByTaskNo(long intTaskNo)
         {
-            return mapper.Map<RMSTasks>(await database.From<rms_tasks>().Where(a => a.Task_no == intTaskNo).Single());
+            return await GetTaskId(intTaskNo) is { } id
+                ? mapper.Map<RMSTasks>(await database.From<rms_tasks>().Where(a => a.Task_id == id).Single())
+                : null;
         }
+
+        /// <summary>
+        /// 任务号找主键。按任务号读写四向车单都先走这里、再按主键读写，只碰自己这一行：
+        /// 主键在任务号索引里就有；直接按任务号读写整行，表小时数据库会整表扫，碰到别的单锁着的行就得等，两张单会互相等
+        /// </summary>
+        public async Task<long?> GetTaskId(long taskNo) =>
+            (await database.From<rms_tasks>().Where(a => a.Task_no == taskNo).Single(a => new { a.Task_id }))?.Task_id;
 
         /// <summary>
         /// 修改任务状态和任务错误 执行逻辑
@@ -287,8 +296,9 @@ namespace Kean.Infrastructure.Repository
 
         public async Task<bool> updateRmsStatusBayHand(long taskId, int status, string remark = null)
         {
+            if (await GetTaskId(taskId) is not { } id) return false;
             // 已经取消、完成的不再改：两个人几乎同时点，后点的不能盖掉先点的
-            var row = database.From<rms_tasks>().Where(s => s.Task_no == taskId && s.status < 900);
+            var row = database.From<rms_tasks>().Where(s => s.Task_id == id && s.status < 900);
             var num = remark == null
                 ? await row.Update(new { status })
                 : await row.Update(new { status, remark });
@@ -398,21 +408,8 @@ namespace Kean.Infrastructure.Repository
         /// <returns></returns>
         public async Task<bool> UpdateAsyncTaskLevel(RMSTasks task)
         {
-            var id = await database.From<rms_tasks>()
-                       .Where(d => d.Task_no == task.Task_no)
-                       .Update(new
-                       {
-                           task_level = task.task_level,
-                       });
-            if (id > 0)
-            {
-                return true;
-            }
-            else
-            {
-                return false;
-            }
-
+            return await GetTaskId(task.Task_no) is { } id
+                && await UpdateAsync(d => d.Task_id == id, new { task_level = task.task_level }) > 0;
         }
 
         /// <summary>
@@ -493,9 +490,7 @@ namespace Kean.Infrastructure.Repository
 
         public async Task<int> DeleteRmsTask(RMSTasks task)
         {
-            // 按主键删，只锁自己那一行；按任务号删，表小时会整表扫一遍，等别的单的锁
-            var ids = (await database.From<rms_tasks>().Where(p => p.Task_no == task.Task_no).Select(p => new { p.Task_id })).Select(p => (long)p.Task_id).ToList();
-            return ids.Count == 0 ? 0 : await database.From<rms_tasks>().Where(p => ids.Contains(p.Task_id)).Delete();
+            return await GetTaskId(task.Task_no) is { } id ? await database.From<rms_tasks>().Where(p => p.Task_id == id).Delete() : 0;
         }
 
         public async Task<int> DeleteRmsTaskByTaskNo(long taskNo)
@@ -536,7 +531,7 @@ namespace Kean.Infrastructure.Repository
         public async Task<IEnumerable<RMSTasks>> GetRMSTaskNoAlreadyExist(long rmsTaskNo)
         {
 
-            return mapper.Map<IEnumerable<RMSTasks>>(await database.From<rms_tasks>().Where(a => a.Task_no == rmsTaskNo).Select());
+            return await GetRmsTaskByTaskNo(rmsTaskNo) is { } task ? [task] : [];
         }
 
         /// <summary>
@@ -546,12 +541,7 @@ namespace Kean.Infrastructure.Repository
         /// </summary>
         /// <param name="rmsTaskNo"></param>
         /// <returns></returns>
-        public async Task<RMSTasks> GetRMSTaskNo(long rmsTaskNo)
-        {
-
-            //return mapper.Map<IEnumerable<RMSTasks>>(await database.From<rms_tasks>().Where(a => a.Task_no == rmsTaskNo).Select()).FirstOrDefault();
-            return mapper.Map<RMSTasks>(await database.From<rms_tasks>().Where(a => a.Task_no == rmsTaskNo).Single());
-        }
+        public Task<RMSTasks> GetRMSTaskNo(long rmsTaskNo) => GetRmsTaskByTaskNo(rmsTaskNo);
 
         /// <summary>
         /// 创建新的RMS指令 Kevinn

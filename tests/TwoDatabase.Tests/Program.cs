@@ -35,7 +35,7 @@ if (args is not ["run", ..])
     Environment.SetEnvironmentVariable("TMP_R5_SOURCE", new ConfigurationBuilder().AddJsonFile(settings).Build()["Database:Default:ConnectionString"]);
     try
     {
-        foreach (var mode in new[] { "two", "one", "far" })
+        foreach (var mode in new[] { "two", "one", "far", "env" })
         {
             using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(self, host + "run " + mode) { UseShellExecute = false })!;
             await p.WaitForExitAsync();
@@ -70,6 +70,14 @@ if (args[1] == "far")
     return failed;
 }
 
+if (args[1] == "env")
+{
+    Configure(To("FILE_DB"));
+    Environment.SetEnvironmentVariable("Database__Wms__ConnectionString", To("ENV_DB"));
+    Check(Kean.Infrastructure.Database.Configuration.WmsDatabase == "ENV_DB", $"用环境变量配数据库：程序连的和迁移的是同一个库（{Kean.Infrastructure.Database.Configuration.WmsDatabase}）");
+    return failed;
+}
+
 string server = origin.DataSource.Split('\\', ',')[0];
 if (server is not ("." or "(local)" or "localhost" or "127.0.0.1")) throw new InvalidOperationException($"只在本机的 SQL Server 上跑，配置里是 {server}");
 await using var admin = new SqlConnection(To("master"));
@@ -98,6 +106,7 @@ try
         ("wcs_user_op", null), ("tick_epoch", null), ("T_SYS_LOG", null), ("T_INF_HIS", null), ("T_DEVICE_ERROR", null), ("T_SYS_SECURITY_LOG", null), ("kernel_audit", null), ("kernel_audit_his", null), ("outbox_msg", null), ("outbox_msg_his", null) })
         await CopyAsync(localDb, table, key);
     await SqlAsync($"CREATE UNIQUE INDEX IX_no ON [{localDb}].dbo.rms_tasks (Task_no)");
+    await SqlAsync($"CREATE INDEX IX_rms_tasks_his_order ON [{localDb}].dbo.rms_tasks_his (Relative_task_no, Task_no) INCLUDE (job_id)");   // 同 Version_027
     await SqlAsync($"EXEC [{localDb}].sys.sp_executesql N'{((string)await SqlAsync($"SELECT definition FROM [{origin.InitialCatalog}].sys.sql_modules WHERE object_id = OBJECT_ID('[{origin.InitialCatalog}].dbo.V_IO_CONTROL_HIS')")).Replace("'", "''")}'");
     foreach (var table in new[] { "IO_CONTROL", "IO_CONTROL_APPLY" }) await CopyAsync(wmsDb, table, table == "IO_CONTROL" ? "CONTROL_ID" : null);
     Configure(To(wmsDb));
@@ -299,6 +308,15 @@ try
         await tx.CommitAsync();
         Check(waits && await waiting == null && await State(g) == "控制单 7，指令 Ready，历史 ，四向车单 ", $"WMS 锁着这一行：等它放开，两边一起写成（{await State(g)}）");
     }
+
+    // ---------- 断连接、列宽、同时收尾（第五轮第 3 轮） ----------
+    if (await Try(() => ConnectionChecks.CutAsync(sp, Check, SqlAsync)) is { } stuck) Check(false, $"写到一半断连接：这条通道后面都坏了（{stuck}）");
+    await ConnectionChecks.WidthAsync(sp, Check, To(localDb), AddOrder, Generate, Legs);
+    int r1 = await AddOrder("R1"), r2 = await AddOrder("R2");
+    await Generate(); await Send(); await Take();
+    await ConnectionChecks.RowsAsync(sp, Check, To(localDb), (await Cars(r1))[0], (await Legs(r1))[0].TASK_ID, (await Cars(r2))[0]);
+    await ConnectionChecks.LoadsAsync(sp, Check);
+    await ConnectionChecks.RecentAsync(sp, Check, AddOrder);
 
     // ---------- 写到一半撞上死锁：整件事都不留下，不会只留后半截（R6-01） ----------
     int dl = await AddOrder("DL");

@@ -23,7 +23,7 @@ namespace Kean.Domain.Kernel.Services
     /// <summary>
     /// 业务桥接领域服务实现（IBusinessTaskPort）：
     /// 在统一工作单元内协调 IBusinessTaskRepository 与 IInterfaceService（WMS/WCS 同步）：本地库和 WMS 库是同一个事务，每件事一次提交，要么都写成要么都没写。
-    /// 先写 WMS 再写本地：WMS 那行被锁住要等时，不占着本地的行；提交了但回复丢了、又做一遍的，结果一样。
+    /// 先写本地、最后写控制单（人工完成、取消和自动完成也是这个顺序）：两边先后一致，同时收尾才不会互相等锁；提交了但回复丢了、又做一遍的，结果一样。
     /// 并在事务提交后容错触发 IKernelFrontendNotifier 广播货位载货状态。
     /// </summary>
     public sealed class BusinessTaskService(
@@ -45,13 +45,11 @@ namespace Kean.Domain.Kernel.Services
         public Task<bool> UpdateProgressAsync(long taskNo, int status, int rmsId, string? remark = null) =>
             RunAsync((repo, _) => repo.UpdateProgressIfChangedAsync(taskNo, status, rmsId, DateTime.Now, remark));
 
-        /// <summary>首次开始：回告 WMS VehicleExecute（RelativeTaskNo>0 才回告，与旧 AutoReceiveFourEventHandler_Status 一致）+ 写 start_time（仅首次）</summary>
+        /// <summary>首次开始：写 start_time（仅首次）+ 回告 WMS VehicleExecute（RelativeTaskNo>0 才回告，与旧 AutoReceiveFourEventHandler_Status 一致）</summary>
         public Task StartedAsync(BusinessTask task) => RunAsync(async (repo, interfaces) =>
         {
-            if (!await repo.IsNotStartedAsync(task.TaskNo).ConfigureAwait(false)) return;
-            if (task.RelativeTaskNo > 0)
+            if (await repo.TryMarkStartedAsync(task.TaskNo, DateTime.Now).ConfigureAwait(false) && task.RelativeTaskNo > 0)
                 await interfaces.SyncOutput("WMS", "VehicleExecute", task.RelativeTaskNo.ToString(), null!, null!).ConfigureAwait(false);
-            await repo.TryMarkStartedAsync(task.TaskNo, DateTime.Now).ConfigureAwait(false);
         });
 
         public async Task PickedUpAsync(BusinessTask task)
@@ -87,21 +85,20 @@ namespace Kean.Domain.Kernel.Services
             await BroadcastCellAsync(hint).ConfigureAwait(false);
         }
 
-        /// <summary>放货收尾：车号写给 WMS，本地归档删行、推进设备指令</summary>
+        /// <summary>放货收尾：本地归档删行、推进设备指令，车号写给 WMS</summary>
         public Task FinishAsync(BusinessTask task, int rmsId) => RunAsync(async (repo, interfaces) =>
         {
+            await repo.CompleteTaskAndAdvanceInstructionsAsync(task).ConfigureAwait(false);
             if (task.RelativeTaskNo != -1)
                 await interfaces.SyncOutput("WCS", "UpdateVehicle", rmsId.ToString(), task.RelativeTaskNo.ToString(), null!).ConfigureAwait(false);
-            await repo.CompleteTaskAndAdvanceInstructionsAsync(task).ConfigureAwait(false);
         });
 
-        /// <summary>取消收尾：通知 WMS，本地归档删行、删指令组</summary>
+        /// <summary>取消收尾：本地归档删行、删指令组，通知 WMS</summary>
         public Task CancelledAsync(BusinessTask task) => RunAsync(async (repo, interfaces) =>
         {
             string? note = task.Remark?.StartsWith(BusinessTask.CancelNote, StringComparison.Ordinal) == true ? task.Remark : null;
-            if (await repo.HasOpenGroupAsync(task).ConfigureAwait(false))
+            if (await repo.CancelTaskRecordsAsync(task).ConfigureAwait(false))
                 await interfaces.SyncOutput("WMS", "Cancel", task.RelativeTaskNo.ToString(), note!, null!).ConfigureAwait(false);
-            await repo.CancelTaskRecordsAsync(task).ConfigureAwait(false);
         });
 
         public async Task<IReadOnlyList<OpenControl>> OpenControlsAsync() =>

@@ -66,14 +66,15 @@ namespace Kean.Presentation.Rest.Controllers
         /// <response code="200">成功</response>
         [HttpPut("{id}")]
         [ProducesResponseType(200)]
+        [ProducesResponseType(422)]
         [Log("人工异常完成任务", Data = ["id", "interface1"])]
         public async Task<IActionResult> UpdateErrorComplete(
             [FromRoute] int id,
             [FromMember] string interface1
          )
         {
-            await interfaceService.Output("WMS", "ErrorComplete", id.ToString(), null, interface1, false);
-            return StatusCode(200);
+            var (changed, failure) = await interfaceService.Output("WMS", "ErrorComplete", id.ToString(), null, interface1, false);
+            return failure == null && Convert.ToInt32(changed) != 0 ? StatusCode(200) : StatusCode(422, failure);
         }
 
 
@@ -96,14 +97,12 @@ namespace Kean.Presentation.Rest.Controllers
         {
 
             var ioControl = await interfaceService.Output("WCS", "GetTaskByBarcode", null, null, barcode, false);
-            if (ioControl.Failure != null)
+            if (ioControl.Failure != null || ioControl.Response is not JObject valueJ)
             {
-                return StatusCode(422);
+                return StatusCode(422, ioControl.Failure);
             }
-            var valueJ = ioControl.Response as JObject;
-            var taskGroup = valueJ.Value<int>("Id");
-            var amMaiID = valueJ?.Value<string>("WmsId");
-            var destination = valueJ?.Value<string>("Destination");
+            var amMaiID = valueJ.Value<string>("WmsId");
+            var destination = valueJ.Value<string>("Destination");
             JObject jObj = new JObject
             {
                 ["Type"] = 5,
@@ -122,7 +121,7 @@ namespace Kean.Presentation.Rest.Controllers
                 Parameter = jObj,
                 Timestamp = DateTime.Now
             };
-            await interfaceService.Output(
+            var (_, failure) = await interfaceService.Output(
                 scope: "WMS",
                 function: "Apply",
                 unique: null,
@@ -130,7 +129,7 @@ namespace Kean.Presentation.Rest.Controllers
                 data: trigger,
                 false);
 
-            return StatusCode(201);
+            return failure == null ? StatusCode(201) : StatusCode(422, failure);
         }
 
 

@@ -4,6 +4,7 @@ using Kean.Domain.Interface.Events;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -35,20 +36,25 @@ namespace Kean.Domain.Interface.CommandHandlers
                     @event0.Data = JToken.FromObject(@event0.Data);
                 }
                 @event0.Respond = response => Output(nameof(command.Response), response);//我给你翻译一下 command.Response = response; 
-                await commandBus.Trigger(@event0, cancellationToken);
+                Exception error = null;
+                try
+                {
+                    await commandBus.Trigger(@event0, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+                // 不管成没成都记接口日志；出错的记完照样往上抛，由命令总线整笔撤销（死锁的重做）
                 var @event1 = mapper.Map<SyncOutputExecutedEvent>(command);
                 @event1.Data = event0.Data;
-                var failure = notification.FirstOrDefault();
-                if (failure == null)
-                {
-                    @event1.Result = true;
-                }
-                else
-                {
-                    @event1.Result = false;
-                    @event1.Remark = failure.ErrorMessage;
-                }
+                @event1.Remark = error?.GetBaseException().Message ?? notification.FirstOrDefault()?.ErrorMessage;
+                @event1.Result = error == null && notification.Count == 0;
                 await commandBus.Trigger(@event1, cancellationToken);
+                if (error != null)
+                {
+                    ExceptionDispatchInfo.Throw(error);
+                }
             }
             else
             {

@@ -53,8 +53,10 @@ namespace Kean.Domain.Shared
         /// 修改优先级
         /// </summary>
         /// <param name="task">任务号</param>
+        /// <param name="wmsTask">WMS 的任务号</param>
         /// <param name="value">优先级</param>
-        Task ChangePriority(int task, int value);
+        /// <returns>是否改成：控制单、指令、四向车单要么都改要么都不改</returns>
+        Task<bool> ChangePriority(int task, string wmsTask, int value);
 
         /// <summary>
         /// 手动指令

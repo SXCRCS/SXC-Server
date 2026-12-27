@@ -15,7 +15,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.NetworkInformation;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -49,39 +48,23 @@ namespace Kean.Domain.Device.CommandHandlers
         private async Task HandleCore(AutoGetManageTaskCommand command, CancellationToken cancellationToken)
         {
 
-            if (Private("Queue") is not Queue<JObject> queue)
+            if (command.Parameter == null)
             {
                 // 获取指令信息
                 var instructionFourWay = await instructionRepository.GetFourVehicleInstruction();
                 var tasks = instructionFourWay.Where(t => t.Value<string>("TASK_STATUS") == nameof(InstructionState.Sent)).OrderBy(t => t.Value<int>("TASK_ID"));
-                //t.Value<int?>("Previous") == null
-                if (tasks.Any())
+                AutoGetManageTaskCommand next = null;
+                foreach (var item in tasks.Reverse())
                 {
-                    // 1. 创建任务队列并通过反射设置到私有字段
-                    //转换成 先进先出的任务序列
-                    Private("Queue", queue = new(tasks));
-                    // 2. 克隆当前命令实例（浅拷贝）Kean.Domain.Device.Commands.AutoGetManageTaskCommand
-                    //生成一个新实例 避免修改原实例的状态
-                    var next = typeof(AutoGetManageTaskCommand).GetMethod(nameof(MemberwiseClone), BindingFlags.Instance | BindingFlags.NonPublic).Invoke(command, null);
-                    // 3. 将队列的首个任务设置为新命令的参数
-                    //利用反射获取新命令的Parameter 属性 把队列的首个任务赋值给属性 queue.First()
-                    typeof(AutoGetManageTaskCommand).GetProperty(nameof(command.Parameter)).SetValue(next, queue.First());
-                    // 4. 输出新命令实例，触发后续处理
-                    Output(nameof(command.Next), next);
+                    next = new() { Parameter = item, Next = next };
                 }
+                Output(nameof(command.Next), next);
 
             }
             else
             {
                 var timestamp = DateTime.Now;
-                // 移除并返回队列头部的元素。
-                var task = queue.Dequeue();
-                if (queue.Count > 0)
-                {
-                    var next = typeof(AutoGetManageTaskCommand).GetMethod(nameof(MemberwiseClone), BindingFlags.Instance | BindingFlags.NonPublic).Invoke(command, null);
-                    typeof(AutoGetManageTaskCommand).GetProperty(nameof(command.Parameter)).SetValue(next, queue.First());
-                    Output(nameof(command.Next), next);
-                }
+                var task = command.Parameter;
 
                 //把当前取出的任务按照条件插入到 WCSTask 的任务表中
                 #region   基本的获取方法   获取当前新任务 插入到rms_tasks  方便现场调试的

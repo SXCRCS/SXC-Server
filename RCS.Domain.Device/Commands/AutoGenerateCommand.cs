@@ -1,5 +1,4 @@
 ﻿using Newtonsoft.Json.Linq;
-using System.Collections.Generic;
 
 namespace Kean.Domain.Device.Commands
 {
@@ -9,26 +8,20 @@ namespace Kean.Domain.Device.Commands
     public class AutoGenerateCommand : ICommand
     {
         /// <summary>
-        /// 任务队列
+        /// 要拆的这张控制单；空 = 第一条命令，只取清单。跟着命令走，死锁重做时还是同一张
         /// </summary>
-        private Queue<JObject> Queue { get; set; }
+        public JObject Parameter { get; internal set; }
 
         /// <summary>
-        /// 命令参数
+        /// 下一条命令：取清单时就全部排好，这一张出错也能接着做下一张
         /// </summary>
         [Output]
-        public JObject Parameter { get; private set; }
-
-        /// <summary>
-        /// 下一条命令
-        /// </summary>
-        [Output]
-        public AutoGenerateCommand Next { get; private set; }
+        public AutoGenerateCommand Next { get; internal set; }
 
         /// <summary>
         /// 命令日志
         /// </summary>
         CommandLogger ICommand.Log() =>
-            Queue == null ? null : new(DomainParameter.LogEventId, "针对任务 #{Task} 生成指令。", Parameter.Value<int>("Id"));
+            Parameter == null ? null : new(DomainParameter.LogEventId, "针对任务 #{Task} 生成指令。", Parameter.Value<int>("Id"));
     }
 }

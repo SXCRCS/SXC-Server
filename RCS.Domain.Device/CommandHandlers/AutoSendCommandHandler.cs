@@ -51,7 +51,7 @@ namespace Kean.Domain.Device.CommandHandlers
         public override async Task Handle(AutoSendCommand command, CancellationToken cancellationToken)
         {
             // 初始化
-            if (Private("Queue") is not Queue<Instruction> queue)
+            if (command.Parameter == null)
             {
                 var instructions = (await instructionRepository.GetInstructions()).OrderByDescending(i => i.Priority);
                 var readyInstructions = instructions.Where(i => i.State == InstructionState.Ready);
@@ -61,8 +61,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
                     //排序指令
                     var numbers = new HashSet<int>(instructions.Where(i => i.Number >= NUMBER_MIN).Select(i => i.Number));
-                    // 初始化一个名为"Queue"的私有队列，队列元素来自对readyInstructions的筛选和处理
-                    Private("Queue", queue = new(readyInstructions.Where(i =>
+                    var sending = readyInstructions.Where(i =>
                     {
                         // 判断已分配的编号数量是否小于可分配的最大数量
                         // NUMBER_MAX：编号最大值；NUMBER_MIN：编号最小值
@@ -86,12 +85,14 @@ namespace Kean.Domain.Device.CommandHandlers
                         {
                             return false;
                         }
-                    })));
+                    }).ToArray();
 
 
-                    //浅拷贝下一个指令
-                    var next = typeof(AutoSendCommand).GetMethod(nameof(MemberwiseClone), BindingFlags.Instance | BindingFlags.NonPublic).Invoke(command, null);
-                    typeof(AutoSendCommand).GetProperty(nameof(command.Parameter)).SetValue(next, JObject.FromObject(queue.First()));
+                    AutoSendCommand next = null;
+                    foreach (var item in sending.Reverse())
+                    {
+                        next = new() { Parameter = item, Next = next };
+                    }
                     Output(nameof(command.Next), next);
 
                     // 初始化缓存
@@ -128,14 +129,7 @@ namespace Kean.Domain.Device.CommandHandlers
             // 迭代
             else
             {
-                var instruction = queue.Dequeue();
-                //queue  浅拷贝  next
-                if (queue.Count > 0)
-                {
-                    var next = typeof(AutoSendCommand).GetMethod(nameof(MemberwiseClone), BindingFlags.Instance | BindingFlags.NonPublic).Invoke(command, null);
-                    typeof(AutoSendCommand).GetProperty(nameof(command.Parameter)).SetValue(next, JObject.FromObject(queue.First()));
-                    Output(nameof(command.Next), next);
-                }
+                var instruction = command.Parameter;
 
 
                 // 设备状态  

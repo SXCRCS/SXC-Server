@@ -125,18 +125,10 @@ namespace Kean.Infrastructure.Repository
          */
         public async Task WriteLog(Protocol protocol)
         {
-            try
-            {
-                var entity = mapper.Map<T_INF_HIS>(protocol);
-                entity.UPDATE_TIME = entity.CREATE_TIME = DateTime.Now;
-                await database.From<T_INF_HIS>().Add(entity);
-            }
-            catch (Exception ex)
-            {
-
-                throw;
-            }
-            
+            var entity = mapper.Map<T_INF_HIS>(protocol);
+            entity.EXEC_REMARK = entity.EXEC_REMARK is { Length: > 500 } remark ? remark[..500] : entity.EXEC_REMARK;   // 列宽 nvarchar(500)，错误原文可能更长
+            entity.UPDATE_TIME = entity.CREATE_TIME = DateTime.Now;
+            await database.From<T_INF_HIS>().Add(entity);
         }
     }
 }

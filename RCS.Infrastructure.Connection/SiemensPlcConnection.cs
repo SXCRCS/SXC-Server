@@ -19,6 +19,8 @@ namespace Kean.Infrastructure.Connection
 
         private readonly Dictionary<string, OpcUaClient> _opcUaClient = [];
         private readonly BlockingCollection<(string Device, byte[] Data)> _buffer = [];
+        private readonly Dictionary<string, Queue<byte[]>> _pending = [];  // 收到、还没处理成的上报，按设备排队（只有接收循环在用）
+        private readonly Dictionary<string, string> _failures = [];        // 每台设备上一次没处理成的原因
 
         /*
          * 实现 Kean.Domain.Device.Connections.IConnection.Open 方法
@@ -124,97 +126,63 @@ namespace Kean.Infrastructure.Connection
                 connections.Add(opcUaClient.Connect());
             }
 
-            //Task.Factory.StartNew(async () =>
-            //{
-            //    foreach (var item in _buffer.GetConsumingEnumerable())
-            //    {
-            //        try
-            //        {
-            //            // 等待数据处理完成
-            //            var result = await DataHandler.Invoke(item.Device, item.Data);
-
-            //            // 如果有结果，执行写入操作
-            //            if (result != null)
-            //            {
-            //                await Write(item.Device, result);
-            //            }
-            //        }
-            //        catch (Exception ex)
-            //        {
-            //            logger.LogError(new EventId(1), ex, "OPC 处理订阅数据出现错误0。");
-            //        }
-            //    }
-            //}, TaskCreationOptions.LongRunning);
-
-            //return Task.WhenAll(connections);
-
             // 接收数据
-            //Task.Factory.StartNew(async () =>
-            //{
-            //    foreach (var item in _buffer.GetConsumingEnumerable())
-            //    {
-            //        await DataHandler.Invoke(item.Device, item.Data)
-            //            .ContinueWith(async t =>
-            //            {
-            //                if (t.Exception == null)
-            //                {
-            //                    if (t.Result != null)
-            //                    {
-            //                        await Write(item.Device, t.Result);
-            //                    }
-            //                }
-            //                else
-            //                {
-            //                    logger.LogError(new EventId(1), t.Exception.InnerException, "OPC 处理订阅数据出现错误0。");
-            //                }
-            //            });
-            //    }
-            //}, TaskCreationOptions.LongRunning);
-            //return Task.WhenAll(connections);
-
-
             Task.Factory.StartNew(async () =>
             {
-                foreach (var item in _buffer.GetConsumingEnumerable())
+                foreach (var (device, data) in _buffer.GetConsumingEnumerable())
                 {
-                    try
-                    {
-                        await DataHandler.Invoke(item.Device, item.Data)
-                            .ContinueWith(async t =>
-                            {
-                                try
-                                {
-                                    if (t.Exception == null)
-                                    {
-                                        if (t.Result != null)
-                                        {
-                                            await Write(item.Device, t.Result);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        logger.LogError(new EventId(1), t.Exception.InnerException, "OPC 处理订阅数据出现错误0。");
-                                    }
-                                }
-                                catch (Exception innerEx)
-                                {
-                                    logger.LogError(new EventId(1), innerEx, "ContinueWith 内部错误，继续执行0。");
-                                }
-                            });
-                    }
-                    catch (Exception outerEx)
-                    {
-                        logger.LogError(new EventId(1), outerEx, "处理数据项时出现错误，继续执行下一个数据项0。");
-                    }
+                    await Receive(device, data);
                 }
             }, TaskCreationOptions.LongRunning);
             return Task.WhenAll(connections);
+        }
 
-
-
-
-
-
+        /// <summary>
+        /// 处理一条上报。PLC 只在状态变化时报一次，没处理成的（连不上库、超时、有提示）不能扔：留着，任何一条消息来时先补。
+        /// 同一台设备按先后处理，前一条没成，后面的跟着等；别的设备不受影响
+        /// </summary>
+        private async Task Receive(string device, byte[] data)
+        {
+            _pending.TryAdd(device, new());
+            _pending[device].Enqueue(data);
+            foreach (var (id, waiting) in _pending)
+            {
+                while (waiting.TryPeek(out var first))
+                {
+                    byte[] reply;
+                    try
+                    {
+                        reply = await DataHandler.Invoke(id, first);
+                    }
+                    catch (Exception ex)
+                    {
+                        // 同一条反复补，原因没变就不重复记日志
+                        var reason = ex.GetBaseException().Message;
+                        if (!_failures.TryGetValue(id, out var last) || last != reason)
+                        {
+                            _failures[id] = reason;
+                            logger.LogError(new EventId(1), ex, "设备【{Device}】的上报没处理成，先留着，下一条消息来时再补。", id);
+                        }
+                        break;
+                    }
+                    waiting.Dequeue();
+                    if (_failures.Remove(id))
+                    {
+                        logger.LogInformation(DomainParameter.LogEventId, "设备【{Device}】没处理成的上报已补上。", id);
+                    }
+                    if (reply != null)
+                    {
+                        try
+                        {
+                            await Write(id, reply);
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogError(new EventId(1), ex, "设备【{Device}】写应答失败。", id);
+                        }
+                    }
+                }
+            }
         }
 
         /*

@@ -1,6 +1,7 @@
 ﻿using AutoMapper;
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
+using Kean.Domain.Device.Repositories;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
@@ -17,8 +18,9 @@ namespace Kean.Infrastructure.Repository
     /// 指令仓库
     /// </summary>
     public class InstructionRepository(
-        IMapper mapper,     // 模型映射
-        IDefaultDb database // 默认数据库
+        IMapper mapper,                 // 模型映射
+        IDefaultDb database,            // 默认数据库
+        IRMSTaskRepository rmsTasks     // 四向车任务仓库
     ) : Domain.Device.Repositories.IInstructionRepository
     {
         /*
@@ -105,8 +107,18 @@ namespace Kean.Infrastructure.Repository
         public async Task<int> CreateInstruction(Instruction instruction)
         {
             var entity = mapper.Map<T_DEVICE_TASK>(instruction);
+            entity.TASK_PARAMS = FitParams(entity.TASK_PARAMS);
             entity.UPDATE_TIME = entity.CREATE_TIME = DateTime.Now;
             return Convert.ToInt32(await database.From<T_DEVICE_TASK>().Add(entity));
+        }
+
+        /// <summary>
+        /// 备注按 TASK_PARAMS 的列宽 varchar(100) 截断：汉字占两个字节，WMS 的备注能写 500 个字
+        /// </summary>
+        private static string FitParams(string text)
+        {
+            var bytes = 0;
+            return text == null ? null : string.Concat(text.TakeWhile(c => (bytes += char.IsAscii(c) ? 1 : 2) <= 100));
         }
 
         /*
@@ -133,8 +145,9 @@ namespace Kean.Infrastructure.Repository
                 {
                     // 四向车单做完就转历史，指令要等整组做完才删，所以两张表都要查
                     long number = task.TASK_NUMBER, group = task.TASK_GROUP;
-                    jobId = (await database.From<rms_tasks>().Where(t => t.Task_no == number && t.Relative_task_no == group).Single())?.job_id
-                        ?? (await database.From<rms_tasks_his>().Where(t => t.Relative_task_no == group && t.Task_no == number).Single())?.job_id;
+                    jobId = (await rmsTasks.GetRmsTaskByTaskNo(number) is { } order && order.Relative_task_no == group ? order.job_id : null)
+                        // 只取作业号：索引里就有，不读整行，不碰别的单正在写的历史
+                        ?? (await database.From<rms_tasks_his>().Where(t => t.Relative_task_no == group && t.Task_no == number).Single(t => new { t.job_id }))?.job_id;
                 }
                 await database.From<business_flow_segment>().Where(s => s.control_id == task.TASK_GROUP && s.task_id == task.TASK_ID).Delete();
                 await database.From<business_flow_segment>().Add(new()

@@ -20,12 +20,7 @@ namespace Kean.Infrastructure.Database
         /// </summary>
         public static void Build()
         {
-            foreach (var item in new ConfigurationBuilder()
-                .AddJsonFile("appsettings.json")
-                .AddEnvironmentVariables() // 与主程序一致：环境变量（如 Database__Default__ConnectionString）优先于文件
-                .Build()
-                .GetSection("Database")
-                .GetChildren())
+            foreach (var item in Configuration.Section().GetChildren())
             {
                 Func<IMigrationRunnerBuilder, IMigrationRunnerBuilder> addDatabase = item["MigrationType"] switch
                 {

@@ -2,8 +2,10 @@
 using Kean.Application.Command.Interfaces;
 using Kean.Application.Command.ViewModels;
 using Kean.Domain;
+using Kean.Domain.Interface;
 using Kean.Domain.Interface.Commands;
 using Kean.Domain.Interface.Enums;
+using Microsoft.Extensions.Logging;
 using System;
 using System.Linq;
 using System.Threading.Tasks;
@@ -16,9 +18,32 @@ namespace Kean.Application.Command.Implements
     public sealed class InterfaceService(
         IMapper mapper,             // 模型映射
         ICommandBus commandBus,     // 命令总线
-        INotification notification  // 总线通知
+        INotification notification, // 总线通知
+        ILogger<InterfaceService> logger    // 日志
     ) : IInterfaceService
     {
+        /// <summary>
+        /// 执行接口命令：出错已整笔撤销，原因写日志，对外统一回“失败”
+        /// </summary>
+        private async Task<Failure> Execute(ICommand command)
+        {
+            try
+            {
+                await commandBus.Execute(command);
+                return notification.FirstOrDefault();
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "接口命令 {Command} 出错，已撤销。", command.GetType().Name);
+                return new Failure
+                {
+                    ErrorMessage = ErrorEnum.调用WMS接口失败,
+                    PropertyName = nameof(Exception),
+                    AttemptedValue = ex.GetBaseException().Message
+                };
+            }
+        }
+
         /*
          * 实现 Kean.Application.Command.Interfaces.InterfaceService.Input 方法
          * Update KUn 3.0  接收外部传入的消息  别人发给你数据 → 你处理
@@ -27,7 +52,7 @@ namespace Kean.Application.Command.Implements
         {
             if (async)
             {
-                await commandBus.Execute(new AsyncInputCommand
+                return (null, await Execute(new AsyncInputCommand
                 {
                     State = AsyncState.Initializing,
                     Scope = scope,
@@ -37,8 +62,7 @@ namespace Kean.Application.Command.Implements
                     Message = message,
                     Timestamp = DateTime.Now,
                     Timeout = timeout
-                });
-                return (null, notification.FirstOrDefault());
+                }));
             }
             else
             {
@@ -51,8 +75,8 @@ namespace Kean.Application.Command.Implements
                     Message = message,
                     Timestamp = DateTime.Now
                 };
-                await commandBus.Execute(command);
-                return (command.Response, notification.FirstOrDefault());
+                var failure = await Execute(command);
+                return (failure == null ? command.Response : null, failure);
             }
         }
 
@@ -64,7 +88,7 @@ namespace Kean.Application.Command.Implements
         {
             if (async)
             {
-                await commandBus.Execute(new AsyncOutputCommand
+                return (null, await Execute(new AsyncOutputCommand
                 {
                     State = AsyncState.Initializing,
                     Scope = scope,
@@ -74,8 +98,7 @@ namespace Kean.Application.Command.Implements
                     Message = message,
                     Timestamp = DateTime.Now,
                     Timeout = timeout
-                });
-                return (null, notification.FirstOrDefault());
+                }));
             }
             else
             {
@@ -88,8 +111,8 @@ namespace Kean.Application.Command.Implements
                     Message = message,
                     Timestamp = DateTime.Now
                 };
-                await commandBus.Execute(command);
-                return (command.Response, notification.FirstOrDefault());
+                var failure = await Execute(command);
+                return (failure == null ? command.Response : null, failure);
             }
         }
 
@@ -112,10 +135,13 @@ namespace Kean.Application.Command.Implements
                 {
                     var input = mapper.Map<AsyncInputCommand>(item);
                     input.State = AsyncState.Executing;
-                    await commandBus.Execute(input);
+                    if (await Execute(input) is { } failure)
+                    {
+                        (input.Result, input.Remark) = (false, failure.ErrorMessage);
+                    }
                     notification.Clear();
                     input.State = AsyncState.Executed;
-                    await commandBus.Execute(input);
+                    await Execute(input);
                     notification.Clear();
                 }
             }
@@ -140,10 +166,13 @@ namespace Kean.Application.Command.Implements
                 {
                     var output = mapper.Map<AsyncOutputCommand>(item);
                     output.State = AsyncState.Executing;
-                    await commandBus.Execute(output);
+                    if (await Execute(output) is { } failure)
+                    {
+                        (output.Result, output.Remark) = (false, failure.ErrorMessage);
+                    }
                     notification.Clear();
                     output.State = AsyncState.Executed;
-                    await commandBus.Execute(output);
+                    await Execute(output);
                     notification.Clear();
                 }
             }

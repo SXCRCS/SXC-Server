@@ -30,6 +30,7 @@ static void Check(bool ok, string what)
 }
 
 if (args is ["db"]) { await DbParameterTests.RunAsync(Check); return; }   // 只跑数据库参数这一组
+if (args is ["round3"]) { await FifthRound3Tests.RunAsync(Check); return; }   // 只跑第五轮第 3 轮（出错怎么处理）这一组
 if (args is ["flow"]) { await InstructionFlowTests.RunAsync(Check); return; }   // 只跑设备指令状态、整单完成和取消、后台事件这一组
 // ---------- 假数据：1 层、11 层两条巷道，出库站台 12006，入库站台 12004 ----------
 var cells = new HashSet<string> { "01-08-03", "01-08-05", "11-04-09" };
@@ -92,13 +93,14 @@ var wms = Fake<Kean.Domain.Shared.IInterfaceService>((m, a) =>
 {
     log.Add($"{a[0]}.{a[1]} {a[2] ?? a[4]}");
     if ((string)a[1] == "DeleteIO") io.Remove(io.First(x => x.Value.Value<int>("Id") == Convert.ToInt32(a[4])).Key);
+    if ((string)a[1] == "changePriorityWmsTask") { io[(string)a[2]]["Priority"] = (string)a[4]; return Task.FromResult<object>(1); }
     if ((string)a[1] == "Cancel") io.Values.First(x => x.Value<int>("Id") == int.Parse((string)a[2]))["Status"] = 900;
     return Task.FromResult<object>(null);
 });
 var bus = Fake<ICommandBus>((m, a) => (m, a[0]) switch
 {
     ("Execute", ManualDeleteCommand c) => ((IRequestHandler<ManualDeleteCommand>)new ManualDeleteCommandHandler(NullLogger<ManualDeleteCommandHandler>.Instance, null, devices, instructionRepo, wms, rmsRepo, cellRepo, null)).Handle(c, default),
-    ("Execute", ManualPrioritizeCommand c) => ((IRequestHandler<ManualPrioritizeCommand>)new ManualPrioritizeCommandHandler(null, instructionRepo, rmsRepo)).Handle(c, default),
+    ("Execute", ManualPrioritizeCommand c) => ((IRequestHandler<ManualPrioritizeCommand>)new ManualPrioritizeCommandHandler(null, instructionRepo, rmsRepo, wms)).Handle(c, default),
     _ => throw new NotSupportedException($"{m} {a[0]}"),
 });
 var input = Fake<Kean.Application.Command.Interfaces.IInterfaceService>((m, a) =>
@@ -109,7 +111,6 @@ var input = Fake<Kean.Application.Command.Interfaces.IInterfaceService>((m, a) =
     {
         case "GetTasksWhichWaiting": response = new JArray(); break;
         case "GetByManageId": response = io.GetValueOrDefault((string)a[4]); break;
-        case "changePriorityWmsTask": io[(string)a[2]]["Priority"] = (string)a[4]; response = 1; break;
         case "CreateTask":
             if (saveFails) { failure = new NotificationEvent(null, "库里的报错原文", "x", null); break; }
             inserted++;
@@ -302,7 +303,7 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
     var order = new List<string>();   // 通知 WMS、删本地；“提交”= 一次提交完
     var tracked = Fake<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository>((m, a) =>
     {
-        if (m == "CancelTaskRecordsAsync") { if (deleteFails) throw new TimeoutException("测试：本地删不掉"); order.Add("删本地"); }
+        if (m == "CancelTaskRecordsAsync") { if (deleteFails) throw new TimeoutException("测试：本地删不掉"); order.Add(log.Count == 0 ? "删本地" : "WMS 之后才删本地"); }
         return typeof(Kean.Domain.Kernel.Repositories.IBusinessTaskRepository).GetMethod(m)!.Invoke(groupRepo, a)!;
     });
     var uow = Fake<Kean.Domain.IBackgroundWorkUnit<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService>>((m, a) => CommitAsync((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0]));
@@ -345,37 +346,41 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
     await Cancel();
     Check(freed.Count == 0 && log.Count == 0, "指令组已被整组删除：不重复通知 WMS");
 
-    // 回告“开始执行”：先告诉 WMS 再写开始时间，WMS 卡住时不锁业务行；写过开始时间的不再回告
+    // 回告“开始执行”：先写开始时间、再告诉 WMS（和人工操作同一个先后，不互相等锁），一次提交；写过开始时间的不再回告
     bool notStarted = true, wmsDown = false;
     var wmsFails = Fake<Kean.Domain.Shared.IInterfaceService>((_, _) => Task.FromException<object>(new TimeoutException("测试：WMS 写不了")));
     var startRepo = Fake<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository>((m, a) =>
     {
-        if (m == "IsNotStartedAsync") return Task.FromResult(notStarted);
         log.Add(m);
-        return Task.FromResult(true);
+        return Task.FromResult(notStarted);
     });
     var starting = new Kean.Domain.Kernel.Services.BusinessTaskService(Fake<Kean.Domain.IBackgroundWorkUnit<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService>>((m, a) =>
         ((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0])(startRepo, wmsDown ? wmsFails : wms)), null!);
     log.Clear();
     await starting.StartedAsync(cancelled);
-    Check(log.SequenceEqual([$"WMS.VehicleExecute {control}", "TryMarkStartedAsync"]), $"回告开始执行：先告诉 WMS，再写开始时间（{string.Join("，", log)}）");
+    Check(log.SequenceEqual(["TryMarkStartedAsync", $"WMS.VehicleExecute {control}"]), $"回告开始执行：先写开始时间，再告诉 WMS（{string.Join("，", log)}）");
     wmsDown = true;
     log.Clear();
     bool failed = false;
     try { await starting.StartedAsync(cancelled); } catch (TimeoutException) { failed = true; }
-    Check(failed && log.Count == 0, "回告开始执行：WMS 没写成，本地不写开始时间，下次接着回告");
+    Check(failed, "回告开始执行：WMS 没写成，错误抛给工作单元，开始时间跟着撤销，下次接着回告");
     (wmsDown, notStarted) = (false, false);
     log.Clear();
     await starting.StartedAsync(cancelled);
-    Check(log.Count == 0, "回告开始执行：写过开始时间的不再回告");
+    Check(log.SequenceEqual(["TryMarkStartedAsync"]), "回告开始执行：写过开始时间的不再回告");
 }
 
 // ---------- 扫码申请：PLC 报条码 → 写申请表，应答 DB2 第 0 字节 = 2 ----------
 {
     var applies = new List<object[]>();
     var wmsClient = Fake<Kean.Domain.Interface.RemoteClients.IWmsClient>((m, a) => { if (m != "ApplyTask") throw new NotSupportedException(m); applies.Add(a); return Task.CompletedTask; });
-    var apply = new Kean.Domain.Interface.EventHandlers.SyncOutputExecutingEventHandler_Wms_Apply(null, wmsClient, null);
-    var events = Fake<IEventBus>((m, a) => apply.Handle(new Kean.Domain.Interface.Events.SyncOutputExecutingEvent { Scope = "WMS", Function = "Apply", Data = JObject.FromObject(a[1]) }, default));
+    var apply = new Kean.Domain.Interface.EventHandlers.SyncOutputExecutingEventHandler_Wms_Apply(wmsClient, null);
+    var events = Fake<Kean.Domain.Shared.IInterfaceService>((m, a) => ApplyAsync(a));
+    async Task<object> ApplyAsync(object[] a)
+    {
+        await apply.Handle(new Kean.Domain.Interface.Events.SyncOutputExecutingEvent { Scope = (string)a[0], Function = (string)a[1], Data = JObject.FromObject(a[4]) }, default);
+        return null;
+    }
     var scan = new Kean.Domain.Device.EventHandlers.AutoReceiveSuccessEventHandler_Scanner(NullLogger<Kean.Domain.Device.EventHandlers.AutoReceiveSuccessEventHandler_Scanner>.Instance, events);
     var scanner = new Device
     {
@@ -493,6 +498,7 @@ Check(await SiteRuntime(false, null, false) is ("Stopped", false), "内核没运
 }
 await InstructionFlowTests.RunAsync(Check);
 await DbParameterTests.RunAsync(Check);
+await FifthRound3Tests.RunAsync(Check);
 Console.WriteLine("WMS 接口检查通过。");
 
 public class Proxy : DispatchProxy

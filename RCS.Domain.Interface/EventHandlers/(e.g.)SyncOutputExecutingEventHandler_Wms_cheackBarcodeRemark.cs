@@ -11,7 +11,6 @@ namespace Kean.Domain.Interface.EventHandlers
     /// 异常完成 备注信息
     /// </summary>
     public sealed class SyncOutputExecutingEventHandler_Wms_cheackBarcodeRemark(
-        ICommandBus commandBus, // 命令总线
         IWmsClient wmsClient    // wms 接口
     ) : EventHandler<SyncOutputExecutingEvent>
     {
@@ -22,15 +21,7 @@ namespace Kean.Domain.Interface.EventHandlers
         {
             if (@event.Scope == "WMS" && @event.Function == "cheackBarcodeRemark")
             {
-                try
-                {
-                    @event.Respond(await wmsClient.cheackBarcodeRemark(Convert.ToInt32(@event.Unique), @event.Data.ToString()));
-                }
-                catch (Exception ex)
-                {
-                    await commandBus.Notify(nameof(Exception), ErrorEnum.调用WCS接口失败, ex.Message,
-                        cancellationToken: cancellationToken);
-                }
+                @event.Respond(await wmsClient.cheackBarcodeRemark(Convert.ToInt32(@event.Unique), @event.Data.ToString()));
             }
         }
     }

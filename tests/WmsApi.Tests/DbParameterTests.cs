@@ -41,17 +41,28 @@ static class DbParameterTests
         var tasks = (IDbContext db) => new DeviceTaskRepository(null, new Db(db), NullLogger<DeviceTaskRepository>.Instance);
         var runtime = (IDbContext db) => new KernelRuntimeRepository(null, new Db(db), new Db(db), NullLogger<KernelRuntimeRepository>.Instance);
         var jobs = (IDbContext db) => new KernelJobRepository(null, new Db(db), NullLogger<KernelJobRepository>.Instance);
-        var business = (IDbContext db) => new BusinessTaskRepository(null, new Db(db), new Db(db), NullLogger<BusinessTaskRepository>.Instance, null, null, null, null, null, null);
+        var orders = (IDbContext db) => new RMSTaskRepository(null, new Db(db));
+        var business = (IDbContext db) => new BusinessTaskRepository(null, new Db(db), new Db(db), NullLogger<BusinessTaskRepository>.Instance, null, null, orders(db), null, null, null);
         foreach (var (what, run) in new (string, Func<IDbContext, Task>)[]
         {
             ("按车取活动作业号", db => tasks(db).GetActiveJobIdAsync("SXC", 1)), ("按作业号读设备任务", db => tasks(db).GetByJobAsync("SXC", "RMS-1", 20)),
             ("读车的意图", db => runtime(db).GetActiveIntentAsync("SXC", 1, "Pending")), ("查路线在不在", db => runtime(db).RouteExistsAsync("SXC", "R-1")),
             ("清理结束的记录", db => runtime(db).DeleteFinishedAsync("SXC", DateTime.UtcNow, 10)), ("读历史认领版本", db => jobs(db).GetArchivedClaimVersionAsync("SXC", "RMS-1")),
-            ("读充电记录", db => jobs(db).GetChargeEndsAsync("SXC")), ("读业务单", db => business(db).IsNotStartedAsync(1)), ("读 WMS 控制单", db => business(db).GetOpenControlsAsync()),
+            ("读充电记录", db => jobs(db).GetChargeEndsAsync("SXC")), ("读业务单", db => orders(db).GetRmsTaskByTaskNo(1)), ("读 WMS 控制单", db => business(db).GetOpenControlsAsync()),
         })
             check(await SentAsync(run) is { CommandText: var sql } && sql.Contains("SELECT") && !sql.Contains("NOLOCK"), $"{what}：不用 NOLOCK");
-        var row = await SentAsync(db => business(db).IsNotStartedAsync(1));
-        check(!row.CommandText.Contains("*") && !row.CommandText.Contains("job_id"), $"读业务单：只取任务号索引里有的列，不碰别的单的行（{row.CommandText}）");
+        foreach (var (what, run) in new (string, Func<IDbContext, Task>)[]
+        {
+            ("人工取消、完成读业务单", db => orders(db).GetRmsTaskByTaskNo(1)), ("取单前查同号", db => orders(db).GetRMSTaskNoAlreadyExist(1)), ("人工取消、完成写状态", db => orders(db).updateRmsStatusBayHand(1, 900)),
+            ("改优先级", db => orders(db).UpdateAsyncTaskLevel(new() { Task_no = 1 })), ("收尾删行", db => orders(db).DeleteRmsTask(new() { Task_no = 1 })),
+            ("收尾归档", db => new RMSTaskHisRepository(new Db(db), orders(db)).ArchiveRmsTask(1, DateTime.Now, 900)), ("写开始时间", db => business(db).TryMarkStartedAsync(1, DateTime.Now)),
+            ("绑作业", db => business(db).TryBindJobAsync(1, "RMS-1", DateTime.Now)), ("写进度", db => business(db).UpdateProgressIfChangedAsync(1, 1, 7, DateTime.Now)),
+        })
+            check(await SentAsync(run) is { CommandText: var sql } && sql.StartsWith("SELECT") && sql.Contains("[Task_id]") && !sql.Contains("[status]") && !sql.Contains("[job_id]") && !sql.Contains("*"),
+                $"{what}：先按任务号只取主键，不碰别的单的行（{(await SentAsync(run)).CommandText}）");
+        var stations = (IDbContext db) => new DeviceRepository(null, new Db(db));
+        foreach (var (what, run) in new (string, Func<IDbContext, Task>)[] { ("占用设备", db => stations(db).LockDevice("1", 1)), ("去掉占用", db => stations(db).UnlockDevice("1", 1)), ("改路径负载", db => stations(db).LoadRoute(1, 1)) })
+            check((await SentAsync(run)).CommandText.Contains("UPDLOCK"), $"{what}：读的时候就占住这一行，同时改的不会丢一次");
 
         // 归档：没关完的单挑的时候就排除
         foreach (var skip in new List<string>[] { [], ["RMS-1", "RMS-2"] })

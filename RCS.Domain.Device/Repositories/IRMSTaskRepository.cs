@@ -193,6 +193,11 @@ namespace Kean.Domain.Device.Repositories
         /// 取出当前大任务  通过大任务号
         /// </summary>
         Task<RMSTasks> GetRmsTaskByTaskNo(long intTaskNo);
+
+        /// <summary>
+        /// 任务号找主键，没有这张单返回空。按任务号读写四向车单都先找主键、再按主键读写
+        /// </summary>
+        Task<long?> GetTaskId(long taskNo);
         /// <summary>
         /// 修改updateRmsStatus
         /// </summary>

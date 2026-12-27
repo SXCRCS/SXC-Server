@@ -127,13 +127,15 @@ namespace Kean.Domain.Device
         /*
          * 实现 Kean.Domain.Shared.IDeviceService.ChangePriority 方法
          */
-        public async Task ChangePriority(int task, int value)
+        public async Task<bool> ChangePriority(int task, string wmsTask, int value)
         {
             await commandBus.Execute(new ManualPrioritizeCommand
             {
                 Task = task,
+                WmsTask = wmsTask,
                 Priority = value
             });
+            return notification.FirstOrDefault() == null;
         }
 
         /*

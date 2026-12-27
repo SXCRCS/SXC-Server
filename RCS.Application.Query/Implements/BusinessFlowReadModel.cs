@@ -34,10 +34,18 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
         c.END_WAREHOUSE_CODE, c.END_DEVICE_CODE, c.STOCK_BARCODE, c.MANAGE_ID, c.MATERIALNAME, c.ERROR_TEXT,
         QueryHelper.ParseTime(c.CONTROL_BEGIN_TIME), QueryHelper.ParseTime(c.CONTROL_END_TIME), 1);
 
-    /// <summary>最近窗口（监控页需关注面板）：先实时单，不够再补最近的历史单</summary>
+    /// <summary>最近窗口（监控页需关注面板）：先实时单，不够再补最近的历史单。实时表里没做完的全读；做完的 WMS 不清会越攒越多，只取最近要显示的几条</summary>
     internal async Task<IReadOnlyList<TraceRow>> ReadRecentAsync(string site, int limit, CancellationToken stop)
     {
-        var live = (await wms.From<IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock).Select().ConfigureAwait(false)).Select(Live).ToList();
+        var open = await wms.From<IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(c => c.CONTROL_STATUS == null || (c.CONTROL_STATUS != 900 && (c.CONTROL_STATUS != 999 || c.CONTROL_END_TIME == null)))
+            .Select().ConfigureAwait(false);
+        var done = await wms.From<IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock)
+            .Where(c => c.CONTROL_STATUS == 900 || (c.CONTROL_STATUS == 999 && c.CONTROL_END_TIME != null))
+            .OrderBy(c => c.CONTROL_END_TIME, Infrastructure.Database.Order.Descending)
+            .Take(limit)
+            .Select().ConfigureAwait(false);
+        var live = open.Concat(done).DistinctBy(c => c.CONTROL_ID).Select(Live).ToList();   // 两次查询之间刚做完的会两边都有
         var history = new List<IO_CONTROL_HIS>();
         if (live.Count < limit)
         {

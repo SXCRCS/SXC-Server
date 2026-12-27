@@ -12,7 +12,6 @@ using Org.BouncyCastle.Asn1.Crmf;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -68,51 +67,23 @@ namespace Kean.Domain.Device.CommandHandlers
         public override async Task Handle(AutoGenerateCommand command, CancellationToken cancellationToken)
         {
             // 初始化
-            if (Private("Queue") is not Queue<JObject> queue)
+            if (command.Parameter == null)
             {
-
-                //string s = "12213";
-                //var logicStock = await cellCommonRepository.SelectCellByCellWMS(s);
-                //if (logicStock.cell_code == "01-02-28")
-                //{
-                //    string kk = "";
-                //}
-
-                //initialize  WMS Task Interface
                 var tasks = await interfaceService.SyncOutput("WMS", "Load", null, null, null) as IEnumerable<JObject>;
-                if (tasks?.Any()==true)
+                AutoGenerateCommand next = null;
+                foreach (var item in (tasks ?? []).Reverse())
                 {
-                    Private("Queue", queue = new(tasks));
-                    var next = typeof(AutoGenerateCommand).GetMethod(nameof(MemberwiseClone), BindingFlags.Instance | BindingFlags.NonPublic).Invoke(command, null);
-                    typeof(AutoGenerateCommand).GetProperty(nameof(command.Parameter)).SetValue(next, queue.First());
-                    Output(nameof(command.Next), next);
+                    next = new() { Parameter = item, Next = next };
                 }
+                Output(nameof(command.Next), next);
             }
             // 迭代
             else
             {
-                if (queue.Count == 0)
-                {
-                    return;
-                }
-
-
                 var timestamp = DateTime.Now;
-                var task = queue.Dequeue();
-
-
-                if (queue.Count > 0)
-                {
-                    var next = typeof(AutoGenerateCommand).GetMethod(nameof(MemberwiseClone), BindingFlags.Instance | BindingFlags.NonPublic).Invoke(command, null);
-                    typeof(AutoGenerateCommand).GetProperty(nameof(command.Parameter)).SetValue(next, queue.First());
-                    Output(nameof(command.Next), next);
-                }
-              
-
+                var task = command.Parameter;
                 var id = task.Value<int>("Id");
                 var barcode = task.Value<string>("Barcode");
-                var original = await warehouseRepository.GetDeviceCode(task.Value<string>("Original"));
-                var destination = await warehouseRepository.GetDeviceCode(task.Value<string>("Destination"));
                 var remark = task.Value<string>("Remark");
                 var priority = int.TryParse(task.Value<string>("Priority"), out var p) ? p : 0;
 
@@ -151,6 +122,14 @@ namespace Kean.Domain.Device.CommandHandlers
                     logger.LogWarning(DomainParameter.LogEventId, "WMS 任务 {Id} 没有生成指令：{Reason}", id, reason);
                 }
 
+                if (string.IsNullOrWhiteSpace(task.Value<string>("Original")) || string.IsNullOrWhiteSpace(task.Value<string>("Destination")))
+                {
+                    await FailAsync("起点或终点是空的");
+                    return;
+                }
+                var original = await warehouseRepository.GetDeviceCode(task.Value<string>("Original"));
+                var destination = await warehouseRepository.GetDeviceCode(task.Value<string>("Destination"));
+
                 #region   生成路径
 
                 // 生成路径
@@ -180,6 +159,12 @@ namespace Kean.Domain.Device.CommandHandlers
                 foreach (var item in routes)
                 {
                     var device = await deviceRepository.GetDevice(item.Start.TrimEnd('*'));
+                    var end = await deviceRepository.GetDevice(item.End.TrimEnd('*'));
+                    if (device == null || end == null)
+                    {
+                        await FailAsync($"{original.Key} 到 {destination.Key} 路径上的设备 {(device == null ? item.Start : item.End)} 不存在");
+                        return;
+                    }
                     var driver = Factory.CreateDriverInstance(device.Driver, serviceProvider);
 
                     // shk：本条边用哪套动作配方。
@@ -194,19 +179,12 @@ namespace Kean.Domain.Device.CommandHandlers
 
                     if (action != null)
                     {
-                        // 按配方拆本条边：要终点设备，用来判断谁执行、指令目标是谁（写法见 Checks/RouteAction）
-                        var end = await deviceRepository.GetDevice(item.End.TrimEnd('*'));
-                        string actionError = null;
-                        var built = end == null
-                            ? null
-                            : Checks.RouteAction.Build(item, device, end, action, out actionError);
-                        // 终点不存在，或配方写错（动作码、S/E 前缀不对）→ 整单不拆，原因写回任务
+                        // 按配方拆本条边：终点设备用来判断谁执行、指令目标是谁（写法见 Checks/RouteAction）
+                        var built = Checks.RouteAction.Build(item, device, end, action, out var actionError);
+                        // 配方写错（动作码、S/E 前缀不对）→ 整单不拆，原因写回任务
                         if (built == null)
                         {
-                            var reason = end == null
-                                ? $"路由边 {item.Start}→{item.End} 的终点设备 {item.End} 不存在"
-                                : $"路由边 {item.Start}→{item.End} 的动作配方 {action} 有误：{actionError}";
-                            await FailAsync(reason);
+                            await FailAsync($"路由边 {item.Start}→{item.End} 的动作配方 {action} 有误：{actionError}");
                             return;
                         }
                         instructions.AddRange(built);
@@ -236,7 +214,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
                     if (driver is IBackwardAwareDriver backwardAware)
                     {
-                        instructions.AddRange((await backwardAware.GenerateInstructions(new(original.Key, device), new(destination.Key, await deviceRepository.GetDevice(item.End.TrimEnd('*'))), backward))
+                        instructions.AddRange((await backwardAware.GenerateInstructions(new(original.Key, device), new(destination.Key, end), backward))
                             .Select(i =>
                             {
                                 // 目标是上一站的指令（穿梭车取货）属于上一条边（如 12020→11001），发送检测按那条边的 ROUTE_CHECK 查
@@ -254,16 +232,8 @@ namespace Kean.Domain.Device.CommandHandlers
                     backward = device;
                     backwardRoute = item;
 
-                    //var b = await driver.GenerateInstructions(new(original.Key, device), new(destination.Key, await deviceRepository.GetDevice(item.End.TrimEnd('*'))));
-                    //var c = (await driver.GenerateInstructions(new(original.Key, device), new(destination.Key, await deviceRepository.GetDevice(item.End.TrimEnd('*'))))).Select(i =>
-                    //{
-                    //    i.Route = item.Id;
-                    //    return i;
-                    //});
-                    //var a = await deviceRepository.GetDevice(item.End.TrimEnd('*'));
                     //T_DEVICE_TASK  => i.Route      T_DEVICE_ROUTE = >item.Id
-
-                    instructions.AddRange((await driver.GenerateInstructions(new(original.Key, device), new(destination.Key, await deviceRepository.GetDevice(item.End.TrimEnd('*')))))
+                    instructions.AddRange((await driver.GenerateInstructions(new(original.Key, device), new(destination.Key, end)))
                         .Select(i =>
                         {
                             i.Route = item.Id;

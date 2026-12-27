@@ -18,7 +18,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
         /// <summary>结束后保留在实时表的时长</summary>
         private static readonly TimeSpan Grace = TimeSpan.FromMinutes(1);
 
-        /// <summary>一次每类最多迁多少条，取小一点，锁表时间短</summary>
+        /// <summary>一次最多迁多少条，取小一点，锁表时间短</summary>
         public const int Batch = 200;
 
         /// <summary>
@@ -27,10 +27,13 @@ namespace Kean.Domain.Kernel.CommandHandlers
         public override async Task Handle(ArchiveKernelRecordCommand command, CancellationToken cancellationToken)
         {
             var before = DateTime.UtcNow - Grace;
-            int audits = await auditRepository.ArchiveAuditAsync(options.SiteId, before, Batch).ConfigureAwait(false);
-            int messages = await jobRepository.ArchiveOutboxAsync(options.SiteId, before, Batch).ConfigureAwait(false);
-            int jobs = await jobRepository.ArchiveFinishedAsync(options.SiteId, before, Batch).ConfigureAwait(false);   // 放最后：作业行锁得最短
-            Output(nameof(command.Archived), Math.Max(jobs, Math.Max(audits, messages)));
+            Output(nameof(command.Archived), await (command.Kind switch
+            {
+                KernelRecord.Audit => auditRepository.ArchiveAuditAsync(options.SiteId, before, Batch),
+                KernelRecord.Outbox => jobRepository.ArchiveOutboxAsync(options.SiteId, before, Batch),
+                KernelRecord.Job => jobRepository.ArchiveFinishedAsync(options.SiteId, before, Batch),
+                _ => throw new ArgumentOutOfRangeException(nameof(command))
+            }).ConfigureAwait(false));
         }
     }
 }

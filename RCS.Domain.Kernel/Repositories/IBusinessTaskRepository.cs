@@ -22,8 +22,6 @@ namespace Kean.Domain.Kernel.Repositories
         Task<bool> TryBindJobAsync(long taskNo, string jobId, DateTime updateTime);
         /// <summary>写进度和车号；业务行没了，或业务已取消、人工完成的不改。返回库里现在是不是这个进度了</summary>
         Task<bool> UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime, string? remark = null);
-        /// <summary>业务行还在、还没写过开始时间</summary>
-        Task<bool> IsNotStartedAsync(long taskNo);
         /// <summary>条件写开始时间（仅 start_time 为空时写入），返回是否首次写入</summary>
         Task<bool> TryMarkStartedAsync(long taskNo, DateTime startTime);
         Task<CellBroadcastHint> UpdateCellsForPickupAsync(BusinessTask task);
@@ -31,10 +29,8 @@ namespace Kean.Domain.Kernel.Repositories
         /// <summary>只改普通货位的有货状态（人工取 / 放货）；货位不存在时抛异常</summary>
         Task<CellBroadcastHint> SetCellLoadedAsync(string cellCode, bool loaded);
         Task CompleteTaskAndAdvanceInstructionsAsync(BusinessTask task);
-        /// <summary>任务所在的指令组还没结束，取消时要通知 WMS；已由人工删除 / 完成指令处理掉的不用</summary>
-        Task<bool> HasOpenGroupAsync(BusinessTask task);
-        /// <summary>取消任务：归档后删行，并删除还没结束的指令组</summary>
-        Task CancelTaskRecordsAsync(BusinessTask task);
+        /// <summary>取消任务：归档后删行，并删除还没结束的指令组。返回这次有没有结束指令组：结束了的要通知 WMS，已由人工删除 / 完成指令处理掉的不用</summary>
+        Task<bool> CancelTaskRecordsAsync(BusinessTask task);
         /// <summary>IO_CONTROL 里四向车还没做完的单（状态小于 12）</summary>
         Task<List<OpenControl>> GetOpenControlsAsync();
         Task UpdateRemarksAsync(IReadOnlyList<(long TaskNo, string Remark)> items);

@@ -32,8 +32,15 @@ namespace Kean.Domain
                     logger.LogDebug(log.EventId, $"过程【{{Hash}}】开始：{log.Message}", [hash, .. log.Args]);
                     stopwatch = Stopwatch.StartNew();
                 }
-                await mediator.Send(command, cancellationToken)
-                    .ContinueWith(task => exception = task.Exception, cancellationToken);
+                // 和首次执行同一写法：被取消也是没做成，不能当成功
+                try
+                {
+                    await mediator.Send(command, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    exception = ex;
+                }
             }
             else
             {

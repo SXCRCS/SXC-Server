@@ -49,17 +49,10 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<List<BusinessTask>>(rows);
         }
 
-        /// <summary>业务单这一行的主键和进度，这几列任务号索引里都有，只读自己这一行。改的时候都按主键：按任务号改，表小时会整表扫一遍，别的单的行被锁住就得跟着等</summary>
-        private async Task<rms_tasks> RowAsync(long taskNo)
-        {
-            var r = await database.From<rms_tasks>().Where(t => t.Task_no == taskNo).Single(t => new { t.Task_id, t.status, t.Rms_Id, t.Rms_no, t.start_time }).ConfigureAwait(false);
-            return r == null ? null : new() { Task_id = r.Task_id, status = r.status ?? 0, Rms_Id = r.Rms_Id, Rms_no = r.Rms_no, start_time = r.start_time };
-        }
-
         /// <summary>条件绑定作业号（仅 job_id 为空时写入）</summary>
         public async Task<bool> TryBindJobAsync(long taskNo, string jobId, DateTime updateTime)
         {
-            if (await RowAsync(taskNo).ConfigureAwait(false) is not { Task_id: var id }) return false;
+            if (await rmsTasks.GetTaskId(taskNo).ConfigureAwait(false) is not { } id) return false;
             int n = await database.From<rms_tasks>()
                 .Where(t => t.Task_id == id && t.job_id == null)
                 .Update(new { job_id = jobId, update_time = updateTime })
@@ -70,7 +63,7 @@ namespace Kean.Infrastructure.Repository
         /// <summary>仅当状态或车号变化时更新进度（避免无意义刷新 update_time）；不覆盖业务刚写入的取消（900）/ 改车（600），只有改车处理完清回 0 时可以替换 600。返回库里现在是不是这个进度了</summary>
         public async Task<bool> UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime, string remark = null)
         {
-            var cur = await RowAsync(taskNo).ConfigureAwait(false);
+            var cur = await rmsTasks.GetRmsTaskByTaskNo(taskNo).ConfigureAwait(false);
             if (cur == null) return false;
             if (cur.status == status && cur.Rms_Id == rmsId && cur.Rms_no == rmsId) return true;
 
@@ -83,13 +76,10 @@ namespace Kean.Infrastructure.Repository
                 : row.Update(new { status, Rms_Id = rmsId, Rms_no = rmsId, update_time = updateTime, remark })).ConfigureAwait(false) > 0;
         }
 
-        /// <summary>业务行还在、还没写过开始时间</summary>
-        public async Task<bool> IsNotStartedAsync(long taskNo) => await RowAsync(taskNo).ConfigureAwait(false) is { start_time: null };
-
         /// <summary>写开始时间：只在 start_time 还空着时写，每张任务只生效一次</summary>
         public async Task<bool> TryMarkStartedAsync(long taskNo, DateTime startTime)
         {
-            if (await RowAsync(taskNo).ConfigureAwait(false) is not { Task_id: var id }) return false;
+            if (await rmsTasks.GetTaskId(taskNo).ConfigureAwait(false) is not { } id) return false;
             int n = await database.From<rms_tasks>()
                 .Where(t => t.Task_id == id && t.start_time == null)
                 .Update(new { start_time = startTime })
@@ -176,7 +166,7 @@ namespace Kean.Infrastructure.Repository
         {
             foreach (var (taskNo, remark) in items ?? [])
             {
-                if (await RowAsync(taskNo).ConfigureAwait(false) is { Task_id: var id })
+                if (await rmsTasks.GetTaskId(taskNo).ConfigureAwait(false) is { } id)
                     await database.From<rms_tasks>().Where(t => t.Task_id == id).Update(new { remark }).ConfigureAwait(false);
             }
         }
@@ -184,24 +174,24 @@ namespace Kean.Infrastructure.Repository
         public async Task ChangeEndAsync(BusinessTask task, string endCell)
         {
             var cell = await EndCellAsync(endCell).ConfigureAwait(false);
-            if (task.RelativeTaskNo > 0)
-            {
-                int controlId = Convert.ToInt32(task.RelativeTaskNo);
-                await wms.From<IO_CONTROL>().Where(c => c.CONTROL_ID == controlId).Update(new { END_DEVICE_CODE = cell.cell_code }).ConfigureAwait(false);
-                await instructions.ChangeDestination(controlId, Convert.ToInt32(task.TaskNo), cell.cell_code, cell.lane_way.ToString()).ConfigureAwait(false);
-            }
-            if (await RowAsync(task.TaskNo).ConfigureAwait(false) is { Task_id: var id })
+            if (await rmsTasks.GetTaskId(task.TaskNo).ConfigureAwait(false) is { } id)
                 await database.From<rms_tasks>()
                     .Where(t => t.Task_id == id)
                     .Update(new { End_Cell = cell.cell_code, End_Device = cell.lane_way, End_Z = cell.f_z, update_time = DateTime.Now })
                     .ConfigureAwait(false);
+            if (task.RelativeTaskNo > 0)
+            {
+                int controlId = Convert.ToInt32(task.RelativeTaskNo);
+                await instructions.ChangeDestination(controlId, Convert.ToInt32(task.TaskNo), cell.cell_code, cell.lane_way.ToString()).ConfigureAwait(false);
+                await wms.From<IO_CONTROL>().Where(c => c.CONTROL_ID == controlId).Update(new { END_DEVICE_CODE = cell.cell_code }).ConfigureAwait(false);
+            }
         }
 
         private async Task<WCSCELL> EndCellAsync(string code) => await cells.GetCellFromZXY(code).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"WCS_CELL 中没有货位 {code}");
 
-        /// <summary>取消任务：删除所在指令组，归档到 rms_tasks_his（900 取消，901 人工完成），删除小任务与 rms_tasks 行</summary>
-        public async Task CancelTaskRecordsAsync(BusinessTask task)
+        /// <summary>取消任务：删除所在指令组，归档到 rms_tasks_his（900 取消，901 人工完成），删除小任务与 rms_tasks 行。返回这次有没有结束指令组，结束了的要通知 WMS</summary>
+        public async Task<bool> CancelTaskRecordsAsync(BusinessTask task)
         {
             var model = Model(task);
             // 要读的先读完再改别的表（原因同完成任务）。删指令前要记流程快照，快照从 rms_tasks 取作业号，所以先删指令组再删行
@@ -210,9 +200,8 @@ namespace Kean.Infrastructure.Repository
             if (group.Count > 0) await InstructionSteps.EndGroupAsync(instructions, devices, group).ConfigureAwait(false);
             await rmsInstructions.DeleteInstructionsFinshTask(model).ConfigureAwait(false);
             await rmsTasks.DeleteRmsTask(model).ConfigureAwait(false);
+            return group.Count > 0;
         }
-
-        public async Task<bool> HasOpenGroupAsync(BusinessTask task) => (await OpenGroupAsync(task).ConfigureAwait(false)).Count > 0;
 
         private async Task<List<Instruction>> GroupAsync(BusinessTask task) =>
             (await instructions.GetInstructions((nameof(Instruction.Task), Convert.ToInt32(task.RelativeTaskNo))).ConfigureAwait(false)).ToList();

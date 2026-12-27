@@ -3,6 +3,7 @@ using Kean.Application.Command.ViewModels;
 using Kean.Domain;
 using Kean.Domain.Device.Commands;
 using Kean.Domain.Device.Enums;
+using Microsoft.Extensions.Logging;
 using Newtonsoft.Json.Linq;
 using System;
 using System.Linq;
@@ -15,25 +16,35 @@ namespace Kean.Application.Command.Implements
     /// </summary>
     public sealed class DeviceService(
         ICommandBus commandBus,     // 命令总线
-        INotification notification  // 总线通知
+        INotification notification,     // 总线通知
+        ILogger<DeviceService> logger   // 日志
     ) : IDeviceService
     {
+        /// <summary>
+        /// 后台作业逐张处理：第一条命令取清单，后面一张一条命令。一张出错只影响它自己，记日志，接着做下一张
+        /// </summary>
+        private async System.Threading.Tasks.Task RunEach<T>(T command, Func<T, T> next) where T : class, ICommand
+        {
+            await commandBus.Execute(command);
+            while ((command = next(command)) != null)
+            {
+                notification.Clear();   // 上一张的提示不能算到这一张头上
+                try
+                {
+                    await commandBus.Execute(command);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "{Command} 有一张处理出错，已撤销，接着做下一张。", typeof(T).Name);
+                }
+            }
+        }
 
 
         /*
          *实现部分：获取任务 - [T_DEVICE_TASK] 表的任务指令生成作业
          */
-        public async System.Threading.Tasks.Task GenerateInstruction()
-        {
-            var command = new AutoGenerateCommand();
-            await commandBus.Execute(command);
-            while (command.Next != null)
-            {
-                command = command.Next;
-                await commandBus.Execute(command);
-                notification.Clear();
-            }
-        }
+        public System.Threading.Tasks.Task GenerateInstruction() => RunEach(new AutoGenerateCommand(), c => c.Next);
 
 
         //public System.Threading.Tasks.Task InitClass1()
@@ -174,17 +185,7 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.SendInstruction 方法
          */
-        public async System.Threading.Tasks.Task SendInstruction()
-        {
-            var command = new AutoSendCommand();
-            await commandBus.Execute(command);
-            while (command.Next != null)
-            {
-                command = command.Next;
-                await commandBus.Execute(command);
-                notification.Clear();
-            }
-        }
+        public System.Threading.Tasks.Task SendInstruction() => RunEach(new AutoSendCommand(), c => c.Next);
 
 
 
@@ -195,21 +196,7 @@ namespace Kean.Application.Command.Implements
         /// 获取T_DEVICE_TASK任务 插入到rms_tasks  
         /// </summary>
         /// <returns></returns>
-        public async System.Threading.Tasks.Task AutoGetManageTask()
-        {
-            var command = new AutoGetManageTaskCommand();
-            await commandBus.Execute(command);
-            while (command.Next != null)
-            {
-                command = command.Next;
-                await commandBus.Execute(command);
-            }
-
-
-
-            //var command = new AutoGetManageTaskCommand();
-            //await commandBus.Execute(command);
-        }
+        public System.Threading.Tasks.Task AutoGetManageTask() => RunEach(new AutoGetManageTaskCommand(), c => c.Next);
 
 
 
@@ -226,17 +213,7 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.CompleteInstruction 方法
          */
-        public async System.Threading.Tasks.Task CompleteInstruction()
-        {
-            var command = new AutoCompleteCommand();
-            await commandBus.Execute(command);
-            while (command.Next != null)
-            {
-                command = command.Next;
-                await commandBus.Execute(command);
-                notification.Clear();
-            }
-        }
+        public System.Threading.Tasks.Task CompleteInstruction() => RunEach(new AutoCompleteCommand(), c => c.Next);
 
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.ManualInstruction 方法

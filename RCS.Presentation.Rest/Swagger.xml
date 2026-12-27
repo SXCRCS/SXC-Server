@@ -465,6 +465,11 @@
             <param name="json"></param>
             <returns></returns>
         </member>
+        <member name="M:Kean.Presentation.Rest.Controllers.Public.CreateTaskController.Try(System.String,System.String,System.Func{System.Threading.Tasks.Task{System.Boolean}})">
+            <summary>
+            执行一个操作：出错已整笔撤销，原因写日志，给 WMS 照常回失败
+            </summary>
+        </member>
         <member name="M:Kean.Presentation.Rest.Controllers.Public.CreateTaskController.FindWaiting(System.String)">
             <summary>
             取还没开始执行的任务：0 = 未拆指令，7 = 已拆指令、设备还没动

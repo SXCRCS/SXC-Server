@@ -52,29 +52,21 @@ namespace Kean.Domain.Interface.EventHandlers
                 //1.安迈的 3.1 和 3.22
                 if (@event.Message is { } && @event.Scope is { })
                 {
-                    try
+                    var command = new SyncOutputCommand
                     {
-                        var command = new SyncOutputCommand
-                        {
-                            Scope = @event.Scope,
-                            Function = @event.Function,
-                            Unique = @event.Unique,
-                            Data = @event.Data,
-                            Message = @event.Message,
-                            Timestamp = DateTime.Now
-                        };
-                        await _commandBus.Execute(command);
+                        Scope = @event.Scope,
+                        Function = @event.Function,
+                        Unique = @event.Unique,
+                        Data = @event.Data,
+                        Message = @event.Message,
+                        Timestamp = DateTime.Now
+                    };
+                    await _commandBus.Execute(command);
 
-                        if (_notification.FirstOrDefault() is { })
-                        {
-                            await _commandBus.Notify(nameof(AsyncInputExecutingEvent), ErrorEnum.调用安迈接口返回异常, _notification.FirstOrDefault().ErrorMessage,
-                           cancellationToken: cancellationToken);
-                        }
-                    }
-                    catch (Exception ex)
+                    if (_notification.FirstOrDefault() is { })
                     {
-                        await _commandBus.Notify(nameof(Exception), ErrorEnum.调用安迈接口失败, ex.Message,
-                         cancellationToken: cancellationToken);
+                        await _commandBus.Notify(nameof(AsyncInputExecutingEvent), ErrorEnum.调用安迈接口返回异常, _notification.FirstOrDefault().ErrorMessage,
+                       cancellationToken: cancellationToken);
                     }
                    
                     //return (command.Response, _notification.FirstOrDefault());

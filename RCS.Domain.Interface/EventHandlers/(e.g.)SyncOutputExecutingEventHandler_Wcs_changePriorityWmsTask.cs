@@ -1,6 +1,5 @@
 ﻿using Kean.Domain.Interface.Events;
 using Kean.Domain.Interface.RemoteClients;
-using System;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -11,7 +10,6 @@ namespace Kean.Domain.Interface.EventHandlers
     /// 删除模拟管理申请处理的IO_CONTROL 表
     /// </summary>
     public sealed class SyncOutputExecutingEventHandler_Wcs_changePriorityWmsTask(
-        ICommandBus commandBus, // 命令总线
         IWmsClient wmsClient    // wms 接口
     ) : EventHandler<SyncOutputExecutingEvent>
     {
@@ -22,15 +20,7 @@ namespace Kean.Domain.Interface.EventHandlers
         {
             if (@event.Scope == "WCS" && @event.Function == "changePriorityWmsTask")
             {
-                try
-                {
-                    @event.Respond(await wmsClient.changePriorityWmsTask(@event.Unique, @event.Data.ToString()));
-                }
-                catch (Exception ex)
-                {
-                    await commandBus.Notify(nameof(Exception), ErrorEnum.调用WCS接口失败, ex.Message,
-                        cancellationToken: cancellationToken);
-                }
+                @event.Respond(await wmsClient.changePriorityWmsTask(@event.Unique, @event.Data.ToString()));
             }
         }
     }

@@ -88,6 +88,7 @@ namespace Kean.Infrastructure.Repository
         public async Task LockDevice(string id, params int[] instruction)
         {
             string locked = (await database.From<T_DEVICE_MAIN>()
+                .Lock(Lock.Ulock)   // 读出来算好再写回去：先占住这一行，别人同时改的不会被盖掉
                 .Where(d => d.DEVICE_ID == id)
                 .Single(d => new { d.DEVICE_LOCK }))
                 .DEVICE_LOCK;
@@ -106,6 +107,7 @@ namespace Kean.Infrastructure.Repository
         public async Task UnlockDevice(string id, params int[] instruction)
         {
             string locked = (await database.From<T_DEVICE_MAIN>()
+                .Lock(Lock.Ulock)   // 读出来算好再写回去：先占住这一行，别人同时改的不会被盖掉
                 .Where(d => d.DEVICE_ID == id)
                 .Single(d => new { d.DEVICE_LOCK }))
                 .DEVICE_LOCK;
@@ -249,6 +251,7 @@ namespace Kean.Infrastructure.Repository
         public async Task LoadRoute(int id, int loading)
         {
             int loaded = (await database.From<T_DEVICE_ROUTE>()
+                .Lock(Lock.Ulock)   // 原因同设备占用
                 .Where(r => r.ROUTE_ID == id)
                 .Single(r => new { r.ROUTE_LOAD }))
                 .ROUTE_LOAD;

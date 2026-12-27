@@ -1,6 +1,4 @@
 ﻿using Kean.Domain.Device.Models;
-using Newtonsoft.Json.Linq;
-using System.Collections.Generic;
 using System.Linq;
 
 namespace Kean.Domain.Device.Commands
@@ -11,28 +9,21 @@ namespace Kean.Domain.Device.Commands
     public class AutoCompleteCommand : ICommand
     {
         /// <summary>
-        /// 指令组队列
-        /// 
+        /// 要完成的这一组指令；空 = 第一条命令，只取清单。跟着命令走，死锁重做时还是同一张
         /// </summary>
-        private Queue<IGrouping<int, Instruction>> Queue { get; set; }
+        public IGrouping<int, Instruction> Parameter { get; internal set; }
 
         /// <summary>
-        /// 命令参数
+        /// 下一条命令：取清单时就全部排好，这一张出错也能接着做下一张
         /// </summary>
         [Output]
-        public JObject Parameter { get; private set; }
-
-        /// <summary>
-        /// 下一条命令
-        /// </summary>
-        [Output]
-        public AutoCompleteCommand Next { get; private set; }
+        public AutoCompleteCommand Next { get; internal set; }
 
         /// <summary>
         /// 命令日志
         /// </summary>
         CommandLogger ICommand.Log() =>
-            Queue == null ? null : new(DomainParameter.LogEventId, "完成指令组（任务）#{Task}。", Parameter.Value<int>("Task"));
+            Parameter == null ? null : new(DomainParameter.LogEventId, "完成指令组（任务）#{Task}。", Parameter.Key);
     }
 }
 

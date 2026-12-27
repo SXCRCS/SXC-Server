@@ -45,27 +45,31 @@ namespace Kean.Application.Command.Implements
 
         /*
          * 实现 Kean.Application.Command.Interfaces.IKernelService.ArchiveFinished 方法
-         * 每批一个工作单元；积压时连续迁几批，单次最多 20 批，剩下的留给下一次定时作业
+         * 一类一类做，每批一个工作单元；积压时连续迁几批，单次最多 20 批，剩下的留给下一次定时作业。一类出错只记日志，接着做下一类
          */
         public async Task ArchiveFinished(CancellationToken cancellationToken = default)
         {
-            for (int round = 0; round < 20; round++)
+            await Rounds("归档设备指令", Domain.Kernel.CommandHandlers.ArchiveDeviceTaskCommandHandler.Batch, new ArchiveDeviceTaskCommand(), c => c.Archived);
+            foreach (var kind in Enum.GetValues<KernelRecord>())
             {
-                var command = new ArchiveDeviceTaskCommand();
-                await commandBus.Execute(command, cancellationToken);
-                if (command.Archived < Domain.Kernel.CommandHandlers.ArchiveDeviceTaskCommandHandler.Batch) break;
+                await Rounds($"归档内核记录 {kind}", Domain.Kernel.CommandHandlers.ArchiveKernelRecordCommandHandler.Batch, new ArchiveKernelRecordCommand { Kind = kind }, c => c.Archived);
             }
-            for (int round = 0; round < 20; round++)
+            await Rounds("清理到期记录", Domain.Kernel.CommandHandlers.DeleteKernelRecordCommandHandler.Batch, new DeleteKernelRecordCommand(), c => c.Deleted);
+
+            async Task Rounds<T>(string what, int batch, T command, Func<T, int> count) where T : class, ICommand
             {
-                var command = new ArchiveKernelRecordCommand();
-                await commandBus.Execute(command, cancellationToken);
-                if (command.Archived < Domain.Kernel.CommandHandlers.ArchiveKernelRecordCommandHandler.Batch) break;
-            }
-            for (int round = 0; round < 20; round++)
-            {
-                var command = new DeleteKernelRecordCommand();
-                await commandBus.Execute(command, cancellationToken);
-                if (command.Deleted < Domain.Kernel.CommandHandlers.DeleteKernelRecordCommandHandler.Batch) break;
+                try
+                {
+                    for (int round = 0; round < 20; round++)
+                    {
+                        await commandBus.Execute(command, cancellationToken);
+                        if (count(command) < batch) break;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogError(ex, "{What} 出错，下次接着做。", what);
+                }
             }
         }
 

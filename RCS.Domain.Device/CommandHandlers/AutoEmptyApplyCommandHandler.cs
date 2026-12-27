@@ -7,6 +7,7 @@ using Kean.Domain.Device.Repositories;
 using Kean.Domain.Device.States;
 using Kean.Domain.Device.Strategies;
 using Kean.Domain.Shared;
+using Kean.Infrastructure.Utilities;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -30,7 +31,6 @@ namespace Kean.Domain.Device.CommandHandlers
     public sealed class AutoEmptyApplyCommandHandler(
         ILogger<AutoEmptyApplyCommandHandler> logger,     // 日志
         IDeviceRepository deviceRepository,
-        IEventBus eventBus ,                                     // 事件总线
         IInterfaceService interfaceService
     ) : CommandHandler<AutoEmptyApplyCommand>
     {
@@ -46,46 +46,6 @@ namespace Kean.Domain.Device.CommandHandlers
             // 不主动读开关了  从数据库里取 
             //判断 .3 – 允许放货 RCS    .0当前位置没货
             //.4允许申请空托
-            #region  注释
-            //string Apply118 = "12118";
-            //string Apply119 = "12119";
-            //var checkApplyInfo = (await deviceRepository.GetDevices(DeviceType.Conveyor)).Where(d => d.Id == Apply118 || d.Id == Apply119).ToList();
-            //foreach (var apply in checkApplyInfo)
-            //{
-            //    //取出state
-            //    //string strState = apply.Data.Value<string>("state");
-            //    //取出sensor
-            //    string strSensor = apply.Data.Value<string>("sensor");
-            //    int faultCode1 = Convert.ToInt32(strSensor);
-
-            //    int[] bits1 = new int[8];
-            //    for (int i = 1; i < 8; i++)
-            //    {
-            //        int shift = i;
-            //        int mask = 1 << shift;
-            //        bits1[i] = (faultCode1 & mask) != 0 ? 1 : 0;
-            //    }
-
-            //    if (bits1[3] ==1 && bits1[0] == 0 )
-            //    {
-            //        JObject emptyObj = new JObject();
-            //        await eventBus.Publish("Device.Trigger", new Trigger
-            //        {
-            //            Id =2,
-            //            Warehouse =1,
-            //            Device = apply.Id,
-            //            Parameter = emptyObj,
-            //            Timestamp = DateTime.Now
-            //        }, cancellationToken);
-            //        logger.LogInformation(DomainParameter.LogEventId,
-            //            "收到读码器触发：设备【{Device}】，内容【{Parameter}】。",
-            //           apply.Id,
-            //            2);
-            //    }
-            //}
-
-            #endregion
-
             // 1. 配置需要检查的设备ID（后续新增设备直接在此添加）
             var targetDeviceIds = new List<string> { "12108"};
             //var targetDeviceIds = new List<string> { "12115" };
@@ -146,15 +106,16 @@ namespace Kean.Domain.Device.CommandHandlers
                             {
                                 //ApplyCountInsert
 
-                                // 发布事件
-                                await eventBus.Publish("Device.Trigger", new Trigger
+                                // 写申请
+                                var trigger = new Trigger
                                 {
                                     Id = 2,
                                     Warehouse = 1,
                                     Device = strApplyID,
                                     Parameter = new JObject(), // 空对象
                                     Timestamp = DateTime.Now
-                                }, cancellationToken);
+                                };
+                                await interfaceService.SyncOutput("WMS", "Apply", null, JsonHelper.Serialize(trigger), trigger);
 
                                 logger.LogInformation(DomainParameter.LogEventId,
                                     "收到读码器触发：设备【{Device}】，内容【{TriggerId}】。",

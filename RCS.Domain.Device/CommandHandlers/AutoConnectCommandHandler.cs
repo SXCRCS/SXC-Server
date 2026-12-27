@@ -82,6 +82,11 @@ namespace Kean.Domain.Device.CommandHandlers
                             Data = da
                         };
                         await commandBus.Execute(command);
+                        // 有提示 = 已整笔撤销，和出错一样算没处理成，由连接留着再补
+                        if (notification.Count > 0)
+                        {
+                            throw new InvalidOperationException(string.Join("；", notification.Select(n => $"{n.ErrorMessage}（{n.PropertyName}：{n.AttemptedValue}）")));
+                        }
                         return command.Acknowledgment;
                     };
                     Output(nameof(command.DeviceConnection), connection);

@@ -143,7 +143,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
                     }
 
-                    var rmsTask = rMSTaskRepository.GetRMSTaskNo(command.Id);
+                    var rmsTask = await rMSTaskRepository.GetRMSTaskNo(command.Id);
                     if (rmsTask == null)
                     {
                         await commandBus.Notify(nameof(command.Id), ErrorEnum.指令不存在, command.Id,

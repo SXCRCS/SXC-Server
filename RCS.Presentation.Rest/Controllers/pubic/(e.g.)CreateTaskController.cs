@@ -132,7 +132,9 @@ namespace Kean.Presentation.Rest.Controllers.Public
                 if (!_processing.TryAdd(task.taskId, true)) return Reply(1, $"任务 {task.taskId} 正在处理，请稍后重发");
                 try
                 {
-                    if ((await _interfaceService.Output("WCS", "GetByManageId", null, null, task.taskId, false)).Response is JObject) continue;
+                    var (existing, unknown) = await _interfaceService.Output("WCS", "GetByManageId", null, null, task.taskId, false);
+                    if (unknown is { }) return Reply(1, $"任务 {task.taskId} 保存失败，请重发");   // 查不了有没有建过，不能当没建过
+                    if (existing is JObject) continue;
                     object obj = new
                     {
                         taskId = task.taskId,
@@ -188,7 +190,7 @@ namespace Kean.Presentation.Rest.Controllers.Public
             _logger.LogInformation(2,$"anmai 调用取消任务接口啦！{body.ToString(Formatting.Indented)}");
             var (id, reason) = await FindWaiting(rm.taskId);
             if (reason != null) return Reply(1, reason);
-            if (!await _sdeviceCommandService.CancelTask(id)) return Reply(1, "取消失败，请重试");
+            if (!await Try("取消任务", rm.taskId, () => _sdeviceCommandService.CancelTask(id))) return Reply(1, "取消失败，请重试");
             _logger.LogInformation(2,$"安迈调用取消任务成功:{body.ToString(Formatting.Indented)}");
             return Reply(0, "");
         }
@@ -211,14 +213,25 @@ namespace Kean.Presentation.Rest.Controllers.Public
             _logger.LogInformation($"anmai 调用提升优先级接口啦！{body.ToString(Formatting.None)}");
             var (id, reason) = await FindWaiting(rm.taskId);
             if (reason != null) return Reply(1, reason);
-            var resCP = (await _interfaceService.Output("WCS", "changePriorityWmsTask", rm.taskId, null, rm.priority.ToString(), false)).Response;
-            if (resCP is null || Convert.ToInt32(resCP) == 0)
-            {
-                return Reply(1, "当前任务不能修改优先级");
-            }
             // 已拆成指令、还没派车的，指令和四向车任务一起改
-            await _sdeviceCommandService.ChangePriority(id, rm.priority);
+            if (!await Try("改优先级", rm.taskId, () => _sdeviceCommandService.ChangePriority(id, rm.taskId, rm.priority))) return Reply(1, "当前任务不能修改优先级");
             return Reply(0, "");
+        }
+
+        /// <summary>
+        /// 执行一个操作：出错已整笔撤销，原因写日志，给 WMS 照常回失败
+        /// </summary>
+        private async Task<bool> Try(string what, string taskId, Func<Task<bool>> action)
+        {
+            try
+            {
+                return await action();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "WMS {What} {TaskId} 出错，已撤销。", what, taskId);
+                return false;
+            }
         }
 
         /// <summary>
@@ -228,7 +241,9 @@ namespace Kean.Presentation.Rest.Controllers.Public
         private async Task<(int Id, string Reason)> FindWaiting(string taskId)
         {
             if (string.IsNullOrEmpty(taskId)) return (0, "字段 taskId 不能为空");
-            if ((await _interfaceService.Output("WCS", "GetByManageId", null, null, taskId, false)).Response is not JObject task)
+            var (found, failure) = await _interfaceService.Output("WCS", "GetByManageId", null, null, taskId, false);
+            if (failure is { }) return (0, "查询任务失败，请重试");
+            if (found is not JObject task)
             {
                 return (0, "任务不存在或已结束");
             }

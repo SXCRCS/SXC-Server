@@ -3,10 +3,7 @@ using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Repositories;
 using Kean.Domain.Shared;
 using Microsoft.Extensions.Logging;
-using Newtonsoft.Json.Linq;
-using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -31,7 +28,7 @@ namespace Kean.Domain.Device.CommandHandlers
         {
             // 初始化    让四向车任务的前一段任务完成先不清除  人能看到从哪来的
             //实例化后就不一样了
-            if (Private("Queue") is not Queue<IGrouping<int, Models.Instruction>> queue)
+            if (command.Parameter == null)
             {
 
                 var Kun = await instructionRepository.GetInstructions();
@@ -44,28 +41,18 @@ namespace Kean.Domain.Device.CommandHandlers
                 //修改
                 // 保留原始分组类型，同时获取组内已完成的指令
                 // var instructions = Kun.Where(i => (i.Task > 0 || i.State == InstructionState.Completed)&& i.State == InstructionState.Completed).GroupBy(i => i.Task).Where(g => g.Any());
-                if (instructions.Any())
+                AutoCompleteCommand next = null;
+                foreach (var item in instructions.Reverse())
                 {
-                    Private("Queue", queue = new(instructions));
-                    var next = typeof(AutoCompleteCommand).GetMethod(nameof(MemberwiseClone), BindingFlags.Instance | BindingFlags.NonPublic).Invoke(command, null);
-                    typeof(AutoCompleteCommand).GetProperty(nameof(command.Parameter)).SetValue(next, new JObject { ["Task"] = queue.First().Key, ["Instructions"] = JArray.FromObject(queue.First()) });
-                    Output(nameof(command.Next), next);
+                    next = new() { Parameter = item, Next = next };
                 }
+                Output(nameof(command.Next), next);
 
             }
             // 迭代
             else
             {
-                //出队
-                var instructions = queue.Dequeue();
-                //还得判断下四向车任务还有没有
-               // var Kun = await instructionRepository.GetInstructions();
-                if (queue.Count > 0)
-                {
-                    var next = typeof(AutoCompleteCommand).GetMethod(nameof(MemberwiseClone), BindingFlags.Instance | BindingFlags.NonPublic).Invoke(command, null);
-                    typeof(AutoCompleteCommand).GetProperty(nameof(command.Parameter)).SetValue(next, new JObject { ["Task"] = queue.First().Key, ["Instructions"] = JArray.FromObject(queue.First()) });
-                    Output(nameof(command.Next), next);
-                }
+                var instructions = command.Parameter;
 
 
                 // 先删指令再改控制单：和人工完成、取消的先后一致，免得互相等锁

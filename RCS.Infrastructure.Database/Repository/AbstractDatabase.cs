@@ -41,8 +41,14 @@ namespace Kean.Infrastructure.Database.Repository
         {
             get
             {
-                if (_context == null || _context.State == ConnectionState.Closed)
+                if (_context == null || _context.State != ConnectionState.Open)
                 {
+                    // 事务还没结束连接就断了：前面写的已经撤销，换一条连接接着写会写一条生效一条，整件事要一起失败
+                    if (_transaction)
+                    {
+                        throw new InvalidOperationException("写到一半数据库连接断了，前面写的已经撤销，不能接着写。");
+                    }
+                    _context?.Dispose();
                     _context = _driver.CreateContext();
                     if (!_databaseCollection.Contains(this))
                     {
@@ -91,10 +97,11 @@ namespace Kean.Infrastructure.Database.Repository
          */
         public void Flush()
         {
-            if (_context != null && _transaction)
+            if (_transaction)
             {
-                _context.Transaction.Dispose();
+                // 先清状态：连接好坏都算这一笔结束了，下一笔重新开事务，连接断了的重新开连接
                 _transaction = false;
+                _context.Transaction.Dispose();
             }
         }
 

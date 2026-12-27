@@ -13,6 +13,11 @@ namespace Kean.Domain.Device.Commands
         public int Task { get; set; }
 
         /// <summary>
+        /// WMS 的任务号
+        /// </summary>
+        public string WmsTask { get; set; }
+
+        /// <summary>
         /// 优先级
         /// </summary>
         public int Priority { get; set; }
