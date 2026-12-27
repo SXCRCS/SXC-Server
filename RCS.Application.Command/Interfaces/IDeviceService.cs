@@ -81,23 +81,6 @@ namespace Kean.Application.Command.Interfaces
 
 
         /// <summary>
-        /// 手动删除RMSTask大任务
-        /// </summary>
-        /// <param name="id"></param>
-        /// <param name="vehicles"></param>
-        /// <returns></returns>
-        System.Threading.Tasks.Task ManualRmsTaskDelete(long id, int? vehicles);
-
-        /// <summary>
-        /// 手动修改四向车步骤
-        /// Update KUn 2.0
-        /// </summary>
-        /// <param name="id"></param>
-        /// <param name="vehicles"></param>
-        /// <returns></returns>
-        Task<Failure> ManualRmsTaskStep(long id, int vehicles,int status,int taskKind);
-
-        /// <summary>
         /// 安全门
         /// </summary>
         /// <returns></returns>

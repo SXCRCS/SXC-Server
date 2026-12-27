@@ -24,7 +24,7 @@ namespace Kean.Application.Query.Implements
     public sealed class DeviceService(
         IMapper mapper,     // 模型映射
         IDefaultDb database, // 默认数据库
-        IWmsDb wmsDb
+        IWmsDb wmsDb        // WMS 库（只读 IO_CONTROL，历史都在本地库）
     ) : IDeviceService
     {
         /*
@@ -93,7 +93,7 @@ namespace Kean.Application.Query.Implements
         public async Task<IEnumerable<VIOControl>> GetControlList(int? id, string barcode, int? type, string startDeviceCode, string endDeviceCode, int? status, bool open, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo, DateTime? endTimeFrom, DateTime? endTimeTo, string remark, string sort, int? offset, int? limit)
         {
             return mapper.Map<IEnumerable<VIOControl>>(await GetControlSchema(id, barcode, type, startDeviceCode, endDeviceCode, status, open, error, beginTimeFrom, beginTimeTo, remark)
-                .Sort<V_IO_CONTROL, VIOControl>(sort, mapper)
+                .Sort<IO_CONTROL, VIOControl>(sort, mapper)
                 .Page(offset, limit)
                 .Select());
         }
@@ -217,7 +217,7 @@ namespace Kean.Application.Query.Implements
 
         private ISchema<IO_CONTROL_APPLY_HIS> GetApplyHisSchema(string barcode, string device, string date)
         {
-            var schema = wmsDb.From<IO_CONTROL_APPLY_HIS>().Lock(Infrastructure.Database.Lock.NoLock);
+            var schema = database.From<IO_CONTROL_APPLY_HIS>().Lock(Infrastructure.Database.Lock.NoLock);
             if (barcode != null)
             {
                 schema = schema.Where(a => a.STOCK_BARCODE.Contains(barcode));
@@ -416,12 +416,12 @@ namespace Kean.Application.Query.Implements
         /// <param name="endTimeTo"></param>
         /// <param name="remark"></param>
         /// <returns></returns>
-        private ISchema<V_IO_CONTROL> GetControlSchema(int? id,  string barcode, int? type,
+        private ISchema<IO_CONTROL> GetControlSchema(int? id,  string barcode, int? type,
            string startDeviceCode,  string endDeviceCode,
            int? status, bool open, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo,
             string remark)
         {
-            var schema = wmsDb.From<V_IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock);
+            var schema = wmsDb.From<IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock);
             if (id.HasValue)
             {
                 schema = schema.Where(g => g.CONTROL_ID == id.Value);
@@ -483,7 +483,7 @@ namespace Kean.Application.Query.Implements
        int? status, string error, DateTime? beginTimeFrom, DateTime? beginTimeTo,
         string remark)
         {
-            var schema = wmsDb.From<V_IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock).Where(p => p.INTERFACE2 !="2" && p.INTERFACE1 == "2"); // 异常完成清单；历史表里还有全部正常完成 / 取消的任务
+            var schema = database.From<V_IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock).Where(p => p.INTERFACE2 !="2" && p.INTERFACE1 == "2"); // 异常完成清单；历史表里还有全部正常完成 / 取消的任务
             if (id.HasValue)
             {
                 schema = schema.Where(g => g.CONTROL_ID == id.Value);

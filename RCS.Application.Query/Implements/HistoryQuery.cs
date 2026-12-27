@@ -4,7 +4,6 @@ using Kean.Application.Query.Interfaces;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
-using Kean.Infrastructure.Database.Repository.Wms;
 using Kean.Infrastructure.Database.Repository.Wms.Entities;
 using System;
 using System.Collections.Generic;
@@ -15,7 +14,7 @@ using System.Threading.Tasks;
 namespace Kean.Application.Query.Implements;
 
 /// <summary>任务历史导出与充电统计：每类最多 2 万行，多读一行判断是否截断。设备任务分段读实时表 device_task 与历史表 device_task_his</summary>
-internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms, IMapper mapper) : IHistoryQuery
+internal sealed class HistoryQuery(IDefaultDb database, IMapper mapper) : IHistoryQuery
 {
     private const int Window = 20000;
 
@@ -31,7 +30,7 @@ internal sealed class HistoryQuery(IDefaultDb database, IWmsDb wms, IMapper mapp
         for (var month = new DateOnly(to.Year, to.Month, 1); month.AddMonths(1) > from && rows.Count <= Window; month = month.AddMonths(-1))
         {
             var prefix = month.ToString("yyyy-MM");
-            rows.AddRange((await wms.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
+            rows.AddRange((await database.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
                 .Where(h => h.CONTROL_END_TIME.StartsWith(prefix))
                 .OrderBy(h => h.CONTROL_END_TIME, Order.Descending)
                 .OrderBy(h => h.CONTROL_ID, Order.Descending)

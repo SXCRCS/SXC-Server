@@ -346,23 +346,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
 
                 //向数据库中插入数据
-                var re = await ObtainDoubleForkTask(rmsTask);
-                //获取成功变成running 
-                if (re)
-                {
-                    await instructionRepository.UpdateState(taskId, InstructionState.Running);
-                    logger.LogInformation(1,"AutoGetManageTaskCommand" + "获取任务,任务号:" + Task_no.ToString() + "**** 条码：" + pallet_barcode.ToString() + "**** 下发时间:" + create_time.ToString());
-                    //  同时 给下个任务变ready
-                    //var group = await instructionRepository.GetInstructions((nameof(Instruction.Task), controlID));
-                    //if (group.Any(i => i.Index > taskOrder))
-                    //{
-                    //    // 后续指令就绪
-                    //    var next = group.First(i => i.Index == taskOrder + 1);
-                    //    await instructionRepository.UpdateState(next.Id, InstructionState.Ready);
-                    //}
-
-
-                }
+                await ObtainDoubleForkTask(rmsTask, taskId);
                 #endregion
 
                 //获取任务记录日志
@@ -372,22 +356,27 @@ namespace Kean.Domain.Device.CommandHandlers
         }
 
         
-        public async Task<bool> ObtainDoubleForkTask(RMSTasks rMSTasks)
+        /// <summary>指令改成执行中，再建四向车单，一次提交</summary>
+        private async Task ObtainDoubleForkTask(RMSTasks rMSTasks, int taskId)
         {
-
             // 任务号不能重复（唯一索引）：同号的上一张单还没收尾，这张先不取，下一轮再取，不能报错挡住后面的单
             if ((await rMSTaskRepository.GetRMSTaskNoAlreadyExist(rMSTasks.Task_no)).Any())
             {
                 logger.LogWarning(1, "任务号 {TaskNo} 先不取：rms_tasks 里同号的上一张单还没结束，结束后自动再取。条码：{Barcode}", rMSTasks.Task_no, rMSTasks.pallet_barcode);
-                return false;
+                return;
             }
-            var result = await rMSTaskRepository.RMSInsertDeviceTask(rMSTasks);
-            logger.LogInformation(1,"AutoGetManageTaskCommand" + "获取任务,任务号:" + rMSTasks.Task_no.ToString() + "**** 条码：" + rMSTasks.pallet_barcode.ToString() + "**** RmsTask创建时间:" +DateTime.Now.ToString());
-            return result;
-
+            // 排队的这一会儿，指令可能被人取消、完成了：不是“已发送”就不建单，否则车会去做已取消的单
+            if (!await instructionRepository.UpdateState(taskId, InstructionState.Running, [InstructionState.Sent]))
+            {
+                logger.LogWarning(1, "任务号 {TaskNo} 不取：设备指令 {Id} 已被取消或完成。条码：{Barcode}", rMSTasks.Task_no, taskId, rMSTasks.pallet_barcode);
+                return;
+            }
+            if (!await rMSTaskRepository.RMSInsertDeviceTask(rMSTasks))
+            {
+                throw new InvalidOperationException($"任务号 {rMSTasks.Task_no} 没有写进 rms_tasks");   // 整笔回滚，下一轮再取
+            }
+            logger.LogInformation(1, "取四向车任务，任务号：{TaskNo}，条码：{Barcode}，创建时间：{Time}", rMSTasks.Task_no, rMSTasks.pallet_barcode, rMSTasks.create_time);
         }
-
-
 
     }
 }

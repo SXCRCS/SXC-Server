@@ -16,6 +16,7 @@ namespace Kean.Infrastructure.Database
         /// <param name="services">服务描述符</param>
         public DependencyInjection(IServiceCollection services)
         {
+            _ = Configuration.WmsDatabase; // WMS 库和本地库不在同一个实例上，启动就报错
             Migrator.Build(); // 构建迁移器
             services.AddScoped<IDatabaseCollection, DatabaseCollection>(); // 数据库集合注入
             services.AddScoped<IDefaultDb, DefaultDb>(); // 默认库

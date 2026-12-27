@@ -173,34 +173,17 @@ namespace Kean.Infrastructure.Repository
         /*
          * 实现 Kean.Domain.Device.Repositories.IInstructionRepository.SendInstruction 方法
          */
-        public async Task SendInstruction(int id, int number)
+        public async Task<bool> SendInstruction(int id, int number)
         {
-            await database.From<T_DEVICE_TASK>()
-                .Where(t => t.TASK_ID == id)
+            return await database.From<T_DEVICE_TASK>()
+                .Where(t => t.TASK_ID == id && t.TASK_STATUS == nameof(InstructionState.Ready))
                 .Update(new
                 {
                     TASK_NUMBER = number,
                     TASK_STATUS = InstructionState.Sent.ToString(),
                     TASK_ERROR = default(string),
                     UPDATE_TIME = DateTime.Now
-                });
-        }
-
-
-        /*
-         * 实现 Kean.Domain.Device.Repositories.IInstructionRepository.RunInstruction 方法
-         */
-        public async Task RunInstruction(int id)
-        {
-            await database.From<T_DEVICE_TASK>()
-                .Where(t => t.TASK_ID == id)
-                .Update(new
-                {
-                    TASK_STATUS = InstructionState.Running.ToString(),
-                    TASK_ERROR = default(string),
-                    START_TIME = DateTime.Now,
-                    UPDATE_TIME = DateTime.Now
-                });
+                }) > 0;
         }
 
         /*
@@ -220,27 +203,44 @@ namespace Kean.Infrastructure.Repository
         /*
          * 实现 Kean.Domain.Device.Repositories.IInstructionRepository.UpdateState 方法
          */
-        public async Task UpdateState(int id, InstructionState state, string error = null)
+        public async Task<bool> UpdateState(int id, InstructionState state, InstructionState[] from, string error = null)
         {
             var now = DateTime.Now;
-            await database.From<T_DEVICE_TASK>()
-                .Where(t => t.TASK_ID == id)
+            var allowed = from.Select(s => s.ToString()).ToArray();
+            var changed = await database.From<T_DEVICE_TASK>()
+                .Where(t => t.TASK_ID == id && allowed.Contains(t.TASK_STATUS))
                 .Update(new
                 {
                     TASK_STATUS = state.ToString(),
                     TASK_ERROR = error,
                     END_TIME = state == InstructionState.Completed ? now : default(DateTime?),
                     UPDATE_TIME = now
-                });
+                }) > 0;
             // 开始时间只记第一次
-            if (state == InstructionState.Running)
+            if (changed && state == InstructionState.Running)
             {
                 await database.From<T_DEVICE_TASK>()
                     .Where(t => t.TASK_ID == id && t.START_TIME == null)
                     .Update(new { START_TIME = now });
             }
+            return changed;
         }
 
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IInstructionRepository.ChangeDestination 方法
+         */
+        public async Task ChangeDestination(int task, int number, string cell, string device)
+        {
+            await database.From<T_DEVICE_TASK>()
+                .Where(t => t.TASK_GROUP == task && t.TASK_NUMBER == number && t.TASK_TYPE == nameof(InstructionType.LanewayVirtual))
+                .Update(new
+                {
+                    TASK_END = cell,
+                    TASK_END_DEVICE = device,
+                    TASK_END_COORD = cell,
+                    UPDATE_TIME = DateTime.Now
+                });
+        }
 
         public async Task UpdateCurrentLocation(int id, string currentLocation)
         {

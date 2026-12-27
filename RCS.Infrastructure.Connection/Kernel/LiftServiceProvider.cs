@@ -181,7 +181,7 @@ namespace Kean.Infrastructure.Connection.Kernel
                     .FirstOrDefault(i => i.Index == (int)step);
                 if (row != null)   // shk：行已被人工删除 / 完成时不处理
                 {
-                    await repo.UpdateState(row.Id, s, note).ConfigureAwait(false);
+                    await repo.UpdateState(row.Id, s, [row.State], note).ConfigureAwait(false);
                 }
             }, cancellationToken: ct).ConfigureAwait(false);
         }

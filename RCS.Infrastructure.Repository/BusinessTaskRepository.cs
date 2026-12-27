@@ -1,4 +1,5 @@
 ﻿using AutoMapper;
+using Kean.Domain.Device;
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
@@ -66,22 +67,20 @@ namespace Kean.Infrastructure.Repository
             return n > 0;
         }
 
-        /// <summary>仅当状态或车号变化时更新进度（避免无意义刷新 update_time）；不覆盖业务刚写入的取消（900）/ 改车（600），只有改车处理完清回 0 时可以替换 600</summary>
-        public async Task UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime)
+        /// <summary>仅当状态或车号变化时更新进度（避免无意义刷新 update_time）；不覆盖业务刚写入的取消（900）/ 改车（600），只有改车处理完清回 0 时可以替换 600。返回库里现在是不是这个进度了</summary>
+        public async Task<bool> UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime)
         {
             var cur = await RowAsync(taskNo).ConfigureAwait(false);
-            if (cur == null || (cur.status == status && cur.Rms_Id == rmsId && cur.Rms_no == rmsId))
-            {
-                return;
-            }
+            if (cur == null) return false;
+            if (cur.status == status && cur.Rms_Id == rmsId && cur.Rms_no == rmsId) return true;
 
             // 条件写在 UPDATE 里：上面读完之后业务才写入的取消 / 改车也不会被盖掉，留给下一轮扫描处理
             int replaceable = status == 0 ? 600 : 0;
             long id = cur.Task_id;
-            await database.From<rms_tasks>()
+            return await database.From<rms_tasks>()
                 .Where(t => t.Task_id == id && (t.status < 600 || t.status == replaceable))
                 .Update(new { status, Rms_Id = rmsId, Rms_no = rmsId, update_time = updateTime })
-                .ConfigureAwait(false);
+                .ConfigureAwait(false) > 0;
         }
 
         /// <summary>业务行还在、还没写过开始时间</summary>
@@ -160,18 +159,7 @@ namespace Kean.Infrastructure.Repository
             var cur = group.FirstOrDefault(i => i.Number == task.TaskNo);
             if (cur != null)
             {
-                await instructions.UpdateState(cur.Id, InstructionState.Completed).ConfigureAwait(false);
-                if (cur.Task > 0 && cur.Route > 0
-                    && !group.Any(i => i.Id != cur.Id && i.Route == cur.Route && i.State != InstructionState.Completed))
-                {
-                    await devices.LoadRoute(cur.Route, -1).ConfigureAwait(false);
-                }
-
-                var next = group.Where(i => i.Index > cur.Index).MinBy(i => i.Index);   // 中间的段可能已取消，序号不一定连续
-                if (next != null)
-                {
-                    await instructions.UpdateState(next.Id, InstructionState.Ready).ConfigureAwait(false);
-                }
+                await InstructionSteps.CompleteAsync(instructions, devices, cur, group).ConfigureAwait(false);   // 收尾做第二遍时已经做完了，不再放行、减负载
             }
         }
 
@@ -196,19 +184,17 @@ namespace Kean.Infrastructure.Repository
         public async Task ChangeEndAsync(BusinessTask task, string endCell)
         {
             var cell = await EndCellAsync(endCell).ConfigureAwait(false);
+            if (task.RelativeTaskNo > 0)
+            {
+                int controlId = Convert.ToInt32(task.RelativeTaskNo);
+                await wms.From<IO_CONTROL>().Where(c => c.CONTROL_ID == controlId).Update(new { END_DEVICE_CODE = cell.cell_code }).ConfigureAwait(false);
+                await instructions.ChangeDestination(controlId, Convert.ToInt32(task.TaskNo), cell.cell_code, cell.lane_way.ToString()).ConfigureAwait(false);
+            }
             if (await RowAsync(task.TaskNo).ConfigureAwait(false) is { Task_id: var id })
                 await database.From<rms_tasks>()
                     .Where(t => t.Task_id == id)
                     .Update(new { End_Cell = cell.cell_code, End_Device = cell.lane_way, End_Z = cell.f_z, update_time = DateTime.Now })
                     .ConfigureAwait(false);
-        }
-
-        public async Task ChangeControlEndAsync(BusinessTask task, string endCell)
-        {
-            if (task.RelativeTaskNo <= 0) return;
-            var cell = await EndCellAsync(endCell).ConfigureAwait(false);
-            int controlId = Convert.ToInt32(task.RelativeTaskNo);
-            await wms.From<IO_CONTROL>().Where(c => c.CONTROL_ID == controlId).Update(new { END_DEVICE_CODE = cell.cell_code }).ConfigureAwait(false);
         }
 
         private async Task<WCSCELL> EndCellAsync(string code) => await cells.GetCellFromZXY(code).ConfigureAwait(false)
@@ -221,7 +207,7 @@ namespace Kean.Infrastructure.Repository
             // 要读的先读完再改别的表（原因同完成任务）。删指令前要记流程快照，快照从 rms_tasks 取作业号，所以先删指令组再删行
             var group = await OpenGroupAsync(task).ConfigureAwait(false);
             await rmsTasksHis.ArchiveRmsTask(task.TaskNo, DateTime.Now, task.Status == 901 ? 901 : 900).ConfigureAwait(false);
-            await DeleteInstructionGroupAsync(group).ConfigureAwait(false);
+            if (group.Count > 0) await InstructionSteps.EndGroupAsync(instructions, devices, group).ConfigureAwait(false);
             await rmsInstructions.DeleteInstructionsFinshTask(model).ConfigureAwait(false);
             await rmsTasks.DeleteRmsTask(model).ConfigureAwait(false);
         }
@@ -239,22 +225,6 @@ namespace Kean.Infrastructure.Repository
             if (task.RelativeTaskNo <= 0) return [];
             var group = await GroupAsync(task).ConfigureAwait(false);
             return group.Any(i => i.Number == task.TaskNo && i.Type == InstructionType.LanewayVirtual && i.State != InstructionState.Completed) ? group : [];
-        }
-
-        /// <summary>删除任务所在的指令组，解锁设备、降低路径负载</summary>
-        private async Task DeleteInstructionGroupAsync(List<Instruction> group)
-        {
-            if (group.Count == 0) return;
-            await instructions.DeleteInstruction([.. group.Select(i => i.Id)]).ConfigureAwait(false);
-            foreach (var items in group.GroupBy(i => i.OriginalDevice))
-            {
-                await devices.UnlockDevice(items.Key, [.. items.Select(i => i.Id)]).ConfigureAwait(false);
-            }
-            // 指令都已完成的路径，完成时已经减过负载
-            foreach (int route in group.Where(i => i.Route > 0 && i.State != InstructionState.Completed).Select(i => i.Route).Distinct())
-            {
-                await devices.LoadRoute(route, -1).ConfigureAwait(false);
-            }
         }
     }
 }

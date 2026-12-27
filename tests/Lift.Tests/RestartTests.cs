@@ -669,8 +669,12 @@ static class RestartTests
                     case nameof(IInstructionRepository.CreateInstruction):
                         return Task.FromResult(Owner.Add((Instruction)a![0]!));
                     case nameof(IInstructionRepository.UpdateState):
-                        lock (Owner.Rows) if (Owner.Rows.FirstOrDefault(r => r.Id == (int)a![0]!) is { } row) { row.State = (InstructionState)a![1]!; row.Error = (string?)a[2] ?? ""; }
-                        return Task.CompletedTask;
+                        lock (Owner.Rows)
+                        {
+                            if (Owner.Rows.FirstOrDefault(r => r.Id == (int)a![0]!) is not { } row || !((InstructionState[])a![2]!).Contains(row.State)) return Task.FromResult(false);
+                            row.State = (InstructionState)a[1]!; row.Error = (string?)a[3] ?? "";
+                            return Task.FromResult(true);
+                        }
                     case nameof(IInstructionRepository.DeleteInstruction):
                         lock (Owner.Rows) Owner.Rows.RemoveAll(r => ((int[])a![0]!).Contains(r.Id));
                         return Task.CompletedTask;

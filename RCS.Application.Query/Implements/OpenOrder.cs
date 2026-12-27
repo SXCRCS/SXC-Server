@@ -10,7 +10,7 @@ namespace Kean.Application.Query.Implements
     /// </summary>
     internal static class OpenOrder
     {
-        internal static readonly Expression<Func<V_IO_CONTROL, bool?>> Filter = c =>
+        internal static readonly Expression<Func<IO_CONTROL, bool?>> Filter = c =>
             c.CONTROL_STATUS == null || (c.CONTROL_STATUS != 900 && (c.CONTROL_STATUS != 999 || c.CONTROL_END_TIME == null));
     }
 }

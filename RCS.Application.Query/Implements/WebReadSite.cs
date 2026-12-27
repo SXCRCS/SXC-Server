@@ -1,10 +1,8 @@
 #nullable enable
 using Kean.Application.Query.Interfaces;
-using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using System;
-using System.Data.Common;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,14 +24,5 @@ internal sealed class WebReadSite(IDefaultDb database) : IWebReadSite
             throw new InvalidOperationException("Single site required.");
         if (requiredArchive != null && database.Context.Connection.Database != requiredArchive)
             throw new AlarmHistoryNotScopedException();
-    }
-
-    // WMS 可能指向另一服务器，即使库名相同也不能合并两个站点的任务：两个连接串的服务器和库名必须一致。
-    internal static void RequireSharedDatabase(IDbContext source, IDbContext local)
-    {
-        if (source.Connection is not DbConnection a || local.Connection is not DbConnection b ||
-            !string.Equals(a.DataSource, b.DataSource, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(a.Database, b.Database, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("WMS and kernel must share one site database.");
     }
 }

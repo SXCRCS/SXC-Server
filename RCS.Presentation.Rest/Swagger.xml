@@ -682,20 +682,6 @@
             <response code="201">成功</response>
             <response code="422">请求内容错误</response>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.RmsTaskController.ManualDelete(System.Int64,System.Nullable{System.Int32})">
-            <summary>
-            Rms大任务删除
-            </summary>
-            <response code="201">成功</response>
-            <response code="422">请求内容错误</response>
-        </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.RmsTaskController.ManualStep(System.Int64,System.Int32,System.Int32,System.Int32)">
-             <summary>
-            修改步骤
-             </summary>
-             <response code="201">成功</response>
-             <response code="422">请求内容错误</response>
-        </member>
         <member name="T:Kean.Presentation.Rest.Controllers.RmsTaskHisController">
             <summary>
             四向车工单历史（rms_tasks_his）

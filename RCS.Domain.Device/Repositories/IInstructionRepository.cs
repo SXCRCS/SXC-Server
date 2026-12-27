@@ -48,17 +48,12 @@ namespace Kean.Domain.Device.Repositories
         Task DeleteInstruction(params int[] id);
 
         /// <summary>
-        /// 发送指令
+        /// 发送指令：只有还是“待发”的才改成“已发送”并写上指令号
         /// </summary>
         /// <param name="id">标识</param>
         /// <param name="number">指令号</param>
-        Task SendInstruction(int id, int number);
-
-        /// <summary>
-        /// 运行指令
-        /// </summary>
-        /// <param name="id">标识</param>
-        Task RunInstruction(int id);
+        /// <returns>改到没有；没改到 = 已被取消、完成，或已经发过，不能再发</returns>
+        Task<bool> SendInstruction(int id, int number);
 
         /// <summary>
         /// 优先指令
@@ -68,12 +63,23 @@ namespace Kean.Domain.Device.Repositories
         Task PrioritizeInstructions(int task, int priority);
 
         /// <summary>
-        /// 更新状态
+        /// 更新状态：现在是 from 里的某个状态才改
         /// </summary>
         /// <param name="id">标识</param>
         /// <param name="state">状态</param>
+        /// <param name="from">原来必须是什么状态</param>
         /// <param name="error">错误信息</param>
-        Task UpdateState(int id, InstructionState state, string error = null);
+        /// <returns>改到没有；没改到的不能接着往下做</returns>
+        Task<bool> UpdateState(int id, InstructionState state, InstructionState[] from, string error = null);
+
+        /// <summary>
+        /// 改终点：这张四向车单的四向车指令，终点跟着业务单一起改
+        /// </summary>
+        /// <param name="task">控制单号</param>
+        /// <param name="number">指令号</param>
+        /// <param name="cell">新终点货位</param>
+        /// <param name="device">新终点巷道</param>
+        Task ChangeDestination(int task, int number, string cell, string device);
 
 
         Task UpdateCurrentLocation(int id, string currentLocation);

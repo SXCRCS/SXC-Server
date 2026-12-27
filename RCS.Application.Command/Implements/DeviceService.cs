@@ -58,43 +58,6 @@ namespace Kean.Application.Command.Implements
 
         }
 
-        /// <summary>
-        /// DeleteRmsTask 
-        /// </summary>
-        /// <param name="id"></param>
-        /// <param name="vehicles"></param>
-        /// <returns></returns>
-        public async System.Threading.Tasks.Task ManualRmsTaskDelete(long id, int? vehicles)
-        {
-            var command = new ManualDeleteRmsTaskCommand();
-            command.id = id;
-            command.rmsNo = vehicles;
-            await commandBus.Execute(command);
-
-
-        }
-
-       /// <summary>
-       /// 修改四项车步骤
-       /// Update KUn 2.0
-       /// </summary>
-       /// <param name="id"></param>
-       /// <param name="vehicles"></param>
-       /// <param name="status"></param>
-       /// <returns></returns>
-        public async Task<Failure> ManualRmsTaskStep(long id, int vehicles, int status,int taskKind)
-        {
-            var command = new ManualUpdateStepCommand();
-            command.Id = id;
-            command.status = status;
-            command.vehicles = vehicles;
-            command.taskKind = taskKind;
-            await commandBus.Execute(command);
-            //return command.Returnbool;
-            return notification.FirstOrDefault();
-
-        }
-
         public async System.Threading.Tasks.Task AutoSafeDoorTask()
         {
             var command = new AutoSafeDoorCommand();

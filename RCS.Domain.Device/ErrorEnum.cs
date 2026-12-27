@@ -28,9 +28,6 @@
         public const string 四向车存在换层任务 = "09020";
         public const string 四向车起点或终点坐标不正确 = "09021";
         public const string 四向车更换楼层和当前楼层一致 = "09022";
-        public const string 当前任务类型不允许修改步骤 = "09023";
-        public const string 修改错误危险操作会导致撞车 = "09024";
-        public const string 状态未改变 = "09025";
         public const string ElevatorSend4 = "09027";
         public const string 有货光电未遮挡 = "09028";
         public const string 允许取货 = "09029";

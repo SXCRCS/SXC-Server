@@ -33,7 +33,7 @@ namespace Kean.Infrastructure.Database
         internal MssqlDapperSchema(MssqlDapperContext context, string name = null)
         {
             _context = context;
-            _schema = $"[{name ?? typeof(T).Name.Split('`')[0]}]";
+            _schema = name?.StartsWith('[') == true ? name : $"[{name ?? typeof(T).Name.Split('`')[0]}]";   // 方括号开头的是带库名的完整写法，照用
             Initialize();
         }
 

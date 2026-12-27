@@ -18,7 +18,6 @@ public sealed class DailyTaskReadModel(IWmsDb wms, IDefaultDb database) : IDaily
     public async Task<DailyTaskCounts> CountCompletedAsync(string site, DateTime fromInclusive,
         DateTime untilExclusive, CancellationToken stop)
     {
-        WebReadSite.RequireSharedDatabase(wms.Context, database.Context);
         var kinds = (await wms.From<IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock)
             .Where(c => c.CONTROL_STATUS == 999 && c.CONTROL_END_TIME >= fromInclusive && c.CONTROL_END_TIME < untilExclusive)
             .Select().ConfigureAwait(false)).Select(c => c.CONTROL_TASK_TYPE).ToList();
@@ -29,7 +28,7 @@ public sealed class DailyTaskReadModel(IWmsDb wms, IDefaultDb database) : IDaily
         for (var day = fromInclusive.Date; day < untilExclusive; day = day.AddDays(1))
         {
             var date = day.ToString("yyyy-MM-dd");
-            history.AddRange(await wms.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
+            history.AddRange(await database.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
                 .Where(h => h.CONTROL_STATUS == 999 && (h.INTERFACE2 == null || h.INTERFACE2 != "2") && h.CONTROL_END_TIME.StartsWith(date))
                 .Select().ConfigureAwait(false));
         }

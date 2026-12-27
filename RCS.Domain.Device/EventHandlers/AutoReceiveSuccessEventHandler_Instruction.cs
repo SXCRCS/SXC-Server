@@ -47,26 +47,15 @@ namespace Kean.Domain.Device.EventHandlers
                     {
                         case DeviceState.Running:
                             //Bug  LJ3电气大神改不好，完成的任务号还能报运行 Update KUn 5.0
-                            if (instruction.State != InstructionState.Completed)
+                            //有可能是设备报警 之后又切到运行了  这时候需要清空报警；开始时间只记第一次
+                            if (await instructionRepository.UpdateState(instruction.Id, InstructionState.Running, InstructionSteps.Unfinished))
                             {
-                                //用了startTime 
-                                //开始运行时候 更新START_TIME  设备号锁
-                                //有可能是设备报警 之后又切到运行了  这时候需要清空报警
                                 await deviceRepository.UnlockDevice(instruction.OriginalDevice, instruction.Id);
-                                if (instruction.Feedback.HasValue)
+                                //第一条第一次运行 给管理更新运行  Update KUn 3.0  接口1
+                                if (!instruction.Feedback.HasValue && instruction.Task > 0 && instruction.Index == 0)
                                 {
-                                    await instructionRepository.UpdateState(instruction.Id, InstructionState.Running);
-                                }
-                                else
-                                {
-                                    //更新运行 状态 和 2 个时间
-                                    await instructionRepository.RunInstruction(instruction.Id);
-                                    //第一条 给管理更新运行  Update KUn 3.0  接口1
-                                    if (instruction.Task > 0 && instruction.Index == 0)
-                                    {
-                                        // 反馈任务状态
-                                        await interfaceService.SyncOutput("WMS", "Execute", instruction.Task.ToString(), null, null);
-                                    }
+                                    // 反馈任务状态
+                                    await interfaceService.SyncOutput("WMS", "Execute", instruction.Task.ToString(), null, null);
                                 }
                             }
                             break;
@@ -74,13 +63,11 @@ namespace Kean.Domain.Device.EventHandlers
                             // 有任务
                             if (instruction.Task > 0)
                             {
-                                await instructionRepository.UpdateState(instruction.Id, InstructionState.Completed);
                                 var group = await instructionRepository.GetInstructions((nameof(Instruction.Task), instruction.Task));
-                                if (group.Any(i => i.Index > instruction.Index))
+                                // 同一条指令可能报两次完成（报完成后断线，恢复后又读到完成），只认第一次
+                                if (!await InstructionSteps.CompleteAsync(instructionRepository, deviceRepository, instruction, group))
                                 {
-                                    // 后续指令就绪
-                                    var next = group.Where(i => i.Index > instruction.Index).MinBy(i => i.Index);   // 中间的段可能已取消，序号不一定连续
-                                    await instructionRepository.UpdateState(next.Id, InstructionState.Ready);
+                                    break;
                                 }
                             }
                             // 无任务
@@ -95,14 +82,10 @@ namespace Kean.Domain.Device.EventHandlers
                         case DeviceState.Error:
                         case DeviceState.Offline:
                             //Update KUn 4.0 新增时序问题   电气会在上报完成的时候  上报当前任务异常  有可能咱们已经更新任务完成 并且写应答了，这个任务状态就不对了
-                            if (instruction.State != InstructionState.Completed)
-                            {
-                                // 标记指令错误
-                                //$"{{\"device\":\"{@event.Device.Id}\",\"error\":{(@event.Error > 0 ? @event.Error : -1)}}}"
-                                //{"device":"设备ID","error":123}   用JSon 串格式输出
-                                await instructionRepository.UpdateState(instruction.Id, InstructionState.Error, $"{{\"device\":\"{@event.Device.Id}\",\"error\":{(@event.Error > 0 ? @event.Error : -1)}}}");
-                               
-                            }
+                            // 标记指令错误
+                            //$"{{\"device\":\"{@event.Device.Id}\",\"error\":{(@event.Error > 0 ? @event.Error : -1)}}}"
+                            //{"device":"设备ID","error":123}   用JSon 串格式输出
+                            await instructionRepository.UpdateState(instruction.Id, InstructionState.Error, InstructionSteps.Unfinished, $"{{\"device\":\"{@event.Device.Id}\",\"error\":{(@event.Error > 0 ? @event.Error : -1)}}}");
                             break;
                     }
                 }

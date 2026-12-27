@@ -98,17 +98,15 @@ public sealed class WmsSimulationQuery(
     // IO_CONTROL 没完成也没取消的单 ∪ rms_tasks 未结束行。货取走以后（rms_tasks 3、4，或 IO_CONTROL 12 车辆环节完成）单还在，只是不再占起点那一格
     private async Task<List<WmsOpenOrder>> LoadOrdersAsync(WmsSimulationKernelSnapshot snap)
     {
-        var controlsTask = wms.From<IO_CONTROL>()
+        var controls = await wms.From<IO_CONTROL>()
             .Lock(Infrastructure.Database.Lock.NoLock)
             .Where(c => c.CONTROL_STATUS < 900)
-            .Select();
-        var tasksTask = database.From<rms_tasks>()
+            .Select()
+            .ConfigureAwait(false);
+        var active = (await database.From<rms_tasks>()
             .Lock(Infrastructure.Database.Lock.NoLock)
-            .Select();
-        await Task.WhenAll(controlsTask, tasksTask).ConfigureAwait(false);
-
-        var controls = await controlsTask.ConfigureAwait(false);
-        var active = (await tasksTask.ConfigureAwait(false))
+            .Select()
+            .ConfigureAwait(false))
             .Where(r => r.status is not (900 or 901))
             .ToList();
         var picked = active.Where(r => r.status is 3 or 4).Select(r => r.Relative_task_no).ToHashSet();

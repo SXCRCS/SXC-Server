@@ -20,7 +20,8 @@ namespace Kean.Domain.Kernel.Repositories
     {
         Task<List<BusinessTask>> ScanTasksAsync();
         Task<bool> TryBindJobAsync(long taskNo, string jobId, DateTime updateTime);
-        Task UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime);
+        /// <summary>写进度和车号；业务行没了，或业务已取消、人工完成的不改。返回库里现在是不是这个进度了</summary>
+        Task<bool> UpdateProgressIfChangedAsync(long taskNo, int status, int rmsId, DateTime updateTime);
         /// <summary>业务行还在、还没写过开始时间</summary>
         Task<bool> IsNotStartedAsync(long taskNo);
         /// <summary>条件写开始时间（仅 start_time 为空时写入），返回是否首次写入</summary>
@@ -37,9 +38,7 @@ namespace Kean.Domain.Kernel.Repositories
         /// <summary>IO_CONTROL 里四向车还没做完的单（状态小于 12）</summary>
         Task<List<OpenControl>> GetOpenControlsAsync();
         Task UpdateRemarksAsync(IReadOnlyList<(long TaskNo, string Remark)> items);
-        /// <summary>改终点：rms_tasks 的终点格、巷道、层</summary>
+        /// <summary>改终点：WMS 控制单、四向车设备指令、rms_tasks 一起改</summary>
         Task ChangeEndAsync(BusinessTask task, string endCell);
-        /// <summary>改终点：IO_CONTROL 的终点</summary>
-        Task ChangeControlEndAsync(BusinessTask task, string endCell);
     }
 }

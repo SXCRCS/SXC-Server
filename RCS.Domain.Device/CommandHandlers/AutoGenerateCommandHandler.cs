@@ -139,17 +139,13 @@ namespace Kean.Domain.Device.CommandHandlers
                 #endregion
 
 
-                // 已占用负载的路由边（生成失败时退回）
+                // 要占负载的路由边：全部拆成、接了单才加
                 var loadedRoutes = new List<int>();
 
                 // 生成不了：原因写进 IO_CONTROL.ERROR_TEXT，任务留在 0，条件补齐后自动再生成。
                 // 这里不能发总线通知：有通知整个命令会回滚，原因也就写不进去
                 async Task FailAsync(string reason)
                 {
-                    foreach (var loaded in loadedRoutes)
-                    {
-                        await deviceRepository.LoadRoute(loaded, -1);
-                    }
                     if (task?.Value<string>("Error") == reason) return;   // 每几秒重试一次，原因没变就不重复写
                     await interfaceService.SyncOutput("WMS", "Fail", id.ToString(), null, reason);
                     logger.LogWarning(DomainParameter.LogEventId, "WMS 任务 {Id} 没有生成指令：{Reason}", id, reason);
@@ -204,7 +200,7 @@ namespace Kean.Domain.Device.CommandHandlers
                         var built = end == null
                             ? null
                             : Checks.RouteAction.Build(item, device, end, action, out actionError);
-                        // 终点不存在，或配方写错（动作码、S/E 前缀不对）→ 整单不拆，原因写回任务，已占用的路由负载退回
+                        // 终点不存在，或配方写错（动作码、S/E 前缀不对）→ 整单不拆，原因写回任务
                         if (built == null)
                         {
                             var reason = end == null
@@ -227,10 +223,8 @@ namespace Kean.Domain.Device.CommandHandlers
                                 pickupWithoutSend = null;
                             }
                         }
-                        // 本边占用负载 +1；整单生成失败时 FailAsync 按 loadedRoutes 退回
                         if (item.Id > 0)
                         {
-                            await deviceRepository.LoadRoute(item.Id, 1);
                             loadedRoutes.Add(item.Id);
                         }
                         // 记下本边起点，下一条边（尤其穿梭车）要知道货从哪台设备来
@@ -251,7 +245,6 @@ namespace Kean.Domain.Device.CommandHandlers
                             }));
                         if (item.Id > 0)
                         {
-                            await deviceRepository.LoadRoute(item.Id, 1);
                             loadedRoutes.Add(item.Id);
                         }
                         backward = device;
@@ -279,7 +272,6 @@ namespace Kean.Domain.Device.CommandHandlers
 
                     if (item.Id > 0)
                     {
-                        await deviceRepository.LoadRoute(item.Id, 1);
                         loadedRoutes.Add(item.Id);
                     }
                 }
@@ -288,6 +280,17 @@ namespace Kean.Domain.Device.CommandHandlers
                 {
                     await FailAsync($"{original.Key} 到 {destination.Key} 未生成任何指令");
                     return;
+                }
+
+                // 接单：控制单 0 → 7，和下面的指令一次提交。没改到 = 刚被取消、删掉或已经接过，不生成指令
+                if (await interfaceService.SyncOutput("WMS", "Accept", id.ToString(), null, null) is not true)
+                {
+                    logger.LogWarning(DomainParameter.LogEventId, "WMS 任务 {Id} 没有生成指令：控制单已经不是“未接单”", id);
+                    return;
+                }
+                foreach (var route in loadedRoutes)
+                {
+                    await deviceRepository.LoadRoute(route, 1);
                 }
 
                 // 持久指令
@@ -314,9 +317,6 @@ namespace Kean.Domain.Device.CommandHandlers
                     //1.TASK_ID
                     instructions[i].Id = await instructionRepository.CreateInstruction(instructions[i]);
                 }
-
-                // 任务状态获取7
-                await interfaceService.SyncOutput("WMS", "Accept", id.ToString(), null, null);
 
                 // 触发事件
                 await commandBus.Trigger(new AutoGenerateSuccessEvent

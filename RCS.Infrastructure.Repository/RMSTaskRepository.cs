@@ -287,7 +287,8 @@ namespace Kean.Infrastructure.Repository
 
         public async Task<bool> updateRmsStatusBayHand(long taskId, int status, string remark = null)
         {
-            var row = database.From<rms_tasks>().Where(s => s.Task_no == taskId);
+            // 已经取消、完成的不再改：两个人几乎同时点，后点的不能盖掉先点的
+            var row = database.From<rms_tasks>().Where(s => s.Task_no == taskId && s.status < 900);
             var num = remark == null
                 ? await row.Update(new { status })
                 : await row.Update(new { status, remark });
@@ -488,26 +489,6 @@ namespace Kean.Infrastructure.Repository
         {
             return await UpdateAsync(d => d.Task_no == task.Task_no,
                 new { remark = task.remark, Rms_no = task.Rms_no, Rms_Id = task.Rms_Id }) > 0;
-        }
-
-        /// <summary>
-        /// 修改车步骤
-        /// </summary>
-        public async Task<bool> UpdateRmstaskStep(long taskNo, int intStatus, int intVehicle)
-        {
-            string strRemark = "人工强制修改步骤,操作日志记录账号";
-            var id = 0;
-            if (intVehicle!=0)
-            {
-                id = await UpdateAsync(d => d.Task_no == taskNo,
-                    new { remark = strRemark, status = intStatus });
-            }
-            else
-            {
-                 id = await UpdateAsync(d => d.Task_no == taskNo,
-                     new { remark = strRemark, Rms_no = intVehicle, Rms_Id = intVehicle, status = intStatus });
-            }
-            return id > 0;
         }
 
         public async Task<int> DeleteRmsTask(RMSTasks task)

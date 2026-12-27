@@ -212,7 +212,7 @@ namespace Kean.Application.Query
 
 
 
-            CreateMap<V_IO_CONTROL, VIOControl>()
+            CreateMap<IO_CONTROL, VIOControl>()
            .ForMember(viewmodel => viewmodel.controlID, options => options.MapFrom(entity => entity.CONTROL_ID))
            //.ForMember(viewmodel => viewmodel.groupId, options => options.MapFrom(entity => entity.RELATIVE_CONTROL_ID))
            .ForMember(viewmodel => viewmodel.barcode, options => options.MapFrom(entity => entity.STOCK_BARCODE))

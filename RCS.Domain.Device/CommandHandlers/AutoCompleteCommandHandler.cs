@@ -68,6 +68,9 @@ namespace Kean.Domain.Device.CommandHandlers
                 }
 
 
+                // 先删指令再改控制单：和人工完成、取消的先后一致，免得互相等锁
+                await instructionRepository.DeleteInstruction([.. instructions.Select(i => i.Id)]);
+
                 if (instructions.Key > 0)
                 {
                     //接口2部分  安迈任务完成接口
@@ -77,10 +80,6 @@ namespace Kean.Domain.Device.CommandHandlers
 
 
                 }
-               
-
-
-                await instructionRepository.DeleteInstruction([.. instructions.Select(i => i.Id)]);
             }
 
         }

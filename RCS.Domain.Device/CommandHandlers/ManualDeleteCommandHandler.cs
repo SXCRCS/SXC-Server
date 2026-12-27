@@ -56,14 +56,13 @@ namespace Kean.Domain.Device.CommandHandlers
                     ? (await instructionRepository.GetInstructions((nameof(Instruction.Task), instruction.Task))).ToList()
                     : [instruction];
                 var vehicles = group.Where(i => i.Type == InstructionType.LanewayVirtual && i.State != InstructionState.Completed).ToList();
-                var previousDone = group.All(i => i.Index >= instruction.Index || i.State == InstructionState.Completed);
 
                 // 取消本段：本段或后面还有没做完的四向车段，货到不了接驳口，整单一起取消
                 var whole = command.Id < 0 || vehicles.Any(i => i.Index >= instruction.Index);
                 if (!whole && group.All(i => i.Index <= instruction.Index))
                 {
                     // 最后一段：前面都做完了才等于整单结束
-                    if (!previousDone)
+                    if (InstructionSteps.EndsTooEarly(instruction, group))
                     {
                         await commandBus.Notify(nameof(command.Id), ErrorEnum.指令取消被拒, $"控制单 {instruction.Task} 前面的指令还没做完，请用“取消整单”",
                             cancellationToken: cancellationToken);
@@ -75,6 +74,13 @@ namespace Kean.Domain.Device.CommandHandlers
 
                 if (whole)
                 {
+                    // 全都做完了，正等着自动报完成：货已经送到，不能再记成取消
+                    if (instruction.Task > 0 && group.All(i => i.State == InstructionState.Completed))
+                    {
+                        await commandBus.Notify(nameof(command.Id), ErrorEnum.指令取消被拒, $"控制单 {instruction.Task} 的指令已经全部做完，马上自动完成",
+                            cancellationToken: cancellationToken);
+                        return;
+                    }
                     var tasks = new List<RMSTasks>();
                     foreach (var item in vehicles)
                     {
@@ -90,25 +96,16 @@ namespace Kean.Domain.Device.CommandHandlers
                     foreach (var task in tasks)
                     {
                         // 标 900 由内核作废作业（还没派车的也要标，否则指令删了车还会去做），再清车锁
-                        var re = await rMSTaskRepository.updateRmsStatusBayHand(task.Task_no, 900);
-                        if (re && task.Rms_Id != 0)
+                        if (!await VehicleOrderManual.EndAsync(rMSTaskRepository, cellCommonRepository, logger, task, false))
                         {
-                            await cellCommonRepository.UpdateRunStatusRms(task.Rms_Id);
-                            logger.LogInformation(1, "报删除时候手动清除车锁定***" + task.Rms_Id.ToString() + "完成任务***" + task.Task_no);
+                            await commandBus.Notify(nameof(command.Id), ErrorEnum.指令取消被拒, $"控制单 {instruction.Task} 的四向车任务 {task.Task_no} 刚刚已经结束，请刷新后再看",
+                                cancellationToken: cancellationToken);
+                            return;
                         }
                     }
-                    await instructionRepository.DeleteInstruction([.. group.Select(i => i.Id)]);
-                    foreach (var item in group.GroupBy(i => i.OriginalDevice))
-                    {
-                        await deviceRepository.UnlockDevice(item.Key, [.. item.Select(i => i.Id)]);
-                    }
+                    await InstructionSteps.EndGroupAsync(instructionRepository, deviceRepository, group);
                     if (instruction.Task > 0)
                     {
-                        // 降低路径负载（指令都已完成的路径，完成时已经减过）
-                        foreach (var route in group.Where(i => i.Route > 0 && i.State != InstructionState.Completed).Select(i => i.Route).Distinct())
-                        {
-                            await deviceRepository.LoadRoute(route, -1);
-                        }
                         await interfaceService.SyncOutput("WMS", "Cancel", instruction.Task.ToString(), command.Operator, null);
                     }
                     foreach (var item in group)
@@ -119,19 +116,8 @@ namespace Kean.Domain.Device.CommandHandlers
                 // 只取消本段，后面的输送段继续
                 else
                 {
-                    await instructionRepository.DeleteInstruction(instruction.Id);
+                    await InstructionSteps.RemoveAsync(instructionRepository, deviceRepository, instruction, group);
                     await deviceRepository.UnlockDevice(instruction.OriginalDevice, instruction.Id);
-                    // 前面都做完了才激活下一段；没做完的，等前一段完成时激活
-                    if (previousDone && group.Where(i => i.Index > instruction.Index).MinBy(i => i.Index) is { State: InstructionState.Created } next)
-                    {
-                        await instructionRepository.UpdateState(next.Id, InstructionState.Ready);
-                    }
-                    // 降低路径负载
-                    if (instruction.Route > 0 && instruction.State != InstructionState.Completed
-                        && !group.Any(i => i.Id != instruction.Id && i.Route == instruction.Route && i.State != InstructionState.Completed))
-                    {
-                        await deviceRepository.LoadRoute(instruction.Route, -1);
-                    }
                     log(instruction);
                 }
                 void log(Instruction i) => logger.LogInformation(DomainParameter.LogEventId,

@@ -20,7 +20,8 @@ namespace Kean.Domain.Device.Subscriptions
         {
             (int id, string error) = ((int, string))payload;
             // shk：用 JObject 生成，原因里带引号、反斜杠时 JSON 也不会坏
-            await instructionRepository.UpdateState(id, InstructionState.Ready,
+            // 只给还没发出去的记原因：这里是排队处理的，处理到时可能已经发出去、被取消了
+            await instructionRepository.UpdateState(id, InstructionState.Ready, [InstructionState.Ready],
                 new Newtonsoft.Json.Linq.JObject { ["error"] = error }.ToString(Newtonsoft.Json.Formatting.None));
         }
     }

@@ -23,7 +23,7 @@ namespace Kean.Domain.Interface.EventHandlers
             {
                 try
                 {
-                    await wmsClient.ExecuteTask(int.Parse(@event.Unique));
+                    @event.Respond(await wmsClient.ExecuteTask(int.Parse(@event.Unique)));
                 }
                 catch (Exception ex)
                 {

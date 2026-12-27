@@ -133,7 +133,7 @@ static class JobRecordTests
         IRequestHandler<AutoGetManageTaskCommand> Intake() => new AutoGetManageTaskCommandHandler(NullLogger<AutoGetManageTaskCommandHandler>.Instance,
             Fake.Of<IInstructionRepository>((name, a) =>
             {
-                if (name == nameof(IInstructionRepository.UpdateState)) running.Add((int)a[0]!);
+                if (name == nameof(IInstructionRepository.UpdateState)) { running.Add((int)a[0]!); return true; }
                 return name == nameof(IInstructionRepository.GetFourVehicleInstruction) ? new[] { Sent(1, 3001), Sent(2, 3002) } : null;
             }), Fake.Of<IInterfaceService>((_, _) => null),
             Fake.Of<IRMSTaskRepository>((name, a) =>

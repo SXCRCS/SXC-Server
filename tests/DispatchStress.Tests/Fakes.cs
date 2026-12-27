@@ -337,7 +337,16 @@ sealed class TaskTable : IBusinessTaskPort
             return Task.FromResult(true);
         }
     }
-    public Task UpdateProgressAsync(long no, int status, int rms) => Do(() => { if (_rows.TryGetValue(no, out var r)) _rows[no] = r with { Status = status, RmsId = rms }; });
+    public Task<bool> UpdateProgressAsync(long no, int status, int rms)
+    {
+        lock (_lock)
+        {
+            // 同真库：行没了，或已取消、改车的不改；改车处理完可以清回 0
+            if (!_rows.TryGetValue(no, out var r) || r.Status >= 600 && !(status == 0 && r.Status == 600)) return Task.FromResult(false);
+            _rows[no] = r with { Status = status, RmsId = rms };
+            return Task.FromResult(true);
+        }
+    }
     public Task StartedAsync(BusinessTask t) => Task.CompletedTask;
     public Task PickedUpAsync(BusinessTask t) => Task.CompletedTask;
     public Task DroppedAsync(BusinessTask t) => Task.CompletedTask;
@@ -384,8 +393,9 @@ sealed class RepoFake : IBackgroundWorkUnit<IInstructionRepository>
                         Owner._rows.Add(i);
                         return Task.FromResult(i.Id);
                     case nameof(IInstructionRepository.UpdateState):
-                        if (Owner._rows.FirstOrDefault(r => r.Id == (int)a![0]!) is { } row) row.State = (InstructionState)a![1]!;
-                        return Task.CompletedTask;
+                        if (Owner._rows.FirstOrDefault(r => r.Id == (int)a![0]!) is not { } row || !((InstructionState[])a![2]!).Contains(row.State)) return Task.FromResult(false);
+                        row.State = (InstructionState)a[1]!;
+                        return Task.FromResult(true);
                     case nameof(IInstructionRepository.DeleteInstruction):
                         Owner._rows.RemoveAll(r => ((int[])a![0]!).Contains(r.Id));
                         return Task.CompletedTask;

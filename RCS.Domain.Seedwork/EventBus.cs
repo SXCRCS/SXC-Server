@@ -48,7 +48,12 @@ namespace Kean.Domain
             {
                 await foreach (var (topic, payload) in _channel.Reader.ReadAllAsync())
                 {
-                    if (Subscription.TryGetValue(topic, out var subscriptions))
+                    if (!Subscription.TryGetValue(topic, out var subscriptions))
+                    {
+                        continue;
+                    }
+                    // 一个事件出错（处理、提交、连库）只影响它自己：写了一半的回滚，记日志，接着处理下一个
+                    try
                     {
                         // 创建 Scope 独立运行
                         using var scope = serviceProvider.CreateScope();
@@ -60,21 +65,22 @@ namespace Kean.Domain
                             // 顺次处理订阅
                             foreach (var subscription in subscriptions)
                             {
-                                await (scope.ServiceProvider.GetRequiredService(subscription) as ISubscription)
-                                    .Handle(payload, stoppingToken).ContinueWith(t =>
-                                    {
-                                        if (t.IsFaulted)
-                                        {
-                                            logger.LogError(t.Exception.InnerException, "事件总线处理失败，详见 InnerException：");
-                                        }
-                                    });
+                                await (scope.ServiceProvider.GetRequiredService(subscription) as ISubscription).Handle(payload, stoppingToken);
                             }
                             // 如果没有异常通知则提交事务，否则回滚（Dispose时会回滚）
                             if (notification.Count == 0)
                             {
                                 unitOfWork.Exit();
                             }
+                            else
+                            {
+                                logger.LogError("事件【{Topic}】处理失败，已回滚：{Failure}", topic, string.Join("；", notification.Select(n => $"{n.ErrorCode} {n.ErrorMessage}（{n.PropertyName}：{n.AttemptedValue}）")));
+                            }
                         }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(ex, "事件【{Topic}】处理失败，已回滚。", topic);
                     }
                 }
             }, TaskCreationOptions.LongRunning);

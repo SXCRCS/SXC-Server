@@ -89,58 +89,6 @@ namespace Kean.Presentation.Rest.Controllers
             }
         }
 
-        /// <summary>
-        /// Rms大任务删除
-        /// </summary>
-        /// <response code="201">成功</response>
-        /// <response code="422">请求内容错误</response>
-        [HttpPost("{id}")]
-        [ProducesResponseType(201)]
-        [ProducesResponseType(422)]
-        [Log("人工删除四向车任务", Data = ["device", "id"])]
-
-        public async Task<IActionResult> ManualDelete(
-            [FromRoute] long id,
-            [FromMember] int? device
-           )
-        {
-
-            await deviceCommandService.ManualRmsTaskDelete(id, device);
-            return StatusCode(200);
-
-        }
-
-
-        /// <summary>
-        ///修改步骤
-        /// </summary>
-        /// <response code="201">成功</response>
-        /// <response code="422">请求内容错误</response>
-        [HttpPost("status")]
-        [ProducesResponseType(201)]
-        [ProducesResponseType(422)]
-        [Log("人工修改四向车任务步骤", Data = ["id", "device", "status","taskKind"])]
-        public async Task<IActionResult> ManualStep(
-            [FromMember] long id,
-            [FromMember] int device,
-            [FromMember] int status,
-            [FromMember] int taskKind
-           )
-        {
-            Failure failure;
-             failure = await deviceCommandService.ManualRmsTaskStep(id, device,status, taskKind);
-            if (failure==null)
-            {
-                return StatusCode(200);
-            }
-            else
-            {
-                return StatusCode(422, failure);
-            }
-           
-
-        }
-
         ///// <summary>
         ///// 手动删除
         ///// </summary>

@@ -6,8 +6,9 @@ public interface IBusinessTaskPort
 {
     Task<IReadOnlyList<BusinessTask>> ScanAsync();
     Task<bool> BindJobAsync(long taskNo, string jobId);
-    Task UpdateProgressAsync(long taskNo, int status, int rmsId);
-    /// <summary>业务任务首次开始执行：写开始时间并回告 WMS VehicleExecute（仅首次生效，幂等）。先 WMS 后本地，没成功就抛错、本地不记，由桥接隔几秒重试，不挡取货</summary>
+    /// <summary>写进度和车号。返回库里现在是不是这个进度了；false = 业务行没了，或业务已取消、人工完成</summary>
+    Task<bool> UpdateProgressAsync(long taskNo, int status, int rmsId);
+    /// <summary>业务任务首次开始执行：写开始时间并回告 WMS VehicleExecute（仅首次生效，幂等）。没成功就抛错，由桥接隔几秒重试，不挡取货</summary>
     Task StartedAsync(BusinessTask task);
     Task PickedUpAsync(BusinessTask task);
     Task DroppedAsync(BusinessTask task);
@@ -22,6 +23,6 @@ public interface IBusinessTaskPort
     Task<IReadOnlyList<OpenControl>> OpenControlsAsync() => Task.FromResult<IReadOnlyList<OpenControl>>([]);
     /// <summary>批量写任务备注（等待原因的代码和参数；"-" = 没有）</summary>
     Task UpdateRemarksAsync(IReadOnlyList<(long TaskNo, string Remark)> items) => Task.CompletedTask;
-    /// <summary>改终点：rms_tasks 和 WMS 控制单一起改</summary>
+    /// <summary>改终点：rms_tasks、WMS 控制单、四向车设备指令一起改</summary>
     Task ChangeEndAsync(BusinessTask task, string endCell) => Task.CompletedTask;
 }

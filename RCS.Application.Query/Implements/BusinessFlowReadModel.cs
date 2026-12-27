@@ -37,12 +37,11 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
     /// <summary>最近窗口（监控页需关注面板）：先实时单，不够再补最近的历史单</summary>
     internal async Task<IReadOnlyList<TraceRow>> ReadRecentAsync(string site, int limit, CancellationToken stop)
     {
-        WebReadSite.RequireSharedDatabase(wms.Context, database.Context);
         var live = (await wms.From<IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock).Select().ConfigureAwait(false)).Select(Live).ToList();
         var history = new List<IO_CONTROL_HIS>();
         if (live.Count < limit)
         {
-            history.AddRange(await wms.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
+            history.AddRange(await database.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
                 .Where(h => h.INTERFACE2 == null || h.INTERFACE2 != "2")
                 .OrderBy(h => h.CONTROL_END_TIME, Infrastructure.Database.Order.Descending)
                 .Take(limit + live.Count)
@@ -54,10 +53,9 @@ internal sealed class BusinessFlowReadModel(IWmsDb wms, IDefaultDb database)
     /// <summary>指定控制单号（业务单据页当前页）</summary>
     internal async Task<IReadOnlyList<TraceRow>> ReadSelectedAsync(string site, IReadOnlyCollection<int> controlIds, CancellationToken stop)
     {
-        WebReadSite.RequireSharedDatabase(wms.Context, database.Context);
         var ids = controlIds.ToArray();
         var live = (await wms.From<IO_CONTROL>().Lock(Infrastructure.Database.Lock.NoLock).Where(c => ids.Contains(c.CONTROL_ID)).Select().ConfigureAwait(false)).Select(Live).ToList();
-        var history = await wms.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
+        var history = await database.From<IO_CONTROL_HIS>().Lock(Infrastructure.Database.Lock.NoLock)
             .Where(h => ids.Contains(h.CONTROL_ID) && (h.INTERFACE2 == null || h.INTERFACE2 != "2"))
             .Select().ConfigureAwait(false);
         return await ReadAsync(site, Page(live, history, ids.Length), stop).ConfigureAwait(false);

@@ -1,6 +1,5 @@
 ﻿using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Events;
-using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -15,8 +14,7 @@ namespace Kean.Domain.Device.EventHandlers
     /// </summary>
     [EventHandlerIndex(10)]
     public sealed class AutoReceiveSuccessEventHandler_Route(
-        IDeviceRepository deviceRepository,             // 设备仓库
-        IInstructionRepository instructionRepository    // 指令仓库
+        IDeviceRepository deviceRepository              // 设备仓库
     ) : EventHandler<AutoReceiveSuccessEvent>
     {
         private static readonly ConcurrentDictionary<int, string[]> _routeNodes = new(); // 路径节点缓存
@@ -25,7 +23,6 @@ namespace Kean.Domain.Device.EventHandlers
         /// 处理程序
         /// Update KUn 2.0 更新路径状态  同时 调整权重
         /// 设备状态恢复启用   路径不健康更新
-        /// 任务完成 -1 load
         /// main 表 的 DEVICE_ROUTES 字段  起点终点都要填 
         /// 元婴修士 ook 100%
         /// </summary>
@@ -101,20 +98,7 @@ namespace Kean.Domain.Device.EventHandlers
                                 }
                             }
                         }
-                        // 有指令完成时，可能解除所覆盖的路径负载
-                        if (@event.State == DeviceState.Finished && @event.Instruction.HasValue)
-                        {
-                            var instruction = await instructionRepository.GetInstruction((nameof(Instruction.Number), @event.Instruction.Value));
-                            if (instruction?.Task > 0 && instruction.Route > 0)
-                            {
-                                // 当前指令组所有覆盖该路径的指令均完成时，降低路径负载
-                                if (!(await instructionRepository.GetInstructions((nameof(Instruction.Task), instruction.Task)))
-                                    .Any(i => i.Id != instruction.Id && i.Route == instruction.Route && i.State != InstructionState.Completed))
-                                {
-                                    await deviceRepository.LoadRoute(instruction.Route, -1);
-                                }
-                            }
-                        }
+                        // 指令完成时减路径负载在 InstructionSteps.CompleteAsync 里，和放行下一段一起做
                         break;
                     case DeviceState.Error:
                     case DeviceState.Offline:

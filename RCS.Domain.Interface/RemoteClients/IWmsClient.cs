@@ -112,13 +112,14 @@ namespace Kean.Domain.Interface.RemoteClients
         /// 接受任务
         /// </summary>
         /// <param name="id">任务号</param>
-        Task AcceptTask(int id);
+        /// <returns>改到没有：控制单已不是 0（已接、已取消、已删）就没改到</returns>
+        Task<bool> AcceptTask(int id);
 
         /// <summary>
         /// 执行任务
         /// </summary>
         /// <param name="id">任务号</param>
-        Task ExecuteTask(int id);
+        Task<bool> ExecuteTask(int id);
 
         /// <summary>
         /// Update KUn 3.0 
@@ -163,7 +164,7 @@ namespace Kean.Domain.Interface.RemoteClients
         /// </summary>
         /// <param name="id"></param>
         /// <returns></returns>
-        Task VehicleExecuteTask(int id);
+        Task<bool> VehicleExecuteTask(int id);
 
         /// <summary>
         /// Update KUn 3.0
@@ -175,7 +176,7 @@ namespace Kean.Domain.Interface.RemoteClients
 
 
 
-        Task VehicleCompleteTask(int id);
+        Task<bool> VehicleCompleteTask(int id);
 
         /// <summary>
         /// 写任务做不下去的原因（不改状态；空串 = 清掉）
@@ -189,13 +190,15 @@ namespace Kean.Domain.Interface.RemoteClients
         /// </summary>
         /// <param name="id">任务号</param>
         /// <param name="cancelledBy">取消人，记入历史表备注；空 = 不记</param>
-        Task CancelTask(int id, string cancelledBy);
+        /// <returns>改到没有：已经结束（900 起）的不再改，也不重写历史</returns>
+        Task<bool> CancelTask(int id, string cancelledBy);
 
         /// <summary>
         /// 完成任务
         /// </summary>
         /// <param name="id">任务号</param>
-        Task CompleteTask(int id);
+        /// <returns>同取消</returns>
+        Task<bool> CompleteTask(int id);
 
         /// <summary>
         /// 申请任务：写 IO_CONTROL_APPLY，同时记一条到 IO_CONTROL_APPLY_HIS

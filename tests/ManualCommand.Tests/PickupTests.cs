@@ -1355,6 +1355,35 @@ static partial class PickupTests
             await s.RunUntilAsync(() => s.Table.Done.Contains(1));
             check(s.Table.Written() == "开始 1，放货 1", $"送货途中重启后端：没回告成的接着回告（{s.Table.Written()}）");
         },
+        async () =>
+        {
+            foreach (bool fail in new[] { false, true })
+            {
+                var (saving, starting) = (new TaskCompletionSource(), new TaskCompletionSource());
+                await using var s = await OrderAsync(_ => starting.Task);
+                s.Table.BeforeProgress = () => saving.Task;
+                await s.RunUntilAsync(() => s.Table.StartTries == 1);
+                var drain = s.DrainAsync();
+                await Task.Delay(100);
+                bool waits = !drain.IsCompleted;
+                if (fail) saving.SetException(new TimeoutException("测试：写库超时")); else saving.SetResult();
+                await Task.Delay(100);
+                waits &= !drain.IsCompleted;   // 还有“开始执行”没回告完
+                starting.SetResult();
+                var left = await drain;
+                check(waits && (fail ? left.Count == 1 && left[0].Contains("RMS-1") && left[0].Contains("进度") : left.Count == 0), $"停机：等业务桥接在写的都有结果，没写成的说出是哪张单（{string.Join("、", left)}）");
+            }
+        },
+        async () =>
+        {
+            await using var s = await OrderAsync(_ => Task.CompletedTask);
+            await s.RunUntilAsync(() => s.Table.Status(1) == 1);
+            s.Table.Set(1, r => r with { Status = 901 });   // 别处刚把业务单标成人工完成，桥接还没读到
+            var said = await s.CancelByHandAsync();
+            check(said == CancelJobState.Rejected && s.CancelReason.Contains("业务行") && s.Table.Status(1) == 901, $"业务单刚被人工完成就点取消：没写成就说没取消，不当成写好了（{s.CancelReason}）");
+            await s.RunUntilAsync(() => !s.Table.Has(1));
+            check(s.Job is null or { Status: JobStatus.Cancelled }, "读到新的状态后：按人工完成收尾");
+        },
     ]);
 
     /// <summary>一台车、一张 起点 → 终点 的单，回告“开始”按 onStart 出事</summary>
@@ -1393,6 +1422,7 @@ static partial class PickupTests
         private TcpVehicleGateway _gateway = null!; private SiteRuntime _rt = null!; private BusinessBridge _bridge = null!;
         private int _now;
         private readonly bool _lane;
+        public Task<IReadOnlyList<string>> DrainAsync() => _bridge.DrainAsync();
         public Task<(bool Done, string Message)> ChangeEndAsync(int cell) => _bridge.ChangeEndAsync("RMS-1", _codes.CodeOf(cell));
         public SiteRuntime Runtime => _rt;
         /// <summary>收到这一帧以后，车算不算在动</summary>
@@ -1678,7 +1708,7 @@ static partial class PickupTests
         public readonly Dictionary<long, string> DroppedAt = [];   // 放货按哪个终点记的账
         public Func<Task>? BeforeProgress;    // 回写进度之前：让它变慢
         public Func<int, Task>? OnProgress;   // 回写进度时顺带做的事（参数：新状态）
-        public async Task UpdateProgressAsync(long no, int status, int rms) { if (BeforeProgress is { } b) await b(); Faults?.Hit(); Set(no, r => r.Status < 600 || status == 0 && r.Status == 600 ? r with { Status = status, RmsId = rms } : r); await (OnProgress?.Invoke(status) ?? Task.CompletedTask); }
+        public async Task<bool> UpdateProgressAsync(long no, int status, int rms) { if (BeforeProgress is { } b) await b(); Faults?.Hit(); bool can = _rows.TryGetValue(no, out var row) && (row.Status < 600 || status == 0 && row.Status == 600); if (can) Set(no, r => r with { Status = status, RmsId = rms }); await (OnProgress?.Invoke(status) ?? Task.CompletedTask); return can; }
         public readonly List<string> Log = [];   // 回告“开始”成功、放货回写的先后
         public int StartTries;                 // 回告“开始”试了几次
         public Func<int, Task>? OnStart;       // 回告“开始”时出的事（参数：第几次）

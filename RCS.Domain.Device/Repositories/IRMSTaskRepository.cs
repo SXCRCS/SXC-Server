@@ -214,7 +214,7 @@ namespace Kean.Domain.Device.Repositories
         Task<bool> updateRmsStatus(RMSTasks taskId);
 
         /// <summary>
-        ///人工结束任务：999 完成，900 取消，901 人工完成（没绑车的）；remark 不为空时一起写备注
+        ///人工结束任务：999 完成，900 取消，901 人工完成（没绑车的）；remark 不为空时一起写备注。返回改到没有：已经取消、完成的不再改
         /// </summary>
         Task<bool> updateRmsStatusBayHand(long taskId, int status, string remark = null);
 
@@ -280,11 +280,6 @@ namespace Kean.Domain.Device.Repositories
         /// 修改车号和ID  和 remark
         /// </summary>
         Task<bool> UpdateAsyncRMSIDandNo(RMSTasks task);
-
-        /// <summary>
-        /// 修改车步骤
-        /// </summary>
-        Task<bool> UpdateRmstaskStep(long taskNo,int intStatus,int intVehicle);
 
         /// <summary>
         /// 利用任务号删除任务

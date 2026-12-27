@@ -5,18 +5,18 @@ namespace Kean.Domain.Device.Commands
     /// <summary>
     ///监控界面修改货位状态
     /// </summary>
-    public class ManualDeleteRmsTaskCommand : ICommand
+    public class ManualUpdateCellStatusCommand : ICommand
     {
     
         /// <summary>
-        /// TaskNo
+        /// 货位号
         /// </summary>
-        public long id { get; set; }
+        public string Id { get; set; }
 
        /// <summary>
-       /// rmsNo
+       /// 货位状态
        /// </summary>
-        public int? rmsNo { get; set; }
+        public bool cellStatus { get; set; }
 
     }
 }

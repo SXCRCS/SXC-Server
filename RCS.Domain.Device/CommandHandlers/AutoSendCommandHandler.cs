@@ -310,6 +310,16 @@ namespace Kean.Domain.Device.CommandHandlers
 
 
 
+                // 先改成已发送，改到了才往下写 PLC；写 PLC 失败时整笔回滚。
+                // 四向车任务没有下位机连接：直接标发送，由 AutoGetManageTask 写入 rms_tasks 等车来接。
+                // 没改到 = 排队的这一会儿被人取消、完成了，不能再发
+                if ((connection != null || instruction.Type == InstructionType.LanewayVirtual)
+                    && !await instructionRepository.SendInstruction(instruction.Id, instruction.Number))
+                {
+                    logger.LogWarning(DomainParameter.LogEventId, "指令 #{Id} 不发送：已被取消、完成或发送过。", instruction.Id);
+                    return;
+                }
+
                 // 切点事件
                 await commandBus.Trigger(mapper.Map<AutoSendExecutingEvent>(instruction), cancellationToken);
 
@@ -317,19 +327,6 @@ namespace Kean.Domain.Device.CommandHandlers
                 //1.总线 没异常进
                 if (notification.Count == 0)
                 {
-                    // 四向车任务没有下位机连接：直接标发送，由 AutoGetManageTask 写入 rms_tasks 等车来接
-                    if (connection == null && instruction.Type == InstructionType.LanewayVirtual)
-                    {
-                        await instructionRepository.SendInstruction(instruction.Id, instruction.Number);
-                    }
-                    //if (connection != null)
-                    //{
-
-                    //    //// 更新发送状态  发送状态 修改状态更新 任务sent
-                    //    ////Update KUn 3.0
-                    //    await instructionRepository.SendInstruction(instruction.Id, instruction.Number);
-                       
-                    //}
                     logger.LogInformation(1, $"发送的任务号是{instruction.Number}****设备号是****{instruction.Id}");
                     if (connection != null)
                     {
@@ -357,10 +354,6 @@ namespace Kean.Domain.Device.CommandHandlers
 
 
                         }
-
-                        //// 更新发送状态  发送状态 修改状态更新 任务sent
-                        ////Update KUn 3.0
-                        await instructionRepository.SendInstruction(instruction.Id, instruction.Number);
 
                         // 发送指令
                         var exception = await connection.Write(device.Id, await driver.EncodeOutput(device, instruction, InstructionHeader.Instruct))

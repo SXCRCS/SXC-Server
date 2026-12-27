@@ -30,6 +30,7 @@ static void Check(bool ok, string what)
 }
 
 if (args is ["db"]) { await DbParameterTests.RunAsync(Check); return; }   // 只跑数据库参数这一组
+if (args is ["flow"]) { await InstructionFlowTests.RunAsync(Check); return; }   // 只跑设备指令状态、整单完成和取消、后台事件这一组
 // ---------- 假数据：1 层、11 层两条巷道，出库站台 12006，入库站台 12004 ----------
 var cells = new HashSet<string> { "01-08-03", "01-08-05", "11-04-09" };
 Route Edge(int id, string a, string b) => new() { Id = id, Start = a, End = b, Weight = 10, Enabled = true, Healthy = true };
@@ -63,7 +64,7 @@ var instructionRepo = Fake<IInstructionRepository>((m, a) =>
         case "GetInstructions": return Task.FromResult(Hit());
         case "GetInstruction": return Task.FromResult(Hit().FirstOrDefault());
         case "DeleteInstruction": instructions.RemoveAll(i => ((int[])a[0]).Contains(i.Id)); return Task.CompletedTask;
-        case "UpdateState": instructions.First(i => i.Id == (int)a[0]).State = (InstructionState)a[1]; return Task.CompletedTask;
+        case "UpdateState": var hit = instructions.FirstOrDefault(i => i.Id == (int)a[0] && ((InstructionState[])a[2]).Contains(i.State)); if (hit != null) hit.State = (InstructionState)a[1]; return Task.FromResult(hit != null);
         case "PrioritizeInstructions": foreach (var i in instructions.Where(i => i.Task == (int)a[0])) i.Priority = (int)a[1]; return Task.CompletedTask;
         default: throw new NotSupportedException(m);
     }
@@ -298,19 +299,18 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
     });
     var groupRepo = new BusinessTaskRepository(null, null, null!, NullLogger<BusinessTaskRepository>.Instance, null, legs, rows, his, instructionRepo, lockDevices);
     bool deleteFails = false;
-    var order = new List<string>();   // 写业务行、通知 WMS、删本地的先后；“提交”= 一次提交完
+    var order = new List<string>();   // 通知 WMS、删本地；“提交”= 一次提交完
     var tracked = Fake<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository>((m, a) =>
     {
-        if (m == "UpdateProgressIfChangedAsync") { order.Add($"写 {a[1]}"); return Task.CompletedTask; }
         if (m == "CancelTaskRecordsAsync") { if (deleteFails) throw new TimeoutException("测试：本地删不掉"); order.Add("删本地"); }
-        if (m is "ChangeEndAsync" or "ChangeControlEndAsync") { order.Add($"{m} {a[1]}"); return Task.CompletedTask; }
         return typeof(Kean.Domain.Kernel.Repositories.IBusinessTaskRepository).GetMethod(m)!.Invoke(groupRepo, a)!;
     });
     var uow = Fake<Kean.Domain.IBackgroundWorkUnit<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService>>((m, a) => CommitAsync((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0]));
     async Task CommitAsync(Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task> work)
     {
         int told = log.Count;
-        await work(tracked, wms);
+        try { await work(tracked, wms); }
+        catch { log.RemoveRange(told, log.Count - told); throw; }   // 没提交的一起回滚
         if (log.Count > told) order.Add("通知 WMS");
         order.Add("提交");
     }
@@ -331,16 +331,13 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
     await Cancel(Belt(1, 4001, 5, InstructionState.Completed), Car(InstructionState.Running), Belt(3, 4003, 6, InstructionState.Created));
     Check(instructions.Count == 1 && log.SequenceEqual([$"WMS.Cancel {control}"]), "内核取消：整组指令删除，WMS 收到一次取消");
     Check(freed.SequenceEqual(["解锁 12004:1,3", "解锁 1801:2", "LoadRoute 6 -1"]), "内核取消：设备解锁，路径负载只减没完成的、每条一次");
-    Check(order.SequenceEqual(["写 900", "通知 WMS", "提交", "删本地", "提交"]), $"内核取消：先通知 WMS 并提交，再删本地（{string.Join("，", order)}）");
+    Check(order.SequenceEqual(["删本地", "通知 WMS", "提交"]), $"内核取消：通知 WMS 和删本地是一次提交（{string.Join("，", order)}）");
     deleteFails = true;
     try { await Cancel(Car(InstructionState.Running)); } catch (TimeoutException) { }
-    Check(instructions.Count == 2 && log.Count == 1, "内核取消：通知了 WMS、本地没删掉，指令组还在");
+    Check(instructions.Count == 2 && log.Count == 0, "内核取消：本地没删掉，WMS 也不算取消，指令组还在");
     deleteFails = false;
     await service.CancelledAsync(cancelled);
-    Check(instructions.Count == 1 && log.Count == 2, "内核取消：下一轮接着做，重新通知并删掉本地");
-    order.Clear();
-    await service.ChangeEndAsync(cancelled, "01-08-05");
-    Check(order.SequenceEqual(["ChangeControlEndAsync 01-08-05", "提交", "ChangeEndAsync 01-08-05", "提交"]), $"改终点：先改 WMS，再改业务行，分两次提交（{string.Join("，", order)}）");
+    Check(instructions.Count == 1 && log.Count == 1, "内核取消：下一轮重做，WMS 和本地一起取消");
     await Cancel(Belt(3, 4003, 6, InstructionState.Ready));
     Check(instructions.Count == 2 && freed.Count == 0 && log.Count == 0, "虚拟段已被单条删除：后续指令保留，不通知 WMS");
     await Cancel(Car(InstructionState.Completed), Belt(3, 4003, 6, InstructionState.Ready));
@@ -348,9 +345,9 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
     await Cancel();
     Check(freed.Count == 0 && log.Count == 0, "指令组已被整组删除：不重复通知 WMS");
 
-    int starts = 0;
     // 回告“开始执行”：先告诉 WMS 再写开始时间，WMS 卡住时不锁业务行；写过开始时间的不再回告
     bool notStarted = true, wmsDown = false;
+    var wmsFails = Fake<Kean.Domain.Shared.IInterfaceService>((_, _) => Task.FromException<object>(new TimeoutException("测试：WMS 写不了")));
     var startRepo = Fake<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository>((m, a) =>
     {
         if (m == "IsNotStartedAsync") return Task.FromResult(notStarted);
@@ -358,15 +355,15 @@ Check(rejected.Count == 1 && instructions.Count == 0 && rms[2001].status == 901 
         return Task.FromResult(true);
     });
     var starting = new Kean.Domain.Kernel.Services.BusinessTaskService(Fake<Kean.Domain.IBackgroundWorkUnit<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService>>((m, a) =>
-        wmsDown && log.Count == 0 && ++starts == 2 ? Task.FromException<object>(new TimeoutException("测试：WMS 提交不了")) : ((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0])(startRepo, wms)), null!);
+        ((Func<Kean.Domain.Kernel.Repositories.IBusinessTaskRepository, Kean.Domain.Shared.IInterfaceService, Task>)a[0])(startRepo, wmsDown ? wmsFails : wms)), null!);
     log.Clear();
     await starting.StartedAsync(cancelled);
     Check(log.SequenceEqual([$"WMS.VehicleExecute {control}", "TryMarkStartedAsync"]), $"回告开始执行：先告诉 WMS，再写开始时间（{string.Join("，", log)}）");
-    (wmsDown, starts) = (true, 0);
+    wmsDown = true;
     log.Clear();
     bool failed = false;
     try { await starting.StartedAsync(cancelled); } catch (TimeoutException) { failed = true; }
-    Check(failed && log.Count == 0, "回告开始执行：WMS 没提交成，本地不写开始时间，下次接着回告");
+    Check(failed && log.Count == 0, "回告开始执行：WMS 没写成，本地不写开始时间，下次接着回告");
     (wmsDown, notStarted) = (false, false);
     log.Clear();
     await starting.StartedAsync(cancelled);
@@ -494,6 +491,7 @@ Check(await SiteRuntime(false, null, false) is ("Stopped", false), "内核没运
     sql.SetResult();
     Check(await read is EmptyResult, "SQL 收尾后按已取消结束，不记错误日志");
 }
+await InstructionFlowTests.RunAsync(Check);
 await DbParameterTests.RunAsync(Check);
 Console.WriteLine("WMS 接口检查通过。");
 

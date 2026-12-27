@@ -68,8 +68,8 @@ static class DbParameterTests
         var plain = await SentAsync(db => db.From<claim_fence>().Add(new claim_fence { site_id = "SXC", job_id = "RMS-1" }));
         check(Types(plain).Count(t => t == DbType.AnsiString) == 2, "插入：认领关闭记录的字符串同样按 varchar 传");
 
-        var complete = await SentAsync(db => new Kean.Infrastructure.Interface.Wms.IntermediateDbClient(new Db(db)).VehicleCompleteTask(7));
-        check(complete.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase) && complete.CommandText.Contains("[CONTROL_STATUS] < 900"), $"报已送到：只改还没取消、没完成的控制单（{complete.CommandText}）");
+        var complete = await SentAsync(db => new Kean.Infrastructure.Interface.Wms.IntermediateDbClient(new Db(db), new Db(db)).VehicleCompleteTask(7));
+        check(complete.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase) && complete.CommandText.Contains("[CONTROL_STATUS] <= @") && complete.Parameters.Cast<SqlParameter>().Any(p => p.Value is 12), $"报已送到：只改还没取消、没完成的控制单（{complete.CommandText}）");
         var oldMaps = await SentAsync(db => new SiteMapRepository(null, new Db(db), NullLogger<SiteMapRepository>.Instance).DeleteOtherBuildsAsync("SXC", 7));
         check(oldMaps.CommandText.Contains("DELETE", StringComparison.OrdinalIgnoreCase) && oldMaps.CommandText.Contains("site_id") && oldMaps.CommandText.Contains("<>")
             && oldMaps.Parameters.Cast<SqlParameter>().Any(p => p.Value is 7L), $"删旧地图：只删本场地、不是当前这一份的（{oldMaps.CommandText}）");

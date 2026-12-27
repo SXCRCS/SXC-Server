@@ -1,5 +1,6 @@
 ﻿using Google.Protobuf.WellKnownTypes;
 using Kean.Infrastructure.Database;
+using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
 using Kean.Infrastructure.Database.Repository.Wms;
 using Kean.Infrastructure.Database.Repository.Wms.Entities;
@@ -16,7 +17,8 @@ namespace Kean.Infrastructure.Interface.Wms
     /// 
     /// </summary>
     public partial class IntermediateDbClient(
-        IWmsDb database // 数据库连接
+        IWmsDb database, // WMS 库（只有 IO_CONTROL、IO_CONTROL_APPLY）
+        IDefaultDb local // 本地库（控制单历史、申请历史、业务留痕）
     ) : Domain.Interface.RemoteClients.IWmsClient
     {
         /*
@@ -28,10 +30,10 @@ namespace Kean.Infrastructure.Interface.Wms
             //业务代码 IntermediateDbClient.GetTasks()
             //        |
             //        v
-            //IWmsDb database WMS 库连接
+            //IWmsDb database WMS 库的表（和本地库同一条连接、同一个事务）
             //        |
             //        v
-            //IDatabase.From<IO_CONTROL>() 指定表
+            //IWmsDb.From<IO_CONTROL>() 指定表
             //        |
             //        v
             //ISchema<IO_CONTROL>              单表操作草稿
@@ -512,22 +514,30 @@ namespace Kean.Infrastructure.Interface.Wms
         /*
          * KIingKUn 2026-12-22 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.AcceptTask 方法 更新 c.CONTROL_STATUS == 0
          */
-        public async Task AcceptTask(int id)
+        public Task<bool> AcceptTask(int id) => AdvanceAsync(id, 0, new { CONTROL_STATUS = 7, ERROR_TEXT = "" });
+
+        /// <summary>
+        /// 写控制单状态都走这里：现在的状态不超过 max 才写，返回改没改到。所以只能往前走，900（取消）、999（完成）以后不再动；
+        /// 重复写同一个状态不要紧
+        /// </summary>
+        private async Task<bool> AdvanceAsync(int id, int max, object values) =>
+            await database.From<IO_CONTROL>().Where(c => c.CONTROL_ID == id && c.CONTROL_STATUS <= max).Update(values) > 0;
+
+        /// <summary>控制单结束（900 取消 / 999 完成）并归档；已经结束过的不再改，也不重写历史（重写会把取消人盖掉）</summary>
+        private async Task<bool> EndAsync(int id, int status, string cancelledBy = null)
         {
-            await database.From<IO_CONTROL>()
-                .Where(c => c.CONTROL_ID == id && c.CONTROL_STATUS == 0)
-                .Update(new { CONTROL_STATUS = 7, ERROR_TEXT = "" });
+            if (!await AdvanceAsync(id, 899, new { CONTROL_STATUS = status, CONTROL_END_TIME = DateTime.Now }))
+            {
+                return false;
+            }
+            await ArchiveTask(id, cancelledBy);
+            return true;
         }
 
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.ExecuteTask 方法
          */
-        public async Task ExecuteTask(int id)
-        {
-            await database.From<IO_CONTROL>()
-                .Where(c => c.CONTROL_ID == id)
-                .Update(new { CONTROL_STATUS = 10 });
-        }
+        public Task<bool> ExecuteTask(int id) => AdvanceAsync(id, 10, new { CONTROL_STATUS = 10 });
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.IOControlUpdate 方法
          */
@@ -560,7 +570,7 @@ namespace Kean.Infrastructure.Interface.Wms
         public async Task<int> cheackBarcodeRemark(int id, string value)
         {
 
-            var res = await database.From<IO_CONTROL_HIS>()
+            var res = await local.From<IO_CONTROL_HIS>()
                         .Where(c => c.CONTROL_ID == id && c.INTERFACE2 != "2")
                         .Update(new { 
                             INTERFACE2 = 2,
@@ -576,11 +586,8 @@ namespace Kean.Infrastructure.Interface.Wms
 
         public async Task<int> DeleteIO(int id, string cancelledBy)
         {
-            // 还没拆分指令就取消的任务直接走这里删行：先按取消（900）归档，历史里不缺单
-            if (await database.From<IO_CONTROL>().Where(c => c.CONTROL_ID == id).Single() is { } row && !(row.CONTROL_STATUS >= 900))
-            {
-                await CancelTask(id, cancelledBy);
-            }
+            // 还没拆分指令就取消的任务直接走这里删行：先按取消（900）归档，历史里不缺单；已经结束的不再归档
+            await CancelTask(id, cancelledBy);
             var res = await database.From<IO_CONTROL>()
                           .Where(c => c.CONTROL_ID == id)
                           .Delete();
@@ -590,13 +597,8 @@ namespace Kean.Infrastructure.Interface.Wms
         }
 
         // 已送到（12）、已取消（900 起）的不改回执行中：“开始执行”会比它们晚到，重启后也会再回告一次
-        public async Task VehicleExecuteTask(int id)
-        {
-            await database.From<IO_CONTROL>()
-                    .Where(c => c.CONTROL_ID == id && c.CONTROL_STATUS < 12)
-                    .Update(new { CONTROL_STATUS = 11 });
+        public Task<bool> VehicleExecuteTask(int id) => AdvanceAsync(id, 11, new { CONTROL_STATUS = 11 });
 
-        }
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.UpdateInterfaceIoControl 方法
          */
@@ -608,14 +610,7 @@ namespace Kean.Infrastructure.Interface.Wms
         }
 
         // 已取消、已完成（900 起）的不改回已送到
-        public async Task VehicleCompleteTask(int id)
-        {
-
-            await database.From<IO_CONTROL>()
-                       .Where(c => c.CONTROL_ID == id && c.CONTROL_STATUS < 900)
-                       .Update(new { CONTROL_STATUS = 12, ERROR_TEXT = "" });
-
-        }
+        public Task<bool> VehicleCompleteTask(int id) => AdvanceAsync(id, 12, new { CONTROL_STATUS = 12, ERROR_TEXT = "" });
 
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.FailTask 方法
@@ -630,34 +625,12 @@ namespace Kean.Infrastructure.Interface.Wms
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.CancelTask 方法
          */
-        public async Task CancelTask(int id, string cancelledBy)
-        {
-            // 已经取消过的不再做：收尾中断后会重复通知，这时不一定还知道取消人，重新归档会把它盖掉
-            if (await database.From<IO_CONTROL>().Where(c => c.CONTROL_ID == id).Single() is { CONTROL_STATUS: 900 }) return;
-            await database.From<IO_CONTROL>()
-                .Where(c => c.CONTROL_ID == id)
-                .Update(new
-                {
-                    CONTROL_STATUS = 900,
-                    CONTROL_END_TIME = DateTime.Now
-                });
-            await ArchiveTask(id, cancelledBy);
-        }
+        public Task<bool> CancelTask(int id, string cancelledBy) => EndAsync(id, 900, cancelledBy);
 
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.CompleteTask 方法
          */
-        public async Task CompleteTask(int id)
-        {
-            await database.From<IO_CONTROL>()
-                .Where(c => c.CONTROL_ID == id)
-                .Update(new
-                {
-                    CONTROL_STATUS = 999,
-                    CONTROL_END_TIME = DateTime.Now
-                });
-            await ArchiveTask(id);
-        }
+        public Task<bool> CompleteTask(int id) => EndAsync(id, 999);
 
         /*
          * 实现 Kean.Domain.Interface.RemoteClients.IWmsClient.ApplyTask 方法
@@ -679,7 +652,7 @@ namespace Kean.Infrastructure.Interface.Wms
             };
             var id = await database.From<IO_CONTROL_APPLY>().Add(apply);
 
-            await database.From<IO_CONTROL_APPLY_HIS>()
+            await local.From<IO_CONTROL_APPLY_HIS>()
                 .Add(new()
                 {
                     CONTROL_APPLY_ID = Convert.ToInt32(id),
@@ -805,10 +778,10 @@ namespace Kean.Infrastructure.Interface.Wms
                 manageId = string.IsNullOrWhiteSpace(manageId) ? null : manageId.Trim();
                 plcScanDevice = string.IsNullOrWhiteSpace(plcScanDevice) ? null : plcScanDevice.Trim();
 
-                var trace = await database.From<business_flow_trace>().Where(t => t.control_id == controlId).Single();
+                var trace = await local.From<business_flow_trace>().Where(t => t.control_id == controlId).Single();
                 if (trace == null)
                 {
-                    await database.From<business_flow_trace>()
+                    await local.From<business_flow_trace>()
                         .Add(new()
                         {
                             control_id = controlId,
@@ -832,7 +805,7 @@ namespace Kean.Infrastructure.Interface.Wms
                     trace.plc_scan_device = plcScanDevice ?? trace.plc_scan_device;
                     trace.wms_received_at_local = wmsReceivedAtLocal ?? trace.wms_received_at_local;
                     trace.updated_at_utc = DateTime.UtcNow;
-                    await database.From<business_flow_trace>().Update(trace);
+                    await local.From<business_flow_trace>().Update(trace);
                 }
             }
             catch
@@ -865,8 +838,8 @@ namespace Kean.Infrastructure.Interface.Wms
             {
                 remark = (string.IsNullOrWhiteSpace(remark) || remark == "-" ? "" : remark + "；") + "取消人：" + cancelledBy;
             }
-            await database.From<IO_CONTROL_HIS>().Where(c => c.CONTROL_ID == id).Delete();
-            await database.From<IO_CONTROL_HIS>()
+            await local.From<IO_CONTROL_HIS>().Where(c => c.CONTROL_ID == id).Delete();
+            await local.From<IO_CONTROL_HIS>()
                 .Add(new()
                 {
                     CONTROL_ID = task.CONTROL_ID,

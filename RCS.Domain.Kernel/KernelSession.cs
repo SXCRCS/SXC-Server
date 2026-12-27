@@ -146,7 +146,7 @@ namespace Kean.Domain.Kernel
         /// <summary>
         /// 关停：先停派车与桥接（它们不拿着锁等库，很快就停），再：
         /// ① 先封链路下行口（Galaxis 只封本会话发送口、不关共享 TCP：网关排空期间即使有残留重发 / 急停 / 自恢复也发不出去）
-        /// ② 网关停（关停屏障、定时器停、邮箱排空、补写落库失败状态、未完成等待失败收尾）③ 内核停（单写者线程退出）④ 等作业、避让统计在写的都有结果，不另设时限（SQL 有自己的限时），没写成的记日志。
+        /// ② 网关停（关停屏障、定时器停、邮箱排空、补写落库失败状态、未完成等待失败收尾）③ 内核停（单写者线程退出）④ 等业务单、作业、避让统计在写的都有结果，不另设时限（SQL 有自己的限时），没写成的记日志。
         /// 每步单独容错，前一步失败不影响后一步，保证端口与线程都能回收；可重复调用
         /// </summary>
         public async ValueTask DisposeAsync()
@@ -159,6 +159,7 @@ namespace Kean.Domain.Kernel
             try { await Gateway.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ShutdownSucceeded = false; _log?.Invoke($"关闭车辆网关失败：{ex.Message}"); }
             try { await Runtime.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ShutdownSucceeded = false; _log?.Invoke($"停止内核失败：{ex.Message}"); }
             if (Runtime.UnsavedAtStop is { Count: > 0 } left) _log?.Invoke($"停机时 {string.Join("、", left)} 还有内容没写进库，库里是旧的（占用只多不少），重启后按库里的恢复");
+            if (Bridge is { } bridge && await bridge.DrainAsync().ConfigureAwait(false) is { Count: > 0 } rows) _log?.Invoke($"停机时 {string.Join("、", rows)} 没写进库，重启后按库里的接着做");   // 业务桥接写完还可能写作业，所以排在作业前面
             if (Jobs is IPersistentJobStore jobs && await jobs.DrainAsync().ConfigureAwait(false) is { Count: > 0 } orders) _log?.Invoke($"停机时 {string.Join("、", orders)} 没写进库，重启后按库里的接着做");
             if (Coordinator is { } co) await co.StatsWritten.ConfigureAwait(false);
             try { _storeScope.Dispose(); } catch (Exception ex) { ShutdownSucceeded = false; _log?.Invoke($"释放存储作用域失败：{ex.Message}"); }

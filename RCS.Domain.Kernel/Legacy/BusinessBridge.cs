@@ -107,7 +107,7 @@ public sealed class BusinessBridge
                 {
                     if (!_scanned) return "刚启动，业务表还没读到，没有取消，请过一会儿再点";
                     if (RowOf(jobId) is not { Status: < 600 } r) return null;   // 业务行没了，或已写成取消
-                    if (await WriteAsync(jobId, "取消标记", () => _repo.UpdateProgressAsync(r.TaskNo, 900, r.RmsId), keep: true).ConfigureAwait(false)) { Remember(r with { Status = 900 }); return null; }
+                    if (await WriteAsync(jobId, "取消标记", () => SaveProgressAsync(r.TaskNo, 900, r.RmsId), keep: true).ConfigureAwait(false)) { Remember(r with { Status = 900 }); return null; }
                     writing = PendingOf(r);
                 }
                 finally { _gate.Release(); }
@@ -227,6 +227,30 @@ public sealed class BusinessBridge
     private Task PendingOf(BusinessTask r) =>
         _writes.TryGetValue(r.JobId ?? JobIdOf(r.TaskNo), out var w) && w.Now is { } now ? now.Task
             : _starts.TryGetValue(r.TaskNo, out var s) && s.Task is { } report ? Task.WhenAny(report) : Task.CompletedTask;
+
+    /// <summary>停机：等在写的都有结果，不另设时限（SQL 有自己的限时），返回没写成的单。人工处理写完一步会接着写下一步，所以等到没有新的为止</summary>
+    public async Task<IReadOnlyList<string>> DrainAsync()
+    {
+        var (seen, failed) = (new HashSet<Task>(), new List<string>());
+        while (true)
+        {
+            List<(string What, Task Write)> left;
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                left = [.. _writes.Where(x => x.Value.Now is not null).Select(x => ($"{x.Key} 的“{x.Value.Now!.Value.Step}”", x.Value.Now!.Value.Task)),
+                    .. _starts.Where(x => x.Value.Task is not null).Select(x => ($"{JobIdOf(x.Key)} 的“开始执行”", x.Value.Task!))];
+            }
+            finally { _gate.Release(); }
+            left.RemoveAll(x => !seen.Add(x.Write));
+            if (left.Count == 0) return failed;
+            foreach (var (what, write) in left)
+            {
+                try { await write.ConfigureAwait(false); }
+                catch { failed.Add(what); }
+            }
+        }
+    }
 
     /// <summary>这张单几步连着做的都做完了</summary>
     private void Written(string order) { if (_writes.TryGetValue(order, out var w)) { w.Done.Clear(); if (w.Now is null) _writes.Remove(order); } }
@@ -603,7 +627,7 @@ public sealed class BusinessBridge
             }
             if (_jobs.Get(r.JobId!)?.Status == JobStatus.New)
             {
-                if (!await WriteAsync(r.JobId!, "进度 0/0", () => _repo.UpdateProgressAsync(r.TaskNo, 0, 0)).ConfigureAwait(false)) return;
+                if (!await WriteAsync(r.JobId!, "进度 0/0", () => SaveProgressAsync(r.TaskNo, 0, 0)).ConfigureAwait(false)) return;
                 Remember(r with { Status = 0, RmsId = 0 });
                 Event($"改车 {r.JobId}：已关闭认领回池，重新选车");
             }
@@ -668,6 +692,12 @@ public sealed class BusinessBridge
             }).ConfigureAwait(false);
     }
 
+    /// <summary>写业务行的进度和车号；没改到就抛错，内存里不当成已写，下一轮扫描读到新的状态再定</summary>
+    private async Task SaveProgressAsync(long taskNo, int status, int rms)
+    {
+        if (!await _repo.UpdateProgressAsync(taskNo, status, rms).ConfigureAwait(false)) throw new InvalidOperationException("业务行已删除，或刚被取消、人工完成");
+    }
+
     /// <summary>变化的进度回写 rms_tasks；已回池（New）的作业把业务行的状态和车号清回 0。arrived = 车已到位</summary>
     private async Task WriteProgressAsync(JobRecord j, bool arrived)
     {
@@ -683,7 +713,7 @@ public sealed class BusinessBridge
         };
         int rms = want == 0 ? 0 : j.ClaimedBy ?? 0;
         if (want is int w && (w != r.Status || r.RmsId != rms)
-            && await WriteAsync(j.JobId, $"进度 {w}/{rms}", () => _repo.UpdateProgressAsync(r.TaskNo, w, rms)).ConfigureAwait(false)) Remember(r with { Status = w, RmsId = rms });
+            && await WriteAsync(j.JobId, $"进度 {w}/{rms}", () => SaveProgressAsync(r.TaskNo, w, rms)).ConfigureAwait(false)) Remember(r with { Status = w, RmsId = rms });
     }
 
     /// <summary>跟进一个活动作业：充电到桩确认、业务行没了按孤儿处理、回告开始执行（后台）、待人工原因写给 WMS、到位后取放</summary>
@@ -967,7 +997,7 @@ public sealed class BusinessBridge
         {
             if (_byJob.TryGetValue(j.JobId, out var r) && r is { Status: < 600, RmsId: not 0 })
             {
-                if (!await WriteAsync(j.JobId, $"进度 {r.Status}/0", () => _repo.UpdateProgressAsync(r.TaskNo, r.Status, 0)).ConfigureAwait(false)) return WaitAsync(PendingOf(r));
+                if (!await WriteAsync(j.JobId, $"进度 {r.Status}/0", () => SaveProgressAsync(r.TaskNo, r.Status, 0)).ConfigureAwait(false)) return WaitAsync(PendingOf(r));
                 Remember(r with { RmsId = 0 });
             }
             return Said(true, begun);
