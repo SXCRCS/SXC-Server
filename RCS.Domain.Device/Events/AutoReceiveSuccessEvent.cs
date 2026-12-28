@@ -31,6 +31,11 @@ namespace Kean.Domain.Device.Events
         public DeviceState? State { get; set; }
 
         /// <summary>
+        /// 状态或指令号变了。断线会漏掉中间的状态，可能直接从“上一条完成”跳到“下一条完成”，只看状态会漏
+        /// </summary>
+        public bool Changed => State != Device.State || Instruction != Device.Instruction;
+
+        /// <summary>
         /// 故障码
         /// </summary>
         public long? Error { get; set; }

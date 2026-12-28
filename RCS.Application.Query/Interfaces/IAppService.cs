@@ -25,6 +25,13 @@ namespace Kean.Application.Query.Interfaces
         Task<string> GetParam(string key);
 
         /// <summary>
+        /// 获取页面能改的系统参数，和修改用同一条规则（PARAM_VALID 不为空值）；没有这个参数、或页面不能改的返回空
+        /// </summary>
+        /// <param name="key">键</param>
+        /// <returns>值</returns>
+        Task<string> GetEditableParam(string key);
+
+        /// <summary>
         /// 获取系统日志数
         /// </summary>
         /// <param name="operator">操作者</param>

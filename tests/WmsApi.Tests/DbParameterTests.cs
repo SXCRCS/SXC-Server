@@ -60,7 +60,7 @@ static class DbParameterTests
         })
             check(await SentAsync(run) is { CommandText: var sql } && sql.StartsWith("SELECT") && sql.Contains("[Task_id]") && !sql.Contains("[status]") && !sql.Contains("[job_id]") && !sql.Contains("*"),
                 $"{what}：先按任务号只取主键，不碰别的单的行（{(await SentAsync(run)).CommandText}）");
-        var stations = (IDbContext db) => new DeviceRepository(null, new Db(db));
+        var stations = (IDbContext db) => new DeviceRepository(null, new Db(db), null);
         foreach (var (what, run) in new (string, Func<IDbContext, Task>)[] { ("占用设备", db => stations(db).LockDevice("1", 1)), ("去掉占用", db => stations(db).UnlockDevice("1", 1)), ("改路径负载", db => stations(db).LoadRoute(1, 1)) })
             check((await SentAsync(run)).CommandText.Contains("UPDLOCK"), $"{what}：读的时候就占住这一行，同时改的不会丢一次");
 

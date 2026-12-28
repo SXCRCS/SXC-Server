@@ -103,7 +103,8 @@ try
         ("T_DEVICE_MAIN", "DEVICE_ID"), ("T_DEVICE_ROUTE", "ROUTE_ID"), ("rms_tasks", "Task_id"), ("rms_tasks_his", "Task_id"), ("rms_instructions", null), ("WCS_CELL", "cell_Id"), ("device_task", null), ("device_task_his", null),
         ("kernel_job", null), ("kernel_job_his", null), ("move_request", null), ("route", null), ("route_step", null),
         ("move_request_his", null), ("claim_fence", null), ("lease", null), ("vehicle_intent", null), ("vehicle_occupancy", null), ("vehicle_runtime", null), ("evasion_stat", null), ("vehicle_charge", null), ("vehicle_alarm", null),
-        ("wcs_user_op", null), ("tick_epoch", null), ("T_SYS_LOG", null), ("T_INF_HIS", null), ("T_DEVICE_ERROR", null), ("T_SYS_SECURITY_LOG", null), ("kernel_audit", null), ("kernel_audit_his", null), ("outbox_msg", null), ("outbox_msg_his", null) })
+        ("wcs_user_op", null), ("tick_epoch", null), ("T_SYS_LOG", null), ("T_INF_HIS", null), ("T_DEVICE_ERROR", null), ("T_SYS_SECURITY_LOG", null), ("kernel_audit", null), ("kernel_audit_his", null), ("outbox_msg", null), ("outbox_msg_his", null),
+        ("T_SYS_PARAM", "PARAM_KEY"), ("T_SYS_MENU", "MENU_ID"), ("T_SYS_ROLE_MENU", null), ("T_SYS_USER_ROLE", null) })
         await CopyAsync(localDb, table, key);
     await SqlAsync($"CREATE UNIQUE INDEX IX_no ON [{localDb}].dbo.rms_tasks (Task_no)");
     await SqlAsync($"CREATE INDEX IX_rms_tasks_his_order ON [{localDb}].dbo.rms_tasks_his (Relative_task_no, Task_no) INCLUDE (job_id)");   // 同 Version_027
@@ -316,7 +317,9 @@ try
     await Generate(); await Send(); await Take();
     await ConnectionChecks.RowsAsync(sp, Check, To(localDb), (await Cars(r1))[0], (await Legs(r1))[0].TASK_ID, (await Cars(r2))[0]);
     await ConnectionChecks.LoadsAsync(sp, Check);
+    await ConnectionChecks.DevicesAsync(sp, Check, SqlAsync, $"[{localDb}].dbo.");
     await ConnectionChecks.RecentAsync(sp, Check, AddOrder);
+    await AccessChecks.RunAsync(sp, Check);
 
     // ---------- 写到一半撞上死锁：整件事都不留下，不会只留后半截（R6-01） ----------
     int dl = await AddOrder("DL");

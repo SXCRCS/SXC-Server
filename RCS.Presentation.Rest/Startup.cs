@@ -23,7 +23,6 @@ namespace Kean.Presentation.Rest
             .Add<Infrastructure.Interface.DependencyInjection>()
             .Add<Infrastructure.NoSql.DependencyInjection>()
             .Add<Infrastructure.Repository.DependencyInjection>()
-            .Add<Domain.Seedwork.DependencyInjection>()
             .Add<Domain.App.DependencyInjection>()
             .Add<Domain.Basic.DependencyInjection>()
             .Add<Domain.Device.DependencyInjection>()
@@ -41,6 +40,7 @@ namespace Kean.Presentation.Rest
         /// </summary>
         public void ConfigureServices(IServiceCollection services) =>
             DependencyInject(services
+                .Add<Domain.Seedwork.DependencyInjection>()   // 事件总线在这里登记。停机按登记的反顺序停，它最先登记、最后停：别的后台停下来之前还要发事件
                 .AddDataProtection()
                 .Services
                 .AddScoped<Application.Command.Implements.SimulationResetService>()

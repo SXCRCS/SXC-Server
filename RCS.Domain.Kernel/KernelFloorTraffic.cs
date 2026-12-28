@@ -62,10 +62,11 @@ public sealed record KernelFloorTraffic(
                     continue;
 
                 var conflict = route.Poses[hold.Step];
-                var blockerIds = hold.Blockers.Where(id => id != vehicle.RmsId && vehiclesById.TryGetValue(id, out var blocker) &&
-                    (hold.Reason != WaitReason.Occupied || blocker.OccupiedCells.Contains(conflict.CellIdx)))
-                    .Distinct().Order().ToArray();
                 var moving = HasGrantedMovement(vehicle, route);
+                // 还在走的要核对它现在压着那一格；停下来等的下面用等待图核对，挡它的车可能隔一格，或在层间线的别的格
+                var blockerIds = hold.Blockers.Where(id => id != vehicle.RmsId && vehiclesById.TryGetValue(id, out var blocker) &&
+                    (!moving || hold.Reason != WaitReason.Occupied || blocker.OccupiedCells.Contains(conflict.CellIdx)))
+                    .Distinct().Order().ToArray();
                 // 等待图来自最近一次活性扫描，只接受仍与当前挂起一致的边。
                 var waiting = !moving && (hold.Reason == WaitReason.Quarantined ||
                     blockerIds.Any(id => waitEdges.Contains((vehicle.RmsId, id, hold.Step, hold.Reason))));

@@ -104,6 +104,7 @@ namespace Kean.Infrastructure.Connection.Kernel
             var from = await lifts.GetTargetAsync(device, fromLayer, ct).ConfigureAwait(false);
             var to = await lifts.GetTargetAsync(device, toLayer, ct).ConfigureAwait(false);
             var (_, now0) = await lifts.ReadStatusAsync(device, ct).ConfigureAwait(false);
+            LiftTaskGroup made = null;
             await CreateGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
@@ -150,6 +151,7 @@ namespace Kean.Infrastructure.Connection.Kernel
                             remark = $"车{rmsId} 换层 {fromLayer}层→{toLayer}层",
                         }).ConfigureAwait(false);
                     }
+                    made = created;
                     return (created, (string)null);
                 }, cancellationToken: ct).ConfigureAwait(false);
                 if (group == null)
@@ -159,6 +161,12 @@ namespace Kean.Infrastructure.Connection.Kernel
                 logger.LogInformation(DomainParameter.LogEventId, "换层指令组 {Group}：车 {Rms}，提升机 {Device}，{From} 层 → {To} 层，取车任务号 {Pickup}，送车任务号 {Send}。",
                     group.Group, rmsId, device, fromLayer, toLayer, group.PickupTaskNo, group.SendTaskNo);
                 return (group, null);
+            }
+            catch when (made != null)
+            {
+                // 提交时连接断了，可能其实写进去了：留着会一直占住这台提升机，别的车都换不了层
+                await FinishAsync(made, false, CancellationToken.None).ConfigureAwait(false);
+                throw;
             }
             finally
             {

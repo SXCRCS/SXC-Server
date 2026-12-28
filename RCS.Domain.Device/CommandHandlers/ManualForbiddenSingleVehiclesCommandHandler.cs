@@ -40,7 +40,7 @@ namespace Kean.Domain.Device.CommandHandlers
             {
                 var action = command.Forbidden == "enable" ? "Enable" : "Disable";
                 await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, action, command.Vehicle, null,
-                    "旧界面单车启用 / 停用", nameof(command.Vehicle), command.Vehicle, cancellationToken);
+                    "旧界面单车启用 / 停用", command.Operator, nameof(command.Vehicle), command.Vehicle, cancellationToken);
                 return;
             }
             if (command != null)

@@ -23,6 +23,7 @@ static class RestartTests
 {
     public static async Task RunAsync(Action<bool, string> check)
     {
+        await World.LostGroupAsync(check);
         // 对照：不重启
         await using (var w = await World.NewAsync())
         {
@@ -331,6 +332,23 @@ static class RestartTests
             Car.Plc = Plc;
         }
 
+        /// <summary>建换层指令组时提交成功、回复丢了（R8-02）：不留没人管的组，别的车还能用这台提升机</summary>
+        public static async Task LostGroupAsync(Action<bool, string> check)
+        {
+            var w = new World();
+            var lifts = new LiftService(NullLogger.Instance, new Dictionary<string, LiftService.Unit>
+            {
+                ["15001"] = new("15001", new S7LiftChannel(w.Plc.Io, "S7 connection_1", "DB1.226,b,16", "DB2.226,b,16"), new Dictionary<int, uint> { [1] = 12031, [2] = 22031, [3] = 32031 }),
+            }, pollMs: 2, resetGapMs: 0);
+            var log = (await new LiftServiceProvider(lifts, w.Repo, NullLoggerFactory.Instance).CreateAsync([new LiftOptions { Id = 1, Code = "L1", DeviceId = 15001 }]))!.Log;
+            w.Repo.LoseReply = true;
+            bool told = false;
+            try { await log.CreateAsync(1, 1, 1, 3); } catch (TimeoutException) { told = true; }
+            int left = w.Rows.Count;
+            var (group, busy) = await log.CreateAsync(2, 1, 2, 3);
+            check(told && left == 0 && group != null && w.Rows.Count == 4, $"建换层组时提交了、回复丢了：照常报错，不留残组（{left} 行），别的车接着能建（{busy ?? "建成"}）");
+        }
+
         public static async Task<World> NewAsync() { var w = new World(); await w.StartAsync(); await w.Steps(8); return w; }
 
         public IReadOnlyList<RepoFake.Row> Rows => Repo.Snapshot();
@@ -630,7 +648,14 @@ static class RestartTests
             return p;
         }
 
-        public Task<T> Execute<T>(Func<IInstructionRepository, Task<T>> work, bool replayable = false, CancellationToken cancellationToken = default) => work(Open());
+        /// <summary>下一次写：提交成了，但回复丢了</summary>
+        public bool LoseReply;
+        public async Task<T> Execute<T>(Func<IInstructionRepository, Task<T>> work, bool replayable = false, CancellationToken cancellationToken = default)
+        {
+            var result = await work(Open());
+            if (LoseReply) { LoseReply = false; throw new TimeoutException("测试：已经提交，回复丢了"); }
+            return result;
+        }
         public Task Execute(Func<IInstructionRepository, Task> work, bool replayable = false, CancellationToken cancellationToken = default) => work(Open());
         public T ExecuteSync<T>(Func<IInstructionRepository, Task<T>> work, bool replayable = false) => work(Open()).GetAwaiter().GetResult();
         public void ExecuteSync(Func<IInstructionRepository, Task> work, bool replayable = false) => work(Open()).GetAwaiter().GetResult();

@@ -239,6 +239,7 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
             var held = Traffic.Holding?.GetValueOrDefault(v.RmsId);
             var job = new JobContext(held?.JobId, new OrderKey(-1, _clock.UtcNow, v.RmsId), RequestId: rid, ClaimVersion: held?.ClaimVersion, Loaded: v.Load == LoadState.Loaded);
             res = await _dispatch.PlanAndDispatchAsync(v, spot.CellIdx, job, false, q.Obstacles, isReplan: false, q.ExcludeSoft, new CommitIntent(RoutePurpose.BusinessMove, null, null, "让路")).ConfigureAwait(false);
+            if (res.Accepted) v.ServiceClaim = null;   // 这一趟不是去取放货（同 SubmitEnterAsync）：不清的话停点会被当成站台口，等着站台放行，再也走不到
         }
         else
         {
@@ -417,7 +418,7 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
             RequestTracker.DeclareEnd(v, c.Job.RequestId, RequestOutcome.Unreachable, null, $"续程原终点 Cell{c.GoalCell} 在车型静态图上不可达");
             _requests.ClearContinuation(v, "原终点在车型静态动作图上不可达，终止续程");
             if (v.ReqProgress != null) _requests.SetReqProgress(v, null);
-        } else if (res.Outcome != CommitOutcome.InProgress) v.NoWayVersion = _state.ChangeVersion;
+        } else if (res.Outcome != CommitOutcome.InProgress && !(res.Outcome == CommitOutcome.ConflictNoSideEffect && _ticks.Now != now)) v.NoWayVersion = _state.ChangeVersion;
     }
 
     /// <summary>避让决策日志：按场地配置的等级过滤；摘要级 = Info，完整级 = Debug</summary>

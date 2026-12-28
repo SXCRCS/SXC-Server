@@ -155,6 +155,7 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
     /// </summary>
     private async Task<bool> UnblockAsync(IReadOnlyList<VehicleRuntime> group, IReadOnlyList<VehicleRuntime> blockers)
     {
+        int now = _ticks.Now;
         string key = string.Join("、", group.Select(v => "车" + v.RmsId)), why = blockers.Count > 0 ? "被挡住" : group.Count > 1 ? "互相堵路" : "没有路走";
         string progress = string.Join(",", group.Select(v => $"{RequestTracker.CurrentRequestId(v)}:{v.ReqProgress?.BestDistance}"));
         bool isNew = !_attempts.TryGetValue(key, out var a);
@@ -216,6 +217,7 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
             if (moved) return true;
             if (NoIds()) return false;
         }
+        if (_ticks.Now != now) return false;   // 算的时候跨了拍，算出来的路提交不了：不算没办法，下一拍再来
         a.Hopeless = Site(group);
         a.Report = group.Where(v => !_lifts.Inside(v)).ToList() is { Count: > 0 } cars ? Report(cars, ring ? group : blockers, swap: false) : null;
         if (a.Told) return false;

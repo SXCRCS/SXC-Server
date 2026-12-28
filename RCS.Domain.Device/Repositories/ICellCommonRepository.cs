@@ -61,13 +61,13 @@ namespace Kean.Domain.Device.Repositories
         /// </summary>
         Task<bool> UpdateAsyncCellStatus(string strCellCode,int intCellType,int intCellStatus);
 
-        Task<bool> UpdateBarcode(string strCellCode,string barcode);
+        Task<bool> UpdateBarcode(long cellId, string barcode);
 
         /// <summary>
         /// 任务4 卸货完成时候更新当前位置有货
         /// 解锁locked
         /// </summary>
-        Task<bool> UpdateCellStatusandRunStatus(string strCellCode,string cell_status, string run_status);
+        Task<bool> UpdateCellStatusandRunStatus(long cellId, string cell_status, string run_status);
 
         /// <summary>
         /// 出库站台逻辑有货用

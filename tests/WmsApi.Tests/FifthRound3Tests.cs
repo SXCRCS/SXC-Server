@@ -352,10 +352,10 @@ static class FifthRound3Tests
         });
     }
 
-    private static (Kean.Application.Command.Implements.DeviceService, Notification) Service(Log log, Func<object, Type> handlerOf, params object[] deps) => Service(log, handlerOf, () => { }, () => false, deps);
+    internal static (Kean.Application.Command.Implements.DeviceService, Notification) Service(Log log, Func<object, Type> handlerOf, params object[] deps) => Service(log, handlerOf, () => { }, () => false, deps);
 
     /// <summary>真实的设备命令服务 + 命令总线；处理程序每次新建，和线上一样</summary>
-    private static (Kean.Application.Command.Implements.DeviceService, Notification) Service(Log log, Func<object, Type> handlerOf, Action commit, Func<bool> deadlock, params object[] deps)
+    internal static (Kean.Application.Command.Implements.DeviceService, Notification) Service(Log log, Func<object, Type> handlerOf, Action commit, Func<bool> deadlock, params object[] deps)
     {
         var note = new Notification();
         ICommandBus bus = null;
@@ -364,6 +364,7 @@ static class FifthRound3Tests
         var all = deps.Concat([note, services.BuildServiceProvider()]).ToArray();
         var mediator = Fake<IMediator>((m, a) =>
         {
+            if (m == "Publish" && a[0] is NotificationEvent e) note.Add(e);   // 处理程序给的提示
             if (m != "Send") return Task.CompletedTask;
             var type = handlerOf(a[0]);
             return (Task)typeof(IRequestHandler<>).MakeGenericType(a[0].GetType()).GetMethod("Handle")!.Invoke(New(type, log, [.. all, bus]), [a[0], CancellationToken.None]);
@@ -372,10 +373,10 @@ static class FifthRound3Tests
         return (New<Kean.Application.Command.Implements.DeviceService>(log, bus, note), note);
     }
 
-    private static T New<T>(Log log, params object[] deps) => (T)New(typeof(T), log, deps);
+    internal static T New<T>(Log log, params object[] deps) => (T)New(typeof(T), log, deps);
 
     /// <summary>按构造函数的参数类型找依赖，没给的为空（改前、改后的构造函数都能用）</summary>
-    private static object New(Type type, Log log, params object[] deps)
+    internal static object New(Type type, Log log, params object[] deps)
     {
         var ctor = type.GetConstructors()[0];
         return ctor.Invoke([.. ctor.GetParameters().Select(p => p.ParameterType.IsGenericType && p.ParameterType.GetGenericTypeDefinition() == typeof(ILogger<>)
@@ -384,7 +385,7 @@ static class FifthRound3Tests
     }
 
     /// <summary>记下错误日志</summary>
-    private sealed class Log : ILoggerFactory, ILogger
+    internal sealed class Log : ILoggerFactory, ILogger
     {
         private readonly ConcurrentQueue<string> _errors = new();
         public IReadOnlyCollection<string> Errors => _errors;
@@ -408,7 +409,7 @@ static class FifthRound3Tests
         public override Task Write(string device, byte[] data) { Written.Enqueue($"{device}{data[0]}"); return Task.CompletedTask; }
     }
 
-    private static T Fake<T>(Func<string, object[], object> call) where T : class
+    internal static T Fake<T>(Func<string, object[], object> call) where T : class
     {
         var p = DispatchProxy.Create<T, Proxy>();
         ((Proxy)(object)p).Call = call;

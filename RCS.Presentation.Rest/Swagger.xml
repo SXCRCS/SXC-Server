@@ -287,7 +287,7 @@
             设备服务
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.ForbiddenVehiclesController.#ctor(Kean.Application.Query.Interfaces.IDeviceService,Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Controllers.ForbiddenVehiclesController.#ctor(Kean.Application.Query.Interfaces.IDeviceService,Kean.Application.Command.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IIdentityService)">
             <summary>
             设备服务
             </summary>
@@ -298,17 +298,19 @@
             </summary>
             <response code="200">成功</response>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.ForbiddenVehiclesController.UpdateCellStatus(System.Boolean)">
+        <member name="M:Kean.Presentation.Rest.Controllers.ForbiddenVehiclesController.UpdateCellStatus(System.Boolean,System.Int32)">
             <summary>
             禁用所有车
             </summary>
             <response code="200">成功</response>
+            <response code="422">没停用 / 启用成</response>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.ForbiddenVehiclesController.UpdateSingleVehicle(System.Int32,System.String)">
+        <member name="M:Kean.Presentation.Rest.Controllers.ForbiddenVehiclesController.UpdateSingleVehicle(System.Int32,System.String,System.Int32)">
             <summary>
             禁用单车
             </summary>
             <response code="200">成功</response>
+            <response code="422">没停用 / 启用成</response>
         </member>
         <member name="T:Kean.Presentation.Rest.Controllers.InstructionsController">
             <summary>
@@ -327,7 +329,7 @@
             <param name="excludeVirtual">true 不返回四向车虚段（LanewayVirtual）</param>
             <response code="200">成功</response>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.InstructionsController.ManualCreate(System.String,System.String,System.Nullable{System.Int32},System.String,System.String,System.String,System.String,System.String)">
+        <member name="M:Kean.Presentation.Rest.Controllers.InstructionsController.ManualCreate(System.String,System.String,System.Nullable{System.Int32},System.String,System.String,System.String,System.String,System.String,System.Int32)">
             <summary>
             手动下达
             </summary>
@@ -422,7 +424,7 @@
         </member>
         <member name="M:Kean.Presentation.Rest.Controllers.ParamsController.GetValue(System.String)">
             <summary>
-            获取参数
+            获取参数：只给参数设置页面能改的，别的返回空
             </summary>
             <response code="200">成功</response>
         </member>
@@ -543,7 +545,7 @@
             设备服务
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.RCSCellController.#ctor(Kean.Application.Query.Interfaces.IDeviceService,Kean.Application.Command.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Controllers.RCSCellController.#ctor(Kean.Application.Query.Interfaces.IDeviceService,Kean.Application.Command.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IIdentityService)">
             <summary>
             设备服务
             </summary>
@@ -554,11 +556,12 @@
             </summary>
             <response code="200">成功</response>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.RCSCellController.UpdateCellStatus(System.String,System.Boolean)">
+        <member name="M:Kean.Presentation.Rest.Controllers.RCSCellController.UpdateCellStatus(System.String,System.Boolean,System.Int32)">
             <summary>
             获取故障列表
             </summary>
             <response code="200">成功</response>
+            <response code="422">没改成</response>
         </member>
         <member name="T:Kean.Presentation.Rest.Controllers.RmsDeviceRouteController">
              <summary>
@@ -669,7 +672,7 @@
             指令服务
             </summary>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.RmsTaskController.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IDeviceService)">
+        <member name="M:Kean.Presentation.Rest.Controllers.RmsTaskController.#ctor(Kean.Application.Command.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IDeviceService,Kean.Application.Query.Interfaces.IIdentityService)">
             <summary>
             指令服务
             </summary>
@@ -680,7 +683,7 @@
             </summary>
             <response code="200">成功</response>
         </member>
-        <member name="M:Kean.Presentation.Rest.Controllers.RmsTaskController.ManualCreate(System.Int64,System.String,System.String,System.String,System.String,System.String,System.Int32,System.Int32,System.String,System.String)">
+        <member name="M:Kean.Presentation.Rest.Controllers.RmsTaskController.ManualCreate(System.Int64,System.String,System.String,System.String,System.String,System.String,System.Int32,System.Int32,System.String,System.String,System.Int32)">
             <summary>
             手动下达
             </summary>
@@ -1225,6 +1228,11 @@
             获取实例
             </summary>
         </member>
+        <member name="M:Kean.Presentation.Rest.BackgroundService`1.WatchAsync">
+            <summary>
+            宿主只看得到这层外壳，里面的任务出错停了它不知道：在这里统一记错误日志
+            </summary>
+        </member>
         <member name="T:Kean.Presentation.Rest.BackgroundServiceOptions">
             <summary>
             后台任务选项
@@ -1563,6 +1571,21 @@
         </member>
         <member name="F:Kean.Presentation.Rest.Menus.DeviceRoute">
             <summary>路径状态（出入库通路）</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.Vehicles">
+            <summary>车辆</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.Instruction">
+            <summary>设备指令</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.User">
+            <summary>用户管理</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.Role">
+            <summary>角色管理</summary>
+        </member>
+        <member name="F:Kean.Presentation.Rest.Menus.Param">
+            <summary>参数设置</summary>
         </member>
         <member name="T:Kean.Presentation.Rest.ServerErrorFallbackAttribute">
             <summary>

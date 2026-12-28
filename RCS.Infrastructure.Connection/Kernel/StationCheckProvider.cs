@@ -98,7 +98,7 @@ namespace Kean.Infrastructure.Connection.Kernel
         private async Task<List<SendCheck.Failure>> Read(string rule)
         {
             await using var scope = scopes.CreateAsyncScope();   // 各站台同时读，每个用自己的作用域
-            return await new SendCheck(scope.ServiceProvider).Check(rule, strict: true);
+            return await new SendCheck(scope.ServiceProvider).Check(rule);
         }
 
         /// <summary>

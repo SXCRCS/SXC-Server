@@ -58,6 +58,11 @@ namespace Kean.Domain.Device.Commands
         public string Barcode { get; set; }
 
         /// <summary>
+        /// 操作人账号（写进内核人工操作记录）
+        /// </summary>
+        public string Operator { get; set; }
+
+        /// <summary>
         /// 验证项
         /// </summary>
         protected override void Validation()

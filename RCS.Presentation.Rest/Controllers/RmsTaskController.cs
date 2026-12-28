@@ -13,7 +13,8 @@ namespace Kean.Presentation.Rest.Controllers
     [ApiController, Route("api/rmstask")]
     public class RmsTaskController(
         Application.Command.Interfaces.IDeviceService deviceCommandService, // 设备命令服务
-        Application.Query.Interfaces.IDeviceService deviceQueryService      // 设备查询服务
+        Application.Query.Interfaces.IDeviceService deviceQueryService,     // 设备查询服务
+        Application.Query.Interfaces.IIdentityService identityQueryService  // 身份查询服务
     ) : ControllerBase
     {
         /// <summary>
@@ -59,7 +60,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// </summary>
         /// <response code="201">成功</response>
         /// <response code="422">请求内容错误</response>
-        [HttpPost]
+        [HttpPost, Menu(Menus.Monitor)]
         [ProducesResponseType(201)]
         [ProducesResponseType(422)]
         [Log("人工发送指令", Data = ["device", "type", "id", "forward", "OriginalCoordinate", "DestinationCoordinate", "status", "taskKind", "parameters", "barcode"])]
@@ -73,12 +74,13 @@ namespace Kean.Presentation.Rest.Controllers
             [FromMember] int status,
             [FromMember] int taskKind,
             [FromMember] string barcode,
-            [FromMember] string parameters)
+            [FromMember] string parameters,
+            [FromMiddleware] int session)
         {
             
             // int id, string device, string type, string forward, string OriginalCoordinate, string DestinationCoordinate, int status,
             //int taskKind, string barcode, string parameters
-            var failure = await deviceCommandService.ManualRmsTask(id,device,type,forward,OriginalCoordinate, DestinationCoordinate,status,taskKind,barcode, parameters);
+            var failure = await deviceCommandService.ManualRmsTask(id,device,type,forward,OriginalCoordinate, DestinationCoordinate,status,taskKind,barcode, parameters, (await identityQueryService.GetUser(session))?.Account);
             if (failure == null)
             {
                 return StatusCode(201);

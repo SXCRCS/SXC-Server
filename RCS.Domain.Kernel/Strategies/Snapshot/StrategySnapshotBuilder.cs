@@ -133,7 +133,7 @@ public sealed class StrategySnapshotBuilder
             // 车上有货，或托板升着却没检测到货（派去取货车会报异常）：不派新任务。刚取到货、还没重新报空闲时按载货状态算。
             // 载着自己那一单的货不算（刚停稳、马上要放）：有作业本来就不派新单，标了反而当成本层没车，会马上从别层叫车
             bool ownGoods = claim is { Kind: IntentKind.Transport, Status: not JobStatus.ManualRequired };
-            if (v.UnknownGoods || !ownGoods && v is { IdleConfirmed: true, Carrying: not false } or { State: VehicleState.Idle, IdleConfirmed: false, Load: LoadState.Loaded }) blocks |= VehicleBlock.ManualRequired;
+            if (DispatchEligibility.GoodsUnclear(v, ownGoods) || !ownGoods && v is { IdleConfirmed: true, Carrying: true } or { State: VehicleState.Idle, IdleConfirmed: false, Load: LoadState.Loaded }) blocks |= VehicleBlock.ManualRequired;
             DispatchPurpose? purpose = claim is null ? null : claim.Kind switch
             {
                 IntentKind.Charging => DispatchPurpose.Charging,
@@ -185,10 +185,13 @@ public sealed class StrategySnapshotBuilder
             {
                 var route = rv!.Route;
                 int from = Math.Max(0, v.ConfirmedStep);
+                // 正送往站台、还没开到的：放完就走，不算一直占着站台，去同一出口的下一单照样派得出去，先后由排队规则管（PortGate）。已经停在站台上的照旧
+                bool leaves = claim is { Kind: IntentKind.Transport, Segment: 2 } && PortGate.IsPort(_map, claim.Dropoff.CellIdx) && route.Poses[^1].CellIdx == claim.Dropoff.CellIdx && v.LastConfirmed.CellIdx != claim.Dropoff.CellIdx;
                 for (int s = from; s <= route.LastStep; s++)
                 {
                     var w = route.Reservations[s];
-                    int a = w.FromTick, b = w.ToTick == Tick.Forever ? Tick.Forever : Tick.AddSaturating(w.ToTick, v.DelayTicks);
+                    int end = leaves && w.ToTick == Tick.Forever ? w.FromTick + 1 : w.ToTick;
+                    int a = w.FromTick, b = end == Tick.Forever ? Tick.Forever : Tick.AddSaturating(end, v.DelayTicks);
                     if (s <= v.GrantedStep) { a = Math.Min(a, now); b = Math.Max(b, now + 1); }   // 已许可未走完：从现在起就占
                     occupancy.Add(new OccupancyWindow(v.RmsId, w.Layer, w.CellIdx, a, b));
                 }

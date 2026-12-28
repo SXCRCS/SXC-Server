@@ -86,7 +86,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// <param name="barcode"></param>
         /// <param name="parameters"></param>
         /// <returns></returns>
-        [HttpPost]
+        [HttpPost, Menu(Menus.Orders)]
         [ProducesResponseType(201)]
         [ProducesResponseType(422)]
         [Log("人工申请选点", Data = ["Device", "Barcode"])]
@@ -108,7 +108,7 @@ namespace Kean.Presentation.Rest.Controllers
                 ["Type"] = 5,
                 ["Warehouse"] = 1,
                 ["Device"] = device,
-                ["Barcode"] = barcode,
+                ["barcode"] = barcode,   // 键名和扫码器申请的一样，写申请表时按它取
                 ["weight"] = amMaiID,
                 ["size"] = destination
             };

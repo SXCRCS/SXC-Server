@@ -46,7 +46,7 @@ namespace Kean.Domain.Device.Drivers
         /*
          * 实现 Kean.Domain.Device.Drivers.IDriver.SendingInstruction 方法
          */
-        public virtual Task<bool> SendingInstruction(Instruction[] instructions, int index)
+        public virtual Task<bool> SendingInstruction(Models.Device device, Instruction[] instructions, int index)
         {
             return Task.FromResult(true);
         }
@@ -102,12 +102,13 @@ namespace Kean.Domain.Device.Drivers
                 /* 08 备用     */
                 /* 09 备用     */
             };
+            var state = data[1] switch { 0 => DeviceState.Idle, 1 => DeviceState.Running, 2 => DeviceState.Finished, _ => DeviceState.Error };
             return Task.FromResult(new Data
             {
                 Raw = raw,
                 Loaded = (data[4] & device.Parameter.Value<byte>("loadSensor")) > 0 ? 1 : 0,
-                State = data[1] switch { 0 => DeviceState.Idle, 1 => DeviceState.Running, 2 => DeviceState.Finished, _ => DeviceState.Error },
-                Error = data[1] >= 30 ? data[1] : 0,
+                State = state,
+                Error = state == DeviceState.Error ? data[1] : 0,   // 0～2 以外都是故障码，按电气报的原值
                 Instruction = BitConverter.ToInt16([data[3], data[2]]),
                 ["ack"] = new byte[10] { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
             });

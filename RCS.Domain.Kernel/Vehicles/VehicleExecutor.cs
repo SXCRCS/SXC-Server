@@ -110,6 +110,7 @@ internal sealed partial class VehicleExecutor {
     private int _exec;                        // 已执行到的步（任务边界或位置确认）
     private int _permitted;                   // 已许可到的步（含）
     private bool _cancelling;
+    private bool _cancelToStop;               // 这次取消要停在能停的格上（人工取消）；内核已经收掉路线的取消就地结束
     private bool _executingReported;
     private string? _completedRouteId;        // 设备侧已执行完的路线号，供 RequestStatusReportAsync 补报
 
@@ -199,6 +200,7 @@ internal sealed partial class VehicleExecutor {
         if (_pending != null) { Progress(new VehicleTaskProgress(RmsId, _pending.RouteId, KernelTaskStatus.Cancelled, 0)); _pending = null; _via.Clear(); }
         if (!RouteActive) return;
         _cancelling = true;
+        _cancelToStop = mode == CancelMode.FinishCurrentSegment;
         DropWaitTask();
         if (mode == CancelMode.Immediate && _task is { Kind: not DeviceTaskKind.Wait } && _stopping == null)
             BeginStop("Cancel", "取消（车不支持急停，等走完当前段）");
@@ -207,16 +209,22 @@ internal sealed partial class VehicleExecutor {
 
     /// <summary>
     /// 作废全部命令：车型声明 AsyncInvalidateAck 时——作废待切换路线与在途问询、等车走完手上这段，
-    /// 停稳证据成立后作废活动任务并发 CommandsInvalidated(同一请求号)；离线期间不发（上线后再发）。未声明时按立即取消处理
+    /// 停稳证据成立后作废活动任务并发 CommandsInvalidated(同一请求号)；离线期间不发（上线后再发）。未声明时按立即取消处理。
+    /// offlineByHand：人给离线的车登记位置，说明车已断电或已弄到那里，不等它上线，直接作废；车再连上来按它上报的位置重新核对。
+    /// 换层还有记录的不行：提升机还给这台车占着，要人先删掉换层记录
     /// </summary>
-    public async Task OnInvalidateAsync(string requestId) {
+    public async Task OnInvalidateAsync(string requestId, bool offlineByHand) {
         if ((_h.Model.Devices & DeviceCapabilities.AsyncInvalidateAck) == 0) { await OnCancelAsync(CancelMode.Immediate).ConfigureAwait(false); return; }
-        if (_liftEndedOffline && !_online) {   // 断电的车：人已经删了换层记录，现在又登记位置，说明车已弄到那里，不等它上线确认
-            if (_task is { } t) { _task = null; EndTask(t, DeviceTaskStatus.Cancelled); }
-            _stopping = null; _stopReason = null; _pending = null; _via.Clear();
-            _invalidateRequestId = requestId;
-            TryAckInvalidate();
-            return;
+        if (offlineByHand && !_online) {
+            if (_lift?.Group == null && _liftResume == null) {
+                if ((_task ?? _recovered) is { } t) { _task = _recovered = null; EndTask(t, DeviceTaskStatus.Cancelled); }
+                if (_service is { } sv) EndService(sv.Task.TaskId, false, "车不在线，人工登记了位置");
+                _stopping = null; _stopReason = null; _pending = null; _via.Clear();
+                _invalidateRequestId = requestId;
+                TryAckInvalidate();
+                return;
+            }
+            _h.RaiseInvalidated(new VehicleCommandsInvalidated(RmsId, requestId, false, "车不在线，这台车的换层记录还在：请先在任务中心删除这次换层，再登记位置"));
         }
         _invalidateRequestId = requestId;
         _pending = null;
@@ -360,7 +368,6 @@ internal sealed partial class VehicleExecutor {
         _last = s;
         if (!_online) {
             _online = true;
-            _liftEndedOffline = false;
             _forcePosition = true;
             _resend = 0;   // 离线期间不重发也不计次，重新上线后重发次数从 0 计
             _progressAt = now;   // 断线期间车可能已经做完：无进展从连回来这一刻起算
@@ -578,7 +585,7 @@ internal sealed partial class VehicleExecutor {
             if (_stopping != null || _recovered != null || _service != null) return;
             if (TrySwitchPending()) continue;
             MaybeAskPermit();
-            if (!RouteActive || _task != null || _newTask != null || _cancelling || !_online) return;
+            if (!RouteActive || _task != null || _newTask != null || !_online) return;
             if (_exec >= _permitted) return;
             if (SendBlocked || Now < _retryAt || _unsaved.Count > 0) return;   // 写权被接管、网关正在关闭、或有状态还没写进库时不发新任务
             // 车停在任务边界、许可还够不到这条直线的自然终点且问询在途 → 先等问询结果，让这条任务尽量长（任务发出后不能延长）
@@ -594,9 +601,24 @@ internal sealed partial class VehicleExecutor {
         _h.RaiseInvalidated(new VehicleCommandsInvalidated(RmsId, req, true, Cell: _settleCell ?? _cell));
     }
 
+    /// <summary>
+    /// 取消时脚下这一格不能停车（层间线口对着的格等，停在那里里面的车出不来）：返回已放行的下一个能停的格是第几步，走到那里再结束。
+    /// 能停的、人已放行的路里没有能停的、要先进层间线或轿厢的，返回 null = 就在这里结束
+    /// </summary>
+    private int? CancelGoesOnTo() {
+        if (!_cancelToStop || IsLegalStop(_route!, _exec)) return null;
+        for (int s = _exec + 1; s <= Math.Min(_permitted, _route!.LastStep); s++) {
+            int c = _route.Poses[s].CellIdx;
+            if (LiftOfCell(c) != null || _approach.Any(a => a.Cell == c)) return null;
+            if (IsLegalStop(_route, s)) return s;
+        }
+        return null;
+    }
+
     // 取消收尾：收到过取消且车停在任务边界 → 报 Cancelled(停稳步 = 已执行步)，路线终结
     private bool FinishCancelIfStopped() {
         if (!RouteActive || !_cancelling || _task != null || _newTask != null || _stopping != null) return false;
+        if (CancelGoesOnTo() is int to) { _permitted = to; return false; }   // 走到这一步为止，后面已放行的不去了
         _done = true;
         _cancelling = false;
         Progress(new VehicleTaskProgress(RmsId, _route!.RouteId, KernelTaskStatus.Cancelled, _exec));
@@ -731,7 +753,7 @@ internal sealed partial class VehicleExecutor {
         // 换层进车分两段（docs/提升机换层重构设计.md 第四节第 2~4 步）：这段要驶入起始层梯格时，
         // 车还没到梯前一格（层间线）→ 这段只发到梯前一格，停下；
         // 已停在梯前一格 → 等进车门控（取车完成先应答；空闲 + 无物 + 到位 + 允许进车），满足才发驶入提升机这段。
-        if (kind == DeviceTaskKind.Straight && RideStepOf(route, _exec) is int ride && ride - 1 > _exec) {
+        if (kind == DeviceTaskKind.Straight && !_cancelling && RideStepOf(route, _exec) is int ride && ride - 1 > _exec) {
             bool enter = to >= ride - 1;
             // 换层还没开始（等提升机租约 / 等提升机上别的换层组结束 / 建指令组）：先不往梯口走，也不开到不能停的格上转弯（层间线口对着的格），停在那里里面的车出不来
             if ((enter || !IsLegalStop(route, to)) && !(_lift is { Group: not null, Dropped: false } lr && lr.RouteId == route.RouteId)) {
@@ -819,9 +841,10 @@ internal sealed partial class VehicleExecutor {
         }).ConfigureAwait(false);
     }
 
-    /// <summary>写库这一会儿路线没换、没取消、没作废，这条指令还该发。车在轿厢里的（换层）取消了也要接着做完，不能停在里面</summary>
+    /// <summary>写库这一会儿路线没换、没取消、没作废，这条指令还该发。车在轿厢里的（换层）、停在不能停的格上的，取消了也要接着做完</summary>
     private bool OnRouteStill(DeviceTask t) =>
-        RouteActive && _route!.RouteId == t.RouteId && _exec == t.FromStep && _invalidateRequestId == null && (t.Kind == DeviceTaskKind.InPlace || !_cancelling && _stopping == null);
+        RouteActive && _route!.RouteId == t.RouteId && _exec == t.FromStep && _invalidateRequestId == null
+        && (t.Kind == DeviceTaskKind.InPlace || _stopping == null && (!_cancelling || t.ToStep <= CancelGoesOnTo()));
 
     /// <summary>新任务已落库、马上发帧：记任务号，回执计时和重发次数从头算</summary>
     private void NoteSent(int no) {
@@ -866,10 +889,10 @@ internal sealed partial class VehicleExecutor {
             if (save.IsCompletedSuccessfully) {
                 if (_retryNew?.TaskId == t.TaskId) _retryNew = null;
                 DbWritten();
+                _taskSeq = t.Seq;   // 写进库就算用掉了，不发、撤回也一样：再用同一个序号会和库里那条撞上，一直写不进
                 if (SendBlocked) return;   // 写权被接管、网关正在关闭：留给重启后对账
                 if (!wanted()) { EndUnsent(t); failed?.Invoke(true); return; }
                 _task = t;
-                _taskSeq = t.Seq;
                 await send().ConfigureAwait(false);
                 return;
             }

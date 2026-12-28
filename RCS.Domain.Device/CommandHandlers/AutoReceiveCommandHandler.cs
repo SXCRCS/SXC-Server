@@ -39,15 +39,7 @@ namespace Kean.Domain.Device.CommandHandlers
 
 
                 //创建西门子订阅取出当前PLC中的值 取不到值 把数据库表中的当前值赋值 
-                var data = command.Data != null ? await driver.DecodeInput(device, command.Data) :
-                    new Data
-                    {
-                        Raw = device.Data,
-                        Loaded = device.Loaded,
-                        State = DeviceState.Offline,
-                        Error = device.Error,
-                        Instruction = device.Instruction
-                    };
+                var data = command.Data != null ? await driver.DecodeInput(device, command.Data) : Data.Offline(device);
 
                 //X2 是十六进制   0x01,0x03,0x0A,0xFF,0x7F  后两位变成这样
                 //格式 作用
@@ -104,11 +96,8 @@ namespace Kean.Domain.Device.CommandHandlers
 
                     if (notification.Count == 0)
                     {
-
-                        var kind =   data.Raw.Value<int>("kind");
-                         var flag =   data.Raw.Value<int>("flag");
-                        //7-scancer
-                        if ((ack != null && data.State == DeviceState.Finished) || (kind==7&& flag ==1))
+                        // 离线（来了空值）没有应答可写；kind 7 = 扫码器
+                        if (ack != null && (data.State == DeviceState.Finished || data.Raw.Value<int>("kind") == 7 && data.Raw.Value<int>("flag") == 1))
                         {
                             //var a = command.Acknowledgment;
                             Output(nameof(command.Acknowledgment), ack);

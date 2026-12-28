@@ -1,4 +1,5 @@
 ﻿using FluentValidation;
+using Kean.Domain.Device.Connections;
 
 namespace Kean.Domain.Device.Commands
 {
@@ -19,5 +20,17 @@ namespace Kean.Domain.Device.Commands
         {
             RuleFor(r => r.Device).NotEmpty().WithMessage(ErrorEnum.设备不允许空);
         }
+
+        /// <summary>
+        /// 要写给下位机的应答（设备报完成等时才有），提交以后再写
+        /// </summary>
+        [Output]
+        public byte[] Acknowledgment { get; private set; }
+
+        /// <summary>
+        /// 设备连接
+        /// </summary>
+        [Output]
+        public IDeviceConnection DeviceConnection { get; private set; }
     }
 }

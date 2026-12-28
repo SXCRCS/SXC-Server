@@ -46,7 +46,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// <response code="201">成功</response>
         /// <response code="409">角色已存在</response>
         /// <response code="422">请求内容错误</response>
-        [HttpPost]
+        [HttpPost, Menu(Menus.Role)]
         [ProducesResponseType(201)]
         [ProducesResponseType(409)]
         [ProducesResponseType(422)]
@@ -70,7 +70,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// <response code="409">角色已存在</response>
         /// <response code="410">角色已删除</response>
         /// <response code="422">请求内容错误</response>
-        [HttpPut("{id}")]
+        [HttpPut("{id}"), Menu(Menus.Role)]
         [ProducesResponseType(200)]
         [ProducesResponseType(409)]
         [ProducesResponseType(410)]
@@ -96,7 +96,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// </summary>
         /// <response code="200">成功</response>
         /// <response code="405">方法不支持</response>
-        [HttpPost("batch")]
+        [HttpPost("batch"), Menu(Menus.Role)]
         [ProducesResponseType(200)]
         [ProducesResponseType(405)]
         [Log("批量操作角色信息", Data = ["batch"])]
@@ -133,7 +133,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// <response code="200">成功</response>
         /// <response code="410">角色已删除</response>
         /// <response code="422">请求内容错误</response>
-        [HttpPost("{id}/menu")]
+        [HttpPost("{id}/menu"), Menu(Menus.Role)]
         [ProducesResponseType(200)]
         [ProducesResponseType(410)]
         [ProducesResponseType(422)]

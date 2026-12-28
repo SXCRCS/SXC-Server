@@ -96,10 +96,15 @@ namespace Kean.Infrastructure.Repository
         public async Task<List<DeviceTaskModel>> GetByJobAsync(string siteId, string jobId, int limit)
         {
             // 先实时表后历史表：两次读之间刚好被归档的行会读到两次，不会漏；按 task_id 去重
-            var live = await database.From<device_task>()
-                .Where(t => t.site_id == siteId && t.job_id == jobId)
+            // 先只从作业号索引取编号，再按主键读整行：边按索引边回主键，会和正在改这条指令的互相等（改是先主键后索引）
+            var ids = (await database.From<device_task>()
+                .Where(t => t.job_id == jobId)
                 .OrderBy(t => t.task_id, Order.Descending)
                 .Take(limit)
+                .Select(t => new { t.task_id })
+                .ConfigureAwait(false)).Select(t => t.task_id).ToArray();
+            var live = ids.Length == 0 ? [] : await database.From<device_task>()
+                .Where(t => ids.Contains(t.task_id) && t.site_id == siteId)
                 .Select()
                 .ConfigureAwait(false);
             var archived = await database.From<device_task_his>()

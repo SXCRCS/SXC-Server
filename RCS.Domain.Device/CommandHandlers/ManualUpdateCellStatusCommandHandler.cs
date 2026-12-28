@@ -20,6 +20,7 @@ namespace Kean.Domain.Device.CommandHandlers
         ILogger<ManualUpdateCellStatusCommandHandler> logger,     // 日志
         ICellCommonRepository cellCommonRepository,
         ISocketConnection socketConnection,
+        ICommandBus commandBus,                 // 命令总线
         IKernelManualPort kernelManual
     ) : CommandHandler<ManualUpdateCellStatusCommand>
     {
@@ -35,27 +36,16 @@ namespace Kean.Domain.Device.CommandHandlers
                 {
                     intCellStatus = 1;
                 }
-                var re = await cellCommonRepository.UpdateAsyncCellStatus(command.Id, 1, intCellStatus);
-                if (re)
+                // 库里已经是这个状态的也要告诉内核：上次可能只改了库、内核没改到
+                var changed = await cellCommonRepository.UpdateAsyncCellStatus(command.Id, 1, intCellStatus);
+                if (kernelManual.IsRunning)
                 {
-                    logger.LogInformation(1, "前端界面修改货位状态:" + intCellStatus + "****货位****" + command.Id);
-                    if (!string.IsNullOrEmpty(command.Id))
-                    {
-
-                        await socketConnection.Broadcast(command.Id, new JObject() { ["loaded"] = intCellStatus, ["state"] = "offline" });
-                        if (kernelManual.IsRunning)
-                        {
-                            var (done, msg) = await kernelManual.Execute("SetCellGoods", null, command.Id, intCellStatus.ToString(), "manual");
-                            if (!done)
-                                logger.LogWarning(1, "同步货位有货态到内核未生效（货位 {Cell}，状态 {Status}）：{Message}", command.Id, intCellStatus, msg);
-                        }
-                    }
+                    var (done, _) = await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, "SetCellGoods", null, command.Id, intCellStatus.ToString(),
+                        command.Operator, nameof(command.Id), command.Id, cancellationToken);
+                    if (!done) return;   // 内核没改到：库里一起撤销，页面回失败
                 }
-                else
-                {
-                    logger.LogInformation(1, "前端界面修改货位状态失败:" + intCellStatus + "****货位****" + command.Id);
-                }
-
+                logger.LogInformation(1, "前端界面修改货位状态:" + intCellStatus + "****货位****" + command.Id + (changed ? "" : "（库里没有变化）"));
+                await socketConnection.Broadcast(command.Id, new JObject() { ["loaded"] = intCellStatus, ["state"] = "offline" });
             }
         }
     }

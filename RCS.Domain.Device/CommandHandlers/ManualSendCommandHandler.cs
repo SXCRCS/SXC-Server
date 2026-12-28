@@ -50,7 +50,7 @@ namespace Kean.Domain.Device.CommandHandlers
                 var dest = command.DestinationCoordinate?.Trim();
                 if (dest is { Length: >= 1 and <= 2 } && dest.All(char.IsAsciiDigit))
                 {
-                    var (done, message) = await kernelManual.MoveToLayer(kernelVehicle, int.Parse(dest), "手动换层（系统选停车格）", KernelManualRoute.Operator);
+                    var (done, message) = await kernelManual.MoveToLayer(kernelVehicle, int.Parse(dest), "手动换层（系统选停车格）", KernelManualRoute.OperatorOf(command.Operator));
                     Output(nameof(command.Message), message);
                     if (!done)
                     {
@@ -66,8 +66,8 @@ namespace Kean.Domain.Device.CommandHandlers
                         cancellationToken: cancellationToken);
                     return;
                 }
-                Output(nameof(command.Message), await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, "Move", kernelVehicle, target.cell_code,
-                    "手动换层", nameof(command.Device), command.Device, cancellationToken));
+                Output(nameof(command.Message), (await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, "Move", kernelVehicle, target.cell_code,
+                    "手动换层", command.Operator, nameof(command.Device), command.Device, cancellationToken)).Message);
                 return;
             }
             if (command.ValidationResult.IsValid)

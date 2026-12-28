@@ -357,7 +357,7 @@ static partial class StandoffTests
         private long _seq;
         public Task DispatchRouteAsync(int rmsId, Route route, CancellationToken ct = default) { TaskProgress?.Invoke(new(rmsId, route.RouteId, KernelTaskStatus.Accepted)); return Task.CompletedTask; }
         public Task CancelRouteAsync(int rmsId, CancelMode mode, CancellationToken ct = default) => Task.CompletedTask;
-        public Task InvalidateCommandsAsync(int rmsId, string requestId, CancellationToken ct = default) { CommandsInvalidated?.Invoke(new(rmsId, requestId, true)); return Task.CompletedTask; }
+        public Task InvalidateCommandsAsync(int rmsId, string requestId, bool offlineByHand, CancellationToken ct = default) { CommandsInvalidated?.Invoke(new(rmsId, requestId, true)); return Task.CompletedTask; }
         public void Report(int id, string? route, Pose pose) => PositionChanged?.Invoke(new(id, route, ++_seq, null, PositionSource.CellArrival, pose));
         public void Finish(int id, string route, int step) => TaskProgress?.Invoke(new(id, route, KernelTaskStatus.Completed, step));
         public void LiftDone(int id, int lift) => LiftReleased?.Invoke(new(id, lift));

@@ -77,7 +77,7 @@ namespace Kean.Application.Command.Interfaces
         /// 禁用单车
         /// </summary>
         /// <returns></returns>
-        System.Threading.Tasks.Task ManualForbiddenSingleVehicles(int Vehicle, string strForbidden);
+        Task<Failure> ManualForbiddenSingleVehicles(int Vehicle, string strForbidden, string @operator);
 
 
         /// <summary>
@@ -96,7 +96,7 @@ namespace Kean.Application.Command.Interfaces
         /// 修改货位状态
         /// </summary>
         /// <returns></returns>
-        System.Threading.Tasks.Task ManualUpdateCellStatus(string id,bool loaded);
+        Task<Failure> ManualUpdateCellStatus(string id, bool loaded, string @operator);
 
         /// <summary>
         /// 修改站台模式 WMS调用切换
@@ -112,7 +112,7 @@ namespace Kean.Application.Command.Interfaces
         /// </summary>
         /// <param name="loaded"></param>
         /// <returns></returns>
-        Task<bool> ManualForbiddenVehicles(bool loaded);
+        Task<(Failure Failure, bool Forbidden)> ManualForbiddenVehicles(bool loaded, string @operator);
 
         /// <summary>
         /// 手动指令
@@ -125,8 +125,9 @@ namespace Kean.Application.Command.Interfaces
         /// <param name="destination">目标点</param>
         /// <param name="parameters">指令参数</param>
         /// <param name="barcode">条码</param>
+        /// <param name="operator">操作人账号</param>
         /// <returns>失败信息；执行说明（手动换层是已下发还是排队，其他指令为空）</returns>
-        Task<(Failure Failure, string Message)> ManualInstruction(string device, string type, int? id, string forward, string original, string destination, string parameters, string barcode);
+        Task<(Failure Failure, string Message)> ManualInstruction(string device, string type, int? id, string forward, string original, string destination, string parameters, string barcode, string @operator);
 
 
 
@@ -143,7 +144,7 @@ namespace Kean.Application.Command.Interfaces
         /// <param name="barcode"></param>
         /// <returns></returns>
         Task<Failure> ManualRmsTask(  long id, string device, string type, string forward, string OriginalCoordinate, string DestinationCoordinate, int status,
-            int taskKind, string barcode, string parameters);
+            int taskKind, string barcode, string parameters, string @operator);
 
 
         /// <summary>

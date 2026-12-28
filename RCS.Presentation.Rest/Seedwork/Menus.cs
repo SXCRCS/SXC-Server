@@ -25,5 +25,15 @@ namespace Kean.Presentation.Rest
         public const string Orders = "/device/vcontrol";
         /// <summary>路径状态（出入库通路）</summary>
         public const string DeviceRoute = "/device/deviceroute";
+        /// <summary>车辆</summary>
+        public const string Vehicles = "/device/vvehicles";
+        /// <summary>设备指令</summary>
+        public const string Instruction = "/device/instruction";
+        /// <summary>用户管理</summary>
+        public const string User = "/basic/user";
+        /// <summary>角色管理</summary>
+        public const string Role = "/basic/role";
+        /// <summary>参数设置</summary>
+        public const string Param = "/basic/param";
     }
 }

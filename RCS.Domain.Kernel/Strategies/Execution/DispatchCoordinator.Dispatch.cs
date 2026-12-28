@@ -53,7 +53,8 @@ public sealed partial class DispatchCoordinator
         }
         // 充电不在派车轮里算（见 ChargingService.RoundAsync）；闲充且达到工作电量的车按空闲车参与选车，选中后提交前先结束充电
         snap = ForDispatch(snap);
-        if (_sitOut.Count > 0) snap = snap with { Vehicles = snap.Vehicles.Select(v => _sitOut.Contains(v.RmsId) ? v with { Blocks = v.Blocks | VehicleBlock.Frozen } : v).ToList() };
+        _satOut = _sitOut.Count > 0;
+        if (_satOut) snap = snap with { Vehicles = snap.Vehicles.Select(v => _sitOut.Contains(v.RmsId) ? v with { Blocks = v.Blocks | VehicleBlock.Frozen } : v).ToList() };
         _sitOut.Clear();
         _retryAtTick = int.MaxValue;
         _roundRunning = true;
@@ -62,6 +63,7 @@ public sealed partial class DispatchCoordinator
     }
 
     private readonly HashSet<int> _sitOut = new();   // 等写库以后才提交、又被内核拒绝的车：下一轮不参加，不然原样再选出同一对、再被拒一次
+    private bool _satOut;                            // 这一轮有没有这样的车
 
     /// <summary>后台跑一轮：计算不持锁，提交逐单持锁；停机时结果作废</summary>
     private async Task RunRoundAsync(StrategySnapshot snap)
@@ -116,7 +118,7 @@ public sealed partial class DispatchCoordinator
 
         // 没派出的单不再立即重算整轮（同样的输入只会得到同样的结果）：没算完的短间隔重试，确定派不出的等变化 + 长间隔兜底；没有空闲车时只等变化
         var left = _store.All().Where(j => j.Status == JobStatus.New && j.Kind == IntentKind.Transport && j.PreconditionsMet && !_gated.Contains(j.JobId)).Select(j => j.JobId).ToHashSet(StringComparer.Ordinal);
-        bool unsubmitted = result.Assignments.Any(x => left.Contains(x.JobId));
+        bool unsubmitted = _satOut || result.Assignments.Any(x => left.Contains(x.JobId));   // 有车这一轮没让参加：不能当成没有空闲车，过会儿让它再试
         _retryAtTick = left.Count == 0 || (result.Scope.CandidateRmsIds.Count <= result.Assignments.Count && !unsubmitted) ? int.MaxValue
             : ks.NowTick + (result.IsComplete && !unsubmitted ? _cfg.Dispatch.RetryWaitingTicks : _cfg.Dispatch.RetryIncompleteTicks);
         AddReport(new RoundReport(snap.NowTick, result, repair, Array.Empty<ChargingAdvice>(), submits, notes));

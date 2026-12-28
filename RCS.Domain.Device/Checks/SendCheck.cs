@@ -27,7 +27,8 @@ namespace Kean.Domain.Device.Checks
     ///   其它设备：D / J 用驱动解析出的载货（穿梭车 = 第 8 字节叉 1~3 载货任一）；T 必须写位
     ///
     /// 判断时对涉及的设备用它自己的连接现读一次原始字节（同一次检测里每台设备只读一次），
-    /// 用它的驱动解出状态 / 载货；没有连接的设备用库里的状态。
+    /// 用它的驱动解出状态 / 载货。除逻辑有货外，取不到（没配连接、读不到、报文不够长）一律算不满足，
+    /// 取反的也一样：不能把“不知道有没有货”当成“没货”。
     /// </summary>
     public sealed class SendCheck(IServiceProvider serviceProvider)
     {
@@ -92,9 +93,9 @@ namespace Kean.Domain.Device.Checks
         public async Task<List<string>> Evaluate(string expression) => (await Check(expression)).ConvertAll(f => f.Text);
 
         /// <summary>
-        /// 检测；返回不满足的项。strict：有连接的设备没读到字节，除逻辑有货外都算不满足（否则 "D-" 会把读不到当成没货）
+        /// 检测；返回不满足的项
         /// </summary>
-        public async Task<List<Failure>> Check(string expression, bool strict = false)
+        public async Task<List<Failure>> Check(string expression)
         {
             var errors = new List<string>();
             var terms = Parse(expression, errors);
@@ -106,29 +107,21 @@ namespace Kean.Domain.Device.Checks
                 {
                     snapshots.Add(term.Device, snap = await Read(term.Device));
                 }
-                if (snap.Error != null)
+                var (ok, actual) = snap.Error != null ? (null, snap.Error)
+                    : snap.Bytes == null && term.Kind != 'L' ? (null, $"{term.Device} 读不到原始字节")
+                    : await Judge(term, snap);
+                if (ok != !term.Not)
                 {
-                    failed.Add(new Failure(term, $"{term.Text}：{snap.Error}", true));
-                    continue;
-                }
-                if (strict && snap.Bytes == null && term.Kind != 'L')
-                {
-                    failed.Add(new Failure(term, $"{term.Text}：{term.Device} 读不到原始字节", true));
-                    continue;
-                }
-                var (ok, actual) = await Judge(term, snap);
-                if (ok == term.Not)
-                {
-                    failed.Add(new Failure(term, $"{term.Text}：{actual}"));
+                    failed.Add(new Failure(term, $"{term.Text}：{actual}", ok == null));
                 }
             }
             return failed;
         }
 
         /// <summary>
-        /// 判断一项（不含取反）；返回结果和实际情况说明
+        /// 判断一项（不含取反）；返回结果（空 = 取不到）和实际情况说明
         /// </summary>
-        private async Task<(bool, string)> Judge(Term term, Snapshot snap)
+        private async Task<(bool?, string)> Judge(Term term, Snapshot snap)
         {
             switch (term.Kind)
             {
@@ -138,7 +131,7 @@ namespace Kean.Domain.Device.Checks
                     var position = term.Bit.HasValue ? (term.Byte.Value, term.Bit.Value) : DefaultBit(snap.Device.Type, 'T');
                     return position.HasValue
                         ? BitOf(term.Device, snap, position.Value.Item1, position.Value.Item2)
-                        : (false, $"{term.Device}（{snap.Device.Type}）没有默认顶升位，要写 .字节.位");
+                        : (null, $"{term.Device}（{snap.Device.Type}）没有默认顶升位，要写 .字节.位");
                 case 'I':
                     return (IsFree(snap.State), $"{term.Device} 状态 {snap.State}");
                 case 'L':
@@ -150,17 +143,17 @@ namespace Kean.Domain.Device.Checks
                         }
                         catch (Exception ex)
                         {
-                            // 查库失败按"不满足"处理（取反也不满足），不让异常打断发送流程
-                            return (term.Not, $"{term.Device} 查逻辑有货失败：{ex.GetBaseException().Message}");
+                            // 查库失败不让异常打断发送流程
+                            return (null, $"{term.Device} 查逻辑有货失败：{ex.GetBaseException().Message}");
                         }
                         var logic = !string.IsNullOrEmpty(cellCode);
                         return (logic, logic ? $"{term.Device} 有逻辑有货" : $"{term.Device} 没有逻辑有货");
                     }
                 case 'J':
                     var (loaded, loadedText) = Loaded(term, snap);
-                    return (IsFree(snap.State) && !loaded, $"{term.Device} 状态 {snap.State}，{loadedText}");
+                    return (loaded == null ? null : IsFree(snap.State) && loaded == false, $"{term.Device} 状态 {snap.State}，{loadedText}");
                 default:
-                    return (false, "未知检测类型");
+                    return (null, "未知检测类型");
             }
         }
 
@@ -172,7 +165,7 @@ namespace Kean.Domain.Device.Checks
         /// <summary>
         /// 有货：写了位按位；没写位按设备类型默认位；没有默认位用驱动解析出的载货
         /// </summary>
-        private static (bool, string) Loaded(Term term, Snapshot snap)
+        private static (bool?, string) Loaded(Term term, Snapshot snap)
         {
             var position = term.Bit.HasValue ? (term.Byte.Value, term.Bit.Value) : DefaultBit(snap.Device.Type, term.Kind);
             if (position.HasValue)
@@ -185,15 +178,11 @@ namespace Kean.Domain.Device.Checks
         /// <summary>
         /// 取位
         /// </summary>
-        private static (bool, string) BitOf(string device, Snapshot snap, int index, int bit)
+        private static (bool?, string) BitOf(string device, Snapshot snap, int index, int bit)
         {
-            if (snap.Bytes == null)
-            {
-                return (false, $"{device} 读不到原始字节");
-            }
             if (index >= snap.Bytes.Length)
             {
-                return (false, $"{device} 只有 {snap.Bytes.Length} 字节，没有第 {index} 字节");
+                return (null, $"{device} 只有 {snap.Bytes.Length} 字节，没有第 {index} 字节");
             }
             var value = (snap.Bytes[index] >> bit) & 1;
             return (value == 1, $"{device} 第{index}字节.{bit} = {value}");
@@ -220,8 +209,12 @@ namespace Kean.Domain.Device.Checks
                     if (snap.Bytes != null && device.Driver != null)
                     {
                         var data = await Factory.CreateDriverInstance(device.Driver, serviceProvider).DecodeInput(device, snap.Bytes);
-                        snap.State = data?.State ?? snap.State;
-                        snap.Loaded = data?.Loaded ?? snap.Loaded;
+                        if (data == null)
+                        {
+                            return new Snapshot { Error = $"{id} 的报文长度不对，只有 {snap.Bytes.Length} 字节" };
+                        }
+                        snap.State = data.State ?? snap.State;
+                        snap.Loaded = data.Loaded ?? snap.Loaded;
                     }
                 }
                 catch (Exception ex)

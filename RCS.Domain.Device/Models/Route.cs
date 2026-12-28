@@ -1,10 +1,18 @@
-﻿namespace Kean.Domain.Device.Models
+﻿using System.Collections.Generic;
+using System.Linq;
+
+namespace Kean.Domain.Device.Models
 {
     /// <summary>
     /// 路径
     /// </summary>
     public class Route
     {
+        /// <summary>
+        /// 起终点相同的几条里用哪条：启用的、权重小的、编号小的先用。算路和对向检查用同一条
+        /// </summary>
+        public static Route Pick(IEnumerable<Route> same) => same.OrderByDescending(r => r.Enabled).ThenBy(r => r.Weight).ThenBy(r => r.Id).First();
+
         /// <summary>
         /// 标识
         /// </summary>

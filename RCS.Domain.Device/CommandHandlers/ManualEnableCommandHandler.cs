@@ -58,26 +58,27 @@ namespace Kean.Domain.Device.CommandHandlers
                         await deviceRepository.DisableRoutes([.. device.Routes], RouteFlagSource.Device, command.Operator, device.Id);
                     }
                 }
-                // 读下位机
-                var connection = serviceProvider.GetService(Assembly.GetExecutingAssembly().GetType($"{typeof(IDeviceConnection).Namespace}.{device.Parameter.Value<string>("connection")}")) as IDeviceConnection;
-                var response = await connection.Read(device.Id).ContinueWith(t => (t.Exception as object) ?? t.Result, cancellationToken);
-                if (response is Exception ex)
+                // 读下位机只为刷新页面，不影响启停：读不到的显示离线，没配连接的显示库里的状态
+                var data = Data.Offline(device);
+                if (device.Parameter.Value<string>("connection") is { Length: > 0 } name)
                 {
-                    await commandBus.Notify(nameof(Exception), ErrorEnum.数据读取失败, ex.InnerException,
-                        cancellationToken: cancellationToken);
-                    return;
-                }
-                // 广播数据
-                var driver = Factory.CreateDriverInstance(device.Driver, serviceProvider);
-                var data = response != null ? await driver.DecodeInput(device, response as byte[]) :
-                    new Data
+                    try
                     {
-                        Raw = device.Data,
-                        Loaded = device.Loaded,
-                        State = DeviceState.Offline,
-                        Error = device.Error,
-                        Instruction = device.Instruction
-                    };
+                        var connection = serviceProvider.GetService(Assembly.GetExecutingAssembly().GetType($"{typeof(IDeviceConnection).Namespace}.{name}")) as IDeviceConnection;
+                        if (await connection.Read(device.Id) is { } response)
+                        {
+                            data = await Factory.CreateDriverInstance(device.Driver, serviceProvider).DecodeInput(device, response) ?? data;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning(DomainParameter.LogEventId, ex, "启停设备【{Device}】时读不到下位机，页面先显示离线，启停照常生效。", command.Device);
+                    }
+                }
+                else
+                {
+                    data.State = device.State;
+                }
 
                 data.Add("enabled", device.Enabled);
                 await socketConnection.Broadcast(command.Device, data);

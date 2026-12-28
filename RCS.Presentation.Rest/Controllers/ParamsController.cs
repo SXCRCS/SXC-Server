@@ -13,15 +13,15 @@ namespace Kean.Presentation.Rest.Controllers
     ) : ControllerBase
     {
         /// <summary>
-        /// 获取参数
+        /// 获取参数：只给参数设置页面能改的，别的返回空
         /// </summary>
         /// <response code="200">成功</response>
-        [HttpGet]
+        [HttpGet, Menu(Menus.Param)]
         [ProducesResponseType(200)]
         public async Task<IActionResult> GetValue(
             [FromQuery] string key)
         {
-            return StatusCode(200, $"\"{await appQueryService.GetParam(key)}\"");
+            return StatusCode(200, $"\"{await appQueryService.GetEditableParam(key)}\"");
         }
 
         /// <summary>
@@ -29,7 +29,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// </summary>
         /// <response code="200">成功</response>
         /// <response code="422">请求内容错误</response>
-        [HttpPost]
+        [HttpPost, Menu(Menus.Param)]
         [ProducesResponseType(200)]
         [ProducesResponseType(422)]
         [Log("配置系统参数", Data = ["key", "value"])]

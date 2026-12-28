@@ -49,6 +49,11 @@ namespace Kean.Domain.Device.Commands
         public string Barcode { get; set; }
 
         /// <summary>
+        /// 操作人账号（写进内核人工操作记录）
+        /// </summary>
+        public string Operator { get; set; }
+
+        /// <summary>
         /// 执行说明（手动换层由内核给出：已下发，或排队及原因）；其他指令为空
         /// </summary>
         [Output]

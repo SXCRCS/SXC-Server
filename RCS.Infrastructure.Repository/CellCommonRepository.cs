@@ -170,21 +170,21 @@ namespace Kean.Infrastructure.Repository
                 new { cell_status = intCellStatus }) > 0;
         }
 
-        public async Task<bool> UpdateBarcode(string strCellCode, string barcode)
+        public async Task<bool> UpdateBarcode(long cellId, string barcode)
         {
-            return await UpdateAsync(d => d.cell_code == strCellCode && d.cell_type == 1,
+            return await UpdateAsync(d => d.cell_Id == cellId && d.cell_type == 1,
                 new { pallet_barcode = barcode }) > 0;
         }
 
         /// <summary>
         /// 修改货位表的 cell_status  和 run_status
         /// </summary>
-        public async Task<bool> UpdateCellStatusandRunStatus(string strCellCode, string cell_status, string run_status)
+        public async Task<bool> UpdateCellStatusandRunStatus(long cellId, string cell_status, string run_status)
         {
             int intcell_status = Convert.ToInt32(cell_status);
             int intrun_status = Convert.ToInt32(run_status);
 
-            return await UpdateAsync(d => d.cell_code == strCellCode && d.cell_status != intcell_status,
+            return await UpdateAsync(d => d.cell_Id == cellId && d.cell_status != intcell_status,
                 new { cell_status = intcell_status }) > 0;
         }
 

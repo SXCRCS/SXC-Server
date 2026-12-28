@@ -24,6 +24,7 @@ if (args is ["startup"]) { await StartupTests.RunAsync(Check); return; }   // �
 if (args is ["start"]) { await PickupTests.StartReportAsync(Check); return; }   // 只跑回告 WMS“开始执行”这一组
 if (args is ["cancel"]) { await PickupTests.CancelAsync(Check); await PickupTests.CancelOrderAsync(Check); return; }   // 只跑取消这一组
 if (args is ["start-point"]) { await ExecutorRuleTests.StartPointAsync(Check); return; }   // 只跑发指令前核对起点这一组
+if (args is ["cancel-stop"]) { await ExecutorRuleTests.CancelStopAsync(Check); return; }   // 只跑取消时停在哪一格这一组
 if (args is ["executor"]) { await ExecutorRuleTests.RunAsync(Check); return; }   // 只跑车辆执行器规则这一组
 if (args is ["crash"]) { await PickupTests.CrashAfterFinishAsync(Check); return; }   // 只跑“放完货断电重启”
 if (args is ["claims"]) { await PickupTests.StaleClaimsAsync(Check); return; }   // 只跑“认领没关完就断电”
@@ -143,7 +144,7 @@ sealed class FakeVehicles : IVehicleCommandPort, IVehicleEventPort
     public Dictionary<int, string> Invalidated { get; } = [];
     public Task DispatchRouteAsync(int rmsId, Route route, CancellationToken ct = default) => Task.CompletedTask;
     public Task CancelRouteAsync(int rmsId, CancelMode mode, CancellationToken ct = default) => Task.CompletedTask;
-    public Task InvalidateCommandsAsync(int rmsId, string requestId, CancellationToken ct = default) { Invalidated[rmsId] = requestId; return Task.CompletedTask; }
+    public Task InvalidateCommandsAsync(int rmsId, string requestId, bool offlineByHand, CancellationToken ct = default) { Invalidated[rmsId] = requestId; return Task.CompletedTask; }
     public void Report(int id, int cell) => PositionChanged?.Invoke(new(id, null, ++_seq, null, PositionSource.CellArrival, new Pose(0, cell, TravelAxis.Main)));
     public void GoOffline(int id) => Offline?.Invoke(new(id));
     public void ConfirmInvalidated(int id, int cell) => CommandsInvalidated?.Invoke(new(id, Invalidated[id], true, Cell: cell));

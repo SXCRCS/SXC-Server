@@ -71,7 +71,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// <response code="201">成功</response>
         /// <response code="405">非法操作</response>
         /// <response code="422">请求内容错误</response>
-        [HttpPost("{id}/command")]
+        [HttpPost("{id}/command"), Menu(Menus.Monitor)]
         [ProducesResponseType(201)]
         [ProducesResponseType(405)]
         [ProducesResponseType(422)]

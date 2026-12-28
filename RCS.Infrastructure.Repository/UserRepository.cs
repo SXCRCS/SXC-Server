@@ -219,11 +219,12 @@ namespace Kean.Infrastructure.Repository
                         ui.Add(item.MENU_PARAM);
                     }
                 }
-                var identity = redis.Hash[$"identity:{id}"];
-                var version = (int.TryParse(await identity.Get("url_version"), out var i) ? ++i : 0).ToString();
-                await identity.Set("url_version", version);
-                await redis.Batch(batch => batch.Execute([.. result.Select(i => identity.Set($"url_{i.Key}", $"{version}:{string.Join(',', i.Value)}"))]));
             }
+            // 一个菜单都没有也要换版本号，以前记下的权限才作废
+            var identity = redis.Hash[$"identity:{id}"];
+            var version = (int.TryParse(await identity.Get("url_version"), out var i) ? ++i : 0).ToString();
+            await identity.Set("url_version", version);
+            await redis.Batch(batch => batch.Execute([.. result.Select(i => identity.Set($"url_{i.Key}", $"{version}:{string.Join(',', i.Value)}"))]));
             return result.ToDictionary(i => i.Key, i => i.Value as IEnumerable<string>);
         }
 

@@ -110,6 +110,29 @@ static class ConnectionChecks
         await WriteAsync(sp, async s => { await s.GetRequiredService<IDeviceRepository>().UnlockDevice("12006", [.. Enumerable.Range(1, Times)]); return 0; });
     }
 
+    /// <summary>R9-10、R9-14：一台设备的参数写坏了，别的照常读出来；停用的路线只有 GetAllRoutes 读得到</summary>
+    public static async Task DevicesAsync(IServiceProvider sp, Action<bool, string> check, Func<string, Task<object>> sql, string own)
+    {
+        await using var scope = sp.CreateAsyncScope();
+        var devices = scope.ServiceProvider.GetRequiredService<IDeviceRepository>();
+        int before = (await devices.GetDevices()).Count();
+        await sql($"UPDATE {own}T_DEVICE_MAIN SET DEVICE_PARAMS = '{{坏的' WHERE DEVICE_ID = '1801'");
+        await sql($"INSERT INTO {own}T_DEVICE_ROUTE (ROUTE_ID, ROUTE_START, ROUTE_END, ROUTE_WEIGHT, ROUTE_LOAD, ROUTE_STATUS, ROUTE_FLAG, CREATE_TIME, UPDATE_TIME) VALUES (8001, 'y', 'x', 1, 0, 1, 0, GETDATE(), GETDATE())");
+        string all, enabled, idle;
+        try
+        {
+            all = await ReadAsync(devices.GetDevices);
+            enabled = await ReadAsync(() => devices.GetDevices(true));
+            idle = await ReadAsync(() => devices.GetDevices(Kean.Domain.Device.Enums.DeviceState.Idle));
+        }
+        finally { await sql($"UPDATE {own}T_DEVICE_MAIN SET DEVICE_PARAMS = '{{}}' WHERE DEVICE_ID = '1801'"); }
+        check(before == 2 && all == "12006" && enabled == "12006" && idle == "12006", $"一台设备的参数写坏了：跳过它，别的照常读出来（{all}；{enabled}；{idle}）");
+        check((await devices.GetRoutes()).All(r => r.Id != 8001) && (await devices.GetAllRoutes()).Any(r => r is { Id: 8001, Enabled: false }), "停用的路线：算路读不到，对向检查读得到");
+        await sql($"DELETE {own}T_DEVICE_ROUTE WHERE ROUTE_ID = 8001");
+
+        static async Task<string> ReadAsync(Func<Task<IEnumerable<Kean.Domain.Device.Models.Device>>> read) { try { return string.Join("、", (await read()).Select(d => d.Id)); } catch (Exception ex) { return "抛错：" + ex.GetBaseException().Message; } }
+    }
+
     /// <summary>R7-13：没做完的全读，做完的只取最近的几条；显示的内容和顺序不变</summary>
     public static async Task RecentAsync(IServiceProvider sp, Action<bool, string> check, Func<string, int, Task<int>> add)
     {

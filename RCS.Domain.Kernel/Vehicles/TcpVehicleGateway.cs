@@ -325,8 +325,8 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     public Task RequestStatusReportAsync(int rmsId, CancellationToken ct = default)
         => PostPort(rmsId, "状态补报请求", e => e.OnStatusReportRequestAsync);
 
-    public Task InvalidateCommandsAsync(int rmsId, string requestId, CancellationToken ct = default)
-        => PostPort(rmsId, "作废命令", e => () => e.OnInvalidateAsync(requestId));
+    public Task InvalidateCommandsAsync(int rmsId, string requestId, bool offlineByHand, CancellationToken ct = default)
+        => PostPort(rmsId, "作废命令", e => () => e.OnInvalidateAsync(requestId, offlineByHand));
 
     // ---------- IVehicleEventPort ----------
 

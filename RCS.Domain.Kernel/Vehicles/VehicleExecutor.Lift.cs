@@ -16,7 +16,6 @@ internal sealed partial class VehicleExecutor
     private DateTime _liftResumeAt;           // 下次再判的时刻
     private DateTime? _liftResumeSince;       // 车停稳、开始等内核重新算路的时刻
     private string? _liftResumeNote;          // 最近一次告警的说明（同一说明不重复告警）
-    private bool _liftEndedOffline;           // 车离线时，人删了它的换层记录
     private bool _liftResumeByHand;           // 重启前的这次换层，人已经取消了任务
 
     // =====================================================================
@@ -553,7 +552,6 @@ internal sealed partial class VehicleExecutor
         if (clear) _h.RaiseLiftReleased(new VehicleLiftReleased(RmsId, liftId));
         else {
             _liftHint.Add(liftId);
-            _liftEndedOffline = !_online;
             msg += $"；车 {RmsId} 有故障或离线，提升机先占着，等车好了停稳在外面、或人工登记车的位置后才给别的车用";
         }
         _h.Log(RmsId, "人工结束换层：" + msg);

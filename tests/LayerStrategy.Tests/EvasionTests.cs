@@ -1484,7 +1484,7 @@ static partial class EvasionTests
             var map = new SiteMap(W, H, cells, Config: config, Layers: [1], Facilities: [.. new[] { 7, 5 }.Select(x => new FacilityResource(ResourceKind.Lift, x, $"L{x}", [new(1, At(x, 1))], LiftSecPerLayer: 5, LiftFixedSec: 5))], Evasion: evasion,
                 Lanes: [new Lane(21, 1, Line, TravelAxis.Cross), new Lane(22, 1, Line2, TravelAxis.Cross), .. Up.Select((x, i) => new Lane(i + 1, 1, x, TravelAxis.Cross, DeadEnd: true)), .. Down.Select((x, i) => new Lane(i + 11, 1, even && i == 0 ? x[..4] : x, TravelAxis.Cross, DeadEnd: !through || i == 3))]);
             var s = new Site { _map = map, _charger = charger, _db = store };
-            s.Runtime = new SiteRuntime(map, [new FourWayModelAdapter("m"), BadModel.Wrap(new FourWayModelAdapter("bad"), () => s.ModelBroken)], s._cars, s._cars, s._clock, store);
+            s.Runtime = new SiteRuntime(map, [new FourWayModelAdapter("m"), BadModel.Wrap(new FourWayModelAdapter("bad"), () => { s.Planning?.Invoke(); return s.ModelBroken; })], s._cars, s._cars, s._clock, store);
             s.Runtime.PermitAvailable += s._cars.Told;
             await s.Runtime.SetInitialGoodsStateAsync(goods);
             return s;
@@ -1529,6 +1529,10 @@ static partial class EvasionTests
 
         /// <summary>“bad”车型算耗时会抛错</summary>
         public bool ModelBroken;
+        /// <summary>“bad”车型每次算耗时先调它：模拟算路的这会儿场上变了</summary>
+        public Action? Planning;
+        /// <summary>时间过去一拍</summary>
+        public void NextTick() => _clock.Advance(1000);
         /// <summary>车只走内核推送过的步（推送晚一点到，每次跑的先后不固定）；平时按内核里的放行直接走</summary>
         public bool OnlyTold;
         /// <summary>内核一拍里抛出来的错，有几次（同正式宿主：记下来，下一拍照常）</summary>
@@ -1691,7 +1695,9 @@ static partial class EvasionTests
             await Runtime.SetGoodsStateAsync(Cell(id), true);
             await _co.ConfirmDropoffAsync(job, (await Runtime.QueryAsync()).NowTick);
         }
-        private void Idle() { foreach (var v in _snap.Vehicles.Where(v => v.RouteId is null && !_broken.Contains(v.RmsId))) _cars.Idle(v.RmsId, v.LastConfirmed.CellIdx, _loaded.Contains(v.RmsId)); }
+        /// <summary>托板升着、没检测到货的车</summary>
+        public readonly HashSet<int> Unclear = [];
+        private void Idle() { foreach (var v in _snap.Vehicles.Where(v => v.RouteId is null && !_broken.Contains(v.RmsId))) if (Unclear.Contains(v.RmsId)) _cars.Raised(v.RmsId, v.LastConfirmed.CellIdx); else _cars.Idle(v.RmsId, v.LastConfirmed.CellIdx, _loaded.Contains(v.RmsId)); }
         private Task<IReadOnlyList<DeviceTask>> TasksAsync(string job) => TasksBroken ? Task.FromException<IReadOnlyList<DeviceTask>>(new TimeoutException("测试：指令记录读不出来")) : Task.FromResult<IReadOnlyList<DeviceTask>>(_store.Get(job)?.ClaimedBy is int r
             ? [new DeviceTask(1, r, "R", 1, DeviceTaskKind.Straight, 0, 1, Cell(r), Cell(r), TravelAxis.Main, DeviceTaskStatus.Completed, _clock.UtcNow)] : []);
 
@@ -1874,7 +1880,7 @@ sealed class TestVehicles : IVehicleCommandPort, IVehicleEventPort
     public int BadDispatch;
     public Task DispatchRouteAsync(int rmsId, Route route, CancellationToken ct = default) { if (rmsId == BadDispatch) return Task.FromException(new TimeoutException("测试：下发出错")); RoutesOf(rmsId).Add((route, 0)); TaskProgress?.Invoke(new(rmsId, route.RouteId, KernelTaskStatus.Accepted)); return Task.CompletedTask; }
     public Task CancelRouteAsync(int rmsId, CancelMode mode, CancellationToken ct = default) => Task.CompletedTask;
-    public Task InvalidateCommandsAsync(int rmsId, string requestId, CancellationToken ct = default) { RoutesOf(rmsId).Clear(); CommandsInvalidated?.Invoke(new(rmsId, requestId, true)); return Task.CompletedTask; }
+    public Task InvalidateCommandsAsync(int rmsId, string requestId, bool offlineByHand, CancellationToken ct = default) { RoutesOf(rmsId).Clear(); CommandsInvalidated?.Invoke(new(rmsId, requestId, true)); return Task.CompletedTask; }
     public void Report(int id, string? route, Pose pose)
     {
         var l = RoutesOf(id);
@@ -1895,6 +1901,8 @@ sealed class TestVehicles : IVehicleCommandPort, IVehicleEventPort
     public void Connect(int id) => Online?.Invoke(new(id));
     public void Load(int id, bool on = true) => Telemetry?.Invoke(new(id, 80, on ? LoadState.Loaded : LoadState.Empty));
     public void Idle(int id, int cell, bool carrying, bool clean = true) => IdleConfirmed?.Invoke(new(id, cell, clean, carrying, carrying));
+    /// <summary>空闲，托板升着却没检测到货：车上有没有货说不清</summary>
+    public void Raised(int id, int cell) => IdleConfirmed?.Invoke(new(id, cell, true, null, false));
     public event Action<VehicleIdleConfirmed>? IdleConfirmed;
     public event Action<VehiclePositionEvent>? PositionChanged;
     public event Action<VehicleTaskProgress>? TaskProgress;

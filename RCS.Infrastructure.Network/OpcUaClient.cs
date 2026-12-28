@@ -645,6 +645,11 @@ namespace Kean.Infrastructure.Network
                         _session.AddSubscription(subscription);
                         _subscriptions.TryAdd(unique, subscription);
                     }
+                    // 点位配错、读不到时 SDK 不抛异常，只记在点位自己的状态里
+                    if (subscription.MonitoredItems.FirstOrDefault(i => ServiceResult.IsBad(i.Status.Error)) is { } bad)
+                    {
+                        throw new ServiceResultException(bad.Status.Error);
+                    }
                 }
                 catch (Exception)
                 {

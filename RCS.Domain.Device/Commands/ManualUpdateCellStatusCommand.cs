@@ -18,5 +18,10 @@ namespace Kean.Domain.Device.Commands
        /// </summary>
         public bool cellStatus { get; set; }
 
+        /// <summary>
+        /// 操作人账号（写进内核人工操作记录）
+        /// </summary>
+        public string Operator { get; set; }
+
     }
 }

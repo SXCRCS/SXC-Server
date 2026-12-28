@@ -23,7 +23,7 @@ namespace Kean.Application.Command.Implements
         /// <summary>
         /// 后台作业逐张处理：第一条命令取清单，后面一张一条命令。一张出错只影响它自己，记日志，接着做下一张
         /// </summary>
-        private async System.Threading.Tasks.Task RunEach<T>(T command, Func<T, T> next) where T : class, ICommand
+        private async System.Threading.Tasks.Task RunEach<T>(T command, Func<T, T> next, Func<T, string> failed = null) where T : class, ICommand
         {
             await commandBus.Execute(command);
             while ((command = next(command)) != null)
@@ -35,7 +35,7 @@ namespace Kean.Application.Command.Implements
                 }
                 catch (Exception ex)
                 {
-                    logger.LogError(ex, "{Command} 有一张处理出错，已撤销，接着做下一张。", typeof(T).Name);
+                    logger.LogError(ex, "{Command} 有一张处理出错，已撤销，接着做下一张。{Note}", typeof(T).Name, failed?.Invoke(command));
                 }
             }
         }
@@ -60,13 +60,10 @@ namespace Kean.Application.Command.Implements
         /// 禁用单车
         /// </summary>
         /// <returns></returns>
-        public async System.Threading.Tasks.Task ManualForbiddenSingleVehicles(int Vehicle,string strForbidden)
+        public async Task<Failure> ManualForbiddenSingleVehicles(int Vehicle, string strForbidden, string @operator)
         {
-            var command = new ManualForbiddenSingleVehiclesCommand();
-            command.Vehicle = Vehicle;
-            command.Forbidden = strForbidden;
-            await commandBus.Execute(command);
-
+            await commandBus.Execute(new ManualForbiddenSingleVehiclesCommand { Vehicle = Vehicle, Forbidden = strForbidden, Operator = @operator });
+            return notification.FirstOrDefault();
         }
 
         public async System.Threading.Tasks.Task AutoSafeDoorTask()
@@ -92,14 +89,10 @@ namespace Kean.Application.Command.Implements
         /// 监控界面修改设备状态
         /// </summary>
         /// <returns></returns>
-        public async System.Threading.Tasks.Task ManualUpdateCellStatus(string id, bool loaded)
+        public async Task<Failure> ManualUpdateCellStatus(string id, bool loaded, string @operator)
         {
-
-            var command = new ManualUpdateCellStatusCommand( );
-            command.Id = id;
-            command.cellStatus = loaded;
-            await commandBus.Execute(command);
-
+            await commandBus.Execute(new ManualUpdateCellStatusCommand { Id = id, cellStatus = loaded, Operator = @operator });
+            return notification.FirstOrDefault();
         }
 
         public async System.Threading.Tasks.Task<bool> stationModeUpdate(string device, int mode)
@@ -124,13 +117,11 @@ namespace Kean.Application.Command.Implements
        /// </summary>
        /// <param name="loaded"></param>
        /// <returns></returns>
-        public async Task<bool> ManualForbiddenVehicles(bool loaded)
+        public async Task<(Failure Failure, bool Forbidden)> ManualForbiddenVehicles(bool loaded, string @operator)
         {
-
-            var command = new ManualForbiddenVehiclesCommand { };
-            command.Forbidden = loaded;
+            var command = new ManualForbiddenVehiclesCommand { Forbidden = loaded, Operator = @operator };
             await commandBus.Execute(command);
-            return command.ReturnForbidden;
+            return (notification.FirstOrDefault(), command.ReturnForbidden);
         }
 
         /*
@@ -185,7 +176,8 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.SendInstruction 方法
          */
-        public System.Threading.Tasks.Task SendInstruction() => RunEach(new AutoSendCommand(), c => c.Next);
+        public System.Threading.Tasks.Task SendInstruction() => RunEach(new AutoSendCommand(), c => c.Next, c => c.Written
+            ? $"指令 #{c.Parameter.Id} 撤销前已写给 PLC，PLC 可能已经收到（指令号【{c.Parameter.Number}】，设备【{c.Parameter.OriginalDevice}】）：一直发不出去时请到现场核对，做完了的人工点完成。" : null);
 
 
 
@@ -218,7 +210,7 @@ namespace Kean.Application.Command.Implements
         /*
          * 实现 Kean.Application.Command.Interfaces.IDeviceService.ManualInstruction 方法
          */
-        public async Task<(Failure Failure, string Message)> ManualInstruction(string device, string type, int? id, string forward, string original, string destination, string parameters, string barcode)
+        public async Task<(Failure Failure, string Message)> ManualInstruction(string device, string type, int? id, string forward, string original, string destination, string parameters, string barcode, string @operator)
         {
             var command = new ManualSendCommand
             {
@@ -229,7 +221,8 @@ namespace Kean.Application.Command.Implements
                 OriginalCoordinate = original,
                 DestinationCoordinate = destination,
                 Parameters = parameters,
-                Barcode = barcode
+                Barcode = barcode,
+                Operator = @operator
             };
             await commandBus.Execute(command);
             return (notification.FirstOrDefault(), command.Message);
@@ -250,7 +243,7 @@ namespace Kean.Application.Command.Implements
         /// <param name="parameters"></param>
         /// <returns></returns>
         public async Task<Failure> ManualRmsTask(long id, string device, string type, string forward, string OriginalCoordinate, string DestinationCoordinate, int status,
-          int taskKind, string barcode, string parameters)
+          int taskKind, string barcode, string parameters, string @operator)
         {
             await commandBus.Execute(new ManualVehiclesSendCommand
             {
@@ -263,7 +256,8 @@ namespace Kean.Application.Command.Implements
                 status = status,
                 taskKind = taskKind,
                 Barcode = barcode,
-                Parameters = parameters
+                Parameters = parameters,
+                Operator = @operator
             });
             return notification.FirstOrDefault();
         }
@@ -349,8 +343,26 @@ namespace Kean.Application.Command.Implements
          */
         public async Task<Failure> RefreshDevice(string id)
         {
-            await commandBus.Execute(new ManualRefreshCommand { Device = id });
-            return notification.FirstOrDefault();
+            var command = new ManualRefreshCommand { Device = id };
+            await commandBus.Execute(command);
+            if (notification.FirstOrDefault() is { } refused)
+            {
+                return refused;
+            }
+            // 和正常收上报一样，提交以后写应答，不然设备一直停在“完成”、不接新指令
+            if (command.Acknowledgment != null)
+            {
+                try
+                {
+                    await command.DeviceConnection.Write(id, command.Acknowledgment);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "设备【{Device}】刷新后写应答失败。", id);
+                    return new Failure { PropertyName = nameof(Exception), ErrorMessage = Kean.Domain.Device.ErrorEnum.数据写入失败, AttemptedValue = ex.GetBaseException().Message };
+                }
+            }
+            return null;
         }
     }
 }

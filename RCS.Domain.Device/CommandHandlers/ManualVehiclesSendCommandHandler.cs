@@ -54,7 +54,7 @@ namespace Kean.Domain.Device.CommandHandlers
                     return;
                 }
                 await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, "Move", kernelVehicle, target.cell_code,
-                    "旧界面指定车去某格", nameof(command.Device), command.Device, cancellationToken);
+                    "旧界面指定车去某格", command.Operator, nameof(command.Device), command.Device, cancellationToken);
                 return;
             }
             if (command.ValidationResult.IsValid)

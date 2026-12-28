@@ -31,6 +31,7 @@ static void Check(bool ok, string what)
 
 if (args is ["db"]) { await DbParameterTests.RunAsync(Check); return; }   // 只跑数据库参数这一组
 if (args is ["round3"]) { await FifthRound3Tests.RunAsync(Check); return; }   // 只跑第五轮第 3 轮（出错怎么处理）这一组
+if (args is ["round5"]) { await FifthRound5Tests.RunAsync(Check); return; }   // 只跑第五轮第 5 轮（输送机、穿梭车、连接）这一组
 if (args is ["flow"]) { await InstructionFlowTests.RunAsync(Check); return; }   // 只跑设备指令状态、整单完成和取消、后台事件这一组
 // ---------- 假数据：1 层、11 层两条巷道，出库站台 12006，入库站台 12004 ----------
 var cells = new HashSet<string> { "01-08-03", "01-08-05", "11-04-09" };
@@ -431,7 +432,8 @@ Check(ctx.Result is ContentResult { StatusCode: 500 } r500 && !r500.Content.Cont
     await ((IRequestHandler<ManualSendCommand>)new ManualSendCommandHandler(NullLogger<ManualSendCommandHandler>.Instance, null, completeBus, devices, instructionRepo, null, port, null)).Handle(send, default);
     Check(send.Message == queued, "手动换层排队：处理器带出内核的说明");
     var service = Fake<Kean.Application.Command.Interfaces.IDeviceService>((m, a) => m == "ManualInstruction" ? Task.FromResult(((Failure)null, queued)) : throw new NotSupportedException(m));
-    var created = (ObjectResult)await new Kean.Presentation.Rest.Controllers.InstructionsController(service, null, null, null, null).ManualCreate("1012", "ElevatorChangeLayer", 0, "", "", "4", null, "");
+    var login = Fake<Kean.Application.Query.Interfaces.IIdentityService>((_, _) => Task.FromResult(new Kean.Application.Query.ViewModels.User { Account = "zhang" }));
+    var created = (ObjectResult)await new Kean.Presentation.Rest.Controllers.InstructionsController(service, null, login, null, null).ManualCreate("1012", "ElevatorChangeLayer", 0, "", "", "4", null, "", 0);
     Check(created.StatusCode == 201 && JObject.FromObject(created.Value).Value<string>("message") == queued, "手动换层排队：接口 201 返回说明");
 }
 
@@ -499,6 +501,7 @@ Check(await SiteRuntime(false, null, false) is ("Stopped", false), "内核没运
 await InstructionFlowTests.RunAsync(Check);
 await DbParameterTests.RunAsync(Check);
 await FifthRound3Tests.RunAsync(Check);
+await FifthRound5Tests.RunAsync(Check);
 Console.WriteLine("WMS 接口检查通过。");
 
 public class Proxy : DispatchProxy

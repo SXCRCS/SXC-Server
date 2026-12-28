@@ -28,10 +28,14 @@ namespace Kean.Infrastructure.Connection
         public override Task Open()
         {
             // 加载设备
-            foreach (var item in Device.Values)
+            foreach (var (device, item) in Device)
             {
                 var server = item.Value<string>("server");
-                //var a = configuration[$"Connections:OpcUa:{server}"];
+                if (string.IsNullOrEmpty(server))
+                {
+                    logger.LogError(DomainParameter.LogEventId, "设备【{Device}】的参数里没有 server，跳过，收不到它的上报；改好后重启后端。", device);
+                    continue;
+                }
                 if (!_opcUaClient.ContainsKey(server))
                 {
                     _opcUaClient.Add(server, new OpcUaClient(configuration[$"Connections:OpcUa:{server}"]));
@@ -52,17 +56,24 @@ namespace Kean.Infrastructure.Connection
                             var tag = item.Value.Value<string>("readTag");
                             if (!string.IsNullOrEmpty(tag))
                             {
-                                // 订阅设备状态
-                                await opcUaClient.Subscribe(item.Key, $"ns={OPC_NAMESPACE_INDEX};s={key}.{tag}", e =>
+                                // 订阅设备状态。这里的异常没人接会让整个后端退出：一台没订上只记日志，接着订下一台
+                                try
                                 {
-                                    if (!_buffer.IsAddingCompleted)
+                                    await opcUaClient.Subscribe(item.Key, $"ns={OPC_NAMESPACE_INDEX};s={key}.{tag}", e =>
                                     {
-                                        var data = (e as MonitoredItemNotification)?.Value.WrappedValue.Value as byte[];
-                                        DataChannel.Invoke(item.Key, data)
-                                            .ContinueWith(_ => _buffer.Add(new(item.Key, data)))
-                                            .Wait();
-                                    }
-                                });
+                                        if (!_buffer.IsAddingCompleted)
+                                        {
+                                            var data = (e as MonitoredItemNotification)?.Value.WrappedValue.Value as byte[];
+                                            DataChannel.Invoke(item.Key, data)
+                                                .ContinueWith(_ => _buffer.Add(new(item.Key, data)))
+                                                .Wait();
+                                        }
+                                    });
+                                }
+                                catch (Exception ex)
+                                {
+                                    logger.LogError(DomainParameter.LogEventId, ex, "设备【{Device}】的点位【{Server}.{Tag}】没订上，收不到它的上报；查明原因后重启后端。", item.Key, key, tag);
+                                }
                             }
                         }
                     }

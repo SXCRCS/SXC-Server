@@ -213,7 +213,8 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
 
         bool async = (v.Model.Devices & DeviceCapabilities.AsyncInvalidateAck) != 0;
         string requestId = $"INV{_clock.UtcNow:yyyyMMddHHmmssfff}-{++_invalidateSeq}-V{v.RmsId}";   // 含 UTC：重启后计数归零也不会与迟到的旧确认撞号
-        try { await _io.WaitDeviceAsync(ct => _cmd.InvalidateCommandsAsync(v.RmsId, requestId, ct), "作废命令").ConfigureAwait(false); }
+        bool offlineByHand = !v.Online && !fromReport && op != AutoOperator;   // 断电、离线的车给不了确认；自动恢复、一键登记照旧要车确认
+        try { await _io.WaitDeviceAsync(ct => _cmd.InvalidateCommandsAsync(v.RmsId, requestId, offlineByHand, ct), "作废命令").ConfigureAwait(false); }
         catch (Exception ex) {
             return RejectRegister(v, $"拒绝人工登记到 Cell{cell}：适配层作废命令{(async ? "发送失败" : "未确认")}（{ex.Message}），不能保证设备侧命令已全部作废；占用与状态不变", op, StateRejectKind.InvalidateNotConfirmed);
         }
@@ -228,7 +229,7 @@ internal sealed class VehicleLifecycle(RuntimeContext ctx, VehicleFlags flags, L
         VehicleFlags.ClearPendingReeval(v);
         _flags.SetHold(v, null);
         _state.ChangeVersion++;
-        string msg = $"已向适配层发出作废全部命令（请求 {requestId}），等确认后登记到 Cell{cell}（上限 {_cfg.InvalidateAckTimeoutTicks} 拍）";
+        string msg = $"已向适配层发出作废全部命令（请求 {requestId}），等确认后登记到 Cell{cell}（上限 {_cfg.InvalidateAckTimeoutTicks} 拍）{(offlineByHand ? "；车不在线，请务必确认车已断电或已经移到这一格" : "")}";
         _journal.Raise(AlarmLevel.Info, AlarmKind.ManualAction, v.RmsId, $"车{v.RmsId} {msg}");
         return new ManualResult(ManualOutcome.Pending, msg, requestId);
     }

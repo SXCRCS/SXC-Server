@@ -40,6 +40,17 @@ namespace Kean.Application.Query.Implements
         }
 
         /*
+         * 实现 Kean.Application.Query.Interfaces.IAppService.GetEditableParam 方法
+         */
+        public async Task<string> GetEditableParam(string key)
+        {
+            var param = await database.From<T_SYS_PARAM>()
+                .Where(p => p.PARAM_KEY == key)
+                .Single(p => new { p.PARAM_VALUE, p.PARAM_VALID });
+            return param?.PARAM_VALID == null ? null : param.PARAM_VALUE;
+        }
+
+        /*
          * 实现 Kean.Application.Query.Interfaces.IMessageService.GetLogCount 方法
          */
         public async Task<int> GetLogCount(string @operator, string ipAddress, string message, DateTime? start, DateTime? end)

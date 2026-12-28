@@ -38,8 +38,6 @@ namespace Kean.Domain.Device.CommandHandlers
         private const int NUMBER_MIN = 3000;  // 最小指令号
         private const int NUMBER_MAX = 29000; // 最大指令号
 
-        private static Dictionary<int, int> _oppositeRoute; // 反向路径
-
         private const int CHECK_HINT_MINUTES = 5; // 发送检测一直不满足时，每隔几分钟更新一次“已等多久”的提示（只提示，不报警）
 
         // shk：每条指令上一次的发送检测失败原因和开始不满足的时间；原因没变就不再重复通知、不重复写库（每轮发送都会检测一次）
@@ -94,35 +92,6 @@ namespace Kean.Domain.Device.CommandHandlers
                         next = new() { Parameter = item, Next = next };
                     }
                     Output(nameof(command.Next), next);
-
-                    // 初始化缓存
-                    //1.正向路线 ID→反向路线 ID
-                    // 2.(("A","B"),1)、(("B","A"),2)、(("C","D"),3)。
-                    if (_oppositeRoute == null)
-                    {
-                        _oppositeRoute = new Dictionary<int, int>();
-                        var routes = (await deviceRepository.GetRoutes())
-                            .Where(r =>
-                            {
-                                r.Start = r.Start.TrimEnd('*');
-                                r.End = r.End.TrimEnd('*');
-                                return r.Start != r.End;
-                            })
-                            .ToDictionary(r => (r.Start, r.End), r => r.Id);// 转换为字典：键是(起点,终点)，值是路线ID
-                        //item.Key是(Start, End) item.Value是原路线的 ID
-                        foreach (var item in routes)
-                        {
-                            //(item.Key.End, item.Key.Start)
-                            if (routes.TryGetValue((item.Key.End, item.Key.Start), out var i))
-                            {
-                                _oppositeRoute.Add(item.Value, i);
-                            }
-                        }
-                    }
-
-
-
-
                 }
 
             }
@@ -180,6 +149,9 @@ namespace Kean.Domain.Device.CommandHandlers
                         await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.设备不空闲), cancellationToken);
                         return;
                     }
+                    // 下面的驱动条件用刚读到的，不用库里的旧值
+                    device.Loaded = data.Loaded ?? device.Loaded;
+                    device.Data = data.Raw ?? device.Data;
                 }
 
 
@@ -218,7 +190,7 @@ namespace Kean.Domain.Device.CommandHandlers
                 _checkFailures.TryRemove(instruction.Id, out _);
                 //1. invalid   - 指令索引排序
                 //2. interrupt - group（发送整个指令组）
-                (var interrupt, var invalid) = await driver.SendingInstruction([.. group], instruction.Index)
+                (var interrupt, var invalid) = await driver.SendingInstruction(device, [.. group], instruction.Index)
                     .ContinueWith(task =>
                     {
                         task.Exception?.Handle(ex => ex is SendingInstructionException);
@@ -254,16 +226,25 @@ namespace Kean.Domain.Device.CommandHandlers
                 //查看栈顶 Peek()  返回栈顶元素，但不移除
                 //判断空 Count / Any()   检查栈里有没有元素
                 //清空  Clear() 删除栈中所有元素
-                if (instruction.Route > 0 && _oppositeRoute.Count > 0)
+                if (instruction.Route > 0)
                 {
+                    // 路线 → 反向路线，每次现查不缓存。停用的路线也算：上面可能还有没走完的指令
+                    var ends = (await deviceRepository.GetAllRoutes())
+                        .GroupBy(r => (Start: r.Start.TrimEnd('*'), End: r.End.TrimEnd('*')))
+                        .Where(g => g.Key.Start != g.Key.End)
+                        .ToDictionary(g => g.Key, g => g.ToArray());
+                    var oppositeRoute = ends
+                        .Where(e => ends.ContainsKey((e.Key.End, e.Key.Start)))
+                        .SelectMany(e => e.Value.Select(r => (r.Id, Back: Route.Pick(ends[(e.Key.End, e.Key.Start)]).Id)))
+                        .ToDictionary(r => r.Id, r => r.Back);
                     var oppositeRoutes = new Stack<int>(group
                         .DistinctBy(i => i.Route)//去重
                         .SkipWhile(i => i.Index <= instruction.Index) //跳过前面符合条件的
-                        .TakeWhile(i => _oppositeRoute.ContainsKey(i.Route))//取出后面符合条件的
-                        .Select(i => _oppositeRoute[i.Route])
+                        .TakeWhile(i => oppositeRoute.ContainsKey(i.Route))//取出后面符合条件的
+                        .Select(i => oppositeRoute[i.Route])
                         .Reverse());
                     var routeIndex = 1;
-                    if (_oppositeRoute.TryGetValue(instruction.Route, out var r0))
+                    if (oppositeRoute.TryGetValue(instruction.Route, out var r0))
                     {
                         routeIndex = 0;
                         oppositeRoutes.Push(r0);
@@ -353,8 +334,15 @@ namespace Kean.Domain.Device.CommandHandlers
                         var exception = await connection.Write(device.Id, await driver.EncodeOutput(device, instruction, InstructionHeader.Instruct))
                             .ContinueWith(t => t.Exception, cancellationToken);
                         logger.LogInformation(1, $"发送的任务号是{instruction.Number}****设备号是****{instruction.Id}");
+                        Output(nameof(command.Written), true);
                         if (exception != null)
                         {
+                            // 每轮都会再试，上一次也是这个原因就不重复记
+                            if (instruction.errorInformation?.Contains(ErrorEnum.数据写入失败) != true)
+                            {
+                                logger.LogError(DomainParameter.LogEventId, exception.InnerException, "指令 #{Id} 写 PLC 失败，已撤销。PLC 可能已经收到（指令号【{Number}】，设备【{Device}】）：一直发不出去时请到现场核对。",
+                                    instruction.Id, instruction.Number, instruction.OriginalDevice);
+                            }
                             await commandBus.Notify(nameof(Exception), ErrorEnum.数据写入失败, exception.InnerException, cancellationToken: cancellationToken);
                             await eventBus.Publish("Device.Unsent", (instruction.Id, ErrorEnum.数据写入失败), cancellationToken);
                             return;

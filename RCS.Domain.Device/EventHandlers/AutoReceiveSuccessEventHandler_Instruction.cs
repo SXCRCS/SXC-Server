@@ -37,7 +37,7 @@ namespace Kean.Domain.Device.EventHandlers
         /// </summary>
         public override async Task Handle(AutoReceiveSuccessEvent @event, CancellationToken cancellationToken)
         {
-            if (@event.Instruction > 0 && @event.State != @event.Device.State)
+            if (@event.Instruction > 0 && @event.Changed)
             {
                 var instruction = await instructionRepository.GetInstruction((nameof(Instruction.Number), @event.Instruction.Value));
                 // shk：换层指令组的行（提升机任务号 1~1000）只归提升机服务 / 内核管，旧接收路径不碰（2026-12-18 换层重构）

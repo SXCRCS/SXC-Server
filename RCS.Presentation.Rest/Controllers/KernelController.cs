@@ -51,14 +51,14 @@ namespace Kean.Presentation.Rest.Controllers
             return traffic is null ? StatusCode(503, new { message = "内核未运行" }) : Ok(traffic);
         }
 
-        [HttpPost("start"), Menu(Menus.Dispatch)]
+        [HttpPost("start"), Menu(Menus.Dispatch), Log("启动调度内核")]
         public async Task<IActionResult> Start(CancellationToken ct)
         {
             var (started, reason, failure) = await kernelCommandService.Start(ct);
             return failure == null ? StatusCode(200, new { started, reason }) : FailureResult(failure);
         }
 
-        [HttpPost("stop"), Menu(Menus.Dispatch)]
+        [HttpPost("stop"), Menu(Menus.Dispatch), Log("停止调度内核")]
         public async Task<IActionResult> Stop(CancellationToken ct)
         {
             var (stopped, failure) = await kernelCommandService.Stop(ct);

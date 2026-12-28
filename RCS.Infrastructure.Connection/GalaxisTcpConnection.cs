@@ -166,6 +166,8 @@ namespace Kean.Infrastructure.Connection
                         e.Reason);
                 };
                 
+                server.AcceptFailed += (_, ex) => logger.LogError(DomainParameter.LogEventId, ex, "有一台穿梭板接入没成功，等它重新连接。");
+
                 //推送当前车离线的
                 server.ClientDisconnected += (_, e) => HandleDisconnect(e.Socket);
 

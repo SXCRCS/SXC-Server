@@ -103,7 +103,7 @@ namespace Kean.Infrastructure.Repository
                 return new CellBroadcastHint(false, "", 0);
             }
 
-            await cells.UpdateCellStatusandRunStatus(start.cell_code, "0", "0").ConfigureAwait(false);
+            await cells.UpdateCellStatusandRunStatus(start.cell_Id, "0", "0").ConfigureAwait(false);
             return string.IsNullOrEmpty(start.cell_code)
                 ? new CellBroadcastHint(false, "", 0)
                 : new CellBroadcastHint(true, start.cell_code, 0);
@@ -121,8 +121,8 @@ namespace Kean.Infrastructure.Repository
                 return new CellBroadcastHint(false, "", 0);
             }
 
-            await cells.UpdateCellStatusandRunStatus(end.cell_code, "1", "0").ConfigureAwait(false);
-            await cells.UpdateBarcode(end.cell_code, task.Barcode).ConfigureAwait(false);
+            await cells.UpdateCellStatusandRunStatus(end.cell_Id, "1", "0").ConfigureAwait(false);
+            await cells.UpdateBarcode(end.cell_Id, task.Barcode).ConfigureAwait(false);
             return string.IsNullOrEmpty(end.cell_code)
                 ? new CellBroadcastHint(false, "", 0)
                 : new CellBroadcastHint(true, end.cell_code, 1);

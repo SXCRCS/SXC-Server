@@ -35,6 +35,9 @@ public static class DispatchEligibility
         return b;
     }
 
+    /// <summary>车上有没有货说不清：托板在低位、上方有货但账上没有，或托板升着却没检测到货。不派新任务，也不叫它让路。ownGoods = 正做着自己那一单，托板升着是正常的</summary>
+    public static bool GoodsUnclear(VehicleView v, bool ownGoods) => v.UnknownGoods || !ownGoods && v is { IdleConfirmed: true, Carrying: null };
+
     /// <summary>内核侧"空闲可派"：空闲、无活跃路线、无任何不可派标记（不看作业库认领，认领由 IsCandidate 再判）</summary>
     public static bool IsIdle(VehicleView v, SiteRunState run) =>
         v.State == VehicleState.Idle && v.RouteId is null && Blocks(v, run) == VehicleBlock.None;

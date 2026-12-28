@@ -139,6 +139,43 @@ static class LiftRuleTests
                 await w.SubmitAsync(requestId: "REQ-2");
                 check(await w.Until(() => w.Arrived) && w.Plc.Text.EndsWith("写6"), "放开以后：再换层照常做完" + w.Why());
             }
+        // R9-04 断电的车给不了“命令已作废”的确认：人登记位置就算数。换层记录还在的除外，要先删记录，不能提前放掉提升机
+        await using (var w = await World.NewAsync())
+        {
+            await w.SubmitAsync(World.G(1, 2));
+            await w.Until(() => w.Car.Cell != World.G(1, 5));
+            bool under = (await w.CarViewAsync()).RouteId is not null;
+            w.PowerOff();
+            await w.Steps(5);
+            await w.RegisterAsync(World.G(1, 6));
+            await w.Steps(10);
+            var car = await w.CarViewAsync();
+            check(under && car.LastConfirmed.CellIdx == World.G(1, 6) && car.RouteId is null && car.OccupiedCells.SequenceEqual([World.G(1, 6)]), $"路上断电、被人推走：登记以后原来占的格都放开（占着 {string.Join("、", car.OccupiedCells)}）" + w.Why());
+            w.Car.ResetAt(World.G(1, 6));
+            w.Off = false;
+            check(await w.Until(() => w.StateAsync().Result == VehicleState.Idle) && (await w.CarViewAsync()).LastConfirmed.CellIdx == World.G(1, 6), "推走的车重新上电：按上报的位置核对，回到空闲" + w.Why());
+            await w.SubmitAsync(requestId: "REQ-2");
+            check(await w.Until(() => w.Arrived), "推走的车重新上电以后：照常干活" + w.Why());
+        }
+        foreach (bool cabin in new[] { false, true })
+            await using (var w = await World.NewAsync())
+            {
+                w.Plc.HoldPickup = !cabin;
+                w.Plc.HoldSend = true;
+                await w.SubmitAsync();
+                string where = cabin ? "轿厢里" : "层间线上";
+                check(await w.Until(() => cabin ? w.Plc.Text == "取车1,写5,送车2" : w.Car.Cell == World.G(1, 1) && w.Rows.Count == 4), $"{where}断电：准备" + w.Why());
+                w.PowerOff();
+                await w.Steps(5);
+                await w.RegisterAsync(World.G(1, 4));
+                await w.Steps(5);
+                bool told = (await w.AlarmsAsync()).Any(a => a.Message.Contains("先在任务中心删除这次换层"));
+                await w.Steps(30);
+                check(told && w.LiftHeld && (await w.CarViewAsync()).LastConfirmed.CellIdx != World.G(1, 4), $"{where}断电、换层记录还在：不让登记，马上写明先删记录，提升机照旧占着" + w.Why());
+                var (done, _) = await w.DeleteLiftAsync();
+                await w.RegisterAsync(World.G(1, 4));
+                check(done && await w.Until(() => !w.LiftHeld) && !w.Plc.Text.Contains("写6"), $"{where}断电：删了记录再登记，放开提升机，不写 6" + w.Why());
+            }
         // 车坏在轿厢里，没删记录，人直接用遥控开出来：不写 6，自动删组、放开提升机；报着故障停在层间线上的先不收尾
         await using (var w = await World.NewAsync())
         {

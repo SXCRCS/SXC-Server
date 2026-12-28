@@ -128,6 +128,7 @@ public sealed partial class DispatchCoordinator
     // 自己走不了的车（故障、离线、维护、待人工）→ 占着的格；RefreshWaitsAsync 每拍更新
     private readonly Dictionary<int, HashSet<int>> _stuck = new();
     private readonly HashSet<int> _stuckAlarmed = new();   // 已报过“挡住任务”的车
+    private readonly Dictionary<int, string> _still = new();   // 停着、内核又不叫它让的车（PinnedCars）→ 为什么；同上，每拍更新
 
     private void RefreshStuck(SiteSnapshot ks)
     {
@@ -135,6 +136,9 @@ public sealed partial class DispatchCoordinator
         _stuck.Clear();
         foreach (var v in ks.Vehicles)
             if (v.State is VehicleState.Fault or VehicleState.Offline or VehicleState.Maintenance || v.ManualRequired || manual.Contains(v.RmsId)) _stuck[v.RmsId] = [.. v.OccupiedCells, v.LastConfirmed.CellIdx];
+        _still.Clear();
+        foreach (var v in ks.Vehicles.Where(v => v is { State: VehicleState.Idle, RouteId: null } && (v.PendingGoal ?? v.ContinuationGoal) is null && _traffic.Pinned?.Contains(v.RmsId) == true))
+            _still[v.RmsId] = _charging.TooLowToMove(v.RmsId) ? TaskWait.LowPower : TaskWait.CarManual;
     }
 
     /// <summary>自己走不了的车挡住了去 cell 的通道，或者就停在 cell 旁边（两台车在通道里不能挨着）；rms = 任务自己的车，不算。载货车另外过不去有货的格</summary>
@@ -223,7 +227,8 @@ public sealed partial class DispatchCoordinator
     {
         var cars = _store.All().Where(j => j.Status == JobStatus.ManualRequired && j.ClaimedBy is not null).Select(j => j.ClaimedBy!.Value).ToHashSet();
         lock (_diagLock) { cars.UnionWith(_byHand.Keys); cars.UnionWith(_orphans); }
-        cars.UnionWith(ks.Vehicles.Where(v => v.UnknownGoods || _charging.TooLowToMove(v.RmsId)).Select(v => v.RmsId));
+        var own = _store.All().Where(j => j.Kind == IntentKind.Transport && j.ClaimedBy is not null && JobRules.IsActive(j.Status)).Select(j => j.ClaimedBy!.Value).ToHashSet();
+        cars.UnionWith(ks.Vehicles.Where(v => DispatchEligibility.GoodsUnclear(v, own.Contains(v.RmsId)) || _charging.TooLowToMove(v.RmsId)).Select(v => v.RmsId));
         return cars;
     }
 
@@ -454,8 +459,8 @@ public sealed partial class DispatchCoordinator
         return off;
     }
 
-    /// <summary>路上被挡住在等什么：by = 挡路的车，它自己走不了的写明为什么；为空 = 没有车挡着，就是没有路</summary>
-    private TaskWait JamWait(int? by) => by is not int r ? new TaskWait(TaskWait.NoWay) : new TaskWait(_stuck.ContainsKey(r) ? TaskWait.Vehicle : TaskWait.Traffic, RmsId: r);
+    /// <summary>路上被挡住在等什么：by = 挡路的车，它自己走不了、不能叫它让的写明为什么；为空 = 没有车挡着，就是没有路</summary>
+    private TaskWait JamWait(int? by) => by is not int r ? new TaskWait(TaskWait.NoWay) : new TaskWait(_stuck.ContainsKey(r) ? TaskWait.Vehicle : _still.GetValueOrDefault(r, TaskWait.Traffic), RmsId: r);
 
     /// <summary>这台车在等哪几台车：有路线的看挂起记录，没有路线、在排队的看内核算的。是它自己 = 没有车挡着，就是没有路</summary>
     private static IReadOnlyList<int> BlockersOf(VehicleView v, SiteSnapshot ks) => v.HoldBlocker is { } hold ? hold.Blockers.Count > 0 ? hold.Blockers : [v.RmsId]
@@ -486,6 +491,7 @@ public sealed partial class DispatchCoordinator
                 if (TaskOf(v.RmsId) is { } id) waits[id] = new TaskWait(stop, RmsId: v.RmsId); else _carHalts[v.RmsId] = new TaskWait(stop, RmsId: v.RmsId);
                 continue;
             }
+            if (v.Stalled && TaskOf(v.RmsId) is null) { _halted.Remove(v.RmsId); _carHalts[v.RmsId] = new TaskWait(TaskWait.Stalled, RmsId: v.RmsId); continue; }   // 做搬运单的 RefreshWaitsAsync 写在任务上
             bool halted = v.State is VehicleState.Idle or VehicleState.Working && !v.ManualRequired && !v.Closing && !v.CancelPending && (v.RouteId is null || v.ConfirmedStep >= v.GrantedStep)
                 && (v.HoldBlocker is not null || (v.PendingGoal ?? v.ContinuationGoal) is not null);
             if (!halted) { _halted.Remove(v.RmsId); continue; }

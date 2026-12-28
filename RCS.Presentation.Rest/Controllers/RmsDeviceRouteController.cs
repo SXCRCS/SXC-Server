@@ -51,7 +51,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// Update KUn 3.0  新增 
         /// </summary>
         /// <response code="200">成功</response>
-        [HttpPut("{routeId}")]
+        [HttpPut("{routeId}"), Menu(Menus.DeviceRoute)]
         [ProducesResponseType(200)]
         [Log("人工修改路径状态", Data = ["routeId", "status"])]
         public async Task<IActionResult> ForrbiddenRoute(

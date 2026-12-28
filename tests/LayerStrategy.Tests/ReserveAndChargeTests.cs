@@ -359,14 +359,15 @@ static partial class KernelTests
         public readonly TelemetryStore Telemetry = new();
         public int Hold;   // 接下来几次关认领都报还没关掉
 
-        public static async Task<Rig> CreateAsync(ChargerConfig[] chargers, ChargingConfig charging, int[]? reserved = null, int[]? known = null, int debounce = 60, Action<AssignmentResult>? computed = null)
+        public static async Task<Rig> CreateAsync(ChargerConfig[] chargers, ChargingConfig charging, int[]? reserved = null, int[]? known = null, int debounce = 60, Action<AssignmentResult>? computed = null, Func<MoveRequest, SubmitOutcome?>? refuse = null, LayerConfig? layer = null)
         {
             var s = new Rig { _site = await Site.CreateAsync(cap: null, chargers: chargers) };
             var map = s._site.Builder.Map;
-            var cfg = StrategyConfig.Default(map.ConfigVersion) with { Charging = charging, Layer = new LayerConfig(AllowChangeLayer: true, ReservedLayers: reserved, DebounceSeconds: debounce) };
+            var cfg = StrategyConfig.Default(map.ConfigVersion) with { Charging = charging, Layer = layer ?? new LayerConfig(AllowChangeLayer: true, ReservedLayers: reserved, DebounceSeconds: debounce) };
             foreach (int id in known ?? [1, 2, 3]) s.Telemetry.Report(id, 80, DateTime.UtcNow, 1);
             var builder = new StrategySnapshotBuilder("s", s._site.Runtime, map, () => cfg, s.Store, s.Telemetry, [], chargers, () => DateTime.UtcNow);
             var gateway = CloseHook.Wrap(new KernelMoveGateway(s._site.Runtime), () => s.Hold > 0 && s.Hold-- > 0);
+            if (refuse is not null) gateway = RefuseHook.Wrap(gateway, refuse);
             s.Coordinator = new DispatchCoordinator("s", cfg, map, new Dictionary<string, IVehicleAdapter> { ["m"] = new FourWayModelAdapter("m") }, s.Store, gateway, builder,
                 new Watched(new StrictOrderDispatchPolicy(cfg), computed), new DefaultChargingPolicy(cfg), () => DateTime.UtcNow);
             return s;
@@ -378,6 +379,7 @@ static partial class KernelTests
             public AssignmentResult Assign(StrategySnapshot snap, ITrialPlanner planner, DispatchBudget budget) { var r = inner.Assign(snap, planner, budget); computed?.Invoke(r); return r; }
         }
 
+        public Task StopChargerAsync(int cell) => _site.Runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.ChargingPoint(cell), "坏桩"));
         public Task DisableAsync(int rms) => _site.Runtime.ManualAsync(new ManualCommand.EnterMaintenance(rms, "停用", "测试"));
 
         /// <summary>这台车停在桩上，手上有充电作业 CHG-车号-0-1，缺省 = 正在充</summary>

@@ -43,10 +43,11 @@ namespace Kean.Domain.Device.Drivers
         /// <summary>
         /// 发送指令   预留
         /// </summary>
+        /// <param name="device">执行设备，载货和实时数据是发送前刚从下位机读的</param>
         /// <param name="instructions">指令组</param>
         /// <param name="index">序号</param>
         /// <returns>如果允许发送，为 True；否则为 False</returns>
-        Task<bool> SendingInstruction(Instruction[] instructions, int index);
+        Task<bool> SendingInstruction(Models.Device device, Instruction[] instructions, int index);
 
         /// <summary>
         /// 编码输出

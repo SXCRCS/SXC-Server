@@ -1,6 +1,7 @@
 ﻿using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
+using Microsoft.Extensions.Logging;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -13,7 +14,8 @@ namespace Kean.Domain.Device.Strategies
     /// 
     /// </summary>
     public sealed class RouteStrategy_Dijkstra(
-        IDeviceRepository deviceRepository  // 设备仓库
+        IDeviceRepository deviceRepository, // 设备仓库
+        ILogger<RouteStrategy_Dijkstra> logger = null
     ) : RouteStrategy
     {
         /*
@@ -29,8 +31,14 @@ namespace Kean.Domain.Device.Strategies
             //所有可用的路径
             var taskRoute = await deviceRepository.GetRoutes();
              // 构建地图
-                foreach (var item in taskRoute)
+                foreach (var same in taskRoute.GroupBy(r => (r.Start, r.End)))
                 {
+                    var item = Route.Pick(same);
+                    if (same.Count() > 1)
+                    {
+                        logger?.LogWarning(DomainParameter.LogEventId, "路线 {Start}→{End} 配了 {Count} 条（编号 {Ids}），只用 {Id}，请删掉多余的。",
+                            item.Start, item.End, same.Count(), string.Join("、", same.Select(r => r.Id)), item.Id);
+                    }
                     //if (item.Start == "12013")
                     //{
 

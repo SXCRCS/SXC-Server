@@ -80,6 +80,11 @@ namespace Kean.Infrastructure.Network
         public event EventHandler<TcpEventArgs> ClientConnected;
 
         /// <summary>
+        /// 客户端接入没成功时发生（刚连上就断了等），服务端照常等下一个
+        /// </summary>
+        public event EventHandler<Exception> AcceptFailed;
+
+        /// <summary>
         /// 客户端套接字断开时发生
         /// </summary>
         public event EventHandler<TcpEventArgs> ClientDisconnected;
@@ -150,6 +155,19 @@ namespace Kean.Infrastructure.Network
                             _buffer.TryAdd(remote, new byte[1024 * 256]);
                             //10.通知上层 触发接收信息事件  这会开始接电话了
                             ClientConnected?.Invoke(this, new() { Socket = remote });
+                        }
+                        catch (Exception ex)
+                        {
+                            // 这里是线程池回调，异常没人接会让整个进程退出：丢掉这一个连接，接着等下一台
+                            if (remote != null)
+                            {
+                                RemoveClientState(remote);
+                                CloseQuietly(remote);
+                            }
+                            if (_alive)
+                            {
+                                AcceptFailed?.Invoke(this, ex);
+                            }
                         }
                         finally
                         {

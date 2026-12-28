@@ -10,6 +10,18 @@ namespace Kean.Domain.Device.Models
     public class Data : JObject
     {
         /// <summary>
+        /// 读不到设备时显示的内容：离线，其余沿用库里的
+        /// </summary>
+        public static Data Offline(Device device) => new()
+        {
+            Raw = device.Data,
+            Loaded = device.Loaded,
+            State = DeviceState.Offline,
+            Error = device.Error,
+            Instruction = device.Instruction
+        };
+
+        /// <summary>
         /// 负载量
         /// </summary>
         public int? Loaded

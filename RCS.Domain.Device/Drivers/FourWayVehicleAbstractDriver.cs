@@ -824,7 +824,7 @@ namespace Kean.Domain.Device.Drivers
             });
         }
 
-        public Task<bool> SendingInstruction(Instruction[] instructions, int index)
+        public Task<bool> SendingInstruction(Models.Device device, Instruction[] instructions, int index)
         {
             return Task.FromResult(true);
         }

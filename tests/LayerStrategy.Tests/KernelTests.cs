@@ -1055,7 +1055,7 @@ static partial class KernelTests
             TaskProgress?.Invoke(new(rmsId, _route[rmsId], KernelTaskStatus.Cancelled, StopStep: 0));
             return Task.CompletedTask;
         }
-        public Task InvalidateCommandsAsync(int rmsId, string requestId, CancellationToken ct = default) => Task.CompletedTask;
+        public Task InvalidateCommandsAsync(int rmsId, string requestId, bool offlineByHand, CancellationToken ct = default) => Task.CompletedTask;
         public void Accept(int id, string route) => TaskProgress?.Invoke(new(id, route, KernelTaskStatus.Accepted));
         public void Finish(int id, string route) => TaskProgress?.Invoke(new(id, route, KernelTaskStatus.Completed, Routes[id].LastStep));
         public void Connect(int id, bool on) { if (on) Online?.Invoke(new(id)); else Offline?.Invoke(new(id)); }

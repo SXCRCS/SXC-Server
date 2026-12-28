@@ -5,8 +5,10 @@ using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Newtonsoft.Json.Linq;
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
@@ -19,6 +21,7 @@ namespace Kean.Domain.Device.CommandHandlers
     /// Update Kun 3.0 输送机部分
     /// </summary>
     public sealed class AutoConnectCommandHandler(
+        ILogger<AutoConnectCommandHandler> logger,  // 日志
         IServiceProvider serviceProvider,   // 服务供应商
         ICommandBus commandBus,             // 命令总线
         INotification notification,         // 总线通知
@@ -51,7 +54,23 @@ namespace Kean.Domain.Device.CommandHandlers
                     //    throw;
                     //}
                    var device = (await deviceRepository.GetDevices()).Where(d => d.Parameter.Value<string>("connection") == command.ConnectionType).ToDictionary(d => d.Id, d => d);
-                    var driver = device.Values.DistinctBy(d => d.Driver).ToDictionary(d => d.Driver, d => Factory.CreateDriverInstance(d.Driver, serviceProvider));
+                    // 驱动建不起来的（驱动名写错等）只跳过这一台
+                    var driver = new Dictionary<Type, IDriver>();
+                    foreach (var item in device.Values.ToArray())
+                    {
+                        try
+                        {
+                            if (!driver.ContainsKey(item.Driver))
+                            {
+                                driver.Add(item.Driver, Factory.CreateDriverInstance(item.Driver, serviceProvider));
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            device.Remove(item.Id);
+                            logger.LogError(DomainParameter.LogEventId, ex, "设备【{Device}】的驱动建不起来（请核对 DEVICE_DRIVER），跳过，收不到它的上报；改好后重启后端。", item.Id);
+                        }
+                    }
                     //var a = typeof(IDeviceConnection).Namespace;
                     //var b = command.ConnectionType;
                     //Kean.Infrastructure.Connection.SiemensPlcConnection}

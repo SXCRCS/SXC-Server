@@ -58,7 +58,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// </summary>
         /// <response code="201">成功</response>
         /// <response code="422">请求内容错误</response>
-        [HttpPost]
+        [HttpPost, Menu(Menus.Monitor, Menus.Instruction)]
         [ProducesResponseType(201)]
         [ProducesResponseType(422)]
         [Log("人工发送指令", Data = ["device", "type", "id", "forward", "original", "destination", "parameters", "barcode"])]
@@ -70,9 +70,10 @@ namespace Kean.Presentation.Rest.Controllers
             [FromMember] string original,
             [FromMember] string destination,
             [FromMember] string parameters,
-            [FromMember] string barcode)
+            [FromMember] string barcode,
+            [FromMiddleware] int session)
         {
-            var (failure, message) = await deviceCommandService.ManualInstruction(device, type, id, forward, original, destination, parameters, barcode);
+            var (failure, message) = await deviceCommandService.ManualInstruction(device, type, id, forward, original, destination, parameters, barcode, (await identityQueryService.GetUser(session))?.Account);
             if (failure == null)
             {
                 return StatusCode(201, new { message });
@@ -88,7 +89,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// </summary>
         /// <response code="204">成功</response>
         /// <response code="422">请求内容错误</response>
-        [HttpDelete("{id}")]
+        [HttpDelete("{id}"), Menu(Menus.Instruction, Menus.Dispatch)]
         [ProducesResponseType(204)]
         [ProducesResponseType(422)]
         public async Task<IActionResult> ManualDelete(

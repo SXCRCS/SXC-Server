@@ -23,6 +23,45 @@ static class ExecutorRuleTests
         await LiftAsync(check);
         await SendAsync(check);
         await StartPointAsync(check);
+        await CancelStopAsync(check);
+    }
+
+    /// <summary>R9-05 取消时停的格不能停车（层间线口对着的格）：走到已放行的下一个能停的格再结束</summary>
+    public static async Task CancelStopAsync(Action<bool, string> check)
+    {
+        (int, int, int)[] turn = [(1, 5, 1), (1, 4, 1), (1, 3, 1), (1, 3, 2), (1, 3, 3)];
+        async Task<(string Ends, bool Done)> CancelAsync(int granted, CancelMode mode, (int, int, int)[] path, int noStop, bool slow = false)
+        {
+            await using var r = await Rig.StartAsync(G(path[0].Item1, path[0].Item2, path[0].Item3), x => { x.NoStop = noStop; x.Granted = granted; });
+            await r.DispatchAsync("A", path);
+            if (slow)
+            {
+                // 停在拐角，下一条指令正在写库时取消
+                var gate = new TaskCompletionSource();
+                r.Slow = t => t.Status == DeviceTaskStatus.Sent && t.FromCell == noStop ? gate.Task : null;
+                await r.DriveAsync();
+                await r.Gateway.CancelRouteAsync(1, mode);
+                gate.SetResult();
+                await r.FlushAsync();
+            }
+            else await r.Gateway.CancelRouteAsync(1, mode);
+            for (int i = 0, n = slow ? 1 : 0; i < 12 && !r.Has("A Cancelled"); i++)
+                if (r.Sent.Count > n) { n = r.Sent.Count; await r.DriveAsync(); } else await r.FrameAsync(r.Sent[^1].ToCell, r.Sent[^1].TaskNo, tick: true);
+            return (string.Join("、", r.Sent.Select(c => $"{c.ToCell % 8},{c.ToCell % 32 / 8}")), r.Has("A Cancelled"));
+        }
+        int corner = G(1, 3, 1);
+        var a = await CancelAsync(int.MaxValue, CancelMode.FinishCurrentSegment, turn, corner);
+        check(a == ("3,1、3,2", true), $"取消时要在口对着的格拐弯：多走一格，到能停的格再结束（{a}）");
+        a = await CancelAsync(int.MaxValue, CancelMode.FinishCurrentSegment, turn, corner, slow: true);
+        check(a == ("3,1、3,2", true), $"停在口对着的格、下一条正在写库时取消：照样开走再结束（{a}）");
+        a = await CancelAsync(2, CancelMode.FinishCurrentSegment, turn, corner);
+        check(a == ("3,1", true), $"前面没放行：不多要放行，就在那里结束（{a}）");
+        a = await CancelAsync(int.MaxValue, CancelMode.Immediate, turn, corner);
+        check(a == ("3,1", true), $"内核已经收掉路线的取消：不再往前走（{a}）");
+        a = await CancelAsync(int.MaxValue, CancelMode.FinishCurrentSegment, turn, G(1, 7, 3));
+        check(a == ("3,1", true), $"停的格能停车：走完手上这段就结束（{a}）");
+        a = await CancelAsync(int.MaxValue, CancelMode.FinishCurrentSegment, [(1, 3, 2), (1, 3, 1), (1, 3, 0), (1, 2, 0), (1, 1, 0), (1, 0, 0), (2, 0, 0), (2, 1, 0)], G(1, 3, 0));
+        check(a == ("3,0", true), $"再往前就要进层间线：不进去，就在口外结束（{a}）");
     }
 
     /// <summary>发每条指令前核对：车在手动、报着故障，或停着等的时候被开走了，都不发；好了、回来了自动接着发</summary>
@@ -93,6 +132,21 @@ static class ExecutorRuleTests
             bool held = r.Sent.Count == 1 && r.Faults.Count == 0 && r.Active.Count == 0 && r.Rows.Values.Any(t => t is { Seq: 2, NeverSent: true });
             await Stay(r, G(1, 3, 1));
             check(held && r.Sent.Count == 2 && r.Active.Count == 1 && r.Clashes == 0, $"写库时车被开走：指令没发，撤回，不报故障；回到起点再发（发了 {r.Sent.Count} 条，故障 {r.Faults.Count} 条）");
+        }
+        // 写库这一会儿车报故障（R8-01）：撤回的那条在库里占着序号，好了以后发的要用下一个，不然一直写不进
+        await using (var r = await Rig.StartAsync(G(1, 1, 1)))
+        {
+            await r.DispatchAsync("A", turn);
+            var gate = new TaskCompletionSource();
+            r.Slow = t => t is { Seq: 2, Status: DeviceTaskStatus.Sent } ? gate.Task : null;
+            await Stay(r, G(1, 3, 1));
+            await Stay(r, G(1, 3, 1), VehicleRunState.Fault);
+            r.Slow = null;
+            gate.SetResult();
+            await Stay(r, G(1, 3, 1), VehicleRunState.Fault);
+            bool held = r.Sent.Count == 1;
+            await Stay(r, G(1, 3, 1), frames: 12);
+            check(held && r.Sent.Count == 2 && r.Active.Count == 1 && r.Clashes == 0, $"写库时车报故障：指令撤回，好了马上接着发，写得进库（发了 {r.Sent.Count} 条，写不进 {r.Clashes} 次）");
         }
         await using (var r = await Rig.StartAsync(G(1, 1, 1)))
         {
@@ -198,7 +252,7 @@ static class ExecutorRuleTests
                 if (!lift)
                 {
                     bool idle = r.Idles.LastOrDefault() is { Clean: false };
-                    await r.Gateway.InvalidateCommandsAsync(1, "X");   // 内核收到空闲后做的：作废、登记
+                    await r.Gateway.InvalidateCommandsAsync(1, "X", false);   // 内核收到空闲后做的：作废、登记
                     for (int i = 0; i < 6; i++) await r.FrameAsync(G(1, 4, 1));
                     await r.DispatchAsync("B", (1, 4, 1), (1, 5, 1));
                     check(told == 1 && idle && r.Invalidated.SequenceEqual([true]) && r.Active.Count == 1 && r.Sent.Count == 1, $"重启对账超时：报一次故障，车空闲后旧指令记取消，新指令照常发（报了 {told} 次，在用 {r.Active.Count} 条，发了 {r.Sent.Count} 条）");
@@ -611,7 +665,7 @@ static class ExecutorRuleTests
             Answer ?? Task.FromResult<SegmentPermitResult>(Granted >= toStep ? new SegmentPermitResult.Grant(toStep)
                 : Granted >= fromStep ? new SegmentPermitResult.Truncated(Granted, new PermitBlocker(null, Granted + 1, WaitReason.RouteExpired)) : new SegmentPermitResult.Hold(new PermitBlocker(null, fromStep, WaitReason.RouteExpired)));
 
-        // ---------- 指令台账：同真库，一台车只能有一条在用的 ----------
+        // ---------- 指令台账：同真库，一台车只能有一条在用的，同一条路线的序号不能重复 ----------
         public readonly Dictionary<long, DeviceTask> Rows = [];
         public Func<DeviceTask, bool>? Late, Fails;   // Late = 报了超时，其实写进去了；Fails = 没写进
         public int Clashes;
@@ -628,6 +682,7 @@ static class ExecutorRuleTests
             {
                 if (Fails?.Invoke(t) == true) return Task.FromException(new TimeoutException("测试：写库超时"));
                 if (t.IsActive && Rows.Values.Any(x => x.RmsId == t.RmsId && x.IsActive && x.TaskId != t.TaskId)) { Clashes++; return Task.FromException(new InvalidOperationException("测试：一台车只能有一条在用的指令")); }
+                if (Rows.Values.Any(x => x.RouteId == t.RouteId && x.Seq == t.Seq && x.TaskId != t.TaskId)) { Clashes++; return Task.FromException(new InvalidOperationException("测试：同一条路线的序号重复")); }
                 Rows[t.TaskId] = t;
                 return Late?.Invoke(t) == true ? Task.FromException(new TimeoutException("测试：写库超时")) : Task.CompletedTask;
             }

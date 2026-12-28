@@ -138,7 +138,7 @@ namespace Kean.Infrastructure.Repository
         {
             foreach (int id in ids)
             {
-                var task = await database.From<T_DEVICE_TASK>().Where(t => t.TASK_ID == id && t.TASK_GROUP > 0).Single();
+                var task = await database.From<T_DEVICE_TASK>().Lock(Lock.Ulock).Where(t => t.TASK_ID == id && t.TASK_GROUP > 0).Single();
                 if (task == null) continue;
                 string jobId = null;
                 if (task.TASK_NUMBER > 0 && task.TASK_TYPE == nameof(InstructionType.LanewayVirtual))

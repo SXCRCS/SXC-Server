@@ -47,23 +47,24 @@ namespace Kean.Domain.Device.CommandHandlers
                 }
                 // 广播数据
                 var driver = Factory.CreateDriverInstance(device.Driver, serviceProvider);
-                var data = response != null ? await driver.DecodeInput(device, response as byte[]) :
-                    new Data
-                    {
-                        Raw = device.Data,
-                        Loaded = device.Loaded,
-                        State = DeviceState.Offline,
-                        Error = device.Error,
-                        Instruction = device.Instruction
-                    };
+                var data = response != null ? await driver.DecodeInput(device, response as byte[]) : Data.Offline(device);
+                if (data == null)
+                {
+                    await commandBus.Notify(nameof(Exception), ErrorEnum.数据读取失败, $"报文长度不对，只有 {(response as byte[]).Length} 字节",
+                        cancellationToken: cancellationToken);
+                    return;
+                }
                 data.Add("enabled", device.Enabled);
                 await socketConnection.Broadcast(command.Device, data);
                 // 接收数据
-                await commandBus.Execute(new AutoReceiveCommand
+                var receive = new AutoReceiveCommand
                 {
                     Device = command.Device,
                     Data = response as byte[]
-                }, cancellationToken);
+                };
+                await commandBus.Execute(receive, cancellationToken);
+                Output(nameof(command.Acknowledgment), receive.Acknowledgment);
+                Output(nameof(command.DeviceConnection), connection);
             }
             else
             {

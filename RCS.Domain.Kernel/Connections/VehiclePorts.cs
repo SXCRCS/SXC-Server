@@ -19,7 +19,8 @@ public interface IVehicleCommandPort {
     // ②′：作废该车全部路线、许可与推送并停车（人工登记位置前）。与 CancelRouteAsync（停在许可末端、回报停稳步）语义不同。
     // 车型声明 AsyncInvalidateAck：返回只代表已发出，结果以 IVehicleEventPort.CommandsInvalidated（同一 requestId）为准；
     // 未声明：返回即确认已作废、抛异常即未确认。默认实现 = 立即取消（兼容旧适配层，适用于作废在本地完成的适配层）
-    Task InvalidateCommandsAsync(int rmsId, string requestId, CancellationToken ct = default) => CancelRouteAsync(rmsId, CancelMode.Immediate, ct);
+    // offlineByHand = 车不在线、是人登记的位置：车给不了确认，由人担保它不会再动，直接作废
+    Task InvalidateCommandsAsync(int rmsId, string requestId, bool offlineByHand, CancellationToken ct = default) => CancelRouteAsync(rmsId, CancelMode.Immediate, ct);
 }
 
 /// <summary>

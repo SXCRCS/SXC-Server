@@ -135,20 +135,15 @@ namespace Kean.Domain.Device.Drivers
          * 实现 Kean.Domain.Device.Drivers.IDriver.SendingInstruction 方法
          * AutoSendCommandHandler 已经检查过车本身启用、未被别的任务预约、状态空闲，这里只补穿梭车特有的条件：
          *   取货：车不在联机停车、车上无货；取货站台、送货站台存在且启用
-         *   送货：车不在联机停车；送货站台存在且启用
+         *   送货：车不在联机停车、车上有货；送货站台存在且启用
          *   避让指令的作废也在这里做
          * 站台有货/空闲/逻辑有货由发送检测统一查（Checks/SendCheckRules），这条检测在驱动条件之前执行。
          * 条件不满足抛 SendingInstructionException，消息会进通知和 Device.Unsent。
          */
-        public virtual async Task<bool> SendingInstruction(Instruction[] instructions, int index)
+        public virtual async Task<bool> SendingInstruction(Models.Device device, Instruction[] instructions, int index)
         {
             var instruction = instructions.FirstOrDefault(i => i.Index == index);
             if (instruction == null)
-            {
-                return true;
-            }
-            var self = await Repository.GetDevice(instruction.OriginalDevice);
-            if (self == null)
             {
                 return true;
             }
@@ -174,19 +169,19 @@ namespace Kean.Domain.Device.Drivers
             }
             if (!uint.TryParse(instruction.DestinationDevice, out _))
             {
-                throw new SendingInstructionException($"穿梭车{self.Id}指令目标【{instruction.DestinationDevice}】不是设备号，无法下发");
+                throw new SendingInstructionException($"穿梭车{device.Id}指令目标【{instruction.DestinationDevice}】不是设备号，无法下发");
             }
-            if (self.Data?.Value<bool?>("onlineStop") == true)
+            if (device.Data?.Value<bool?>("onlineStop") == true)
             {
-                throw new SendingInstructionException($"穿梭车{self.Id}处于联机停车状态");
+                throw new SendingInstructionException($"穿梭车{device.Id}处于联机停车状态");
             }
             // 站台有货 / 空闲 / 逻辑有货等条件由发送检测统一处理（Checks/SendCheckRules，路由边可用 ROUTE_CHECK 改），这里只查车自己和站台是否启用
             switch (instruction.Type)
             {
                 case InstructionType.RgvPickup:
-                    if (self.Loaded > 0)
+                    if (device.Loaded > 0)
                     {
-                        throw new SendingInstructionException($"穿梭车{self.Id}车上有货，不能取货");
+                        throw new SendingInstructionException($"穿梭车{device.Id}车上有货，不能取货");
                     }
                     await CheckEnabled(instruction.DestinationDevice, "取货");
                     var send = Checks.SendCheckRules.NextSend(instruction, instructions);
@@ -196,6 +191,10 @@ namespace Kean.Domain.Device.Drivers
                     }
                     break;
                 case InstructionType.RgvSend:
+                    if (device.Loaded <= 0)
+                    {
+                        throw new SendingInstructionException($"穿梭车{device.Id}车上没有货，不能送货");
+                    }
                     await CheckEnabled(instruction.DestinationDevice, "送货");
                     break;
             }

@@ -11,19 +11,19 @@ namespace Kean.Domain.Device.CommandHandlers
     /// </summary>
     internal static class KernelManualRoute
     {
-        /// <summary>旧界面入口没有操作员信息，统一记为该值（写入 wcs_user_op）</summary>
-        public const string Operator = "legacy-ui";
+        /// <summary>写进内核人工操作记录（wcs_user_op）的操作人：登录账号，没有的（不是从页面来的）记这个固定值</summary>
+        public static string OperatorOf(string account) => account ?? "legacy-ui";
 
         /// <summary>转调内核人工命令，返回内核给出的说明；未执行时经命令总线把原因通知前端</summary>
-        public static async Task<string> ExecuteOrNotify(IKernelManualPort port, ICommandBus bus, string action, int? vehicle, string cell,
-            string reason, string property, object attempted, CancellationToken cancellationToken)
+        public static async Task<(bool Done, string Message)> ExecuteOrNotify(IKernelManualPort port, ICommandBus bus, string action, int? vehicle, string cell,
+            string reason, string account, string property, object attempted, CancellationToken cancellationToken)
         {
-            var (done, message) = await port.Execute(action, vehicle, cell, reason, Operator);
+            var (done, message) = await port.Execute(action, vehicle, cell, reason, OperatorOf(account));
             if (!done)
             {
                 await bus.Notify(property, ErrorEnum.内核人工命令未执行, $"{attempted}：{message}", cancellationToken: cancellationToken);
             }
-            return message;
+            return (done, message);
         }
 
         /// <summary>内核管理的车不支持该旧人工操作</summary>

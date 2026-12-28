@@ -116,9 +116,14 @@ public sealed partial class DispatchCoordinator
         if (!IsDirty || had is not null) foreach (int r in _cannotYield.Keys.Where(r => want.GetValueOrDefault(r) is null or OnTrack).ToList()) _cannotYield.Remove(r);   // 不挡着了
         foreach (var k in _yielded.Keys.Where(k => k.Why != OnTrack && !Waiting(k.Why.Split(' ')[0])).ToList()) _yielded.Remove(k);
         int CellOf(int r) => ks.Vehicles.First(v => v.RmsId == r).LastConfirmed.CellIdx;
-        // 出发过、已经离开那一格的，不重复叫（又停到轨道上的除外）；出发了却还停在那一格的（路上出错、被撤回）再叫。没让成的、出发了又被堵死放回的，场上变了再叫
+        // 出发了却还停在那一格的（路上出错、被撤回）、又停到轨道上的，再叫。没让成的、出发了又被堵死放回的，场上变了再叫；
+        // 出发了、停在别的格又挡着同一单的（走到一半停下），也算没让成
         foreach (var (r, why) in want.ToList())
-            if (_yielded.TryGetValue((r, why), out var at) && (at.Gone && at.Cell != CellOf(r) ? why != OnTrack : (!at.Gone || JammedIdle(r)) && at.Scene == LayerScene(ks, r))) want.Remove(r);
+            if (_yielded.TryGetValue((r, why), out var at))
+            {
+                if (at.Gone && at.Cell != CellOf(r) && why != OnTrack) _yielded[(r, why)] = at = (CellOf(r), LayerScene(ks, r), false);
+                if ((!at.Gone || JammedIdle(r)) && at.Scene == LayerScene(ks, r)) want.Remove(r);
+            }
         if (want.Count == 0) return;
 
         var snap = await BuildAsync().ConfigureAwait(false);
@@ -129,9 +134,10 @@ public sealed partial class DispatchCoordinator
             if (!CanMoveAside(v)) { NoteCannotYield(v, why, TaskWait.LowPower, now); return; }
             // 低电量又挡路：先去充电；充电评估说现在没有桩，才短距离挪开
             if (_cfg.Charging.Enabled && _builder.SocOf(r) < _cfg.Charging.ProtectSoc && !_charging.RecentlyUnreachable(r, now)) return;
-            // 停在通道里的要让出整条通道
+            // 停在通道里的要让出整条通道；让过一次还挡着的，这一单的两条通道都不停，免得在两头来回让
             var (cell, scene) = (CellOf(r), LayerScene(ks, r));
-            await MoveAsideAsync(v, why, leaving.Contains(r) ? null : LaneCells(v.Pose.CellIdx).Concat(jammed[r].SelectMany(x => x.Area)).ToHashSet(), now, gone => _yielded[(r, why)] = (cell, scene, gone)).ConfigureAwait(false);
+            var both = _yielded.ContainsKey((r, why)) && _store.Get(why.Split(' ')[0]) is { } job ? LaneCells(job.Pickup.CellIdx).Concat(LaneCells(job.Dropoff.CellIdx)) : [];
+            await MoveAsideAsync(v, why, leaving.Contains(r) ? null : LaneCells(v.Pose.CellIdx).Concat(both).Concat(jammed[r].SelectMany(x => x.Area)).ToHashSet(), now, gone => _yielded[(r, why)] = (cell, scene, gone)).ConfigureAwait(false);
         }).ConfigureAwait(false);
     }
 
@@ -234,6 +240,7 @@ public sealed partial class DispatchCoordinator
         if (IsDirty && !roundRan) return;
         var nowUtc = _nowUtc();
         if (nowUtc < _layerNextEvalUtc) return;
+        if (_starting.Values.Any(_later.Busy)) return;   // 有车正在建移位、充电作业，还看不出它要去哪层：等它建好再算，不然会超每层上限、把保留层调空
         _layerNextEvalUtc = nowUtc.AddSeconds(Math.Max(1, _cfg.Layer.EvalPeriodSeconds));
         if (!_recovered) return;   // 重启对账完成前不派
         var snap = await BuildAsync().ConfigureAwait(false);

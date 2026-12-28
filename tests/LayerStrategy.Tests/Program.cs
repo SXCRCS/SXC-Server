@@ -31,6 +31,7 @@ if (args is ["charging"]) { foreach (var run in KernelTests.ChargingCases(Check)
 if (args is ["jam"]) { foreach (var run in EvasionTests.JamCases(Check)) try { await run(); } catch (InvalidOperationException ex) { Console.WriteLine(ex.Message); } return; }   // 只跑“堵车时库出错、断线、没有路”这一组
 if (args is ["isolate"]) { foreach (var run in EvasionTests.IsolationCases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 异常冲出来了：" + ex.Message); } return; }   // 只跑“一台车、一张单出错不带累别的”这一组
 if (args is ["scan"]) { foreach (var run in EvasionTests.ScanCases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 异常冲出来了：" + ex); } return; }   // 只跑“漏扫、误读、短暂离线”这一组
+if (args is ["round5"]) { foreach (var run in EvasionTests.Round5Cases(Check).Concat(KernelTests.Round5Cases(Check))) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 " + ex); } return; }   // 只跑第五轮第 5 轮这一组
 if (args is ["evasion"]) { await EvasionTests.RunAsync(Check); return; }   // 只跑避让这一组
 if (args is ["reserve"]) { foreach (var run in KernelTests.ReserveCases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 异常冲出来了：" + ex); } return; }   // 只跑保留层和充电这一组
 // 卡住测试：random 起始种子 结束种子 每层几台车 拍数 载货比例，数有几组卡住
@@ -292,5 +293,6 @@ await StandoffTests.RunAsync(Check);
 await EvasionTests.RunAsync(Check);
 await EvasionTests.PortAsync(Check);
 await RuntimeRuleTests.RunAsync(Check);
+foreach (var run in EvasionTests.Round5Cases(Check).Concat(KernelTests.Round5Cases(Check))) await run();
 Simulation.Run(Check, args.Contains("sim"));
 Console.WriteLine("换层策略检查通过。");

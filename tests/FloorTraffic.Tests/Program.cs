@@ -41,6 +41,10 @@ Check(Floor(clear).Blocks.Count == 0, "旧等待边、取消和几何交叉不�
 var multi = snap with { Vehicles = [blocked with { HoldBlocker = new(1005, 3, WaitReason.LaneDirection, [1005, 1011, 1005]) },
     moving, ahead with { HoldBlocker = null }], WaitEdges = [new(1009, 1005, 3, WaitReason.LaneDirection), new(1009, 1011, 3, WaitReason.LaneDirection)] };
 Check(Floor(multi).Blocks.Single().BlockerIds.SequenceEqual([1005, 1011]), "有多台车挡着时保留全部车号并去重");
+// 挡它的车隔着一格（通道里的保护格），或在层间线的别的格：停下来等的照样写是哪台车；还在走的只认压着那一格的
+var aside = moving with { LastConfirmed = At(184), ConfirmedStep = 1, OccupiedCells = [184] };
+Check(Floor(snap with { Vehicles = [blocked, aside] }).Blocks.SingleOrDefault() is { Kind: "Waiting", RmsId: 1009, BlockerIds: [1005], CellCode: "01-05-18" }, "挡路的车没压着那一格：停等的也显示是哪台车");
+Check(Floor(snap with { Vehicles = [blocked with { GrantedStep = 2 }, aside] }).Blocks.Count == 0, "还在走的：没压着那一格的不算");
 var isolated = snap with { Vehicles = [blocked with { HoldBlocker = new(null, 3, WaitReason.Quarantined) }] };
 Check(Floor(isolated).Blocks.Single() is { Reason: "Quarantined", BlockerIds.Count: 0 }, "禁入格无假想阻挡车");
 var parked = moving with { State = VehicleState.Idle, RouteId = null, OccupiedCells = [174] };

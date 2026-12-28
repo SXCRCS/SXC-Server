@@ -15,6 +15,7 @@ namespace Kean.Domain.Device.EventHandlers
     ///   清除：收到"下一节"设备的运行就清除上一节——
     ///     某设备带着一条任务指令的指令号上报运行，而它不是这条指令的执行设备（货已经被下一节接走）→ 清执行设备；
     ///     穿梭车开始执行取货 → 清取货站台。
+    ///     断线、重启漏掉了"运行"，直接收到"完成"的，这时补清一次；收到过"运行"的已经清过，不能再清：站台上可能已经放了下一托。
     ///   清除按设备号清掉该设备所有格子（原来只清查到的第一个格子）。
     /// </summary>
     [EventHandlerIndex(11)]
@@ -26,10 +27,8 @@ namespace Kean.Domain.Device.EventHandlers
     {
         public override async Task Handle(AutoReceiveSuccessEvent @event, CancellationToken cancellationToken)
         {
-            // 运行：刚进入运行、或运行中换了指令号时处理一次（原来每次上报都执行一次 SQL）；完成：只在状态变化时处理一次
-            var runningChanged = @event.State == DeviceState.Running
-                && (@event.Device.State != DeviceState.Running || @event.Device.Instruction != @event.Instruction);
-            if (!(runningChanged || (@event.State == DeviceState.Finished && @event.Device.State != DeviceState.Finished)))
+            // 运行、完成：状态或指令号变了才处理一次（原来每次上报都执行一次 SQL）
+            if (!(@event.Changed && @event.State is DeviceState.Running or DeviceState.Finished))
             {
                 return;
             }
@@ -55,9 +54,13 @@ namespace Kean.Domain.Device.EventHandlers
                     logger.LogInformation(1, "标记逻辑有货：穿梭车【{Device}】送货到【{Target}】完成，条码【{Barcode}】。",
                         @event.Device.Id, instruction.DestinationDevice, instruction.Barcode);
                 }
-                return;
+                // 当前位置就是这台设备 = 收到过它的"运行"（见 InstructionRuning），那时已经清过
+                if (instruction.currentLocation == @event.Device.Id)
+                {
+                    return;
+                }
             }
-            // 运行：找"货离开的那一节"
+            // 找"货离开的那一节"
             string from = null;
             if (instruction.Type == InstructionType.RgvPickup)
             {
@@ -69,8 +72,8 @@ namespace Kean.Domain.Device.EventHandlers
             }
             if (from != null && await cellCommonRepository.UpdateCellClearLogic(from, false))
             {
-                logger.LogInformation(1, "清除逻辑有货：下一节【{Device}】运行，清除【{From}】，条码【{Barcode}】。",
-                    @event.Device.Id, from, instruction.Barcode);
+                logger.LogInformation(1, "清除逻辑有货：下一节【{Device}】{State}，清除【{From}】，条码【{Barcode}】。",
+                    @event.Device.Id, @event.State == DeviceState.Running ? "运行" : "完成", from, instruction.Barcode);
             }
         }
     }

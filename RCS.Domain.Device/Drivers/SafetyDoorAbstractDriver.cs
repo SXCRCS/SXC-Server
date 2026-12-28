@@ -25,7 +25,7 @@ namespace Kean.Domain.Device.Drivers
         /*
          * 实现 Kean.Domain.Device.Drivers.IDriver.SendingInstruction 方法
          */
-        public virtual Task<bool> SendingInstruction(Instruction[] instructions, int index)
+        public virtual Task<bool> SendingInstruction(Models.Device device, Instruction[] instructions, int index)
         {
             throw new InvalidOperationException();
         }

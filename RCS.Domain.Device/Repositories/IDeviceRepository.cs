@@ -87,6 +87,12 @@ namespace Kean.Domain.Device.Repositories
         Task<IEnumerable<Route>> GetRoutes();
 
         /// <summary>
+        /// 获取全部路径，停用的也算
+        /// </summary>
+        /// <returns>路径信息</returns>
+        Task<IEnumerable<Route>> GetAllRoutes();
+
+        /// <summary>
         /// 获取设备路径
         /// </summary>
         /// <param name="device">设备</param>

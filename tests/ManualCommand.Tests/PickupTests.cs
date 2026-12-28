@@ -460,7 +460,7 @@ static partial class PickupTests
             g.Car.Hold = _ => true;
             await g.Gateway.DispatchRouteAsync(1, g.Way("A", (2, 3), (3, 3), (4, 3)));
             await g.UntilAsync(() => g.Car.Holding);
-            await g.Gateway.InvalidateCommandsAsync(1, "INV");
+            await g.Gateway.InvalidateCommandsAsync(1, "INV", false);
             await g.Gateway.DispatchRouteAsync(1, g.Way("B", (4, 3), (5, 3), (6, 3)));
             g.Car.Hold = null;
             await g.UntilAsync(() => g.Has("B Completed"));

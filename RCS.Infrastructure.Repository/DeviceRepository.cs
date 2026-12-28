@@ -4,9 +4,11 @@ using Kean.Domain.Device.Models;
 using Kean.Infrastructure.Database;
 using Kean.Infrastructure.Database.Repository.Default;
 using Kean.Infrastructure.Database.Repository.Default.Entities;
+using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -18,9 +20,35 @@ namespace Kean.Infrastructure.Repository
     /// </summary>
     public class DeviceRepository(
         IMapper mapper,     // 模型映射
-        IDefaultDb database // 默认数据库
+        IDefaultDb database, // 默认数据库
+        ILogger<DeviceRepository> logger
     ) : Domain.Device.Repositories.IDeviceRepository
     {
+        private static readonly ConcurrentDictionary<string, bool> _broken = new(); // 配坏了、已经记过日志的设备
+
+        /// <summary>
+        /// 逐台转换：一台配坏了（参数、实时数据不是合法 JSON 等）只跳过它，不连累别的设备；同一台只记一次日志
+        /// </summary>
+        private List<Device> ToDevices(IEnumerable<T_DEVICE_MAIN> rows)
+        {
+            var devices = new List<Device>();
+            foreach (var row in rows)
+            {
+                try
+                {
+                    devices.Add(mapper.Map<Device>(row));
+                }
+                catch (AutoMapperMappingException ex)
+                {
+                    if (_broken.TryAdd(row.DEVICE_ID, true))
+                    {
+                        logger.LogError(new EventId(1), ex, "设备【{Device}】的配置读不出来，跳过它：{Reason}（请核对 T_DEVICE_MAIN 这一行，改好后重启后端）。", row.DEVICE_ID, ex.GetBaseException().Message);
+                    }
+                }
+            }
+            return devices;
+        }
+
         /*
          * 输送线设备。四向车也在 T_DEVICE_MAIN，但由调度内核管理：这里一律排除，
          * 否则启停、路径、首次状态推送都会把车当成输送线设备处理
@@ -36,7 +64,7 @@ namespace Kean.Infrastructure.Repository
          */
         public async Task<IEnumerable<Device>> GetDevices()
         {
-            return mapper.Map<IEnumerable<Device>>(await Devices().Select());
+            return ToDevices(await Devices().Select());
         }
 
         /*
@@ -44,7 +72,7 @@ namespace Kean.Infrastructure.Repository
          */
         public async Task<IEnumerable<Device>> GetDevices(bool enabled)
         {
-            return mapper.Map<IEnumerable<Device>>(await Devices()
+            return ToDevices(await Devices()
                 .Where(d => d.DEVICE_FLAG == enabled)
                 .Select());
         }
@@ -55,7 +83,7 @@ namespace Kean.Infrastructure.Repository
         public async Task<IEnumerable<Device>> GetDevices(DeviceType type)
         {
             var deviceType = type.ToString();
-            return mapper.Map<IEnumerable<Device>>(await Devices()
+            return ToDevices(await Devices()
                 .Where(d => d.DEVICE_TYPE == deviceType)
                 .Select());
         }
@@ -66,7 +94,7 @@ namespace Kean.Infrastructure.Repository
         public async Task<IEnumerable<Device>> GetDevices(params DeviceState[] state)
         {
             var range = state.Select(s => s.ToString());
-            return mapper.Map<IEnumerable<Device>>(await Devices()
+            return ToDevices(await Devices()
                 .Where(d => range.Contains(d.DEVICE_STATUS))
                 .Select());
         }
@@ -199,6 +227,14 @@ namespace Kean.Infrastructure.Repository
             return mapper.Map<IEnumerable<Route>>(await database.From<T_DEVICE_ROUTE>()
                 .Where(r => r.ROUTE_FLAG == true)
                 .Select());
+        }
+
+        /*
+         * 实现 Kean.Domain.Device.Repositories.IDeviceRepository.GetAllRoutes 方法
+         */
+        public async Task<IEnumerable<Route>> GetAllRoutes()
+        {
+            return mapper.Map<IEnumerable<Route>>(await database.From<T_DEVICE_ROUTE>().Select());
         }
 
         /*

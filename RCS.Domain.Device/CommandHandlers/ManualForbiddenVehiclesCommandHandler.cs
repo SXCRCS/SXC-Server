@@ -45,7 +45,7 @@ namespace Kean.Domain.Device.CommandHandlers
                 if (kernelManual.IsActive)
                 {
                     await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, strValue == "1" ? "PauseDispatch" : "ResumeDispatch",
-                        null, null, "旧界面一键禁用 / 恢复", nameof(command.Forbidden), command.Forbidden, cancellationToken);
+                        null, null, "旧界面一键禁用 / 恢复", command.Operator, nameof(command.Forbidden), command.Forbidden, cancellationToken);
                 }
                 bool returnForbidden = command.Forbidden;
                 

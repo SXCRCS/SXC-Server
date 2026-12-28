@@ -243,7 +243,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// <response code="201">成功</response>
         /// <response code="409">用户已存在</response>
         /// <response code="422">请求内容错误</response>
-        [HttpPost]
+        [HttpPost, Menu(Menus.User)]
         [ProducesResponseType(201)]
         [ProducesResponseType(409)]
         [ProducesResponseType(422)]
@@ -267,7 +267,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// <response code="409">用户已存在</response>
         /// <response code="410">用户已删除</response>
         /// <response code="422">请求内容错误</response>
-        [HttpPut("{id}")]
+        [HttpPut("{id}"), Menu(Menus.User)]
         [ProducesResponseType(200)]
         [ProducesResponseType(409)]
         [ProducesResponseType(410)]
@@ -293,7 +293,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// </summary>
         /// <response code="200">成功</response>
         /// <response code="405">方法不支持</response>
-        [HttpPost("batch")]
+        [HttpPost("batch"), Menu(Menus.User)]
         [ProducesResponseType(200)]
         [ProducesResponseType(405)]
         [Log("批量操作用户信息", Data = ["batch"])]
@@ -313,7 +313,7 @@ namespace Kean.Presentation.Rest.Controllers
         /// <response code="204">成功</response>
         /// <response code="410">角色已删除</response>
         /// <response code="422">请求内容错误</response>
-        [HttpDelete("{id}/password")]
+        [HttpDelete("{id}/password"), Menu(Menus.User)]
         [ProducesResponseType(204)]
         [ProducesResponseType(410)]
         [ProducesResponseType(422)]

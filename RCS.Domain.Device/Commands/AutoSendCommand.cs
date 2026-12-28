@@ -19,6 +19,12 @@ namespace Kean.Domain.Device.Commands
         public AutoSendCommand Next { get; internal set; }
 
         /// <summary>
+        /// 已经写给下位机。这以后才出错的，库里撤销了，下位机上的撤不回来
+        /// </summary>
+        [Output]
+        public bool Written { get; internal set; }
+
+        /// <summary>
         /// 命令日志
         /// </summary>
         CommandLogger ICommand.Log() =>

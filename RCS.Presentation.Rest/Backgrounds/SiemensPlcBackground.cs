@@ -29,7 +29,10 @@ namespace Kean.Presentation.Rest.Backgrounds
          */
         public override async Task StopAsync(CancellationToken cancellationToken)
         {
-            await _finalizer?.Invoke().ContinueWith(t => t.Exception?.Handle(_ => true), cancellationToken);
+            if (_finalizer != null)   // 空的 = 启动时连接没建起来
+            {
+                await _finalizer.Invoke().ContinueWith(t => t.Exception?.Handle(_ => true), cancellationToken);
+            }
         }
     }
 }
