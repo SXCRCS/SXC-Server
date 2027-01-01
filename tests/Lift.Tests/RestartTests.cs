@@ -513,10 +513,8 @@ static class RestartTests
                 return bad ? Task.FromException(new TimeoutException("测试：写指令台账超时")) : Task.CompletedTask;
             }
         }
-        public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.RmsId == rmsId).ToList()); }
         public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.IsActive).ToList()); }
         public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.OrderByDescending(t => t.TaskId).Take(20).ToList()); }   // 只有一台车、一单一单做
-        public Task ClearAsync() { lock (_rows) _rows.Clear(); return Task.CompletedTask; }
     }
 
     private sealed class Codec : IVehicleCodec

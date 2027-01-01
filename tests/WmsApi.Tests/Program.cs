@@ -463,17 +463,19 @@ Check(ctx.Result is ContentResult { StatusCode: 500 } r500 && !r500.Content.Cont
 }
 
 // ---------- 调度台顶栏：库里的 run_state / paused 是启动时的旧值，接口要给内核实时状态 ----------
-async Task<(string, bool)> SiteRuntime(bool running, string runState, bool paused)
+async Task<(string, bool)> SiteRuntime(bool running, string runState, bool paused, int[] unreported = null)
 {
     var query = Fake<Kean.Application.Query.Interfaces.IKernelQueryService>((m, a) => m == "GetSiteRuntime"
         ? Task.FromResult(new Kean.Application.Query.ViewModels.KernelSiteRuntimeView { SiteId = "SXC", RunState = "Recovering", Paused = false }) : throw new NotSupportedException(m));
     var service = Fake<Kean.Application.Command.Interfaces.IKernelService>((m, a) => m == "Status"
-        ? Task.FromResult(new Kean.Domain.Kernel.KernelStatus(running ? "Active" : "Off", running, runState, running, 1, [], [], paused, [], [], null)) : throw new NotSupportedException(m));
+        ? Task.FromResult(new Kean.Domain.Kernel.KernelStatus(running ? "Active" : "Off", running, runState, running, 1, [], [], paused, [], [], null, unreported ?? [])) : throw new NotSupportedException(m));
     var view = (Kean.Application.Query.ViewModels.KernelSiteRuntimeView)((OkObjectResult)await new Kean.Presentation.Rest.Controllers.KernelController(service, query, null, null).GetSiteRuntime()).Value;
+    if (!view.Unreported.SequenceEqual(unreported ?? [])) throw new InvalidOperationException("没上报过位置的车没带给页面");
     return (view.RunState, view.Paused);
 }
 Check(await SiteRuntime(true, "Running", false) is ("Running", false), "恢复结束后显示 Running，不再停在 Recovering");
 Check(await SiteRuntime(true, "Running", true) is ("Running", true), "暂停派车后显示已暂停，页面能点恢复");
+Check(await SiteRuntime(true, "Running", false, [3, 5]) is ("Running", false), "没上报过位置的车带给页面，不影响场地状态和派车");
 Check(await SiteRuntime(false, null, false) is ("Stopped", false), "内核没运行时显示 Stopped");
 // ---------- 网页只读入口：前端切页取消时必须等 SQL 收尾再结束请求，否则连接带着未完成的查询回池，下一个请求会卡死 ----------
 {

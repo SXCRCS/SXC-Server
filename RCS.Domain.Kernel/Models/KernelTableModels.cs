@@ -704,7 +704,7 @@ namespace Kean.Domain.Kernel.Models
         public Guid? pause_op_id { get; set; }
 
         /// <summary>
-        /// 运行态 Recovering/Running/Paused
+        /// 运行态 Recovering/Running
         /// </summary>
         public string run_state { get; set; }
 

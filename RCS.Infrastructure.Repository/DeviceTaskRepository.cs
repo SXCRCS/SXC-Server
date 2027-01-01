@@ -73,16 +73,6 @@ namespace Kean.Infrastructure.Repository
                 .ConfigureAwait(false);
         }
 
-        public async Task<List<DeviceTaskModel>> GetByVehicleAsync(string siteId, int rmsId)
-        {
-            var rows = await database.From<device_task>()
-                .Where(t => t.site_id == siteId && t.rms_id == rmsId)
-                .OrderBy(t => t.task_id, Order.Ascending)
-                .Select()
-                .ConfigureAwait(false);
-            return mapper.Map<List<DeviceTaskModel>>(rows.AsUtc());
-        }
-
         public async Task<List<DeviceTaskModel>> GetActiveAsync(string siteId)
         {
             var rows = await database.From<device_task>()
@@ -119,14 +109,6 @@ namespace Kean.Infrastructure.Repository
                 .OrderByDescending(t => t.task_id)
                 .Take(limit)
                 .ToList();
-        }
-
-        public async Task ClearBySiteAsync(string siteId)
-        {
-            await database.From<device_task>()
-                .Where(t => t.site_id == siteId)
-                .Delete()
-                .ConfigureAwait(false);
         }
 
         /// <summary>

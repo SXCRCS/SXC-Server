@@ -43,7 +43,8 @@ internal sealed class PlanningView {
                         IReadOnlySet<int>? excludeSoftOf = null, int? footCell = null) {
         _now = now; _footCell = footCell;
         _startExempt = excludeSoftOf is { Count: > 0 } && footCell != null;   // 牺牲车（环内其他车被排除）才启用起点豁免
-        _forever.UnionWith(ledger.QuarantinedCells());
+        // 隔离只禁止开进去：出发就在隔离格里的车要能开出来
+        foreach (int c in ledger.QuarantinedCells()) if (c != footCell) _forever.Add(c);
         // 已停用设施的成员格当永久障碍；本车已压着的格除外（停用只禁止新进入，里面的车要能出来）
         var stopped = ledger.StoppedFacilityCells().ToList();
         if (stopped.Count > 0) {

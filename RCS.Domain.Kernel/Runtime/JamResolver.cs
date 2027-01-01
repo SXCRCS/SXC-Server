@@ -58,9 +58,9 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
 
     /// <summary>
     /// 停下来等的车：停在放行末端拿不到下一步；没有路线、在排队 / 让完等着回去；断线回来、剩下的路在排队重算。
-    /// 等站台的不算：站台好了自己会走，不换路、不放回。写库没写成、下发没结论的也不算：这时不重新判放行，记着的挡路车可能早就走了，不能去叫它让
+    /// 等站台的不算：站台好了自己会走，不换路、不放回。写库没写成、下发没结论的也不算：这时不重新判放行，记着的挡路车可能早就走了，不能去叫它让；和别的车占了同一格、停住的一样
     /// </summary>
-    private bool Waits(VehicleRuntime v) => v.IsHalted && !v.WaitsPort && v.Freeze is null || Queued(v) || Resuming(v);
+    private bool Waits(VehicleRuntime v) => v.IsHalted && !v.WaitsPort && v.Freeze is null && v.Overlap is null || Queued(v) || Resuming(v);
     /// <summary>断线回来：预约没了，放行的已经走完，剩下的路在排队重算</summary>
     private bool Resuming(VehicleRuntime v) => v.State == VehicleState.Working && v.Route is { } r && !_table.HasRoute(r.RouteId) && v.Pending is not null
         && !v.HasUnwalkedGrant && !v.HasUnwalkedResidual && !v.PlanningInFlight && !v.CancelRequested && RouteDispatcher.CommitBlockedReason(v) is null && !RequestTracker.IsManualRequired(v);
@@ -71,8 +71,8 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
     private bool Parked(VehicleRuntime v) => v.State == VehicleState.Idle && v.Route is null && v.Residual is null && !v.PlanningInFlight
         && RequestTracker.WaitingGoal(v) is null && (!_evasion.Busy(v) || _evasion.Traffic.Pinned?.Contains(v.RmsId) == true);
 
-    /// <summary>自己不会走开的车：故障、离线、有路不走、重启后等空闲、待人工、到了终点一直不报完成、停着没事、停在口外等站台</summary>
-    private bool Dead(VehicleRuntime v) => v.WaitsPort || v.IsFrozen || v.IsStalled || v.AwaitsIdle || RequestTracker.IsManualRequired(v)
+    /// <summary>自己不会走开的车：故障、离线、有路不走、重启后等空闲、待人工、到了终点一直不报完成、停着没事、停在口外等站台、和别的车占了同一格</summary>
+    private bool Dead(VehicleRuntime v) => v.WaitsPort || v.IsFrozen || v.IsStalled || v.AwaitsIdle || v.Overlap is not null || RequestTracker.IsManualRequired(v)
         || v.Route is { } r && v.FinishEvidenceRouteId == r.RouteId || Parked(v);
 
     /// <summary>有没有车刚停下来等（上次看过以后）</summary>
@@ -295,13 +295,13 @@ internal sealed class JamResolver(RuntimeContext ctx, GoodsState goods, PermitSe
         return h.ToHashCode();
     }
 
-    /// <summary>这几台车所在层、要去的层场上的样子：每台车（写库没写成的叫不动）、货、任务占用、提升机归谁、哪些格隔离和哪些设施停用。没变就不用再算一遍</summary>
+    /// <summary>这几台车所在层、要去的层场上的样子：每台车（写库没写成的、和别的车占了同一格的叫不动）、货、任务占用、提升机归谁、哪些格隔离和哪些设施停用。没变就不用再算一遍</summary>
     private int Site(IReadOnlyList<VehicleRuntime> group)
     {
         // 要去别的层的，那一层的车动了也算
         var layers = group.SelectMany(v => new[] { v.LastConfirmed.CellIdx, EvasionService.GoalOf(v) ?? v.LastConfirmed.CellIdx }).Select(_map.LayerOf).ToHashSet();
         var h = new HashCode();
-        foreach (var u in _vehicles.Values.Where(u => layers.Contains(u.LastConfirmed.Layer))) h.Add((u.RmsId, u.LastConfirmed.CellIdx, EvasionService.GoalOf(u) ?? -1, u.State, u.Load, u.Freeze, _evasion.Busy(u)));
+        foreach (var u in _vehicles.Values.Where(u => layers.Contains(u.LastConfirmed.Layer))) h.Add((u.RmsId, u.LastConfirmed.CellIdx, EvasionService.GoalOf(u) ?? -1, u.State, u.Load, u.Freeze, u.Overlap, _evasion.Busy(u)));
         foreach (var u in _vehicles.Values) foreach (var l in _ledger.OwnedBy(u.RmsId)) if (l.Resource.Kind == ResourceKind.Lift) h.Add((u.RmsId, l.Resource.Id));
         foreach (var r in _ledger.All.Where(l => l.Status == LeaseStatus.Quarantined).Select(l => l.Resource).OrderBy(r => (r.Kind, r.Id, r.CellIdx))) h.Add(r);   // 解除隔离、恢复设施后要重新找办法
         h.Add((_goods.Version, _evasion.Traffic));

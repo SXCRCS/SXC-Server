@@ -81,6 +81,7 @@ static class StartupTests
         await LedgerCellAsync(check);
         await NewMapAsync(check);
         await LoopAsync(check);
+        await UnreportedAsync(check);
     }
 
     /// <summary>停机前已经记过一次“查不到请求”的作业：重启后重新数，不会第一拍就收尾</summary>
@@ -163,6 +164,30 @@ static class StartupTests
         check(moved.Error is null && clear >= 0 && clear < load && old.Vehicles.IsEmpty, $"格号变了：先清旧记录再读库，旧位置不恢复（{moved.Error}）");
     }
 
+    /// <summary>配置了但从没上报过位置的车：状态里列出来，页面提示用</summary>
+    private static async Task UnreportedAsync(Action<bool, string> check)
+    {
+        static async Task<string> Names(KernelHost host) => string.Join("、", (await KernelStatus.OfAsync(host)).Unreported);
+        var (rt, io) = await RuntimeAsync(new Db(), MapOf(1), 0);   // 1 号车已登记
+        await using var _ = rt;
+        var link = new VehicleLinkSession { Link = Fake.Of<IVehicleLink>((_, _) => null), DeviceNos = new Dictionary<int, int> { [5] = 5, [1] = 1, [3] = 3 }, OpenAsync = () => Task.CompletedTask, CloseAsync = () => Task.CompletedTask };
+        var map = MapOf(1);
+        var pub = new SitePublication(1, 1, map, new CellCodeIndex(map.Cells.Select(c => ($"01-{c.X:00}-{c.Y:00}", c.CellIdx))), false, []);
+        var host = new KernelHost();
+        string off = await Names(host);
+        host.Attach((KernelSession)typeof(KernelSession).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Single()
+            .Invoke([KernelMode.Active, pub, rt, null, link, new SystemClock(), new MemoryStream(), null]));
+        string first = await Names(host);
+        check(off == "" && first == "3、5", $"配置了但没上报过位置的车列出来，登记过的不列；内核没启动时为空（{first}；没启动：{(off == "" ? "空" : off)}）");
+        await rt.RegisterVehicleAsync(3, "m", new Pose(1, 2, TravelAxis.Main));
+        io.Report(3, 2);
+        string then = await Names(host);
+        io.GoOffline(3);
+        bool lost = (await rt.QueryAsync()).Vehicles.Single(v => v.RmsId == 3).State == VehicleState.Offline;
+        string after = await Names(host);
+        check(then == "5" && lost && after == "5", $"上报登记后就不列了，以后断线也不再列：它的格一直占着（上报后 {then}，断线后 {after}）");
+    }
+
     /// <summary>处理一条消息时连收尾、告警都抛错：这条照样有回音，循环不停，后面的消息照常处理</summary>
     private static async Task LoopAsync(Action<bool, string> check)
     {
@@ -206,7 +231,7 @@ static class StartupTests
             nameof(IKernelJobRepository.GetChargeEndsAsync) => new List<ChargeEnd>(),
             _ => null,
         });
-        var taskRepo = Fake.Of<IDeviceTaskRepository>((name, _) => name is nameof(IDeviceTaskRepository.GetActiveAsync) or nameof(IDeviceTaskRepository.GetByVehicleAsync) ? new List<DeviceTaskModel>() : null);
+        var taskRepo = Fake.Of<IDeviceTaskRepository>((name, _) => name == nameof(IDeviceTaskRepository.GetActiveAsync) ? new List<DeviceTaskModel>() : null);
         var store = new PersistentKernelStore(new WorkUnit<IKernelRuntimeRepository>(db.Repo), options);
         var stores = new KernelSessionStores(store, new PersistentDeviceTaskStore(new WorkUnit<IKernelRuntimeRepository, IDeviceTaskRepository>(db.Repo, taskRepo), store, options),
             new PersistentJobStore(new WorkUnit<IKernelJobRepository>(jobRepo), options));

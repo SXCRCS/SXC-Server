@@ -205,7 +205,8 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             new VehicleGatewayOptions { TimerMs = 3, MailboxWarnDepth = 0, AckTimeoutMs = 10000, OfflineMs = 10000 }, lift: binding, log: GatewayLog, warn: s => { GatewayLog("!" + s); Log("网关 " + s); });
         var db = new InMemoryKernelStore();
         var outgoing = new Outgoing(db, t => { if (!_fleet.Violations.Contains(t)) _fleet.Bad(t); });
-        var rt = new SiteRuntime(_map, [model], outgoing.Wrap(gateway), gateway, _clock, FlakyPort<IKernelStore>.Of(db, _kfail, _hang, seed + 2));
+        var plans = new PlanWatch(_clock, extra.TryGetValue("cross", out var cr) ? double.Parse(cr!) : 0, seed);
+        var rt = new SiteRuntime(_map, [model], outgoing.Wrap(gateway), gateway, _clock, FlakyPort<IKernelStore>.Of(db, _kfail, _hang, seed + 2), inputRecorder: plans);
         gateway.AttachPermitPort(new Outgoing.Permitting(rt.PermitPort, outgoing));
         rt.PermitAvailable += p => outgoing.Permit(p.RmsId, p.RouteId, p.GrantedToStep);
         if (saved is not null) { saved.Bind(_map); saved.BindClock(rt.UtcOfTick, rt.TickOfUtc); }
@@ -243,7 +244,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         IJobStore jobs = _dbFail > 0 ? FlakyJobs.Of(store, _dbFail, seed) : store;
         var builder = new StrategySnapshotBuilder("S", rt, _map, () => cfg, jobs, telemetry, _fleet.Cars.Keys.Select(r => new VehicleProfile(r)),
             KernelSessionFactory.ChargersOf(_map, _codes), () => _clock.UtcNow);
-        var moves = new KernelMoveGateway(rt);
+        var moves = new KernelMoveGateway(plans.Wrap(rt));
         var policy = new Timed(new StrictOrderDispatchPolicy(cfg));
         var co = new DispatchCoordinator("S", cfg, _map, new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model }, jobs, moves, builder,
             policy, new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = id => _dbFail > 0 && Random.Shared.NextDouble() < _dbFail ? throw new TimeoutException("测试：指令记录读不出来") : tasks.LoadByJobAsync(id), CheckStations = _stationSeconds > 0, CodeOf = _codes.CodeOf };
@@ -260,6 +261,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         double maxRound = 0, sumRound = 0, maxTick = 0, sumTick = 0, maxBridge = 0;
         double maxCommit = 0, sumBuild = 0, maxBuild = 0; int builds = 0;
         long idleSteps = 0;
+        var pumps = new List<double>();
         var over = new HashSet<(int, int)>();
         var slow = new List<(double Ms, string Text)>();
         var blocked = new HashSet<string>();
@@ -287,7 +289,9 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             stations?.Watch(_fleet.Cars.Values, t => { if (!_fleet.Violations.Contains(t)) _fleet.Bad(t); });
             foreach (var p in _plcs) p.Step();
             foreach (var (id, st) in _fleet.Statuses()) gateway.PostStatus(id, st);
+            long tp = Stopwatch.GetTimestamp();
             if (s % 2 == 0) try { await rt.PumpAsync(); } catch (TimeoutException) when (_kfail > 0) { }
+            if (s % 2 == 0) pumps.Add(Stopwatch.GetElapsedTime(tp).TotalMilliseconds);
             var ks = await rt.QueryAsync();
             now = ks.NowTick;
             int fresh = ks.Alarms.Count;
@@ -391,6 +395,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         Console.WriteLine($"派车轮 {rounds} 次，平均 {sumRound / Math.Max(1, rounds):F0} ms，最长 {maxRound:F0} ms；执行器拍平均 {sumTick / Math.Max(1, s):F1} ms，最长 {maxTick:F0} ms；桥接拍最长 {maxBridge:F0} ms；{wall.Elapsed.TotalSeconds:F0} 秒跑完 {s / (double)StepsPerHour:F2} 小时");
         Console.WriteLine($"派车轮拆开：算 平均 {policy.Ms / Math.Max(1, policy.Calls):F1} ms；提交和收尾 平均 {(sumRound - policy.Ms) / Math.Max(1, rounds):F1} ms、最长 {maxCommit:F0} ms；派出 {policy.Given} 单，一轮最多 {policy.MostGiven} 单；取一次全场快照 平均 {sumBuild / Math.Max(1, builds):F2} ms、最长 {maxBuild:F1} ms（{builds} 次）");
         Console.WriteLine($"派车轮试算：一轮最多 {policy.MostTrials} 次，用完名额 {policy.Cut} 轮，用完名额时一张都没派出 {policy.CutEmpty} 轮");
+        Console.WriteLine($"算路：{PlanWatch.Text(plans.Plan)}；没跨拍的提交 {PlanWatch.Text(plans.Commit)}；跨了一拍、在内核循环里重算的 {PlanWatch.Text(plans.Again)}（其中排队 {plans.Queued}，被拒 {plans.Refused}）；内核每秒一拍 {PlanWatch.Text(pumps)}");
         Console.WriteLine($"任务备注写库 {_table.Remarks.Values.Sum()} 次：{string.Join("，", _table.Remarks.OrderByDescending(x => x.Value).Select(x => $"{x.Key} {x.Value}"))}");
         if (slow.Count > 0) Console.WriteLine($"派车轮超过 1 秒 {slow.Count} 次，最慢几次：" + string.Concat(slow.OrderByDescending(x => x.Ms).Take(5).Select(x => "\n  " + x.Text)));
         var oldest = _table.All().Where(r => r.Status == 0).OrderBy(r => r.CreateTime).Take(3).ToList();

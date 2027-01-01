@@ -958,6 +958,7 @@ public sealed class BusinessBridge
             ?? (step == 2 ? atStart ? null : $"车不在起点 {r.StartCell}"
             : onCar || atEnd ? null : $"货不在车上，车也不在终点 {r.EndCell}；请把货放回车上再重发，或确认解绑");
         if (refuse is not null) return Said(false, $"不能重发{head}：{refuse}");
+        _coordinator.CheckedByHand(jobId);
         // 取货时货已在车上、送货时货已放到终点 = 这一步人工做完了，接着往下走；否则重做这一步（已在终点的会立即到位，接着放货）
         if (!(step == 2 ? onCar : !onCar)) return DoneAsync(_coordinator.RedoStepAsync(jobId, _nowTick()), $"车 {rms} 重新开始{head}");
         string message = step == 2 ? "已确认取货完成，车去终点" : "已确认货放到终点，作业完成";

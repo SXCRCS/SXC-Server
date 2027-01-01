@@ -34,8 +34,7 @@ internal sealed class LiftZone(SiteMap map, SpotMap spots, ResourceCatalog catal
     public bool Behind(VehicleRuntime u, int step, VehicleRuntime v) =>
         u.Route is { } r && r.Needs.Any(n => n.Step <= step && n.Step > u.GrantedStep && n.Resource.Kind == ResourceKind.Lift && ledger.Holds(v.RmsId, n.Resource.Normalize()))
         || ComesOutBehind(u, v)
-        || step > u.GrantedStep && u.Route is { } x && Enumerable.Range(Math.Max(0, u.GrantedStep) + 1, x.LastStep - Math.Max(0, u.GrantedStep))
-            .Any(s => Entering(u, x.Poses[s].CellIdx) is int cabin && (ComingFrom(v, cabin) || s <= step && On(v, cabin)));
+        || step > u.GrantedStep && GoesInBehind(u, step, v);
 
     /// <summary>
     /// v 还在外面、想进 cell 这个提升机口，有没有车已经在轿厢里、要从这个口出来（用户 2026-12-23 定）：有就先不进，返回那台车。
@@ -61,8 +60,17 @@ internal sealed class LiftZone(SiteMap map, SpotMap spots, ResourceCatalog catal
     private bool ComingFrom(VehicleRuntime u, int cabin) => u.Route is { } r && InCabin(r.Poses[Math.Max(0, u.GrantedStep)].CellIdx) && ComesOut(u, cabin);
     private bool Line(int cell, int cabin) => cell != cabin && spots.LiftOfLine(cell) == cabin;   // 轿厢格自己也记在层间线里
 
-    /// <summary>要从 v 脚下这个提升机口出来的车。v 不走开它们到不了，v 算路时不用让它们的计划；从口外迎面过来的不算</summary>
-    public HashSet<int> OutBehind(VehicleRuntime v) => vehicles.Values.Where(u => u != v && ComesOutBehind(u, v)).Select(u => u.RmsId).ToHashSet();
+    /// <summary>
+    /// 要从 v 脚下这个提升机口出来的车，和后面要从外面开进 v 这条层间线的车。v 不走开它们到不了，v 算路时不用让它们的计划：
+    /// 让了就是互相等，两台都在层间线里时谁也不许动，解不开
+    /// </summary>
+    public HashSet<int> OutBehind(VehicleRuntime v) =>
+        vehicles.Values.Where(u => u != v && (ComesOutBehind(u, v) || GoesInBehind(u, int.MaxValue, v))).Select(u => u.RmsId).ToHashSet();
+
+    /// <summary>u 的路线后面要从外面进一个提升机口，得等 v 先出来：v 在轿厢里、要从这个口出来；或者 v 就在这条层间线上，而且 u 走到第 step 步之前就要进</summary>
+    private bool GoesInBehind(VehicleRuntime u, int step, VehicleRuntime v) =>
+        u.Route is { } r && Enumerable.Range(Math.Max(0, u.GrantedStep) + 1, r.LastStep - Math.Max(0, u.GrantedStep))
+            .Any(s => Entering(u, r.Poses[s].CellIdx) is int cabin && (ComingFrom(v, cabin) || s <= step && On(v, cabin)));
 
     private bool ComesOutBehind(VehicleRuntime u, VehicleRuntime v) => spots.LiftOfLine(v.LastConfirmed.CellIdx) is int cabin && ComesOut(u, cabin);
 

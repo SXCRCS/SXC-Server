@@ -427,7 +427,8 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         blockedUntil = a;
         if (!useProjection) return true;
         var k = Key(layer, cell);
-        if (_blocked.Contains(k)) { blockedUntil = Tick.Forever; return false; }
+        // 隔离、停用只禁止开进去：车已经停在里面的，试算它要能开出来（和内核一样）
+        if (_blocked.Contains(k) && _vehicles[selfRms].Pose.CellIdx != cell) { blockedUntil = Tick.Forever; return false; }
         bool free = true;
         if (_windows.TryGetValue(k, out var list))
         {

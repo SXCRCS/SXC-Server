@@ -113,8 +113,8 @@ public enum VehicleStateCause {
     OfflineTimeout,        // 定位中且不在线超过 → 转维护
 }
 
-// 场地运行状态：恢复中不签发许可；不变量被破坏时暂停
-public enum SiteRunState { Recovering, Running, Paused }
+// 场地运行状态：恢复中不签发许可
+public enum SiteRunState { Recovering, Running }
 
 // 车尾格计算方式：
 // AlwaysOn             = 默认：确认到达即算车尾格（Footprint − 本步格）
@@ -206,7 +206,7 @@ public enum AlarmKind {
     ReplanFailed,           // 重规划失败（绕不开）
     ReplanBudgetExhausted,  // 重规划预算耗尽 → 人工
     StaleEvent,             // 迟到的旧位置事件（计数）
-    InvariantViolated,      // 在线不变量被破坏 → 场地暂停
+    InvariantViolated,      // 在线不变量被破坏：两台车占了同一格，或内核里不该出现的情况
     ManualAction,           // 人工处置记录
     KernelRecovery,         // 重启重建：开始恢复、恢复超时转离线、恢复完成
     NoBlockerLinger,        // 无阻塞方滞留——在待重评估清单里、停在许可末端超过 PendingReevalTimeoutTicks 拍

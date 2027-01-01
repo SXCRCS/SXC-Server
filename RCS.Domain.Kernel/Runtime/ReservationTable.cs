@@ -5,14 +5,14 @@ namespace Kean.Domain.Kernel.Runtime;
 /// <summary>
 /// 一条软预约：某车某 Route 第 Step 步在某层某格的原计划窗口 [From, To)。
 /// 每条活跃窗口带所属作业定序键的同版副本（Key + KeyVersion），判据② 同窗比先后时直接读窗口里的键，
-/// 不回查车辆；水位 / 状态 / 路线身份仍要回查（见 SiteRuntime.YieldBlocker）。原窗口不随 Delay 改写，只按 RouteId 删除
+/// 不回查车辆；水位 / 状态 / 路线身份仍要回查（见 PermitService.YieldBlocker）。原窗口不随 Delay 改写，只按 RouteId 删除
 /// </summary>
 internal sealed record CellReservation(int RmsId, string RouteId, int Step, int CellIdx, int FromTick, int ToTick,
                                        OrderKey Key, long KeyVersion);
 
 /// <summary>
 /// 预约表——软预约的唯一存放处：内存、不落库、只按 RouteId 归属增删。
-/// 按格索引（格号跨层唯一）；这里只存原窗口、不判冲突——提交前的冲突复查由 SiteRuntime
+/// 按格索引（格号跨层唯一）；这里只存原窗口、不判冲突——提交前的冲突复查由 RouteDispatcher.CheckCommit
 /// 用"当前完整投影"（PlanningView：软预约 + 执行占用含车尾 + 收尾 / 冻结永久占用 + 残余 + 隔离）做，与规划同一口径，
 /// 通过后才 Commit 整条路线（全成或全败）。判据② 用原窗口比先后，三者共用半开区间运算 Tick.Overlaps，但不共用"重叠即拒绝"函数
 /// </summary>

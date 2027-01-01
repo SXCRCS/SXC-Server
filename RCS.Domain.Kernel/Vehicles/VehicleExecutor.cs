@@ -352,15 +352,14 @@ internal sealed partial class VehicleExecutor {
         return Task.CompletedTask;
     }
 
-    /// <summary>收到一帧原始字节（验收 / 模拟链路用）：解码后同 OnStatusAsync</summary>
+    /// <summary>收到一帧原始字节（生产从这里进，见网关 PostRawFrame）：解码后同 OnStatusAsync</summary>
     public Task OnFrameAsync(byte[] frame) {
         var s = _h.Codec.Decode(frame);
         return s == null ? Task.CompletedTask : OnStatusAsync(s);
     }
 
     /// <summary>
-    /// 收到一帧规范化状态：上线 / 遥测 / 故障 / 位置 / 停稳证据 / 任务回执判定，然后推进执行。
-    /// 生产上行由原程序 AutoReceiveTcpCommandHandler 经网关 PostStatus 投进本车邮箱
+    /// 收到一帧规范化状态：上线 / 遥测 / 故障 / 位置 / 停稳证据 / 任务回执判定，然后推进执行
     /// </summary>
     public async Task OnStatusAsync(VehicleStatus s) {
         var now = Now;

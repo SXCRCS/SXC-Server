@@ -687,10 +687,8 @@ static class ExecutorRuleTests
                 return Late?.Invoke(t) == true ? Task.FromException(new TimeoutException("测试：写库超时")) : Task.CompletedTask;
             }
         }
-        public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) => Task.FromResult(Active);
         public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() => Task.FromResult(Active);
         public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) => Task.FromResult(Active);
-        public Task ClearAsync() => Task.CompletedTask;
 
         // ---------- 提升机和换层台账：默认每一步都马上成 ----------
         public readonly List<string> Calls = [];

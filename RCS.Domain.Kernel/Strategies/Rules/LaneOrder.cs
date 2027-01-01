@@ -19,7 +19,7 @@ public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = n
         NoSpot = "endpoint.no_spot",         // 空闲车挡着起点或终点、想让但让不开：没有能停的地方
         NoPath = "endpoint.no_path",         //   … 有地方停，但开不过去
         LowPower = "endpoint.low_power",     //   … 电量太低，开不动
-        Vehicle = "vehicle.blocking",        // 自己走不了的车挡住了任务，或者等的那单在它手上；给人看时换成下面四种，写明为什么走不了
+        Vehicle = "vehicle.blocking",        // 自己走不了的车挡住了任务，或者等的那单在它手上；给人看时换成下面四种，写明为什么走不了。离线、停用也用来写做这一单的车自己
         CarFault = "vehicle.fault",          //   故障
         CarOffline = "vehicle.offline",      //   离线
         CarMaintenance = "vehicle.maintenance", // 停用（维护）
@@ -34,6 +34,7 @@ public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = n
         NoWay = "traffic.no_way",            // 没有车挡着，就是没有路：格被隔离、有货挡着，或提升机、充电位停用；只提示，不报警
         Stalled = "traffic.stalled",         // 车有路可走却没往前走；只提示，不报警
         Saving = "vehicle.saving",           // 车 RmsId 的数据一直没写进库（数据库慢或被锁住），写成前不给它放行；只提示
+        Overlap = "vehicle.overlap",         // 做这一单的车和车 RmsId 占了同一格 Cell，两台都先停住，分开后自动接着做；没有任务的写在车上
         LiftLeaving = "lift.leaving",        // 要取消，但车还在层间线或轿厢里，等它开出来再取消
         LiftBusy = "lift.group_open",        // 要乘的提升机还有没完成的换层任务组（可能是残留的），完成或删除那一组以后才能再换层；只提示，不报警
         NoRoute = "route.none",              // 地图上没有路到终点，等人改终点

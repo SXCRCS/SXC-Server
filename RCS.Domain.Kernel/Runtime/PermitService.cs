@@ -151,9 +151,9 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
         return null;
     }
 
-    /// <summary>此刻能不能给这台车新增许可：场地在运行、车在作业、路线正常执行、没有冻结。已获许可不撤销</summary>
+    /// <summary>此刻能不能给这台车新增许可：场地在运行、车在作业、路线正常执行、没有冻结、没和别的车占着同一格。已获许可不撤销</summary>
     private bool CanGrant(VehicleRuntime v) => _state.RunState == SiteRunState.Running && v.State == VehicleState.Working
-        && v.RouteRunning && !v.CancelRequested && v.Freeze == null && !v.GrantUnsaved && !v.AwaitsIdle && !v.PositionUnsure;
+        && v.RouteRunning && !v.CancelRequested && v.Freeze == null && !v.GrantUnsaved && !v.AwaitsIdle && !v.PositionUnsure && v.Overlap is null;
 
     /// <summary>
     /// B. 算评估区间：from 永远 = g+1（不信任 fromStep）；
@@ -181,7 +181,8 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
         if (PlannedWaitBlocker(v, r, s) is { } pw) return pw;
 
         // ① 物理：人工隔离格；他车占用（含离线 / 故障 / 维护车的冻结占用、残余占用、越界格）
-        if (_ledger.IsQuarantined(cell)) return new PermitBlocker(null, s, WaitReason.Quarantined);
+        // 隔离只禁止开进去：已经在这一格里的车可以原地换向、开出来
+        if (r.Poses[s - 1].CellIdx != cell && _ledger.IsQuarantined(cell)) return new PermitBlocker(null, s, WaitReason.Quarantined);
         // 路线按旧载货规划、执行中载货变了且没能重规划时，不把车放进载货禁入格；
         // 按无阻塞方的隔离格口径挂起（停下后 JamResolver 把该格当障碍换路，新规划按当前载货不会再经过它）
         if (_goods.LoadBlocksCell(v, cell)) return new PermitBlocker(null, s, WaitReason.Quarantined);
@@ -346,7 +347,7 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     }
 
     /// <summary>
-    /// 判据②：第 s 步所在格上，是否有计划更早、还没走到该格的作业车需要让行（严格顺序关闭时另要求原窗口未过期）。
+    /// 判据②：第 s 步所在格上，是否有计划更早、还没走到该格的作业车需要让行（原窗口过期了也照样让）。
     /// 分两步：① 取键——同窗比先后直接读窗口自带的定序键副本，不回查车辆；
     /// ② 判越过——回查他车状态、当前路线号与有效确认水位（旧残余窗口按活跃 RouteId 排除，不跳过该车的新活跃窗口）。
     /// 窗口副本与他车路线上的作业上下文不同版 → 冻结本步新增许可并告警，不退化为车号序。
@@ -420,7 +421,7 @@ internal sealed class PermitService(RuntimeContext ctx, VehicleFlags flags, Leas
     /// 规划在第 s-1 步安排了等待（通常是稀缺度低的格），而执行是"拿到许可就走"：不加保护的话，车会一路开到
     /// 冲突格正前方（多是路口、巷道口这类瓶颈）才被让行挡住，稀缺度权重就只影响了选路、没影响在哪等。
     /// 规则：还没到计划出发拍时，向前看到下一个计划等待点为止，任一格需要按判据②让行，就停在第 s-1 步；
-    /// 冲突提前消失（对方已过；严格顺序关闭时还包括原窗口过期）就提前走；到了计划出发拍不再保护，回到逐格判据。
+    /// 冲突提前消失（对方已过）就提前走；到了计划出发拍不再保护，回到逐格判据。
     /// </summary>
     public PermitBlocker? PlannedWaitBlocker(VehicleRuntime v, Route r, int s) {
         if (!IsPlannedWait(r, s - 1) || _ticks.Now >= r.Reservations[s].FromTick) return null;

@@ -13,6 +13,8 @@ namespace Kean.Application.Query.ViewModels
         public bool Paused { get; set; }
         public string PauseReason { get; set; }
         public string RunState { get; set; }
+        /// <summary>配置了但从没上报过位置的车，只在内核内存里，不落库</summary>
+        public IReadOnlyList<int> Unreported { get; set; } = [];
         public long BuildId { get; set; }
         public long ConfigVersion { get; set; }
         public long Version { get; set; }

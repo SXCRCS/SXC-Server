@@ -120,8 +120,7 @@ public sealed class TcpVehicleGateway : IVehicleCommandPort, IVehicleEventPort, 
     }
 
     /// <summary>
-    /// 上行入口（生产）：原程序 AutoReceiveTcpCommandHandler 用原驱动解码、规范化后投进该车邮箱，只入队就返回，不等处理（不拖住原连接的消费循环和心跳应答）；
-    /// 未登记的车、网关已关闭时静默丢弃
+    /// 上行入口（只有测试、仿真在用，生产走 PostRawFrame）：直接投一帧已经规范化的状态，只入队就返回；未登记的车、网关已关闭时静默丢弃
     /// </summary>
     public void PostStatus(int rmsId, VehicleStatus status) {
         if (_exec.TryGetValue(rmsId, out var e)) Post(rmsId, () => e.OnStatusAsync(status));

@@ -28,7 +28,7 @@ internal sealed class VehicleRuntime {
     public required IVehicleAdapter Model;
     public double TimingMultiplier = 1.0;
 
-    // 两维模型：生命周期 Life × 在线性 Online，两者正交分开存；只能经 SiteRuntime.Transit / SetOnline 写
+    // 两维模型：生命周期 Life × 在线性 Online，两者正交分开存；只能经 VehicleLifecycle.Transit / SetOnline 写
     // （private set 由迁移入口通过 ApplyLife / ApplyOnline 改，其它代码只读）
     public VehicleLife Life { get; private set; } = VehicleLife.Locating;
     public bool Online { get; private set; }
@@ -208,7 +208,7 @@ internal sealed class VehicleRuntime {
     // 最近一次"业务移动在原目标完成"的请求身份，供业务判移动段完成
     public string? LastCompletedRequestId;
     // 请求生命周期唯一出口：上次内核操作收尾时本车执行槽（路线 / 排队 / 续程）持有的请求号；
-    // 本次操作里写入点声明的结局提示（请求号 → 结局、路线号、说明；操作收尾即清）；墓碑 = 最近一个已结束请求的号与结局（不落库，同 LastCompletedRequestId）
+    // 本次操作里写入点声明的结局提示（请求号 → 结局、路线号、说明；操作收尾即清）；墓碑 = 最近一个已结束请求的号与结局（随车写库，重启读回来，同 LastCompletedRequestId）
     public HashSet<string> HeldRequests { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, (RequestOutcome Outcome, string? RouteId, string Detail)> EndHints { get; } = new(StringComparer.Ordinal);
     public string? LastEndedRequestId;
@@ -237,7 +237,7 @@ internal sealed class VehicleRuntime {
     public bool RouteRunning => RouteStateRules.IsRunning(RouteStatus, RouteState?.CancelMode);
 
     // 排队待重试的移动请求（规划失败按统一优先序重新排队）；同一车只保留最新一条。
-    // 带原作业上下文（完整定序键），经 SiteRuntime.SetPending 同步落库
+    // 带原作业上下文（完整定序键），经 RequestTracker.SetPending 同步落库
     public PendingRecord? Pending;
 
     // 临时退让的续程请求——单独一槽、优先于 Pending；
@@ -288,8 +288,11 @@ internal sealed class VehicleRuntime {
     public readonly List<(string RouteId, int GrantedAtReplace)> SupersededRoutes = new();
 
     // 占用无法按计划预计释放的车——冻结车、收尾中、已请求取消（停在许可末端后不再走），规划视图里一律按 [当前拍, Forever) 投影
-    // 停滞未动、重启后等空闲的车同样预计不了何时释放
-    public bool HoldsIndefinitely => IsFrozen || IsClosing || CancelRequested || IsStalled || AwaitsIdle;
+    // 停滞未动、重启后等空闲、和别的车占了同一格的车同样预计不了何时释放
+    public bool HoldsIndefinitely => IsFrozen || IsClosing || CancelRequested || IsStalled || AwaitsIdle || Overlap is not null;
+
+    /// <summary>和哪台车占了同一格、是哪一格（每拍查一次，见 LivenessMonitor.CheckInvariants）：分开以前不放行、不换路线、不派单</summary>
+    public (int RmsId, int Cell)? Overlap;
 
     /// <summary>重启前带着路线的车：执行器里已没有这条路线，不续跑、不重规划，等空闲证据后按实际位置登记、作业重新派；路线结束即自动失效</summary>
     public bool AwaitIdleAfterRestart;

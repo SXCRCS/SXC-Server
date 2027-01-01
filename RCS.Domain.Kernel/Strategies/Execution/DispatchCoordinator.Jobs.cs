@@ -344,6 +344,7 @@ public sealed partial class DispatchCoordinator
         string Why(string rid, RequestState st) => _gateway.DescribeRequest(rid) is { } d ? $"{st}：{d}" : st.ToString();
         // 取消中的作业，放回、作废的那次写库当时没写成：接着作废，不再派出去。已经结束的不留，任务号会再用
         foreach (var id in _cancelPending.Keys.Where(id => _store.Get(id) is not { } j || JobRules.IsFinished(j.Status)).ToList()) _cancelPending.Remove(id);
+        foreach (var id in _checkedAt.Keys.Where(id => _store.Get(id) is not { } j || JobRules.IsFinished(j.Status))) _checkedAt.TryRemove(id, out _);
         foreach (var id in _cancelPending.Keys.Where(id => _store.Get(id)?.Status == JobStatus.New && !Busy(id)).ToList())
             await GuardAsync(_store.Get(id)!, "作废取消的作业", () => FinishPendingCancelAsync(id, now)).ConfigureAwait(false);
         foreach (var j in active.Where(j => !Busy(j.JobId) && !_later.Busy(j.RequestId)))   // 还在写库的先跳过
@@ -465,13 +466,20 @@ public sealed partial class DispatchCoordinator
         if (await RestartSegmentAsync(j, now).ConfigureAwait(false) is null && !_refused.ContainsKey(j.JobId)) AddAlarm($"[{now}] {j.JobId} {why}；指令记录、位置、托板都对得上，车{v.RmsId} 自动接着送货");
     }
 
-    /// <summary>载货停着的车能不能下发下一条：上一条指令有完成记录、车停在它的终点、托板在上位（不看有货开关）。true = 能；false = 对不上，已转人工；null = 指令还在走，先等</summary>
+    // 人到现场核对过车和货、点了重发的作业 → 什么时候点的。只在内存，重启丢了就再转一次人工
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _checkedAt = new(StringComparer.Ordinal);
+
+    /// <summary>人核对过车和货了（重发、确认货已在车上）：这之前的指令不再要求有完成记录，也不核对停的位置，不然终点还要等的单会一直退回待人工</summary>
+    public void CheckedByHand(string jobId) => _checkedAt[jobId] = _nowUtc();
+
+    /// <summary>载货停着的车能不能下发下一条：上一条指令有完成记录、车停在它的终点（人核对过以后没再发过指令的，这两样不看，见 CheckedByHand）、托板在上位（不看有货开关）。true = 能；false = 对不上，已转人工；null = 指令还在走，先等</summary>
     private async Task<bool?> ReadyToMoveLoadedAsync(JobRecord j, VehicleView v, int now, string why)
     {
         var last = (await TasksAsync(j.JobId).ConfigureAwait(false)).FirstOrDefault(t => t.Kind != DeviceTaskKind.Wait && !t.NeverSent);
         if (last is { Status: DeviceTaskStatus.Sent or DeviceTaskStatus.Accepted }) return null;
-        string? bad = last is not { Status: DeviceTaskStatus.Completed } ? "上一条指令没有完成记录"
-            : last.ToCell != v.LastConfirmed.CellIdx ? "车不在上一条指令的终点"
+        bool seen = _checkedAt.TryGetValue(j.JobId, out var at) && !(last?.CreatedUtc > at);
+        string? bad = !seen && last is not { Status: DeviceTaskStatus.Completed } ? "上一条指令没有完成记录"
+            : !seen && last!.ToCell != v.LastConfirmed.CellIdx ? "车不在上一条指令的终点"
             : v.Carrying == false ? "车的托板不在上位"
             : null;
         if (bad is null) return true;

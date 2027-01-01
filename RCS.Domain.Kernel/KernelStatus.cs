@@ -22,7 +22,8 @@ namespace Kean.Domain.Kernel
 
     /// <summary>
     /// 内核状态（KernelController 的状态查询）：模式、是否在运行、场地运行状态、链路是否在监听（遗留：端口没绑上一眼可见）、地图版本、
-    /// 车辆、活动作业、派车是否暂停、孤儿车、最近告警、投影最近错误
+    /// 车辆、活动作业、派车是否暂停、孤儿车、最近告警、投影最近错误、
+    /// 配置了但从没上报过位置的车（内核不知道它停在哪，别的车会从它停的格开过去；登记过又断线的不算，它的格一直占着）
     /// </summary>
     public sealed record KernelStatus(
         string Mode,
@@ -35,13 +36,14 @@ namespace Kean.Domain.Kernel
         bool DispatchPaused,
         IReadOnlyList<int> Orphans,
         IReadOnlyList<string> RecentAlarms,
-        string? ProjectionError)
+        string? ProjectionError,
+        IReadOnlyList<int> Unreported)
     {
         /// <summary>从当前会话取一份状态（未运行返回只有模式的空状态）</summary>
         public static async Task<KernelStatus> OfAsync(KernelHost host)
         {
             var s = host.Session;
-            if (s == null) return new KernelStatus(KernelMode.Off.ToString(), false, null, false, 0, [], [], false, [], [], null);
+            if (s == null) return new KernelStatus(KernelMode.Off.ToString(), false, null, false, 0, [], [], false, [], [], null, []);
             var snap = await s.Runtime.QueryAsync().ConfigureAwait(false);
             var waits = s.Coordinator?.CarWaitsSnapshot();
             KernelVehicleWait? WaitOf(int rms) => waits?.GetValueOrDefault(rms) is { } w ? new KernelVehicleWait(w.Code, w.Cell is int c ? s.Publication.Codes.CodeOf(c) : null, w.RmsId) : null;
@@ -54,7 +56,7 @@ namespace Kean.Domain.Kernel
                 .Concat(snap.Alarms.TakeLast(20).Select(a => a.ToString() ?? "")).ToList();
             return new KernelStatus(s.Mode.ToString(), true, snap.RunState.ToString(), s.Link.IsListening?.Invoke() ?? true, s.Publication.BuildId,
                 vehicles, jobs, s.Coordinator?.DispatchPaused ?? false, s.Coordinator?.OrphanVehicles.OrderBy(x => x).ToList() ?? new List<int>(),
-                alarms, s.Projection?.LastError);
+                alarms, s.Projection?.LastError, s.Link.DeviceNos.Keys.Except(snap.Vehicles.Select(v => v.RmsId)).OrderBy(x => x).ToList());
         }
     }
 }

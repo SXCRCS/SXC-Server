@@ -6,7 +6,7 @@ namespace Kean.Domain.Kernel.Runtime;
 /// </summary>
 internal sealed class SiteState
 {
-    /// <summary>场地运行状态（Running / Recovering / Paused）</summary>
+    /// <summary>场地运行状态（Running / Recovering）</summary>
     public SiteRunState RunState = SiteRunState.Running;
 
     /// <summary>场地变化版本号：车推进、路线结束、状态迁移、人工处置时加一；排队的移动请求只在它变化后才重试（事件唤醒，不空转）</summary>

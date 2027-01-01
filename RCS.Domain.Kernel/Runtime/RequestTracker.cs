@@ -278,7 +278,7 @@ internal sealed class RequestTracker(RuntimeContext ctx)
     /// 其余 → 确定拒绝（同号重发回同一结论）。已结束的行不再改
     /// </summary>
     public void LedgerSettle(SubmitMoveRequest a, string? rid, MoveResult res) {
-        if (rid == null || a.DryRun) return;
+        if (rid == null) return;
         var r = _moves.GetValueOrDefault(rid) ?? NewRecord(a, rid);
         if (r.State == MoveRequestState.Ended) return;
         MoveRequestRecord n;
@@ -301,6 +301,11 @@ internal sealed class RequestTracker(RuntimeContext ctx)
         if (!_moves.TryGetValue(requestId, out var r)) return false;
         if (r.State == MoveRequestState.Admitted && !r.CancelRequested) Put(r with { CancelRequested = true, Reason = why });
         return true;
+    }
+
+    /// <summary>人工取消时这台车正在算路的请求：记撤销，算完作废</summary>
+    public void MarkCancelPlanning(int rmsId) {
+        foreach (var id in _planning) if (_moves.GetValueOrDefault(id)?.RmsId == rmsId) MarkCancel(id, "人工取消");
     }
 
     /// <summary>认领关闭：该认领下仍处于已准入的请求全部记撤销</summary>

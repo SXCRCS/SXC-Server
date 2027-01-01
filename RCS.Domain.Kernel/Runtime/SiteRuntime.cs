@@ -247,11 +247,11 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
     /// 校验不符或入口前提已变 → 丢弃草稿，在循环内从现状重走一遍（依据必然最新，最多一次）。
     /// 还没写进库的回 InProgress，马上返回；要等写库结果的再调 MoveSavedAsync
     /// </summary>
-    public async Task<MoveResult> SubmitMoveAsync(MoveAdmission admission, int rmsId, int goalCellIdx, int priority = 0, string? jobId = null, bool dryRun = false,
+    public async Task<MoveResult> SubmitMoveAsync(MoveAdmission admission, int rmsId, int goalCellIdx, int priority = 0, string? jobId = null,
                                                   DateTime? jobCreatedUtc = null, string? requestId = null, long? claimVersion = null) {
         ArgumentNullException.ThrowIfNull(admission);   // 来源必填，没有绕过准入的提交
         GuardWrite("SubmitMove");
-        return await SubmitAsync(new SubmitMoveRequest(rmsId, goalCellIdx, priority, jobId, dryRun, jobCreatedUtc, requestId, claimVersion, admission)).ConfigureAwait(false);
+        return await SubmitAsync(new SubmitMoveRequest(rmsId, goalCellIdx, priority, jobId, jobCreatedUtc, requestId, claimVersion, admission)).ConfigureAwait(false);
     }
 
     /// <summary>提交时还在写库的（InProgress），等写库有结果再看这个请求；没写成的原样返回，后台接着重写，按请求号再问</summary>
@@ -290,29 +290,27 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
     /// 第①段入口（循环线程，与登记同一条消息）：账本去重 → 首次准入校验 → 入口校验（SubmitBegin）→ 结论 / 规划在途记入账本
     /// </summary>
     private async Task<SubmitStage> SubmitEnterAsync(SubmitMoveRequest a) {
-        if (!a.DryRun) {
-            if (_requests.LedgerDedup(a, out var rec) is MoveResult known) return known;
-            _vehicles.TryGetValue(a.RmsId, out var v0);
-            if (rec != null) {
-                // 已准入、当前不在规划途中的同号重发（下发未知对账 / 重启后重发）：不重复准入校验——不因自身已造成的依据变化重新拒绝；
-                // 已撤销、且已不被任何槽位持有 → 按已取消结束、拒绝，不再重新执行；仍被持有 → 由 SubmitBegin 的同号幂等接住
-                bool held = v0 != null && RequestTracker.HeldRequestGoal(v0, rec.RequestId).Held;
-                if (!held && _requests.Revoked(rec.RequestId, null) is string why) {
-                    _requests.LedgerEnd(rec.RequestId, RequestOutcome.Cancelled, null, why);
-                    return MoveResult.Refuse(why, requestId: rec.RequestId);
-                }
-            } else if (v0 != null && !KernelKnows(v0, a.RequestId) && _requests.AdmissionReject(a, VehicleBasis.Of(ViewOf(v0))) is string reject) {
-                // 账本没有这行、但内核已认识该请求（槽位持有 / 已完成 / 墓碑，如账本行异步写丢失后重启）：同号去重先于准入，交给 SubmitBegin 的幂等
-                var rejected = MoveResult.Refuse(reject, requestId: a.RequestId);
-                _requests.LedgerSettle(a, a.RequestId, rejected);   // 确定拒绝入账本：同号重发回同一结论
-                return rejected;
+        if (_requests.LedgerDedup(a, out var rec) is MoveResult known) return known;
+        _vehicles.TryGetValue(a.RmsId, out var v0);
+        if (rec != null) {
+            // 已准入、当前不在规划途中的同号重发（下发未知对账 / 重启后重发）：不重复准入校验——不因自身已造成的依据变化重新拒绝；
+            // 已撤销、且已不被任何槽位持有 → 按已取消结束、拒绝，不再重新执行；仍被持有 → 由 SubmitBegin 的同号幂等接住
+            bool held = v0 != null && RequestTracker.HeldRequestGoal(v0, rec.RequestId).Held;
+            if (!held && _requests.Revoked(rec.RequestId, null) is string why) {
+                _requests.LedgerEnd(rec.RequestId, RequestOutcome.Cancelled, null, why);
+                return MoveResult.Refuse(why, requestId: rec.RequestId);
             }
+        } else if (v0 != null && !KernelKnows(v0, a.RequestId) && _requests.AdmissionReject(a, VehicleBasis.Of(ViewOf(v0))) is string reject) {
+            // 账本没有这行、但内核已认识该请求（槽位持有 / 已完成 / 墓碑，如账本行异步写丢失后重启）：同号去重先于准入，交给 SubmitBegin 的幂等
+            var rejected = MoveResult.Refuse(reject, requestId: a.RequestId);
+            _requests.LedgerSettle(a, a.RequestId, rejected);   // 确定拒绝入账本：同号重发回同一结论
+            return rejected;
         }
         var st = await SubmitBeginAsync(a, null).ConfigureAwait(false);
-        if (!a.DryRun && _vehicles.TryGetValue(a.RmsId, out var sv) && st.Final is null or { Accepted: true } or { Queued: true })
+        if (_vehicles.TryGetValue(a.RmsId, out var sv) && st.Final is null or { Accepted: true } or { Queued: true })
             sv!.ServiceClaim = a.Admission?.Service == true && a.JobId is string jobId && a.ClaimVersion is long cv ? (jobId, cv) : null;
         if (st.Final is MoveResult done) _requests.LedgerSettle(a, done.RequestId ?? a.RequestId, done);
-        else if (!a.DryRun && st.Draft!.ReqId is string rid) _requests.LedgerAdmit(st.Draft.Args, rid, planning: true);
+        else if (st.Draft!.ReqId is string rid) _requests.LedgerAdmit(st.Draft.Args, rid, planning: true);
         return st;
     }
 
@@ -331,11 +329,10 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
     /// <summary>第①段（循环线程）：入口校验与排队，末尾产出规划草稿。fixedJob = 重走时沿用原定序键</summary>
     private async Task<SubmitStage> SubmitBeginAsync(SubmitMoveRequest a, JobContext? fixedJob) {
         int rmsId = a.RmsId, goalCellIdx = a.GoalCellIdx;
-        bool dryRun = a.DryRun;
         string? requestId = a.RequestId;
         if (!_vehicles.TryGetValue(rmsId, out var v)) return MoveResult.Refuse("车辆未注册");
         // 同号重复提交幂等——不重新规划、不刷新提交时间；同号改目标拒绝（业务改段必须用新请求号）
-        if (requestId != null && !dryRun) {
+        if (requestId != null) {
             if (requestId == v.LastCompletedRequestId)
                 return new MoveResult(true, null, RouteFailReason.None, $"请求 {requestId} 已完成（重复提交，幂等）", RequestId: requestId, Outcome: CommitOutcome.Committed);
             // 墓碑：已结束（非完成）的请求同号再提交 → 确定拒绝、无副作用
@@ -351,32 +348,30 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         if (v.CancelRequested)
             return MoveResult.Refuse("正在取消当前路线");
         // 临时退让续程中，业务再次提交不覆盖也不撤销续程请求；要改派须先显式取消原作业（CancelRoute）
-        if (v.Continuation is { } cont && !dryRun)
+        if (v.Continuation is { } cont)
             return MoveResult.Refuse($"车{rmsId} 在临时退让续程中（原终点 Cell{cont.GoalCell}），不接受新提交；如需改派请先取消原作业");
         // 车在提升机口里不许让，接了会和别的车互相等死的目标就不接
         if (RingReject(v, goalCellIdx) is { } ring) return ring with { RequestId = requestId };
         // 请求身份在这里定下（业务没给就由内核从持久序列取号），之后排队 / 重规划 / 临时退让 / 续程 / 重启都沿用
         string? reqId = requestId;
-        if (!dryRun && reqId == null && (reqId = _requests.NewRequestId(v)) == null)
+        if (reqId == null && (reqId = _requests.NewRequestId(v)) == null)
             return MoveResult.Refuse("请求号还没从库里取到，本次先不受理，请稍后再试", outcome: CommitOutcome.InProgress);
         var job = fixedJob ?? new JobContext(a.JobId, new OrderKey(a.Priority, a.JobCreatedUtc ?? _clock.UtcNow, rmsId), RequestId: reqId, ClaimVersion: a.ClaimVersion, Loaded: a.Admission?.Segment >= 2);   // 重走时沿用原定序键
-        if (!dryRun && job.Loaded && v.Load != LoadState.Loaded) { v.Load = LoadState.Loaded; v.Generation++; _saves.Mark(v); }
+        if (job.Loaded && v.Load != LoadState.Loaded) { v.Load = LoadState.Loaded; v.Generation++; _saves.Mark(v); }
         // 场地恢复中不规划（软预约还没重建，别的车的计划不可见），请求排队，恢复完成后按统一优先序重试
-        if (_state.RunState == SiteRunState.Recovering) {
-            return dryRun ? MoveResult.Refuse("场地恢复中，暂不试算") : Queue("场地恢复中，已排队，恢复完成后自动重试");
-        }
+        if (_state.RunState == SiteRunState.Recovering) return Queue("场地恢复中，已排队，恢复完成后自动重试");
         // 新增许可冻结（下发结果未知 / 写库没写成）、收尾中（等停稳证据）、上一条还在写库或不能换路线时不能提交，请求排队，
         // 冻结解除 / 路线结束后（场地变化版本号加一）按统一优先序自动重试
         if (RouteDispatcher.CommitBlockedReason(v) is string blocked)
-            return dryRun ? MoveResult.Refuse(blocked) : Queue(blocked + "，已排队，解除后自动重试");
+            return Queue(blocked + "，已排队，解除后自动重试");
         if (!_dispatch.CanReplace(v))
-            return dryRun ? MoveResult.Refuse(CannotReplace) : Queue(CannotReplace + "，已排队，走完后自动重试");
-        // 构造规划依据（不可变快照）与路线号；非试算时该车进入"规划在途"——规划结果提交（或失败）之前不给它签发新许可，
+            return Queue(CannotReplace + "，已排队，走完后自动重试");
+        // 构造规划依据（不可变快照）与路线号；该车进入"规划在途"——规划结果提交（或失败）之前不给它签发新许可，
         // 其许可请求进待重评估（Defer 条件 1），第③段处理完即解除
         var basis = _dispatch.MakePlanBasis(v, null, null, goalCellIdx);
         if (_dispatch.NewRouteId(v) is not string routeId)
-            return dryRun ? MoveResult.Refuse(RouteDispatcher.NoIdYet) : Queue(RouteDispatcher.NoIdYet + "，已排队");   // 不能回拒绝：派车会当成走不了，把单放回
-        if (!dryRun) v.PlanningInFlightCount++;   // 规划在途计数加一（与 SubmitFinish 成对）
+            return Queue(RouteDispatcher.NoIdYet + "，已排队");   // 不能回拒绝：派车会当成走不了，把单放回
+        v.PlanningInFlightCount++;   // 规划在途计数加一（与 SubmitFinish 成对）
         return new SubmitStage(null, new SubmitDraft(a with { RequestId = reqId }, v, job, reqId, basis, routeId, v.Model, v.TimingMultiplier));
 
         MoveResult Queue(string why) {
@@ -414,12 +409,12 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
     /// </summary>
     private async Task<MoveResult> SubmitFinishAsync(SubmitDraft d, PlannedRoute planned, bool allowRetry) {
         var a = d.Args; var v = d.V;
-        if (!a.DryRun) v.PlanningInFlightCount = Math.Max(0, v.PlanningInFlightCount - 1);   // 规划在途计数减一，不会清掉同车另一次在途
+        v.PlanningInFlightCount = Math.Max(0, v.PlanningInFlightCount - 1);   // 规划在途计数减一，不会清掉同车另一次在途
         // 两段之间车被重置 / 重新注册（已不是同一个运行时对象）→ 规划结果作废
         if (!_vehicles.TryGetValue(a.RmsId, out var cur) || !ReferenceEquals(cur, v))
             return MoveResult.Refuse("车辆在规划期间已重置或重新注册，丢弃规划结果", requestId: d.ReqId);
         // 规划途中认领被关闭 / 请求被撤销：丢弃规划结果，请求按已取消结束
-        if (!a.DryRun && _requests.Revoked(d.ReqId, d.Job) is string revoked) {
+        if (_requests.Revoked(d.ReqId, d.Job) is string revoked) {
             if (v.Route != null) _permits.Reevaluate();   // 同下方防抖②：规划在途冻结的新增许可立即重评估
             if (d.ReqId != null) _requests.LedgerEnd(d.ReqId, RequestOutcome.Cancelled, null, revoked);
             return MoveResult.Refuse(revoked, requestId: d.ReqId);
@@ -430,10 +425,8 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         var route = planned.Route with { Job = d.Job };
         MoveResult res;
         // 算路这一会儿别的车可能刚接了目标：会互相等死的在这里再查一次
-        if (!a.DryRun && RingReject(v, a.GoalCellIdx) is { } ring) res = ring;
+        if (RingReject(v, a.GoalCellIdx) is { } ring) res = ring;
         else if (!route.Success) res = new MoveResult(false, null, route.FailReason, $"规划失败：{route.FailReason}");
-        else if (a.DryRun)
-            return new MoveResult(true, null, RouteFailReason.None, $"试算成功：{route.Poses.Count} 步 / {route.TotalDuration:F1}s（未提交）", RequestId: d.ReqId);
         else if (SubmitPreconditionBroken(v, a) is string broken) {
             if (allowRetry) return await SubmitSyncAsync(a, d.Job).ConfigureAwait(false);
             res = MoveResult.Refuse(broken);
@@ -448,7 +441,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         // 规划失败按排队：只排"条件会变化"的失败（终点暂时被占、搜索 / 时域截断、被冻结车或停着的车挡住）；
         // 可证不可达（NoPath）重试也没用，直接返回
         // 两次提交复查都没过（算路这一会儿别的车又动了）也是走不了，一样排队
-        if (!a.DryRun && !res.Accepted && (res.Outcome == CommitOutcome.ConflictNoSideEffect || res.FailReason is not (RouteFailReason.NoPath or RouteFailReason.None))) {
+        if (!res.Accepted && (res.Outcome == CommitOutcome.ConflictNoSideEffect || res.FailReason is not (RouteFailReason.NoPath or RouteFailReason.None))) {
             _requests.SetPending(v, _requests.NewPending(a.GoalCellIdx, d.Job, res.FailReason));
             return IfSaved(v, res with { Queued = true, Message = res.Message + "，已排队，条件变化后自动重试" });
         }
@@ -521,13 +514,7 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
             }
             case ManualCommand.ReleaseQuarantine rq: {
                 if (!_ledger.IsQuarantined(rq.CellIdx)) { res = ManualResult.No("该格没有隔离"); break; }
-                // 解除前校验该格不在任何车的占用内
-                var holder = _vehicles.Values.FirstOrDefault(v => v.OccupiedCells().Contains(rq.CellIdx));
-                if (holder != null) {
-                    Raise(AlarmLevel.Warning, AlarmKind.ManualAction, holder.RmsId, $"Cell{rq.CellIdx} 仍在车{holder.RmsId} 的占用内，拒绝解除隔离");
-                    res = ManualResult.No($"Cell{rq.CellIdx} 仍在车{holder.RmsId} 的占用内，拒绝解除隔离");
-                    break;
-                }
+                // 格上停着车也能解除：有车占着，别的车本来就进不来
                 foreach (var l in _ledger.ReleaseQuarantine(Resource.Cell(_map.LayerOf(rq.CellIdx), rq.CellIdx))) _saves.SaveLease(l);
                 Raise(AlarmLevel.Info, AlarmKind.ManualAction, null, $"解除隔离 Cell{rq.CellIdx}");
                 _permits.Reevaluate();
@@ -602,8 +589,9 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
         return ok + pending > 0 ? ManualResult.Ok(summary) : ManualResult.No(summary);
     }
 
-    /// <summary>人工取消这台车的路线、排队和续程；车在层间线、轿厢里的先记下，开出来以后再取消</summary>
+    /// <summary>人工取消这台车的路线、排队、续程和正在算的路；车在层间线、轿厢里的先记下，开出来以后再取消</summary>
     private async Task<ManualResult> CancelByHandAsync(VehicleRuntime v) {
+        _requests.MarkCancelPlanning(v.RmsId);
         if (_lifts.CancelWaits(v)) {
             // 先记下，开出来以后由 RunHeldCancelsAsync 执行；内核自己叫它让路的那段没有业务可取消
             return RequestTracker.SlotRequestIds(v).ToList().Count(rid => _requests.MarkCancel(rid, "人工取消")) > 0
@@ -670,5 +658,5 @@ public sealed partial class SiteRuntime : ISiteRuntime, ISegmentPermitPort, IAsy
                 // 只看货位：通道、站台口不记有货状态，货放在那里等车是正常的
                 IdleConfirmed(v) && v.IdleCarrying == false && v.IdleGoodsAbove && _map.Cells[v.LastConfirmed.CellIdx].Type == CellType.Cell && !_goods.GetCell(v.LastConfirmed.CellIdx), v.IsStalled, _lifts.Inside(v),
                 v.PositionUnsure ? v.LastReportedCell : null, v.LastReportedCell < 0 ? null : v.LastReportedCell,
-                RequestTracker.SlotRequestIds(v).FirstOrDefault(id => id != RequestTracker.CurrentRequestId(v)));
+                RequestTracker.SlotRequestIds(v).FirstOrDefault(id => id != RequestTracker.CurrentRequestId(v)), v.Overlap);
 }

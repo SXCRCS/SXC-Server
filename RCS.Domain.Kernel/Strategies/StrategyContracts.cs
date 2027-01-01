@@ -39,7 +39,7 @@ public enum VehicleBlock
     DispatchUnknown = 16,  // 下发结果未知冻结
     Closing = 32,          // 收尾中（无停稳证据）
     ManualRequired = 64,
-    Frozen = 128,          // 持久化故障等冻结
+    Frozen = 128,          // 持久化故障、和别的车占了同一格等冻结
     AwaitingConfirm = 256, // 待终点确认（原并入 Pending，语义不同，单独成位；映射见 Rules/DispatchEligibility）
     Holding = 512,         // 驮着货在等终点能放（DispatchCoordinator 打上）：不派新单，但算本层有车
 }

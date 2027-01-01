@@ -103,21 +103,12 @@ namespace Kean.Domain.Kernel.Services
             await repo.UpdateAsync(row).ConfigureAwait(false);
         }));
 
-        public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) => LoadAsync(repo => repo.GetByVehicleAsync(_site, rmsId));
-
         public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() => LoadAsync(repo => repo.GetActiveAsync(_site));
 
         public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) => LoadAsync(repo => repo.GetByJobAsync(_site, jobId, 20));
 
         private Task<IReadOnlyList<DeviceTask>> LoadAsync(Func<IDeviceTaskRepository, Task<List<DeviceTaskModel>>> read) =>
             Task.Run(() => uow.Execute<IReadOnlyList<DeviceTask>>(async (_, repo) => (await read(repo).ConfigureAwait(false)).Select(FromRow).ToList()));
-
-        public Task ClearAsync() =>
-            uow.Execute(async (runtime, repo) =>
-            {
-                await writer.CheckFence(runtime).ConfigureAwait(false);
-                await repo.ClearBySiteAsync(_site).ConfigureAwait(false);
-            });
 
         private DeviceTask FromRow(DeviceTaskModel x)
         {

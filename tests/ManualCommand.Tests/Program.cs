@@ -27,6 +27,7 @@ if (args is ["start-point"]) { await ExecutorRuleTests.StartPointAsync(Check); r
 if (args is ["cancel-stop"]) { await ExecutorRuleTests.CancelStopAsync(Check); return; }   // 只跑取消时停在哪一格这一组
 if (args is ["executor"]) { await ExecutorRuleTests.RunAsync(Check); return; }   // 只跑车辆执行器规则这一组
 if (args is ["intake"]) { await PickupTests.IntakeAsync(Check); return; }   // 只跑接单这一组
+if (args is ["round6-3"]) { await PickupTests.Round63Async(Check); return; }   // 只跑第六轮第 3 轮这一组
 if (args is ["crash"]) { await PickupTests.CrashAfterFinishAsync(Check); return; }   // 只跑“放完货断电重启”
 if (args is ["claims"]) { await PickupTests.StaleClaimsAsync(Check); return; }   // 只跑“认领没关完就断电”
 if (args is ["faults", var first, var many, var rate]) { await PickupTests.FaultsAsync(Check, int.Parse(first), int.Parse(many), double.Parse(rate)); return; }   // 随机故障：起始种子 个数 出错概率
@@ -132,6 +133,7 @@ await PickupTests.PortsAsync(Check);
 await PickupTests.WalkAsync(Check);
 await PickupTests.SwitchTwiceAsync(Check);
 await PickupTests.FaultsAsync(Check, 1, 16, 0.3);
+await PickupTests.Round63Async(Check);   // 第六轮第 3 轮
 PortTests.Run(Check);
 await RouteRestoreTests.Run(Check);
 await LaneTests.RunAsync(Check);

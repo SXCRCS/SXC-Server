@@ -108,7 +108,7 @@ public record VehicleView(
     string? LastRouteId = null,
     RouteStatus? LastRouteStatus = null,
     bool DispatchUnknown = false,
-    // 最近一个已结束请求的号与结局（墓碑，同号再提交据此确定拒绝；不落库，同 LastCompletedRequestId）
+    // 最近一个已结束请求的号与结局（墓碑，同号再提交据此确定拒绝；随车写库，重启读回来，同 LastCompletedRequestId）
     string? LastEndedRequestId = null,
     RequestOutcome? LastEndedOutcome = null,
     // 近几拍内有空闲证据且内核侧已无路线；Carrying = 当时车上是否带货（null = 说不清）
@@ -125,7 +125,9 @@ public record VehicleView(
     // 车最近一次报的格；故障、停用时 LastConfirmed 不更新，看车实际在哪用它。本次运行还没报过为 null
     int? ReportedCell = null,
     // 排在 RequestId 后面的另一个请求（旧路线走完才轮到它，或让完路再回去）；没有为 null
-    string? NextRequestId = null);
+    string? NextRequestId = null,
+    // 和哪台车占了同一格、是哪一格：分开以前两台都停住，不派单；没有为 null
+    (int RmsId, int Cell)? Overlap = null);
 
 /// <summary>人工处置指令的结果（处置界面据此提示操作员）</summary>
 public enum ManualOutcome {
@@ -186,7 +188,7 @@ public record SiteSnapshot(
 public abstract record ManualCommand {
     /// <summary>隔离一格（长期障碍）</summary>
     public sealed record QuarantineCell(int CellIdx, string Reason) : ManualCommand;
-    /// <summary>解除隔离（解除前内核校验该格不在任何车的占用内）</summary>
+    /// <summary>解除隔离；格上停着车也可以，有车占着别的车本来就进不来</summary>
     public sealed record ReleaseQuarantine(int CellIdx) : ManualCommand;
     /// <summary>停用设施（提升机 / 充电位：坏桩、检修）：之后不再签发需要它的步；已持有的车不收回，已压着成员格的车可以离开</summary>
     public sealed record QuarantineResource(Resource Resource, string Reason) : ManualCommand;
@@ -209,7 +211,7 @@ public abstract record ManualCommand {
 
 /// <summary>一次业务移动提交的参数（单写者收件箱里"业务移动请求"消息的载荷，回放日志按它重放）</summary>
 // ClaimVersion = 业务认领版本；Admission = 准入信息，随消息记入回放日志
-public sealed record SubmitMoveRequest(int RmsId, int GoalCellIdx, int Priority, string? JobId, bool DryRun, DateTime? JobCreatedUtc, string? RequestId,
+public sealed record SubmitMoveRequest(int RmsId, int GoalCellIdx, int Priority, string? JobId, DateTime? JobCreatedUtc, string? RequestId,
                                        long? ClaimVersion = null, MoveAdmission? Admission = null);
 
 /// <summary>
@@ -225,7 +227,7 @@ public interface ISiteRuntime {
 
     /// <summary>提交移动（异步）：规划 → 提交软预约 → 落库 → 下发；规划在线程池对不可变快照执行，结果作为"规划结果提交"消息进收件箱</summary>
     // admission 必填：每个调用方都要声明来源，准入（授权 / 充电位用途 / 认领 fence / 依据 / 账本去重）在循环内与登记同一时刻完成，没有绕过入口
-    Task<MoveResult> SubmitMoveAsync(MoveAdmission admission, int rmsId, int goalCellIdx, int priority = 0, string? jobId = null, bool dryRun = false,
+    Task<MoveResult> SubmitMoveAsync(MoveAdmission admission, int rmsId, int goalCellIdx, int priority = 0, string? jobId = null,
                                      DateTime? jobCreatedUtc = null, string? requestId = null, long? claimVersion = null);
 
     /// <summary>提交时回 InProgress（还在写库）的，等写库有结果再看这个请求；没写成的原样返回，后台接着重写</summary>

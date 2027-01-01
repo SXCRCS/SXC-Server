@@ -28,7 +28,7 @@ public static class DispatchEligibility
         if (v.PendingGoal is not null) b |= VehicleBlock.Pending;
         if (v.CancelPending) b |= VehicleBlock.CancelRequested;
         if (v.DispatchUnknown || v.Freeze == StoreFreeze.DispatchUnknown) b |= VehicleBlock.DispatchUnknown;
-        if (v.Freeze == StoreFreeze.PersistFault) b |= VehicleBlock.Frozen;
+        if (v.Freeze == StoreFreeze.PersistFault || v.Overlap is not null) b |= VehicleBlock.Frozen;
         if (v.Closing) b |= VehicleBlock.Closing;
         if (v.ManualRequired) b |= VehicleBlock.ManualRequired;
         if (v.AwaitingFinalConfirm) b |= VehicleBlock.AwaitingConfirm;

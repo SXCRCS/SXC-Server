@@ -285,8 +285,8 @@ public sealed partial class DispatchCoordinator
     /// ① 待派车：取不出来、起点上还没有它的货、同一起点有 2 张以上单的不派；放不进去的，起点是货位的不派，起点是层间线（入库口）的照常派去取货，免得堵住入库口；
     ///    出库单去的出口要排队时也照常派，但每个出口在途车数不超过 MaxOutboundPerPort。驮着货等的车（入库、出库合计）每层最多到车数上限减一，留一台干活，已经取了货、又被货挡死去不了终点的除外；
     /// ② 已取货还不能放的（货位还不能放、出口在排队）：车驮着货去小黑屋（内核选的、离终点近的空货位）等，能放了就接着送；
-    /// ③ 移库单派了车还没取货、终点又变成放不了：放回待派，车去做别的；已取货在送的路上、终点变得放不了（被放上了货，又下了更里侧的单，或里侧的单没了、空着）：改去空货位等；别的单在等的那一单，接过等它的先后；要等的那单在走不了的车手上：立即提示，那单还没取货就换车做；
-    /// ④ 路上被挡住停下的、被堵死放回后还派不了的，任务上提示在等哪台车；能派却没派出去的，提示走不通（哪台车挡着）、电量不够、层满，都不是就是等空车；
+    /// ③ 派了车还没取货、终点又变成放不了：起点是货位的放回待派，车去做别的；起点是入口的照常去取，只有本层驮着货等的超过台数才放回，留一台干活；已取货在送的路上、终点变得放不了（被放上了货，又下了更里侧的单，或里侧的单没了、空着）：改去空货位等；别的单在等的那一单，接过等它的先后；要等的那单在走不了的车手上：立即提示，那单还没取货就换车做；
+    /// ④ 做这一单的车自己断线、停用、报着故障的，先写车的原因；路上被挡住停下的、被堵死放回后还派不了的，任务上提示在等哪台车；能派却没派出去的，提示走不通（哪台车挡着）、电量不够、层满，都不是就是等空车；
     /// ⑤ 走不了的车挡住任务立即报警。其余的等待只在任务上提示，等多久都不报警（用户定）
     /// </summary>
     private async Task RefreshWaitsAsync(SiteSnapshot ks, int now)
@@ -301,10 +301,11 @@ public sealed partial class DispatchCoordinator
         var goods = ks.LoadedCells ?? new HashSet<int>();
         var waits = new Dictionary<string, TaskWait>(StringComparer.Ordinal);
         var jobs = _store.All().Where(j => j.Kind == IntentKind.Transport).ToList();
-        var loadedWaiting = jobs.Where(j => _holding.ContainsKey(j.JobId) || j.Segment == 1 && j.ClaimedBy is not null && JobRules.IsActive(j.Status) && (DropWait(j, goods) is not null || MustQueue(j, jobs)))
+        var loadedWaiting = jobs.Where(j => _holding.ContainsKey(j.JobId) || j.Segment == 1 && j.ClaimedBy is not null && JobRules.IsActive(j.Status) && j.Status != JobStatus.Closing && (DropWait(j, goods) is not null || MustQueue(j, jobs)))   // 正在放回、取消的不会去取了，不算
             .GroupBy(j => j.Dropoff.Layer).ToDictionary(g => g.Key, g => g.Count());
-        // 本层还能不能再多一台车驮着货等：最多到车数上限减一，留一台干活
-        bool Room(int layer) => loadedWaiting.GetValueOrDefault(layer) < Math.Max(1, (_cfg.Layer.MaxVehicles?.GetValueOrDefault(layer) ?? 0) - 1);
+        // 本层驮着货等的车还差几台到名额（负数 = 超了）：名额是车数上限减一，留一台干活
+        int Left(int layer) => Math.Max(1, (_cfg.Layer.MaxVehicles?.GetValueOrDefault(layer) ?? 0) - 1) - loadedWaiting.GetValueOrDefault(layer);
+        bool Room(int layer) => Left(layer) > 0;
         (int Priority, DateTime Order) Rank(JobRecord j) => _holding.ContainsKey(j.JobId) ? (int.MaxValue, j.OrderTimeUtc) : _lead.TryGetValue(j.JobId, out var lead) ? lead : (j.Priority, j.OrderTimeUtc);
         var toPick = jobs.Where(x => x.Segment == 1 && x.Status != JobStatus.PickedUp && !JobRules.IsFinished(x.Status)).ToLookup(x => x.Pickup.CellIdx);
         DropOldReasons(ks);
@@ -377,10 +378,11 @@ public sealed partial class DispatchCoordinator
                 waits[j.JobId] = outside;
                 if (await HoldOffAsync(j, outside, now, outside.RmsId is int by1 ? StuckScene(by1) : WayScene(ks)).ConfigureAwait(false)) loadedWaiting[j.Dropoff.Layer] = loadedWaiting.GetValueOrDefault(j.Dropoff.Layer) + 1;
             }
-            if (j.Segment != 1 || j.Status is not (JobStatus.Dispatched or JobStatus.Queued) || _map.Cells[j.Pickup.CellIdx].Type != CellType.Cell || DropWait(j, goods) is not { } full) continue;
+            if (j.Segment != 1 || j.Status is not (JobStatus.Dispatched or JobStatus.Queued) || DropWait(j, goods) is not { } full) continue;
+            if (_map.Cells[j.Pickup.CellIdx].Type != CellType.Cell && Left(j.Dropoff.Layer) >= 0) continue;   // 入口的货照常去取，免得堵住入库口；驮着货等的超了名额才不取
             waits[j.JobId] = full;
             if (car?.InLift == true) continue;   // 在层间线、轿厢里：等它开出来再放回
-            await PutBackAsync(j, now, "终点现在放不了：" + Describe(full)).ConfigureAwait(false);
+            if (await PutBackAsync(j, now, "终点现在放不了：" + Describe(full)).ConfigureAwait(false)) loadedWaiting[j.Dropoff.Layer] = loadedWaiting.GetValueOrDefault(j.Dropoff.Layer) - 1;
         }
         HintHalted(ks, waits, now);
         foreach (var j in jobs.Where(j => j.Status == JobStatus.Closing && ks.Vehicles.Any(v => v.RmsId == j.ClaimedBy && v.InLift))) waits[j.JobId] = new TaskWait(TaskWait.LiftLeaving, RmsId: j.ClaimedBy);
@@ -410,7 +412,17 @@ public sealed partial class DispatchCoordinator
             waits.TryAdd(j.JobId, new TaskWait(_noPower.Contains(j.Pickup.Layer) ? TaskWait.NoPower : _full.Contains(j.Pickup.Layer) ? TaskWait.LayerFull : TaskWait.NoCar));
         await AlarmStuckAsync(waits, ks, now).ConfigureAwait(false);
         foreach (var (id, w) in waits.ToList()) waits[id] = Why(w, ks);
+        HintOwnCar(waits, ks);
         PublishWaits(waits);
+    }
+
+    /// <summary>做这一单的车自己断线、停用、报着故障或在手动：先写车的原因，驮着货等的也一样。最后才写：上面传先后、找互相等的、报警，照旧按原来在等谁算</summary>
+    private void HintOwnCar(Dictionary<string, TaskWait> waits, SiteSnapshot ks)
+    {
+        foreach (var j in _store.All().Where(j => j is { Kind: IntentKind.Transport, ClaimedBy: not null, Status: not JobStatus.ManualRequired } && JobRules.IsActive(j.Status)))
+            if (ks.Vehicles.FirstOrDefault(v => v.RmsId == j.ClaimedBy)?.State switch { VehicleState.Fault => TaskWait.NotReady, VehicleState.Offline => TaskWait.CarOffline, VehicleState.Maintenance => TaskWait.CarMaintenance, _ => null } is { } own
+                && waits.GetValueOrDefault(j.JobId)?.Code is not (TaskWait.Overlap or TaskWait.Saving or TaskWait.LiftBusy or TaskWait.LiftLeaving))   // 这几样说得更具体，不盖掉
+                waits[j.JobId] = new TaskWait(own, RmsId: j.ClaimedBy);
     }
 
     /// <summary>给人看的：挡路的车自己走不了，换成具体原因</summary>
@@ -524,7 +536,7 @@ public sealed partial class DispatchCoordinator
         : ks.WaitEdges.Where(e => e.FromRmsId == v.RmsId).Select(e => e.ToRmsId).ToList();
 
     /// <summary>
-    /// 有地方要去、却停下来的车（路上被挡住、在排队等路、断线回来重算路）：停够 HintTicks 拍，写明在等哪台车。车报着故障或在手动、数据写不进库的、要乘的提升机还有没完成的任务组的，当场写明。
+    /// 有地方要去、却停下来的车（路上被挡住、在排队等路、断线回来重算路）：停够 HintTicks 拍，写明在等哪台车。和别的车占了同一格、数据写不进库的、要乘的提升机还有没完成的任务组的，当场写明。
     /// 做搬运单的写在任务上，其余的写在车上；报的位置对不上的都写在车上
     /// </summary>
     private void HintHalted(SiteSnapshot ks, Dictionary<string, TaskWait> waits, int now)
@@ -534,7 +546,13 @@ public sealed partial class DispatchCoordinator
         _carHalts.Clear();
         foreach (var v in ks.Vehicles)
         {
-            if (v.State == VehicleState.Fault && TaskOf(v.RmsId) is { } mine) waits.TryAdd(mine, new TaskWait(TaskWait.NotReady, RmsId: v.RmsId));
+            if (v.Overlap is { } with)
+            {
+                _halted.Remove(v.RmsId);
+                var w0 = new TaskWait(TaskWait.Overlap, with.Cell, RmsId: with.RmsId);
+                if (TaskOf(v.RmsId) is { } id0) waits[id0] = w0; else _carHalts[v.RmsId] = w0;
+                continue;
+            }
             if (v.OffRouteCell is int off)
             {
                 _halted.Remove(v.RmsId);
@@ -651,6 +669,7 @@ public sealed partial class DispatchCoordinator
             TaskWait.NoWay => "路不通，没有车挡着：格被隔离、有货挡着，或提升机、充电位停用",
             TaskWait.Stalled => $"车 {w.RmsId} 有路可走却没往前走",
             TaskWait.Saving => $"车 {w.RmsId} 的数据还没写进库，写成前不放行",
+            TaskWait.Overlap => $"和车 {w.RmsId} 占了同一格 {cell}，两台都先停住，等它们分开",
             TaskWait.LiftBusy => "要乘的提升机还有没完成的换层任务组，完成或删除以后才能再换层",
             TaskWait.LiftLeaving => $"等车 {w.RmsId} 开出提升机后取消",
             TaskWait.NoRoute => $"地图上没有路到 {cell}，请改终点",

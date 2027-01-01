@@ -27,7 +27,6 @@ public static class GalaxisCodec {
         public const byte Lift = 5;          // 顶升（取货）
         public const byte Lower = 6;         // 放下（放货）
         public const byte SetPosition = 7;   // 设置坐标（换层到位后告诉车新坐标）
-        public const byte EmergencyStop = 9; // 急停（协议没有"取消"，只有急停）
         public const byte SelfRecover = 20;  // 定位异常自恢复（distance = 回退距离）
     }
 
@@ -62,24 +61,6 @@ public static class GalaxisCodec {
             f[20], f[21], f[22], f[23], f[24], f[25],
             f.AsSpan(26, 15).ToArray(), BinaryPrimitives.ReadUInt16BigEndian(f.AsSpan(41, 2)), BinaryPrimitives.ReadUInt32BigEndian(f.AsSpan(43, 4)));
     }
-
-    /// <summary>
-    /// shk：心跳应答帧：报文号原样回带、设备号回带，deviceType 填 0、其余为 0（与厂家样例逐字节一致，用户确认 D-5）；
-    /// shk：作用逻辑：seqNo = 0 的帧是"收到任务后的状态回复"，不应答，返回 null【迁移方案§2.3.11 D-5】
-    /// </summary>
-    public static byte[]? EncodeHeartbeatAck(int seqNo, int deviceNo) {
-        if (seqNo == 0) return null;
-        var frame = new byte[CommandLength];
-        frame[4] = (byte)seqNo;
-        frame[5] = 0;
-        frame[6] = (byte)deviceNo;
-        FrameFormat.Galaxis.Seal(frame);
-        return frame;
-    }
-
-    /// <summary>shk：对一帧状态帧直接生成应答（链路桥接在连接层快路调用，不等内核、不等数据库）</summary>
-    public static byte[]? AckFor(byte[]? statusFrame) =>
-        statusFrame is { Length: StatusLength } f ? EncodeHeartbeatAck(f[4], f[6]) : null;
 
     /// <summary>shk：编码任务帧；字段越界抛 InvalidOperationException（不截断、不猜）。任务帧报文号写 0（只有心跳应答回带报文号）</summary>
     public static byte[] EncodeCommand(Command c) {

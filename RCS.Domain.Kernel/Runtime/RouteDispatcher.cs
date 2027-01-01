@@ -83,17 +83,16 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
     /// 作业中的车从 GrantedStep 起重规划（已许可不可撤回），旧 Route 已许可未走完的部分转为残余占用。
     /// intent 给出路线用途与提交后续程 / 排队的新值
     /// </summary>
-    public async Task<MoveResult> PlanAndDispatchAsync(VehicleRuntime v, int goalCell, JobContext job, bool dryRun, IEnumerable<int>? obstacles, bool isReplan,
+    public async Task<MoveResult> PlanAndDispatchAsync(VehicleRuntime v, int goalCell, JobContext job, IEnumerable<int>? obstacles, bool isReplan,
                                        IReadOnlySet<int>? excludeSoft = null, CommitIntent? intent = null) {
         // 冻结 / 收尾中的车不提交新路线（排队、重规划、晚点重排、死锁解除各入口统一在这里兜住）
-        if (!dryRun && CommitBlockedReason(v) is string blocked) return MoveResult.Refuse(blocked);
+        if (CommitBlockedReason(v) is string blocked) return MoveResult.Refuse(blocked);
         var basis = MakePlanBasis(v, obstacles, excludeSoft, goalCell);
         if (NewRouteId(v) is not string routeId)
             return MoveResult.Refuse(NoIdYet, outcome: CommitOutcome.InProgress);
         var route = PlanRoute(v, basis, goalCell, routeId) with { Job = job };
         MoveResult res;
         if (!route.Success) res = new MoveResult(false, null, route.FailReason, $"规划失败：{route.FailReason}");
-        else if (dryRun) return new MoveResult(true, null, RouteFailReason.None, $"试算成功：{route.Poses.Count} 步 / {route.TotalDuration:F1}s（未提交）");
         else res = await CommitAndDispatchAsync(v, route, basis, intent ?? KeepIntent(v, isReplan ? "重规划" : "派车")).ConfigureAwait(false);
         // 防抖②：作业车规划失败 / 提交被拒后立即重评估许可（规划期间冻结的是新增许可，不能让它等到下一拍）
         if (!res.Accepted && v.Route != null) _permits.Reevaluate();
@@ -114,7 +113,7 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
         bool home = v.Continuation is not null && (v.Route is null ? v.Pending is null : closed is not null);
         var (goal, intent) = home ? (v.Continuation!.GoalCell, new CommitIntent(RoutePurpose.BusinessMove, null, RequestTracker.PendingAfterReroute(v), why))
             : v.Route is { } r ? (r.Poses[r.LastStep].CellIdx, KeepIntent(v, why)) : (v.Pending!.GoalCell, PendingIntent(v, v.Pending, why));
-        var res = await PlanAndDispatchAsync(v, goal, job, false, closed, isReplan: true, ignore, intent).ConfigureAwait(false);
+        var res = await PlanAndDispatchAsync(v, goal, job, closed, isReplan: true, ignore, intent).ConfigureAwait(false);
         if (res.Accepted) v.ReplanCount++;
         _journal.Raise(AlarmLevel.Info, AlarmKind.ReplanFailed, v.RmsId, $"车{v.RmsId} {why}：{res.Message}");
         return res.Accepted;
@@ -126,7 +125,7 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
 
     /// <summary>
     /// 此刻不能给该车提交新路线的原因（null = 可以提交）。
-    /// ① 新增许可冻结（下发结果未知 / 写库没写成）；② 收尾中（路线已失败 / 取消，还没有有效停稳证据）、正在取消；③ 有路线或放行还没写进库，车还不知道
+    /// ① 新增许可冻结（下发结果未知 / 写库没写成）；② 收尾中（路线已失败 / 取消，还没有有效停稳证据）、正在取消；③ 车报的位置对不上，或和别的车占了同一格；④ 有路线或放行还没写进库，车还不知道
     /// </summary>
     public static string? CommitBlockedReason(VehicleRuntime v) {
         if (v.Freeze is { } f) return f == StoreFreeze.DispatchUnknown ? "上一条路线下发结果未知，正在按同一路线号重发" : "写库没写成，正在重写";
@@ -134,6 +133,7 @@ internal sealed class RouteDispatcher(RuntimeContext ctx, VehicleFlags flags, Go
         if (v.CancelRequested) return "正在取消当前路线";   // 换了路线，取消就跟着旧路线丢了
         if (v.AwaitsIdle) return "重启前的路线不续跑，等车空闲后按实际位置恢复";
         if (v.PositionUnsure) return $"车报的位置 Cell{v.LastReportedCell} 不在放行范围内，等它下次上报";
+        if (v.Overlap is { } with) return $"和车{with.RmsId} 占了同一格 Cell{with.Cell}，两台都先停住，等它们分开";
         if (v.RouteUnsent || v.GrantUnsaved) return "上一条路线或放行正在写库，写成后再换";
         return null;
     }

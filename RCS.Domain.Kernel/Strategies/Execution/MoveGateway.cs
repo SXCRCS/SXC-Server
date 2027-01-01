@@ -91,7 +91,7 @@ public sealed class KernelMoveGateway(ISiteRuntime kernel) : IMoveGateway
         try
         {
             // 统一时间键：传作业创建 UTC（OrderTimeUtc），不让内核用提交拍刷新年龄
-            var res = await kernel.SubmitMoveAsync(admission, r.RmsId, r.Goal.CellIdx, r.Priority, r.JobId, false, r.OrderTimeUtc, r.RequestId,
+            var res = await kernel.SubmitMoveAsync(admission, r.RmsId, r.Goal.CellIdx, r.Priority, r.JobId, r.OrderTimeUtc, r.RequestId,
                                                    r.ClaimVersion > 0 ? r.ClaimVersion : null).ConfigureAwait(false);   // 传业务认领版本（内部 / 人工移动无认领为 null）
             return res.Outcome == CommitOutcome.InProgress ? Classify(res) with { Saved = SavedAsync(r.RmsId, res) } : Classify(res);
         }

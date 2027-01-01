@@ -144,7 +144,7 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
         : f.Occupied.Contains(cell) ? "被别的车占用 / 隔离"
         : f.NoStop.Contains(cell) ? "别的车要走，或任务要用" : null;
 
-    /// <summary>最终停靠检查：路线末步那一格能不能停。只看脚下一格——停稳报完成后车尾就清掉了（RouteLifecycle.FinishRouteAsync），停在通道口、紧挨轨道的一格深预留点都不挡轨道。返回拒绝原因，null = 通过</summary>
+    /// <summary>最终停靠检查：路线末步那一格能不能停。只看脚下一格——停稳报完成后车尾就清掉了（RouteLifecycle.FinishRoute），停在通道口、紧挨轨道的一格深预留点都不挡轨道。返回拒绝原因，null = 通过</summary>
     private string? FinalStopReject(VehicleRuntime v, Route r, SpotQuery q, Field f)
     {
         if (r.Poses.Count < 2) return "路线没有换格";
@@ -238,7 +238,7 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
             // 驮着货等终点的车也会被叫来让路：照样按载货走，指令记在它那一单名下，之后核对“车停在上一条指令的终点”才对得上
             var held = Traffic.Holding?.GetValueOrDefault(v.RmsId);
             var job = new JobContext(held?.JobId, new OrderKey(-1, _clock.UtcNow, v.RmsId), RequestId: rid, ClaimVersion: held?.ClaimVersion, Loaded: v.Load == LoadState.Loaded);
-            res = await _dispatch.PlanAndDispatchAsync(v, spot.CellIdx, job, false, q.Obstacles, isReplan: false, q.ExcludeSoft, new CommitIntent(RoutePurpose.BusinessMove, null, null, "让路")).ConfigureAwait(false);
+            res = await _dispatch.PlanAndDispatchAsync(v, spot.CellIdx, job, q.Obstacles, isReplan: false, q.ExcludeSoft, new CommitIntent(RoutePurpose.BusinessMove, null, null, "让路")).ConfigureAwait(false);
             if (res.Accepted) v.ServiceClaim = null;   // 这一趟不是去取放货（同 SubmitEnterAsync）：不清的话停点会被当成站台口，等着站台放行，再也走不到
         }
         else
@@ -409,7 +409,7 @@ internal sealed class EvasionService(RuntimeContext ctx, GoodsState goods, Reque
         if (_vehicles.Values.Any(u => u != v && u.OccupiedCells().Contains(c.GoalCell))) return;
         if (!changed && now < v.NextRetryTick || v.LastTrialTick == now) return;
         v.LastTrialTick = now; v.NextRetryTick = now + _cfg.RetryEveryTicks;
-        var res = await _dispatch.PlanAndDispatchAsync(v, c.GoalCell, c.Job, false, null, isReplan: false,
+        var res = await _dispatch.PlanAndDispatchAsync(v, c.GoalCell, c.Job, null, isReplan: false,
                                   intent: new CommitIntent(RoutePurpose.BusinessMove, null, v.Pending, "续程")).ConfigureAwait(false);
         if (res.Accepted) {
             _journal.Raise(AlarmLevel.Info, AlarmKind.EvasionContinuation, v.RmsId,

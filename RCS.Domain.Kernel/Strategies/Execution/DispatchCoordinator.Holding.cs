@@ -16,14 +16,16 @@ public sealed partial class DispatchCoordinator
     /// <summary>作业是不是驮着货在等终点能放</summary>
     public bool IsHolding(string jobId) => _holding.ContainsKey(jobId) && _store.Get(jobId) is { Status: JobStatus.PickedUp };
 
-    /// <summary>驮着货等的车：能放了 → 提交送货；还不能放 → 停在货位、又不挡正在做的任务就原地等，否则请内核选一个空货位去等；都去不了就按别的车让开了选，交给内核排队，由堵车处理叫它们让（挡着但很快就能走的不撵，见 WorthLeavingAsync）。w = 还不能放的原因，null = 能放了。车没停稳、离线时不动，指令结果对不上转人工</summary>
+    /// <summary>驮着货等的车：能放了 → 提交送货；还不能放 → 停在货位、又不挡正在做的任务就原地等，否则请内核选一个空货位去等；都去不了就按别的车让开了选，交给内核排队，由堵车处理叫它们让（挡着但很快就能走的不撵，见 WorthLeavingAsync）。w = 还不能放的原因，null = 能放了。车没停稳、离线、报着故障或在手动、位置对不上时不动，好了接着等、接着送；人停用的、指令结果对不上的转人工</summary>
     private async Task DriveHoldingAsync(JobRecord j, VehicleView? v, TaskWait? w, SiteSnapshot ks, int now)
     {
         if (Busy(j.JobId)) return;   // 可能刚改了终点、还没写成，或在等着接着做：等有结果再走，别按旧终点送
         bool ready = w is null;
-        if (v is null || v.State is VehicleState.Fault or VehicleState.Maintenance)
+        if (v?.RouteId is not null) _holding[j.JobId] = 0;   // 走过一趟（可能半路断电、没走完）：停下来重新看一次，不等场上有变化
+        if (v is { State: VehicleState.Fault } or { State: VehicleState.Maintenance, StateCause: VehicleStateCause.PositionInconsistent }) return;   // 走之前还要核对指令记录、位置、托板，见 ReadyToMoveLoadedAsync
+        if (v is null || v.State == VehicleState.Maintenance)
         {
-            await ToManualAsync(j, now, $"等待送货；车{j.ClaimedBy} 故障或停用").ConfigureAwait(false);
+            await ToManualAsync(j, now, $"等待送货；车{j.ClaimedBy} 被停用，或查不到这台车").ConfigureAwait(false);
             return;
         }
         // 去小黑屋的请求还在排队，等别的车让

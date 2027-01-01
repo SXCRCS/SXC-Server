@@ -1769,9 +1769,7 @@ static partial class PickupTests
             }
         }
         public int Clashes;
-        public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.RmsId == rmsId).ToList()); }
         public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.IsActive).ToList()); }
         public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => _job[t.TaskId] == jobId).OrderByDescending(t => t.TaskId).Take(20).ToList()); }
-        public Task ClearAsync() { lock (_rows) _rows.Clear(); return Task.CompletedTask; }
     }
 }

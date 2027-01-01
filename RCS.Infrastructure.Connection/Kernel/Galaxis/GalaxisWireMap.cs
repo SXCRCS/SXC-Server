@@ -49,11 +49,6 @@ public sealed class GalaxisOptions {
 
     /// <summary>shk：内核车号 → 车载设备号</summary>
     public int DeviceNoOf(int rmsId) => DeviceNos.TryGetValue(rmsId, out var n) ? n : rmsId;
-    /// <summary>shk：车载设备号 → 内核车号（没配反查不到时按车号本身）</summary>
-    public int RmsIdOf(int deviceNo) {
-        foreach (var kv in DeviceNos) if (kv.Value == deviceNo) return kv.Key;
-        return deviceNo;
-    }
     /// <summary>shk：故障码 → 说明（未知码："字节 b 位 i"）</summary>
     public string FaultText(int code) => FaultTexts.TryGetValue(code, out var t) ? t
         : GalaxisFaultTable.Codes.TryGetValue(code, out var d) ? d : $"字节{(code - 1) / 8}位{(code - 1) % 8}";
@@ -80,13 +75,6 @@ public sealed class GalaxisWireMap {
         foreach (var f in map.Facilities ?? Array.Empty<FacilityResource>())
             if (f.Kind == ResourceKind.Lift)
                 foreach (var c in f.Cells) if (map.HasLayer(c.Layer)) _liftCells.Add(map.GlobalOf(c.Layer, c.CellIdx));
-    }
-
-    /// <summary>shk：按格码表把"格码 → seer"转成"全局格号 → seer"（地图上没有的格码跳过）</summary>
-    public static Dictionary<int, CellSeer> SeerByCell(CellCodeIndex codes, IReadOnlyDictionary<string, CellSeer> seerByCode) {
-        var d = new Dictionary<int, CellSeer>();
-        foreach (var kv in seerByCode) if (codes.TryGetCell(kv.Key, out int cell)) d[cell] = kv.Value;
-        return d;
     }
 
     public SiteMap Map => _map;

@@ -95,6 +95,7 @@ namespace Kean.Presentation.Rest.Controllers
                 var kernel = await kernelCommandService.Status();
                 site.RunState = kernel.Running ? kernel.RunState : "Stopped";
                 if (kernel.Running) site.Paused = kernel.DispatchPaused;
+                site.Unreported = kernel.Unreported;
             }
             return Ok(site);
         }

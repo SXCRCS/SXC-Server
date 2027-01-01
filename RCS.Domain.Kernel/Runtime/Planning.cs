@@ -523,7 +523,7 @@ internal sealed class PathPlanner {
     private static double Extra(PlanningView view, int from, int to) =>
         (view.Against?.GetValueOrDefault((from, to)) ?? 0) + (from != to && view.IsShared(to) ? view.SpreadSeconds : 0);
 
-    /// <summary>自检：不成立就抛异常，由 SiteRuntime.PlanRoute 告警并按规划失败处理</summary>
+    /// <summary>自检：不成立就抛异常，由 RouteDispatcher.PlanRoute 告警并按规划失败处理</summary>
     private static void Check(bool ok, string what) { if (!ok) throw new PlannerInvariantException(what); }
 
     private static Route Fail(string routeId, RouteFailReason reason) =>

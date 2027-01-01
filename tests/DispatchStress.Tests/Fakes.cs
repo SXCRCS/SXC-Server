@@ -39,9 +39,7 @@ sealed class TaskStore(Func<int, string?> jobOf) : IDeviceTaskStore
         return Task.CompletedTask;
     }
     public Task<IReadOnlyList<DeviceTask>> LoadByJobAsync(string jobId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_byJob.TryGetValue(jobId, out var ids) ? ids.Select(i => _rows[i]).OrderByDescending(t => t.TaskId).Take(20).ToList() : []); }
-    public Task<IReadOnlyList<DeviceTask>> LoadByVehicleAsync(int rmsId) { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.RmsId == rmsId).ToList()); }
     public Task<IReadOnlyList<DeviceTask>> LoadActiveAsync() { lock (_rows) return Task.FromResult<IReadOnlyList<DeviceTask>>(_rows.Values.Where(t => t.IsActive).ToList()); }
-    public Task ClearAsync() { lock (_rows) { _rows.Clear(); _bySeq.Clear(); } return Task.CompletedTask; }
 }
 
 sealed class Codec : IVehicleCodec
@@ -592,4 +590,42 @@ public class FlakyJobs : System.Reflection.DispatchProxy
         if (fail && m!.Name == nameof(IJobStore.AddAsync)) return Task.FromException(new TimeoutException("测试：写库失败"));   // 正式的作业库建作业写不进时抛错
         return m!.Invoke(_inner, args);
     }
+}
+
+/// <summary>
+/// 量算路：从提交进内核到算完的结果排到、开始处理，用真实时间量（跨不跨拍看的就是这一段）；cross = 人为让这么大比例的算路跨过一拍，
+/// 看作废后在内核循环里重算要多久。记录在内核循环线程上调用
+/// </summary>
+sealed class PlanWatch(FakeClock clock, double cross, int seed) : IKernelInputRecorder
+{
+    private readonly Random _dice = new(seed + 3000);
+    private long _enter, _result;
+    private bool _crossed, _planned;
+    public readonly List<double> Plan = [], Commit = [], Again = [];   // 算路（含排队）；算完以后到返回：没跨拍的；跨了拍、在循环里重算的
+    public int Queued, Refused;
+    public void Record(KernelInputRecord x)
+    {
+        if (x.Name == "SubmitMove") { _enter = System.Diagnostics.Stopwatch.GetTimestamp(); _planned = false; }
+        if (x.Kind != KernelMessageKind.PlanCommit) return;
+        _result = System.Diagnostics.Stopwatch.GetTimestamp();
+        lock (Plan) Plan.Add(System.Diagnostics.Stopwatch.GetElapsedTime(_enter, _result).TotalMilliseconds);
+        _planned = true;
+        if (_crossed = _dice.NextDouble() < cross) clock.Advance(1000);
+    }
+    public class Port : DispatchProxy
+    {
+        internal ISiteRuntime Inner = null!; internal PlanWatch Watch = null!;
+        protected override object? Invoke(MethodInfo? m, object?[]? a) => m!.Name == nameof(ISiteRuntime.SubmitMoveAsync) ? Watch.SubmitAsync((Task<MoveResult>)m.Invoke(Inner, a)!) : m.Invoke(Inner, a);
+    }
+    private async Task<MoveResult> SubmitAsync(Task<MoveResult> work)
+    {
+        var r = await work;
+        if (!_planned) return r;
+        lock (Plan) (_crossed ? Again : Commit).Add(System.Diagnostics.Stopwatch.GetElapsedTime(_result).TotalMilliseconds);
+        if (_crossed) { if (r.Queued) Queued++; else if (!r.Accepted && r.Outcome != CommitOutcome.InProgress) Refused++; }
+        _planned = false;
+        return r;
+    }
+    public ISiteRuntime Wrap(ISiteRuntime inner) { var p = DispatchProxy.Create<ISiteRuntime, Port>(); (((Port)(object)p).Inner, ((Port)(object)p).Watch) = (inner, this); return p; }
+    public static string Text(List<double> x) => x.Count == 0 ? "没有" : x.Order().ToList() is var s ? $"{s.Count} 次，平均 {s.Average():F1}、99% 在 {s[(int)(s.Count * 0.99)]:F0} 以内、最长 {s[^1]:F0} 毫秒" : "";
 }

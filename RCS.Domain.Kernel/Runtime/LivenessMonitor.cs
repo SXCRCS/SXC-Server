@@ -201,7 +201,7 @@ internal sealed class LivenessMonitor(RuntimeContext ctx, PermitService permits,
         // 排队这一会儿场上变了：现在去会和提升机口里的车互相等死的，先等它走
         if (_lifts.Ring(v, p.GoalCell) is not null) return;
         v.LastTrialTick = now; v.NextRetryTick = now + _cfg.RetryEveryTicks;
-        var res = await _dispatch.PlanAndDispatchAsync(v, p.GoalCell, p.Job, false, null, isReplan: false,
+        var res = await _dispatch.PlanAndDispatchAsync(v, p.GoalCell, p.Job, null, isReplan: false,
                                   intent: RouteDispatcher.PendingIntent(v, p, "排队重试")).ConfigureAwait(false);
         // 路线号还没取到、算的时候跨了拍，都不是没有路：不计次数，接着试
         v.RetryOwed = !res.Accepted && (res.Outcome == CommitOutcome.InProgress || res.Outcome == CommitOutcome.ConflictNoSideEffect && _ticks.Now != now);
@@ -236,28 +236,32 @@ internal sealed class LivenessMonitor(RuntimeContext ctx, PermitService permits,
     private bool IsStillProgressing(VehicleRuntime v) =>
         v.State == VehicleState.Working && v.Route != null && (v.HasUnwalkedGrant || _permits.Reevaluate(v));
 
+    private HashSet<(int, int)> _overlaps = new();   // 上次检查时占着同一格的两台车
+
     /// <summary>
-    /// 在线不变量：任意两车的水位占用不相交。被破坏 → 场地暂停（不再签发许可，车自然停在段尾）；
-    /// 恢复成立后自动转回运行。越界冻结格是"怀疑区"，不参与此检查。
+    /// 在线不变量：任意两车的水位占用不相交。占了同一格的两台都停住（不放行、不换路线、不派单，见 VehicleRuntime.Overlap），严重报警；
+    /// 别的车照常走，放行和算路本来就避开所有被占的格。分开后自动恢复，全部分开了报警复位。越界冻结格是"怀疑区"，不参与此检查
     /// </summary>
     public void CheckInvariants() {
-        var owner = new Dictionary<int, int>();
-        string? violation = null;
+        var owner = new Dictionary<int, VehicleRuntime>();
+        var found = new HashSet<(int, int)>();
+        foreach (var v in _vehicles.Values) v.Overlap = null;
         foreach (var v in _vehicles.Values) {
-            var cells = v.OccupiedCells(); cells.ExceptWith(v.ExtraCells);
-            foreach (var c in cells) {
-                if (owner.TryGetValue(c, out var o) && o != v.RmsId) { violation = $"车{o} 与车{v.RmsId} 的占用在 Cell{c} 相交"; break; }
-                owner[c] = v.RmsId;
+            foreach (int c in v.OccupiedCells().Except(v.ExtraCells)) {
+                if (owner.TryAdd(c, v)) continue;
+                var o = owner[c];
+                o.Overlap ??= (v.RmsId, c);
+                v.Overlap ??= (o.RmsId, c);
+                if (found.Add((o.RmsId, v.RmsId)) && !_overlaps.Contains((o.RmsId, v.RmsId)))
+                    _journal.Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, null, $"车{o.RmsId} 和车{v.RmsId} 占了同一格 Cell{c}，这两台先停住、不再放行，别的车照常走；请到现场核对两台车的位置，分开后自动恢复");
             }
-            if (violation != null) break;
         }
-        if (violation != null && _state.RunState != SiteRunState.Paused) {
-            _state.RunState = SiteRunState.Paused;
-            _journal.Raise(AlarmLevel.Critical, AlarmKind.InvariantViolated, null, $"不变量被破坏：{violation}，场地暂停签发许可");
-        } else if (violation == null && _state.RunState == SiteRunState.Paused) {
-            _state.RunState = SiteRunState.Running;
+        if (found.SetEquals(_overlaps)) return;
+        _state.ChangeVersion++;   // 停住的车别的车要绕开；分开了的，排队的请求可以再试
+        if (found.Count == 0) {
             _journal.ClearSite(AlarmKind.InvariantViolated);
-            _journal.Raise(AlarmLevel.Info, AlarmKind.InvariantViolated, null, "不变量恢复成立，场地恢复运行");
+            _journal.Raise(AlarmLevel.Info, AlarmKind.InvariantViolated, null, "占了同一格的车都分开了，恢复放行");
         }
+        _overlaps = found;
     }
 }

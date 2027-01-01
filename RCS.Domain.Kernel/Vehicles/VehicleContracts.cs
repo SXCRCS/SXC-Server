@@ -40,7 +40,7 @@ public sealed record VehicleStatus(
     // 车上方有没有货（不管托板高低；空车停在货位下方也报有货）；null = 车型不报
     bool? GoodsAbove = null);
 
-/// <summary>下发命令种类：行驶一条直线、顶升（取）、放下（放）、设置坐标（换层到位）、急停、自恢复</summary>
+/// <summary>下发命令种类：行驶一条直线、顶升（取）、放下（放）、设置坐标（换层到位）、自恢复（车不支持急停，没有这个命令）</summary>
 public enum VehicleCommandKind { Move, PickUp, DropOff, SetPosition, SelfRecover }
 
 /// <summary>
@@ -74,7 +74,6 @@ public interface IVehicleCodec {
     string Describe(int code) => code.ToString();
 }
 
-/// <summary>
 /// <summary>
 /// 提升机换层单步结果：Ok = 写成功 / 条件满足；否则 Reason 说明，Fault = 提升机故障码（0 = 不是提升机故障：没配置、写失败、被取消等）。
 /// MaybeSent = 命令写到最后一步才出错，提升机收到没有说不清，要人工重发；失败而它为 false，就是肯定没下发，可以自动再写
@@ -155,7 +154,7 @@ public sealed class VehicleGatewayOptions {
     public int IdleFrames { get; set; } = 3;
     /// <summary>停稳采样最小间隔（毫秒）：两帧周期状态帧间隔不足此值时后一帧不计入停稳帧数；0 = 不限（只按报文号 ≠ 0 计数）</summary>
     public int MinSettleIntervalMs { get; set; } = 0;
-    /// <summary>急停 / 失败后等停稳证据的最长时间（毫秒）；超时报"停稳步不明"，交人工登记</summary>
+    /// <summary>取消 / 失败后等停稳证据的最长时间（毫秒）；超时报"停稳步不明"，交人工登记</summary>
     public int StopEvidenceTimeoutMs { get; set; } = 30000;
     /// <summary>许可问询没拿到推进时的重问间隔（毫秒）；内核有推送（PermitAvailable）时通常等不到这么久</summary>
     public int PermitRetryMs { get; set; } = 2000;
