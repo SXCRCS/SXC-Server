@@ -16,7 +16,6 @@ public sealed record DispatchConfig(
     int K = 5,
     int KMax = 5,                      // KMax=K 即关闭扩 K（默认）
     int DispatchEveryTicks = 2,
-    int AdmissionWaitLimitTicks = 1200,
     int Parallelism = 1,               // 试算并行度；配额先按行键/车号划定，结果与并行度无关
     DispatchBudget? Budget = null,
     int RetryIncompleteTicks = 10,     // 有单没试完（预算 / 搜索截断）时，隔多久再算一轮；车或任务有变化时立即算，不等它
@@ -107,7 +106,7 @@ public sealed record StrategyConfig(
         var d = Dispatch;
         var b = d.EffectiveBudget;
         Require(d.K > 0 && d.K <= d.KMax, $"Kernel:Dispatch 的 K = {d.K} 必须 >0 且 ≤ KMax = {d.KMax}");
-        Require(b.MaxJobsScanned > 0 && b.MaxTrialsPerRound > 0 && b.SearchNodeLimit > 0 && b.MaxPlanningExpansions > 0 && b.MaxMatchingOperations > 0, "各预算必须 >0");
+        Require(b.MaxTrialsPerRound > 0 && b.SearchNodeLimit > 0 && b.MaxPlanningExpansions > 0 && b.MaxMatchingOperations > 0, "各预算必须 >0");
         Require(d.Parallelism >= 1, "并行度必须 ≥1");
         Require(d.DispatchEveryTicks >= 1, "DispatchEveryTicks 必须 ≥1");
         Require(d.RetryIncompleteTicks >= 1 && d.RetryWaitingTicks >= 1, "派车重试间隔非法");

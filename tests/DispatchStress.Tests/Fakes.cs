@@ -355,6 +355,17 @@ sealed class TaskTable : IBusinessTaskPort
     public Task DroppedAsync(BusinessTask t) => Task.CompletedTask;
     public Task FailedAsync(BusinessTask t, string reason) => Task.CompletedTask;
     public Task SetCellLoadedAsync(string code, bool loaded) => Task.CompletedTask;
+    /// <summary>备注写了几次，按提示代码分</summary>
+    public readonly Dictionary<string, int> Remarks = [];
+    public Task UpdateRemarksAsync(IReadOnlyList<(long TaskNo, string Remark)> items) => Do(() =>
+    {
+        foreach (var (no, remark) in items)
+        {
+            string code = remark.StartsWith('{') ? JsonDocument.Parse(remark).RootElement.GetProperty("code").GetString()! : "清掉";
+            Remarks[code] = Remarks.GetValueOrDefault(code) + 1;
+            if (_rows.TryGetValue(no, out var r)) _rows[no] = r with { Remark = remark };
+        }
+    });
     public Task FinishAsync(BusinessTask t, int rms) => Do(() => { if (_rows.Remove(t.TaskNo)) Done.Add((t, rms)); });
     public Task CancelledAsync(BusinessTask t) => Do(() => _rows.Remove(t.TaskNo));
 }

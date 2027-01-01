@@ -176,7 +176,7 @@ public sealed partial class DispatchCoordinator
         if (job is null) return false;
         if (st == ClaimCloseState.Closed)
         {
-            // 回池后若是业务取消中的作业，接着作废（排队超时 / 请求终止等路径回池时同样生效）
+            // 回池后若是业务取消中的作业，接着作废（请求终止等路径回池时同样生效）
             var save = _store.ReleaseToPoolAsync(jobId, cv, now, reason);
             bool done = await SavedAsync(jobId, "放回待派", save, async () =>
             {
@@ -403,7 +403,7 @@ public sealed partial class DispatchCoordinator
                     }
                     else if (st == RequestState.Queued)
                     {
-                        // 只有未下发的段1 转 Queued；已取货的段2 保持 PickedUp（只清未知），不进排队超时撤销
+                        // 只有未下发的段1 转 Queued；已取货的段2 保持 PickedUp（只清未知）
                         if (j.Status == JobStatus.Claimed)
                             await ChangeAsync(j, JobStatus.Queued, x => { x.UnknownSinceTick = null; x.QueuedSinceTick = now; }).ConfigureAwait(false);
                         else await ChangeAsync(j, j.Status, x => x.UnknownSinceTick = null).ConfigureAwait(false);
@@ -550,8 +550,7 @@ public sealed partial class DispatchCoordinator
             if (j.Segment == 2) { await SubmitLoadedAsync(_store.Get(j.JobId)!, now).ConfigureAwait(false); return; }
             var snap = await BuildAsync().ConfigureAwait(false);
             var req = new MoveRequest(_siteId, rid, j.ClaimedBy!.Value, j.JobId, 1, j.Pickup, j.Priority, j.OrderTimeUtc,
-                DispatchPurpose.JobEmpty, j.Abortable, cv, snap.BuildId, snap.ConfigVersion, snap.Vehicles.First(x => x.RmsId == j.ClaimedBy).Generation,
-                new RemainingIntentSpec(j.Dropoff, MoveKind.DropOff, "段1取货后段2卸货"));
+                DispatchPurpose.JobEmpty, j.Abortable, cv, snap.BuildId, snap.ConfigVersion, snap.Vehicles.First(x => x.RmsId == j.ClaimedBy).Generation);
             await SubmitAsync(req, now, async o =>
             {
                 if (o.Status != SubmitStatus.Rejected) return false;
@@ -799,7 +798,7 @@ public sealed partial class DispatchCoordinator
         var v = snap.Vehicles.First(x => x.RmsId == j.ClaimedBy);
         // 段2 是新 RequestId，携带本车最新代次
         var req = new MoveRequest(_siteId, rid, v.RmsId, jobId, 2, j.Dropoff, j.Priority, j.OrderTimeUtc, DispatchPurpose.JobLoaded, false,
-            j.ClaimVersion, snap.BuildId, snap.ConfigVersion, v.Generation, new RemainingIntentSpec(null, MoveKind.DropOff, "卸货"));
+            j.ClaimVersion, snap.BuildId, snap.ConfigVersion, v.Generation);
         return await SubmitAsync(req, now, o =>
         {
             if (o.Status != SubmitStatus.Rejected) { _refused.Remove(jobId); return Task.FromResult(o.Status != SubmitStatus.Unknown); }   // 送货段一直是 PickedUp，只有结果未知要记下

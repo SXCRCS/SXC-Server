@@ -11,7 +11,6 @@ namespace Kean.Domain.Kernel.Strategies.Execution;
 public sealed record RoundReport(
     int Tick,
     AssignmentResult? Dispatch,
-    AssignmentResult? Repair,
     IReadOnlyList<ChargingAdvice> ChargingAdvices,
     IReadOnlyList<(string JobId, int RmsId, SubmitStatus Status, string Reason)> Submits,
     IReadOnlyList<string> Notes);
@@ -243,11 +242,10 @@ public sealed partial class DispatchCoordinator
     /// <summary>每拍调用（宿主在 kernel.PumpAsync() 之后）：先对账/收尾，再按节拍开派车轮（后台算）；上一轮还在算时只做对账 / 收尾。</summary>
     private async Task TickCoreAsync(int nowTick)
     {
-        // 先重启对账 → 常规对账 → 等太久的告警
+        // 先重启对账 → 常规对账
         if (!_recovered) await RecoverCoreAsync(nowTick).ConfigureAwait(false);
         // 以下各步互相隔开：一步出错只跳过它自己，后面的照做
         await StepAsync("核对作业", () => ReconcileAsync(nowTick)).ConfigureAwait(false);
-        AlarmAdmissionWait(nowTick);
         await StepAsync("移位收尾", () => FinishIdleMovesAsync(nowTick)).ConfigureAwait(false);   // 移位到位收尾：暂停派车时也要做，否则车一直被到位的作业占着
         // 可派的作业或空闲的车有变化就要重新算一轮；两轮之间至少隔 DispatchEveryTicks
         var ks = await _builder.CaptureAsync().ConfigureAwait(false);

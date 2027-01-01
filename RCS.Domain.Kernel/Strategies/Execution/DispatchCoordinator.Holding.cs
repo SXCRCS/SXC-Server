@@ -77,7 +77,7 @@ public sealed partial class DispatchCoordinator
         }
         if (await ReadyToMoveLoadedAsync(j, v, now, "准备去小黑屋等待").ConfigureAwait(false) != true) return;
         var req = new MoveRequest(_siteId, $"{HoldRequestPrefix(j)}{JobStamp}-{++_holdSeq}:C{j.ClaimVersion}", v.RmsId, j.JobId, 2, goal, j.Priority, j.OrderTimeUtc, DispatchPurpose.Relocation, false,
-            j.ClaimVersion, snap.BuildId, snap.ConfigVersion, sv.Generation, new RemainingIntentSpec(j.Dropoff, MoveKind.DropOff, "小黑屋等待后送货"));
+            j.ClaimVersion, snap.BuildId, snap.ConfigVersion, sv.Generation);
         var o = await _gateway.SubmitAsync(req).ConfigureAwait(false);
         if (o.Saved is not { } saved) { Told(o); return; }
         await AfterAsync(j.JobId, "驮货等待", saved, async () =>

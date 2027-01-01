@@ -62,6 +62,10 @@ public static class DispatchEligibility
     public static List<StrategyVehicle> Able(StrategySnapshot snap, ChargingConfig charging) =>
         snap.Vehicles.Where(v => CanWork(v, EnergyEstimator.Of(v, snap, charging).SocPercent, charging)).ToList();
 
+    /// <summary>哪些层的车都因为电量干不了活：有好的车，但每一台都在充电、低于低电量线，或读不到电量</summary>
+    public static IReadOnlySet<int> NoPower(StrategySnapshot snap, ChargingConfig charging) =>
+        snap.Vehicles.Where(Fit).GroupBy(FinalLayer).Where(g => !g.Any(v => CanWork(v, EnergyEstimator.Of(v, snap, charging).SocPercent, charging))).Select(g => g.Key).ToHashSet();
+
     /// <summary>车手上的事做完以后在哪一层：正在换层的算要去的那一层</summary>
     public static int FinalLayer(StrategyVehicle v) => v.HeadingLayers is { Count: > 0 } h ? h[^1] : v.Pose.Layer;
 }

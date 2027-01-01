@@ -99,9 +99,6 @@ public sealed class StrategySnapshotBuilder
     /// <summary>取一次内核快照（同时记下取数时刻）再组合（= Compose(CaptureAsync(), 取数时刻)）</summary>
     public async Task<StrategySnapshot> BuildAsync() => Compose(await _kernel.QueryAsync().ConfigureAwait(false), _nowUtc());
 
-    /// <summary>取数时刻（与 Capture 同时取，作为 Compose 的输入，组合过程中不再读时钟）</summary>
-    public DateTime NowUtc() => _nowUtc();
-
     /// <summary>
     // 一次取数 + 组合。只用传入的内核快照 ks，不再在构造过程中另取内核状态（巷道驶出判定也用 ks），
     /// 同一 ks（及同一作业库 / 遥测 / 配置）得到同一策略快照，可复现、可回放。

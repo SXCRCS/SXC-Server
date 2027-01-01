@@ -97,7 +97,7 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
         string job = await StartChargingAsync(snap, rms, pick.Charger.Code, urgent: true, full: true, submits, notes).ConfigureAwait(false);
         return ([job], () =>
         {
-            co.AddReport(new RoundReport(snap.NowTick, null, null, Array.Empty<ChargingAdvice>(), submits, notes));
+            co.AddReport(new RoundReport(snap.NowTick, null, Array.Empty<ChargingAdvice>(), submits, notes));
             if (store.Get(job) is not { ClaimedBy: not null } j || !JobRules.IsActive(j.Status))
                 return (false, submits.Count > 0 ? submits[0].Reason : notes.Count > 0 ? string.Join("；", notes) : "没写进库，请再点一次");
             return (true, submits.Count == 0 ? $"车 {rms} 已在充电位 {pick.Charger.Code} 上，开始充电"
@@ -312,7 +312,7 @@ internal sealed class ChargingService(DispatchCoordinator co, string siteId, Str
         foreach (var a in advices.Where(a => a.Level == ChargingLevel.SwapOut && !co.JammedIdle(a.RmsId) && !co.Starting(a.RmsId) || a.Level == ChargingLevel.LeaveCharger && !locked.Contains(a.RmsId)))
             await co.GuardCarAsync(a.RmsId, "离开充电位", () => LeaveChargerAsync(snap, a.RmsId, a.Level == ChargingLevel.SwapOut ? "换桩让位" : "满电离桩", a.Reason, submits, notes)).ConfigureAwait(false);
         if (submits.Count > 0 || notes.Count > 0)
-            co.AddReport(new RoundReport(snap.NowTick, null, null, advices, submits.ToList(), notes.ToList()));   // 等写库的写成后还会往里加，报告留一份当时的
+            co.AddReport(new RoundReport(snap.NowTick, null, advices, submits.ToList(), notes.ToList()));   // 等写库的写成后还会往里加，报告留一份当时的
     }
 
     /// <summary>刚评估过没有能去的桩，还在冷却时间里</summary>

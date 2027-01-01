@@ -111,8 +111,7 @@ public sealed record OccupancyWindow(int RmsId, int Layer, int CellIdx, int From
 
 /// <summary>派车预算（Budget）。与调用参数必须一致，否则拒绝该轮。</summary>
 public sealed record DispatchBudget(
-    int MaxJobsScanned = 200,
-    int MaxTrialsPerRound = 200,
+    int MaxTrialsPerRound = 200,   // 走不通的不算
     int SearchNodeLimit = 50000,
     long MaxPlanningExpansions = 2_000_000,
     long MaxMatchingOperations = 5_000_000);
@@ -149,12 +148,14 @@ public readonly record struct SearchLimit(int MaxNodes);
 /// <summary>Unknown = 预算截断，不得当作不可行或可行。</summary>
 public enum TrialStatus { Ok, Infeasible, Unknown }
 
-public sealed record TrialResult(TrialStatus Status, int DurationTicks, int ArrivalTick, Pose EndPose, double EnergyWh, int NodesUsed, string? Reason = null);
+/// <param name="InWay">走不通时挡在路上的车；空 = 没有车挡着，就是没有路；null = 说不准（别的车正在过，等等就好）</param>
+public sealed record TrialResult(TrialStatus Status, int DurationTicks, int ArrivalTick, Pose EndPose, double EnergyWh, int NodesUsed, string? Reason = null, IReadOnlyList<int>? InWay = null);
 
 public sealed record JobTrialRequest(int RmsId, Pose From, int StartTick, PoseGoal Pickup, PoseGoal Dropoff,
     MotionContext BeforePickup, MotionContext AfterPickup);
 
-public sealed record JobTrialResult(TrialStatus Status, int CompletionTick, Pose EndPose, double EnergyWh, int NodesUsed, string? Reason = null);
+/// <param name="InWay">同 TrialResult</param>
+public sealed record JobTrialResult(TrialStatus Status, int CompletionTick, Pose EndPose, double EnergyWh, int NodesUsed, string? Reason = null, IReadOnlyList<int>? InWay = null);
 
 /// <summary>
 /// 试算服务：实例绑定本轮不可变快照；不消耗路线序号、不写预约、不读活状态，可在锁外并行调用。
@@ -202,7 +203,8 @@ public sealed record Assignment(string JobId, int Segment, int RmsId, Assignment
 public sealed record MatchingScope(IReadOnlyList<string> ScannedJobIds, IReadOnlyList<int> CandidateRmsIds);
 
 /// <param name="Blockers">占住起点 / 终点的车号（没有被占为 null；被隔离时为空列表）</param>
-public sealed record SkippedJob(string JobId, SkipReason Reason, string? Detail = null, IReadOnlyList<int>? Blockers = null);
+/// <param name="InWay">本层的车试过都走不通时，挡在路上的车（没有车挡着为空列表）；没试过、有车走得通为 null</param>
+public sealed record SkippedJob(string JobId, SkipReason Reason, string? Detail = null, IReadOnlyList<int>? Blockers = null, IReadOnlyList<int>? InWay = null);
 
 public sealed record AssignmentResult(
     IReadOnlyList<Assignment> Assignments,

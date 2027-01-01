@@ -13,7 +13,7 @@ namespace Kean.Domain.Kernel.Strategies.Dispatch;
 /// <summary>
 /// 默认派车策略 StrictOrder + MinSumCost（纯函数，无 I/O、不读壁钟/随机数）。
 ///      流程：
-///      ① 候选车硬过滤 + 作业准入（本层有车能做的单优先，见 OrderJobs）：按排队顺序一批一批看，车都配上就停；派不了的单不占 MaxJobsScanned；
+///      ① 候选车硬过滤 + 作业准入（本层有车能做的单优先，见 OrderJobs）：按排队顺序一批一批看，车都配上就停；派不了的、试算走不通的单不占试算名额（MaxTrialsPerRound）；
 ///      ② 每行按时间下界初筛 K 车 → 两段时空整单试算（PlanJob）→ 电量硬项 → 只把 Ok 对连边；
 ///      ③ 第一级增广选行（保序），可选一次扩 K（Hall 瓶颈交替可达行集合）；
 ///      ④ 第二级矩形最小 Σ 代价覆盖 + 平局规范化；同一轮进某层的车超过该层剩余名额时，按作业键序保留、去掉多余的再配一次；
@@ -34,6 +34,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         public string? FullText;                                    // 有车能做但要去的层车数已到上限
         public string? KeepText;                                    // 有车能做但它是保留层最后 1 台，不能叫走
         public (int Col, long Lb)? Spare;                           // 人工解绑前的车：能做，但先不用它
+        public List<int>? InWay;                                    // 走不通时挡在路上的车，没有车挡着为空；没试过为 null
         public bool OthersBusy;                                     // … 本层还有别的能做这张单的车在忙，等它
         public int Untried => Ranked.Count - Tried;                 // 粗筛 K 之外没查的车
     }
@@ -94,16 +95,16 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
         var rows = new List<Row>();
         var scannedIds = new List<string>();
         bool scanTruncated = false;
-        int trialsUsed = 0, cursor = 0, evaluated = 0;
+        int trialsUsed = 0, cursor = 0;
 
         // 取下一批有车可试的单（粗筛过的行下标）。派不了的单（起终点被占、该层已满、前置没满足等）只记原因、不占名额，
-        // 免得排在前面的一串派不了的单把后面的全堵住；MaxJobsScanned 只限制真正要试算的单数
+        // 免得排在前面的一串派不了的单把后面的全堵住
         List<int> Admit(int want)
         {
             var added = new List<int>();
             while (added.Count < want && cursor < ordered.Count)
             {
-                if (evaluated >= budget.MaxJobsScanned || trialsUsed >= budget.MaxTrialsPerRound) { scanTruncated = true; break; }
+                if (trialsUsed >= budget.MaxTrialsPerRound) { scanTruncated = true; break; }
                 var job = ordered[cursor++];
                 scannedIds.Add(job.JobId);
                 if (!job.PreconditionsMet) { skipped.Add(new SkippedJob(job.JobId, SkipReason.PreconditionNotMet)); continue; }
@@ -126,17 +127,23 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
                     // 起终点被别的车占住：除占位车自己外谁去都不可行，不进试算（占位车自己能接就由它接）
                     if (row.Held.Quarantined || row.Held.Vehicles.Any(r => r != v.RmsId)) { reasons.Add(SkipReason.EndpointOccupied); continue; }
                     var lb = planner.JobLowerBoundTicks(Request(snap, job, v));
-                    if (lb is null) { reasons.Add(SkipReason.Infeasible); continue; }   // 拓扑确定不可达
+                    if (lb is null) { reasons.Add(SkipReason.Infeasible); Stuck(row, v, []); continue; }   // 拓扑确定不可达
                     if (others.Count > 0 && v.RmsId == job.Unbound) row.Spare = (ci, lb.Value); else row.Ranked.Add((ci, lb.Value));
                 }
                 if (row.Ranked.Count == 0) UseSpare(row);
                 if (row.Ranked.Count == 0) { row.FilterReason = MostSpecific(reasons); continue; }
                 // 平局 RmsId（列下标即 RmsId 升序）
                 row.Ranked.Sort((a, b) => a.Lb != b.Lb ? a.Lb.CompareTo(b.Lb) : a.Col.CompareTo(b.Col));
-                evaluated++;
                 added.Add(rows.Count - 1);
             }
             return added;
+        }
+
+        // 记下走不通是谁挡的。别的层的车过不来，本层有能干活的车时不算：那张单只是在等本层的车
+        void Stuck(Row row, StrategyVehicle v, IReadOnlyList<int>? by)
+        {
+            int layer = row.Job.Pickup.Layer;
+            if (by is not null && (v.Pose.Layer == layer || !able.ContainsKey(layer))) (row.InWay ??= []).AddRange(by);
         }
 
         // 本层别的车都空着、却都做不了：用人工解绑前的车
@@ -165,13 +172,13 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
             {
                 var t = plan[i];
                 var res = results[i];
-                trialsUsed++;
+                if (res.Status != TrialStatus.Infeasible) trialsUsed++;   // 走不通的不占名额：坏车后面的单再多，也要看到别的单、别的层（用户 2026-12-31 定）；总计算量由 MaxPlanningExpansions 管
                 expansionsUsed += res.NodesUsed;
                 var row = rows[t.Row];
                 switch (res.Status)
                 {
                     case TrialStatus.Unknown: row.AnyUnknown = true; continue;   // Unknown 不入图，也不得用估算冒充
-                    case TrialStatus.Infeasible: row.AnyInfeasible = true; continue;
+                    case TrialStatus.Infeasible: row.AnyInfeasible = true; Stuck(row, vehicles[t.Col], res.InWay); continue;
                 }
                 var v = vehicles[t.Col];
                 // 电量硬项：Eavail ≥ k×(Ejob + E终点到桩 + E排队上界) + E保底；否则不连边
@@ -309,7 +316,7 @@ public sealed class StrictOrderDispatchPolicy(StrategyConfig config) : IDispatch
             : row.KeepText is not null && !row.AnyInfeasible ? SkipReason.LayerChangeHeld   // 试算都走得通，只是同一轮前面的单先叫走了保留层别的车
             : SkipReason.Infeasible;
         var detail = new[] { row.Held.Text, reason == SkipReason.LayerFull ? row.FullText : null, reason == SkipReason.LayerChangeHeld ? row.KeepText : null, row.Untried > 0 ? $"K 外未查 {row.Untried} 车" : null }.Where(x => x is not null).ToList();
-        return new SkippedJob(row.Job.JobId, reason, detail.Count == 0 ? null : string.Join("；", detail), row.Held.Text is null ? null : row.Held.Vehicles);
+        return new SkippedJob(row.Job.JobId, reason, detail.Count == 0 ? null : string.Join("；", detail), row.Held.Text is null ? null : row.Held.Vehicles, hasEdge ? null : row.InWay?.Distinct().ToList());
     }
 
     #region 过滤 / 试算

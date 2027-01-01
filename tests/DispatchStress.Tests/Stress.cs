@@ -244,8 +244,9 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         var builder = new StrategySnapshotBuilder("S", rt, _map, () => cfg, jobs, telemetry, _fleet.Cars.Keys.Select(r => new VehicleProfile(r)),
             KernelSessionFactory.ChargersOf(_map, _codes), () => _clock.UtcNow);
         var moves = new KernelMoveGateway(rt);
+        var policy = new Timed(new StrictOrderDispatchPolicy(cfg));
         var co = new DispatchCoordinator("S", cfg, _map, new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model }, jobs, moves, builder,
-            new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = id => _dbFail > 0 && Random.Shared.NextDouble() < _dbFail ? throw new TimeoutException("测试：指令记录读不出来") : tasks.LoadByJobAsync(id), CheckStations = _stationSeconds > 0, CodeOf = _codes.CodeOf };
+            policy, new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = id => _dbFail > 0 && Random.Shared.NextDouble() < _dbFail ? throw new TimeoutException("测试：指令记录读不出来") : tasks.LoadByJobAsync(id), CheckStations = _stationSeconds > 0, CodeOf = _codes.CodeOf };
         var stations = _stationSeconds > 0 ? new Stations(_map, _codes, _clock, _stationSeconds, new Random(seed), _flip) : null;
         if (stations is not null) _fleet.OnStationDrop = (id, c) => stations.Dropped(id, c, t => _fleet.Bad(t, id));
         int now = 0;
@@ -257,6 +258,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         int steps = (int)(hours * StepsPerHour), doneSeen = 0, doneStep = 0, alarms = 0, rounds = 0, s = 0;
         var peak = layers.ToDictionary(l => l, _ => 0);
         double maxRound = 0, sumRound = 0, maxTick = 0, sumTick = 0, maxBridge = 0;
+        double maxCommit = 0, sumBuild = 0, maxBuild = 0; int builds = 0;
         long idleSteps = 0;
         var over = new HashSet<(int, int)>();
         var slow = new List<(double Ms, string Text)>();
@@ -307,6 +309,8 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                 try { await round; } catch (Exception) when (_dbFail > 0) { }   // 下一拍 TickAsync 会再抛一次，由宿主记日志
                 ms = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
                 rounds++; sumRound += ms; maxRound = Math.Max(maxRound, ms);
+                maxCommit = Math.Max(maxCommit, ms - policy.Last);
+                long tb = Stopwatch.GetTimestamp(); await builder.BuildAsync(); double mb = Stopwatch.GetElapsedTime(tb).TotalMilliseconds; builds++; sumBuild += mb; maxBuild = Math.Max(maxBuild, mb);
                 if (ms > 1000 && slow.Count < 400 && co.ReportsSnapshot().LastOrDefault(r => r.Dispatch is not null)?.Dispatch is { } q)
                     slow.Add((ms, $"{ms:F0} ms：候选车 {q.Scope.CandidateRmsIds.Count}，看了 {q.Scope.ScannedJobIds.Count} 单，试算 {q.TrialsUsed} 次、展开 {q.PlanningExpansionsUsed} 步，派出 {q.Assignments.Count}；没派 {string.Join("，", q.Skipped.GroupBy(k => k.Reason).Select(g => $"{g.Key} {g.Count()}"))}"));
             }
@@ -385,6 +389,9 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             + $"电量 {_fleet.Cars.Values.Min(c => c.Battery):F0}~{_fleet.Cars.Values.Max(c => c.Battery):F0}%；提升机运行 {_plcs.Average(p => p.BusySteps * 100.0 / Math.Max(1, s)):F0}%；没结束的换层组 {repo.Groups}");
         Console.WriteLine($"退让 {evades} 次共 {evadeSteps / 2} 秒；空闲让位 {yields.Count} 次共 {yieldSteps / 2} 秒；被别的车挡住共 {holdSteps / 2} 秒；停 10 分钟以上 {stops} 次；超层数上限 {over.Count} 种共 {overSteps / 2} 秒");
         Console.WriteLine($"派车轮 {rounds} 次，平均 {sumRound / Math.Max(1, rounds):F0} ms，最长 {maxRound:F0} ms；执行器拍平均 {sumTick / Math.Max(1, s):F1} ms，最长 {maxTick:F0} ms；桥接拍最长 {maxBridge:F0} ms；{wall.Elapsed.TotalSeconds:F0} 秒跑完 {s / (double)StepsPerHour:F2} 小时");
+        Console.WriteLine($"派车轮拆开：算 平均 {policy.Ms / Math.Max(1, policy.Calls):F1} ms；提交和收尾 平均 {(sumRound - policy.Ms) / Math.Max(1, rounds):F1} ms、最长 {maxCommit:F0} ms；派出 {policy.Given} 单，一轮最多 {policy.MostGiven} 单；取一次全场快照 平均 {sumBuild / Math.Max(1, builds):F2} ms、最长 {maxBuild:F1} ms（{builds} 次）");
+        Console.WriteLine($"派车轮试算：一轮最多 {policy.MostTrials} 次，用完名额 {policy.Cut} 轮，用完名额时一张都没派出 {policy.CutEmpty} 轮");
+        Console.WriteLine($"任务备注写库 {_table.Remarks.Values.Sum()} 次：{string.Join("，", _table.Remarks.OrderByDescending(x => x.Value).Select(x => $"{x.Key} {x.Value}"))}");
         if (slow.Count > 0) Console.WriteLine($"派车轮超过 1 秒 {slow.Count} 次，最慢几次：" + string.Concat(slow.OrderByDescending(x => x.Ms).Take(5).Select(x => "\n  " + x.Text)));
         var oldest = _table.All().Where(r => r.Status == 0).OrderBy(r => r.CreateTime).Take(3).ToList();
         if (oldest.Count > 0) Console.WriteLine("最早还没派的单：" + string.Join("；", oldest.Select(r => $"{r.TaskNo} {r.StartCell}→{r.EndCell}，{(_clock.UtcNow - r.CreateTime!.Value).TotalMinutes:F0} 分")));
@@ -643,5 +650,22 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
                 return $"{ch}{(m.NoStop ? 'n' : ' ')}{(m.GroupCode is { Length: >= 5 } g ? g[^5..] : "     ")}";
             })));
         Console.WriteLine($"左上第一格 = {string.Join(" ", Enumerable.Range(0, _map.LayerSize).Select(i => _codes.CodeOf(_map.GlobalOf(layer, i))).Where(x => x is not null).Take(3))}");
+    }
+}
+
+/// <summary>照常选车，另外记用了多久、试算了几次、名额用完几轮</summary>
+sealed class Timed(IDispatchPolicy inner) : IDispatchPolicy
+{
+    public double Ms, Last;
+    public int Calls, Given, MostGiven, MostTrials, Cut, CutEmpty;
+    public AssignmentResult Assign(StrategySnapshot snap, ITrialPlanner planner, DispatchBudget budget)
+    {
+        long t = Stopwatch.GetTimestamp();
+        var r = inner.Assign(snap, planner, budget);
+        Last = Stopwatch.GetElapsedTime(t).TotalMilliseconds;
+        Ms += Last; Calls++; Given += r.Assignments.Count;
+        MostGiven = Math.Max(MostGiven, r.Assignments.Count); MostTrials = Math.Max(MostTrials, r.TrialsUsed);
+        if (r.TrialsUsed >= budget.MaxTrialsPerRound || r.NotReached > 0 && !r.IsComplete) { Cut++; if (r.Assignments.Count == 0) CutEmpty++; }
+        return r;
     }
 }

@@ -13,9 +13,6 @@ public sealed partial class DispatchCoordinator
     private int _lastRoundTick = int.MinValue / 2;
     private string _lastWorkSig = "";   // 上一拍的可派作业 + 空闲车签名（自动置脏用）
     private int _retryAtTick = int.MaxValue;                                  // 有单没派出时，下次兜底重算的拍
-    private readonly Dictionary<string, int> _newSince = new(StringComparer.Ordinal);           // 作业进入 New 的拍（准入等待告警）
-    // 已报过“等太久还没派车”的作业
-    private readonly HashSet<string> _admissionAlarmed = new(StringComparer.Ordinal);
 
     /// <summary>可派作业（New 且前置满足，带版本）+ 内核空闲车集合的签名，二者任一变化就该重新派车</summary>
     // 空闲车集合取自传入的同一份内核快照，口径 = DispatchEligibility.IsIdle
@@ -48,7 +45,7 @@ public sealed partial class DispatchCoordinator
         if (snap.RunState != SiteRunState.Running)
         {
             IsDirty = true;
-            AddReport(new RoundReport(snap.NowTick, null, null, Array.Empty<ChargingAdvice>(), Array.Empty<(string, int, SubmitStatus, string)>(), new[] { $"场地 {snap.RunState}，暂停派车" }));
+            AddReport(new RoundReport(snap.NowTick, null, Array.Empty<ChargingAdvice>(), Array.Empty<(string, int, SubmitStatus, string)>(), new[] { $"场地 {snap.RunState}，暂停派车" }));
             return false;
         }
         // 充电不在派车轮里算（见 ChargingService.RoundAsync）；闲充且达到工作电量的车按空闲车参与选车，选中后提交前先结束充电
@@ -62,7 +59,7 @@ public sealed partial class DispatchCoordinator
         return true;
     }
 
-    private readonly HashSet<int> _sitOut = new();   // 等写库以后才提交、又被内核拒绝的车：下一轮不参加，不然原样再选出同一对、再被拒一次
+    private readonly HashSet<int> _sitOut = new();   // 提交后被内核拒绝的车：下一轮不参加，不然原样再选出同一对、再被拒一次
     private bool _satOut;                            // 这一轮有没有这样的车
 
     /// <summary>后台跑一轮：计算不持锁，提交逐单持锁；停机时结果作废</summary>
@@ -89,52 +86,34 @@ public sealed partial class DispatchCoordinator
         var planner = PlannerFor(snap, _stop.Token);
         var result = _dispatch.Assign(snap, planner, snap.Budget);
         if (result.RejectedReason is not null) notes.Add("派车整轮拒绝：" + result.RejectedReason);
-        var (rejected, aborted) = await ProcessAsync(snap, result, submits, notes).ConfigureAwait(false);
-
-        // ---------- 失败重排 / 过半重跑（每轮最多 1 次，只对确定拒绝且已条件释放的对）----------
-        AssignmentResult? repair = null;
-        if (!aborted && rejected.Count > 0)
-        {
-            var fresh = ForDispatch(await LockedAsync(BuildAsync).ConfigureAwait(false));
-            bool overHalf = rejected.Count * 2 > result.Assignments.Count;
-            // 刚被内核拒绝的车本轮不再参与：输入没变，不排除就会原样再选出同一对、再被拒一次
-            var rejRms = result.Assignments.Where(a => rejected.Contains(a.JobId)).Select(a => a.RmsId).ToHashSet();
-            fresh = fresh with { Vehicles = fresh.Vehicles.Select(v => rejRms.Contains(v.RmsId) ? v with { Blocks = v.Blocks | VehicleBlock.Frozen } : v).ToList() };
-            // 过半 → 重取快照重派残余集合；否则只对被拒作业在残余未用车上补配一次。已 Accepted/Queued/未知的车不动（它们已有认领）
-            var scoped = overHalf ? fresh : fresh with { Jobs = fresh.Jobs.Where(j => rejected.Contains(j.JobId)).ToList() };
-            repair = _dispatch.Assign(scoped, PlannerFor(scoped, _stop.Token), scoped.Budget);
-            await ProcessAsync(scoped, repair, submits, notes).ConfigureAwait(false);
-            notes.Add(overHalf ? $"过半拒绝（{rejected.Count}/{result.Assignments.Count}），整组重派残余一次" : $"失败单车重排 {rejected.Count} 单");
-        }
-        await LockedAsync(() => FinishRoundAsync(snap, result, repair, submits, notes)).ConfigureAwait(false);
+        await ProcessAsync(snap, result, submits, notes).ConfigureAwait(false);
+        await LockedAsync(() => FinishRoundAsync(snap, result, submits, notes)).ConfigureAwait(false);
     }
 
-    /// <summary>一轮提交完的收尾（执行器锁内）：准入等待记录、兜底重算时刻、报告，然后接着做充电 / 让位 / 层均衡</summary>
-    private async Task<bool> FinishRoundAsync(StrategySnapshot snap, AssignmentResult result, AssignmentResult? repair, List<(string, int, SubmitStatus, string)> submits, List<string> notes)
+    /// <summary>一轮提交完的收尾（执行器锁内）：没派出去的原因、兜底重算时刻、报告，然后接着做充电 / 让位 / 层均衡</summary>
+    private async Task<bool> FinishRoundAsync(StrategySnapshot snap, AssignmentResult result, List<(string, int, SubmitStatus, string)> submits, List<string> notes)
     {
         var ks = await _builder.CaptureAsync().ConfigureAwait(false);
-        // 记录 New 起始拍与最近跳过原因，供 AdmissionWaitExceeded 告警
-        CheckAdmissionWait(snap, result);
+        NoteQueue(snap, result, ks);
 
         // 没派出的单不再立即重算整轮（同样的输入只会得到同样的结果）：没算完的短间隔重试，确定派不出的等变化 + 长间隔兜底；没有空闲车时只等变化
         var left = _store.All().Where(j => j.Status == JobStatus.New && j.Kind == IntentKind.Transport && j.PreconditionsMet && !_gated.Contains(j.JobId)).Select(j => j.JobId).ToHashSet(StringComparer.Ordinal);
         bool unsubmitted = _satOut || result.Assignments.Any(x => left.Contains(x.JobId));   // 有车这一轮没让参加：不能当成没有空闲车，过会儿让它再试
         _retryAtTick = left.Count == 0 || (result.Scope.CandidateRmsIds.Count <= result.Assignments.Count && !unsubmitted) ? int.MaxValue
             : ks.NowTick + (result.IsComplete && !unsubmitted ? _cfg.Dispatch.RetryWaitingTicks : _cfg.Dispatch.RetryIncompleteTicks);
-        AddReport(new RoundReport(snap.NowTick, result, repair, Array.Empty<ChargingAdvice>(), submits, notes));
+        AddReport(new RoundReport(snap.NowTick, result, Array.Empty<ChargingAdvice>(), submits, notes));
         _roundRunning = false;
         if (!_stop.IsCancellationRequested && !DispatchPaused) await AfterRoundAsync(ks, ks.NowTick, snap).ConfigureAwait(false);
         return true;
     }
 
     /// <summary>
-    /// 逐个处理建议：① 核验依据 → 作业库条件认领 ② 经授权入口提交 ③ 按结果确认/释放。
-    ///      返回确定性拒绝且已条件释放的作业；Build/Config 变化则整轮作废（aborted）。
+    /// 逐个处理建议：① 核验依据 → 作业库条件认领 ② 经授权入口提交 ③ 按结果确认/释放。Build/Config 变化则其余不再提交。
+    /// 被内核拒绝的放回待派，那台车歇一轮（_sitOut），马上重算。
     /// 计算期间车 / 作业可能已变，每单单独持锁、按当前状态复核后再认领；两单之间放开锁，让取放货确认插进来。停机或暂停派车后其余不再提交。
     /// </summary>
-    private async Task<(HashSet<string> Rejected, bool Aborted)> ProcessAsync(StrategySnapshot snap, AssignmentResult result, List<(string, int, SubmitStatus, string)> submits, List<string> notes)
+    private async Task ProcessAsync(StrategySnapshot snap, AssignmentResult result, List<(string, int, SubmitStatus, string)> submits, List<string> notes)
     {
-        var rejected = new HashSet<string>(StringComparer.Ordinal);
         var chosen = result.Assignments.Select(a => a.RmsId).ToHashSet();
         // 停在别的单取货通道里的车先走，后面的车才进得去
         var at = snap.Vehicles.ToDictionary(v => v.RmsId, v => v.Pose.CellIdx);
@@ -142,15 +121,14 @@ public sealed partial class DispatchCoordinator
         foreach (var a in result.Assignments.OrderBy(a => pickLanes.Any(l => l.Key != a.JobId && l.Value.Contains(at[a.RmsId])) ? 0 : 1).ToList())
         {
             bool go = true;   // 一单出错只跳过它自己，后面的单照派；已经认领了的由下一拍对账收尾
-            bool ok = await LockedAsync(() => GuardAsync(CarKeyPrefix + a.RmsId, a.RmsId, $"车 {a.RmsId}", " ", $"派单 {a.JobId} ", async () => go = await CommitAsync(a, chosen, rejected, submits, notes).ConfigureAwait(false))).ConfigureAwait(false);
+            bool ok = await LockedAsync(() => GuardAsync(CarKeyPrefix + a.RmsId, a.RmsId, $"车 {a.RmsId}", " ", $"派单 {a.JobId} ", async () => go = await CommitAsync(a, chosen, submits, notes).ConfigureAwait(false))).ConfigureAwait(false);
             if (!ok) IsDirty = true;
-            if (!go) return (rejected, true);
+            if (!go) return;
         }
-        return (rejected, false);
     }
 
     /// <summary>复核并提交一单（执行器锁内）；返回 false 表示其余各单都不再提交。freed = 车手上的让位、充电刚放掉，写成后回来接着派</summary>
-    private async Task<bool> CommitAsync(Assignment a, IReadOnlySet<int> chosen, HashSet<string> rejected, List<(string, int, SubmitStatus, string)> submits, List<string> notes, bool freed = false)
+    private async Task<bool> CommitAsync(Assignment a, IReadOnlySet<int> chosen, List<(string, int, SubmitStatus, string)> submits, List<string> notes, bool freed = false)
     {
         if (_stop.IsCancellationRequested || DispatchPaused)
         {
@@ -202,16 +180,16 @@ public sealed partial class DispatchCoordinator
             IsDirty = true;
             return true;
         }
-        if (freed) { await ClaimAsync(a, chosen, cur, rejected, submits, notes).ConfigureAwait(false); return true; }
+        if (freed) { await ClaimAsync(a, chosen, cur, submits, notes).ConfigureAwait(false); return true; }
         // 车手上有让位、充电的先放掉。放开过锁的，本轮已经往下走了：从头复核，也不再记进本轮
         bool later = false;
-        await ReleaseIdleJobAsync(a.RmsId, cur.NowTick, a.JobId, notes, () => later ? CommitAsync(a, chosen, [], [], [], freed: true) : ClaimAsync(a, chosen, cur, rejected, submits, notes)).ConfigureAwait(false);
+        await ReleaseIdleJobAsync(a.RmsId, cur.NowTick, a.JobId, notes, () => later ? CommitAsync(a, chosen, [], [], freed: true) : ClaimAsync(a, chosen, cur, submits, notes)).ConfigureAwait(false);
         later = true;
         return true;
     }
 
     /// <summary>认领，写成后提交行走。认领还在写库时单和车都先算被占，锁放开，别的单照派</summary>
-    private async Task ClaimAsync(Assignment a, IReadOnlySet<int> chosen, StrategySnapshot cur, HashSet<string> rejected, List<(string, int, SubmitStatus, string)> submits, List<string> notes)
+    private async Task ClaimAsync(Assignment a, IReadOnlySet<int> chosen, StrategySnapshot cur, List<(string, int, SubmitStatus, string)> submits, List<string> notes)
     {
         bool later = false;
         void Turn()
@@ -222,10 +200,15 @@ public sealed partial class DispatchCoordinator
         bool now = await AfterAsync(a.JobId, "派单", save, async () =>
         {
             var claim = await save.ConfigureAwait(false);
-            if (claim.Success) { await SubmitClaimedAsync().ConfigureAwait(false); return; }
-            if (!later) { notes.Add($"{a.JobId}→车{a.RmsId} 认领失败：{claim.Reason}"); return; }
-            AddAlarm($"{a.JobId}→车{a.RmsId} 认领失败，重新派车：{claim.Reason}");
-            IsDirty = true;
+            if (!claim.Success)
+            {
+                IsDirty = true;
+                if (!later) notes.Add($"{a.JobId}→车{a.RmsId} 认领失败：{claim.Reason}");
+                if (_store.IsSaving(a.JobId) || _store.Get(a.JobId) is not { Status: JobStatus.New } same || same.Version != a.Basis.JobVersion) return;   // 单刚变、上一次改动还在写库：不算出错，重算就行
+            }
+            // 写不进库的按车记：单子每轮可能换，而且没认领成的单，TrimFaults 每拍就把它的记录清了，攒不满 1 分钟
+            await GuardCarAsync(a.RmsId, "认领任务", () => claim.Success ? Task.CompletedTask : throw new InvalidOperationException("认领失败，" + claim.Reason)).ConfigureAwait(false);
+            if (claim.Success) await SubmitClaimedAsync().ConfigureAwait(false);
         }).ConfigureAwait(false);
         later = true;
         if (now) return;
@@ -241,16 +224,14 @@ public sealed partial class DispatchCoordinator
                 if (_store.Get(a.JobId) is not { Status: JobStatus.Claimed } j || j.ClaimVersion != job.ClaimVersion) return;   // 等的这会儿被取消了
                 var snap = later ? await BuildAsync().ConfigureAwait(false) : cur;
                 var req = new MoveRequest(_siteId, j.RequestId!, a.RmsId, a.JobId, 1, j.Pickup, j.Priority, j.OrderTimeUtc,
-                    DispatchPurpose.JobEmpty, j.Abortable, j.ClaimVersion, snap.BuildId, snap.ConfigVersion, snap.Vehicles.First(x => x.RmsId == a.RmsId).Generation,
-                    new RemainingIntentSpec(j.Dropoff, MoveKind.DropOff, "段1取货后段2卸货"));
+                    DispatchPurpose.JobEmpty, j.Abortable, j.ClaimVersion, snap.BuildId, snap.ConfigVersion, snap.Vehicles.First(x => x.RmsId == a.RmsId).Generation);
                 var outcome = await SubmitAsync(req, later ? _tick : cur.NowTick).ConfigureAwait(false);
                 if (!later) submits.Add((a.JobId, a.RmsId, outcome.Status, outcome.Reason));
                 if (outcome.Status != SubmitStatus.Rejected) { if (!later) Turn(); return; }
                 // 确定性拒绝：关闭整次认领，Closed 后条件释放回池（不刷新 OrderTimeUtc）；关闭未完成仍保留认领
                 AddAlarm($"[{cur.NowTick}] {a.JobId} 派给车{a.RmsId} 被内核拒绝，重新派车：{outcome.Reason}");
-                bool released = await CloseAndReleaseAsync(j.JobId, j.ClaimVersion, cur.NowTick, "提交被拒：" + outcome.Reason, () => { if (later) IsDirty = true; return Task.CompletedTask; }).ConfigureAwait(false);
-                if (released && !later) rejected.Add(a.JobId);
-                else if (later || Busy(a.JobId)) _sitOut.Add(a.RmsId);
+                _sitOut.Add(a.RmsId);
+                await CloseAndReleaseAsync(j.JobId, j.ClaimVersion, cur.NowTick, "提交被拒：" + outcome.Reason, () => { IsDirty = true; return Task.CompletedTask; }).ConfigureAwait(false);
             }).ConfigureAwait(false);
             if (sent || later) return;
             later = true;
@@ -310,39 +291,8 @@ public sealed partial class DispatchCoordinator
         return _shortage.Mark(s, _cfg);
     }
 
-    /// <summary>等太久还没派车的告警：只报警，不改优先级；同一作业离开 New 前只报一次。</summary>
-    private void CheckAdmissionWait(StrategySnapshot snap, AssignmentResult result)
-    {
-        var newIds = snap.Jobs.Where(j => j.Status == JobStatus.New && j.Segment == 1).Select(j => j.JobId).ToHashSet(StringComparer.Ordinal);
-        foreach (var id in _newSince.Keys.Where(k => !newIds.Contains(k)).ToList()) { _newSince.Remove(id); _admissionAlarmed.Remove(id); _lastSkip.Remove(id); }
-        foreach (var id in newIds) _newSince.TryAdd(id, snap.NowTick);
-        // 本轮没看到的单只是在排队等车：不留旧原因，也不逐单告警（几百上千单排队时会刷屏）
-        _lastSkip.Clear();
-        foreach (var sk in result.Skipped) _lastSkip[sk.JobId] = sk;
-        AlarmAdmissionWait(snap.NowTick);
-    }
-
-    // 作业最近一次跳过原因（告警文案用）
+    // 最近一轮没派出去的单 → 原因；没轮到看的不留旧的（提示、让位、要不要重算用）
     private readonly Dictionary<string, SkippedJob> _lastSkip = new(StringComparer.Ordinal);
-
-    /// <summary>每拍检查（不依赖派车轮：任务池"已确定不可行"时不会再置脏开轮，告警仍须按时发出）。</summary>
-    private void AlarmAdmissionWait(int now)
-    {
-        var late = new List<(string Id, int Waited, SkippedJob Skip)>();
-        foreach (var (id, since) in _newSince)
-        {
-            if (now - since < _cfg.Dispatch.AdmissionWaitLimitTicks || !_lastSkip.TryGetValue(id, out var sk) || sk.Reason is SkipReason.NotSelected or SkipReason.NoCandidateVehicle or SkipReason.LayerFull or SkipReason.LayerChangeHeld or SkipReason.Unbound or SkipReason.PreconditionNotMet) continue;
-            var cur = _store.Get(id);
-            if (cur is null || cur.Status != JobStatus.New) continue;
-            if (_admissionAlarmed.Add(id)) late.Add((id, now - since, sk));
-        }
-        // 任务多时一台车被挡住就会让几百单同时派不出：同一原因只报一条
-        foreach (var g in late.GroupBy(x => x.Skip.Reason))
-        {
-            var x = g.First();
-            AddAlarm($"[{now}] AdmissionWaitExceeded {x.Id}{(g.Count() > 1 ? $" 等 {g.Count()} 单" : "")} 已等待 {x.Waited} 拍（{g.Key}{(x.Skip.Detail is null ? "" : " " + x.Skip.Detail)}），优先级不变");
-        }
-    }
 
     /// <summary>派车用快照：可让出的充电车、移位车按空闲呈现；停在待派任务通道里、能让开的空闲车不算挡路（派出后先让它走，见 ClearLaneAsync）</summary>
     private StrategySnapshot ForDispatch(StrategySnapshot snap)

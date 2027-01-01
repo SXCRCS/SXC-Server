@@ -281,7 +281,7 @@ public sealed partial class DispatchCoordinator
     {
         var snap = await BuildAsync().ConfigureAwait(false);
         var req = new MoveRequest(_siteId, job.RequestId!, job.ClaimedBy!.Value, job.JobId, 1, job.Pickup, job.Priority, job.OrderTimeUtc, purpose,
-            job.Abortable, job.ClaimVersion, snap.BuildId, snap.ConfigVersion, snap.Vehicles.First(x => x.RmsId == job.ClaimedBy).Generation, new RemainingIntentSpec(null, null, what));
+            job.Abortable, job.ClaimVersion, snap.BuildId, snap.ConfigVersion, snap.Vehicles.First(x => x.RmsId == job.ClaimedBy).Generation);
         await SubmitAsync(req, now, async o =>
         {
             bool handled = await settled(o).ConfigureAwait(false);
@@ -290,7 +290,7 @@ public sealed partial class DispatchCoordinator
         }).ConfigureAwait(false);
     }
 
-    /// <summary>到位收尾：已下发的层均衡请求在内核侧完成（车到停车格）→ 作业完成 + 关闭认领；被拒 / 失败 / 排队超时由 Reconcile 统一收尾（移位意图不回池，作废）</summary>
+    /// <summary>到位收尾：已下发的层均衡请求在内核侧完成（车到停车格）→ 作业完成 + 关闭认领；被拒 / 失败由 Reconcile 统一收尾（移位意图不回池，作废）</summary>
     private async Task FinishIdleMovesAsync(int now)
     {
         await CloseReplacedClaimsAsync().ConfigureAwait(false);

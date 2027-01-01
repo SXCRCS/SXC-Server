@@ -358,6 +358,8 @@ static partial class KernelTests
         public readonly SlowStore Store = new();
         public readonly TelemetryStore Telemetry = new();
         public int Hold;   // 接下来几次关认领都报还没关掉
+        public TimeSpan Ahead;   // 执行器的时钟往前拨多少
+        public readonly List<(int? Rms, string Text)> Checks = [];   // 写进报警记录的
 
         public static async Task<Rig> CreateAsync(ChargerConfig[] chargers, ChargingConfig charging, int[]? reserved = null, int[]? known = null, int debounce = 60, Action<AssignmentResult>? computed = null, Func<MoveRequest, SubmitOutcome?>? refuse = null, LayerConfig? layer = null)
         {
@@ -365,11 +367,11 @@ static partial class KernelTests
             var map = s._site.Builder.Map;
             var cfg = StrategyConfig.Default(map.ConfigVersion) with { Charging = charging, Layer = layer ?? new LayerConfig(AllowChangeLayer: true, ReservedLayers: reserved, DebounceSeconds: debounce) };
             foreach (int id in known ?? [1, 2, 3]) s.Telemetry.Report(id, 80, DateTime.UtcNow, 1);
-            var builder = new StrategySnapshotBuilder("s", s._site.Runtime, map, () => cfg, s.Store, s.Telemetry, [], chargers, () => DateTime.UtcNow);
+            var builder = new StrategySnapshotBuilder("s", s._site.Runtime, map, () => cfg, s.Store, s.Telemetry, [], chargers, () => DateTime.UtcNow + s.Ahead);
             var gateway = CloseHook.Wrap(new KernelMoveGateway(s._site.Runtime), () => s.Hold > 0 && s.Hold-- > 0);
             if (refuse is not null) gateway = RefuseHook.Wrap(gateway, refuse);
             s.Coordinator = new DispatchCoordinator("s", cfg, map, new Dictionary<string, IVehicleAdapter> { ["m"] = new FourWayModelAdapter("m") }, s.Store, gateway, builder,
-                new Watched(new StrictOrderDispatchPolicy(cfg), computed), new DefaultChargingPolicy(cfg), () => DateTime.UtcNow);
+                new Watched(new StrictOrderDispatchPolicy(cfg), computed), new DefaultChargingPolicy(cfg), () => DateTime.UtcNow + s.Ahead) { OnManualCheck = (rms, text) => { s.Checks.Add((rms, text)); return Task.CompletedTask; } };
             return s;
         }
 
@@ -380,6 +382,7 @@ static partial class KernelTests
         }
 
         public Task StopChargerAsync(int cell) => _site.Runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.ChargingPoint(cell), "坏桩"));
+        public async Task EnableAsync(int rms, int cell) { await _site.Runtime.ManualAsync(new ManualCommand.ExitMaintenance(rms)); _site.Vehicles.Report(rms, _site.Builder.Map.LayerOf(cell), cell); }
         public Task DisableAsync(int rms) => _site.Runtime.ManualAsync(new ManualCommand.EnterMaintenance(rms, "停用", "测试"));
 
         /// <summary>这台车停在桩上，手上有充电作业 CHG-车号-0-1，缺省 = 正在充</summary>
@@ -414,6 +417,7 @@ static partial class KernelTests
         public readonly List<string> Log = [];
         public Func<JobStatus, bool>? Slow;
         public int DelayMs;   // 每次写都要这么久
+        public bool LoseClaims;   // 认领过一会儿才知道没写进库
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (Func<Task<bool>> Write, TaskCompletionSource<bool> Done)> _slow = [];
 
         private Task<bool> WriteAsync(string id, JobStatus to, Func<Task<bool>> write)
@@ -438,6 +442,7 @@ static partial class KernelTests
         public JobRecord? Get(string jobId) => Inner.Get(jobId);
         public async Task<ClaimResult> TryClaimAsync(string jobId, long expectedVersion, int rmsId, int nowTick)
         {
+            if (LoseClaims) { await Task.Delay(5); return new ClaimResult(false, "没写进库：测试"); }
             var claim = await Inner.TryClaimAsync(jobId, expectedVersion, rmsId, nowTick);   // 同正式的库：马上对外算被占，写完才有结果
             if (claim.Success) await WriteAsync(jobId, JobStatus.Claimed, () => Task.FromResult(true));
             return claim;

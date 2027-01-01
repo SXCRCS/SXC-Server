@@ -438,9 +438,10 @@ public sealed class BusinessBridge
         }
     }
 
+    private static readonly System.Text.Json.JsonSerializerOptions NoNulls = new() { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
     private string RemarkOf(TaskWait w) => System.Text.Json.JsonSerializer.Serialize(
         new { code = w.Code, cell = w.Cell is int c ? _codes.CodeOf(c) : null, barcode = w.Barcode, rmsId = w.RmsId, since = w.IsPort ? w.Since?.ToString("MM-dd HH:mm") : null },
-        new System.Text.Json.JsonSerializerOptions { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
+        NoNulls);
 
     /// <summary>人工改终点：货位要空着、没分配给别人；还没开始送的任务才能改。改完由派车执行器按新终点重新判断能不能放</summary>
     public async Task<(bool Done, string Message)> ChangeEndAsync(string jobId, string? cellCode)
@@ -545,7 +546,7 @@ public sealed class BusinessBridge
         return _codes.TryGetCell(r.StartCell ?? "", out from) && _codes.TryGetCell(r.EndCell ?? "", out to);
     }
 
-    /// <summary>由业务行建内核作业（段 1 未载货可安全中止，允许死锁级 3 自动撤销回池）</summary>
+    /// <summary>由业务行建内核作业。Abortable = 能不能中途撤，现在只记着，没有判断用它</summary>
     private JobRecord NewJob(string jobId, BusinessTask r, int from, int to) => new()
     {
         JobId = jobId,
@@ -1042,9 +1043,12 @@ public sealed class BusinessBridge
     private void Warn(string key, string s)
     {
         var now = _utcNow();
-        if (_warned.TryGetValue(key, out var last) && (now - last).TotalSeconds < _opt.WarnRepeatSec) return;
-        _warned[key] = now;
-        lock (_events) _events.Add("告警：" + s);
+        lock (_events)   // 站台检测在后台跑，会和桥接自己的告警同时来
+        {
+            if (_warned.TryGetValue(key, out var last) && (now - last).TotalSeconds < _opt.WarnRepeatSec) return;
+            _warned[key] = now;
+            _events.Add("告警：" + s);
+        }
         _warn(s);
     }
 }

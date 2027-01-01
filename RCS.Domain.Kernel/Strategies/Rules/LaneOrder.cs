@@ -26,6 +26,9 @@ public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = n
         CarManual = "vehicle.manual",        //   手上的单或车上的货在等人处理
         NotReady = "vehicle.not_ready",      // 做这一单的车 RmsId 报着故障或在手动，指令先不发，好了自动接着做；只提示，不另外报警
         Unbound = "vehicle.unbound",         // 刚和车 RmsId 人工解绑，本层还有别的车，等它忙完来做；只提示，不报警
+        NoCar = "vehicle.no_free",           // 在排队，等有空的车（别的层的车先不调过来也算）；派出去才没，不随车忙、车闲来回变；只提示，不报警
+        LayerFull = "vehicle.layer_full",    //   … 本层的车都没空，车数又到了上限，别的层的车进不来
+        NoPower = "vehicle.no_power",        //   … 本层的车都因为电量做不了（在充电、电量低、读不到电量）
         Traffic = "traffic.blocked",         // 路上被别的车挡住，等它让开；RmsId = 挡路的车
         TrafficQueue = "traffic.queued",     // 停着等路空出来（排队，或让完路等着回去），说不清是哪台车挡着
         NoWay = "traffic.no_way",            // 没有车挡着，就是没有路：格被隔离、有货挡着，或提升机、充电位停用；只提示，不报警
@@ -164,13 +167,14 @@ public sealed class LaneOrder
         Dictionary<string, IReadOnlyList<LaneJob>> Rings()
         {
             var next = new Dictionary<LaneJob, LaneJob>();
+            var (from, to) = (left.ToLookup(x => x.From), left.ToLookup(x => (int?)x.To));   // 单子多，先分好组再查
             foreach (var j in left)
-                if (Wait(j) is { Code: TaskWait.Inner or TaskWait.Outbound or TaskWait.Inbound, Cell: int c } w && left.Find(x => x != j && (w.Code == TaskWait.Outbound ? x.From : x.To) == c) is { } to) next[j] = to;
+                if (Wait(j) is { Code: TaskWait.Inner or TaskWait.Outbound or TaskWait.Inbound, Cell: int c } w && (w.Code == TaskWait.Outbound ? from : to)[c].FirstOrDefault(x => x != j) is { } owner) next[j] = owner;
             var rings = new Dictionary<string, IReadOnlyList<LaneJob>>(StringComparer.Ordinal);
             foreach (var j in left)
             {
                 var ring = new List<LaneJob> { j };
-                while (next.TryGetValue(ring[^1], out var to) && !ring.Contains(to)) ring.Add(to);
+                while (next.TryGetValue(ring[^1], out var owner) && !ring.Contains(owner)) ring.Add(owner);
                 if (next.GetValueOrDefault(ring[^1]) == j) rings[j.Id] = ring;
             }
             return rings;

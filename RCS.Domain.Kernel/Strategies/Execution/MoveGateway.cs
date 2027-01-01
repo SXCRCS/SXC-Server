@@ -16,13 +16,9 @@ namespace Kean.Domain.Kernel.Strategies.Execution;
 // RequestTracker 账本，落 move_request / claim_fence），SubmitMoveAsync 必须声明来源，没有绕过入口；本文件的 KernelMoveGateway 只做翻译。
 // 仍存在的差距：Goal 允许姿态无法透传（内核只收 CellIdx）。
 
-/// <summary>绑定本认领/阶段的剩余目标定义（不是能耗估值），用于只读服务重算整单剩余与到桩安全。</summary>
-public sealed record RemainingIntentSpec(PoseGoal? NextGoal, MoveKind? NextService, string Description);
-
 public sealed record MoveRequest(string SiteId, string RequestId, int RmsId, string? JobId, int Segment, PoseGoal Goal,
     int Priority, DateTime OrderTimeUtc, DispatchPurpose Purpose, bool Abortable,
-    long ClaimVersion, long ExpectedBuildId, long ExpectedConfigVersion, long ExpectedVehicleGeneration,
-    RemainingIntentSpec RemainingIntent);
+    long ClaimVersion, long ExpectedBuildId, long ExpectedConfigVersion, long ExpectedVehicleGeneration);
 
 public enum SubmitStatus { Accepted, Queued, Rejected, Unknown }
 /// <summary>NoPath = 地图上没有路；BlockedBy = 会和这台车在提升机口互相堵死；Saved = 内核接下了、还在写库，写库有结果时的结论（拿着锁时不要直接等）</summary>

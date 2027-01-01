@@ -229,7 +229,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         // 段1：终点"虚拟永久窗"在私有草稿里改为"取货停留 Tpick 后离开"，不改全场预约
         var s1 = Search(model, r.RmsId, r.From, r.StartTick, r.Pickup, before, tpick, limit.MaxNodes, true);
         if (s1.Status != TrialStatus.Ok)
-            return new JobTrialResult(s1.Status, 0, r.From, 0, s1.NodesUsed, "段1:" + s1.Reason);
+            return new JobTrialResult(s1.Status, 0, r.From, 0, s1.NodesUsed, "段1:" + s1.Reason, s1.InWay);
 
         // 段2：起点 = 段1 终点位姿；起点拍 = 段1 到达拍 + Tpick；使用取货后的 Height/Load；合计节点不额外获得隐藏预算
         int start2 = s1.ArrivalTick + tpick;
@@ -237,7 +237,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             null, Math.Max(0, limit.MaxNodes - s1.NodesUsed), true);
         int nodes = s1.NodesUsed + s2.NodesUsed;
         if (s2.Status != TrialStatus.Ok)
-            return new JobTrialResult(s2.Status, 0, s1.EndPose, 0, nodes, "段2:" + s2.Reason);
+            return new JobTrialResult(s2.Status, 0, s1.EndPose, 0, nodes, "段2:" + s2.Reason, s2.InWay);
 
         // 卸货停留之后车留在终点：段2 的终点永久窗已在 Search(dwell=null) 中校验
         double sec(int ticks) => ticks * _snap.TickMs / 1000.0;
@@ -373,6 +373,54 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         return dist;
     }
 
+    /// <summary>别的车谁一直停在、或要一直停到这一格</summary>
+    private IEnumerable<int> Parked(int selfRms, int layer, int cell) =>
+        _windows.TryGetValue(Key(layer, cell), out var l) ? l.Where(w => w.RmsId != selfRms && w.To == Tick.Forever).Select(w => w.RmsId).Distinct() : [];
+
+    // 一台车要去各处最少得穿过哪几台停着的车；同一台车只找一次，从同一片能随便走的地方出发的单都用它，不然坏车后面几百张单每张都找一遍
+    private readonly List<(int Rms, LoadState Load, HeightState Height, Dictionary<Pose, List<int>> Cars)> _crossed = new();
+
+    /// <summary>走不通时是哪几台车挡着。空 = 不是车挡的（隔离、没有这条路）；null = 不用穿过谁，只是时间上错不开，等等就好</summary>
+    private IReadOnlyList<int>? InWay(IVehicleAdapter model, int selfRms, Pose from, PoseGoal goal, MotionContext ctx)
+    {
+        Dictionary<Pose, List<int>>? cars;
+        lock (_crossed)
+        {
+            cars = _crossed.FirstOrDefault(x => (x.Rms, x.Load, x.Height) == (selfRms, ctx.Load, ctx.Height) && x.Cars.GetValueOrDefault(from) is { Count: 0 }).Cars;
+            if (cars is null) _crossed.Add((selfRms, ctx.Load, ctx.Height, cars = Crossed(model, selfRms, from, ctx)));
+        }
+        var by = Enum.GetValues<TravelAxis>().Select(a => new Pose(goal.Layer, goal.CellIdx, a)).Where(goal.Accepts).Select(p => cars.GetValueOrDefault(p)).OfType<List<int>>().MinBy(x => x.Count);
+        return by is null ? [] : by.Count > 0 ? by : null;
+    }
+
+    /// <summary>按车能走的动作从 from 走遍本层，可以穿过停着的车：到每个位置最少要穿过哪几台。隔离的格不能过，坏车脚下被隔离的算车挡的</summary>
+    private Dictionary<Pose, List<int>> Crossed(IVehicleAdapter model, int selfRms, Pose from, MotionContext baseCtx)
+    {
+        var done = new Dictionary<Pose, List<int>>();
+        var open = new PriorityQueue<(Pose At, List<int> Cars), (int, int)>();
+        int seq = 0;
+        open.Enqueue((from, []), (0, seq++));
+        while (open.TryDequeue(out var cur, out _))
+        {
+            if (!done.TryAdd(cur.At, cur.Cars)) continue;
+            if (cur.At.CellIdx != from.CellIdx && _lifts.Contains(cur.At.CellIdx)) continue;   // 提升机格只能乘梯，不能穿过去
+            foreach (var opt in model.Expand(_map, cur.At, baseCtx with { Axis = cur.At.Axis, FromStandstill = true }))
+            {
+                if (opt.Action.Kind == MoveKind.ChangeLayer || opt.Next.Layer != from.Layer || done.ContainsKey(opt.Next)) continue;
+                var cars = cur.Cars;
+                bool closed = false;
+                foreach (int c in model.Footprint(cur.At, opt.Next, opt.Action).Where(c => c != from.CellIdx))
+                {
+                    var by = Parked(selfRms, from.Layer, c).ToList();
+                    if (by.Count > 0) cars = cars.Union(by).ToList();
+                    else if (_blocked.Contains(Key(from.Layer, c))) closed = true;
+                }
+                if (!closed) open.Enqueue((opt.Next, cars), (cars.Count, seq++));
+            }
+        }
+        return done;
+    }
+
     // [a,b) 内该格是否不与他车投影冲突；冲突时给出最晚的阻塞结束拍（Forever=永久）
     private bool IsFree(int selfRms, int layer, int cell, int a, int b, bool useProjection, out int blockedUntil)
     {
@@ -418,11 +466,11 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             return SearchCrossLayer(model, selfRms, from, startTick, goal, baseCtx, dwell, maxNodes, useProjection);
         var hops = Hops(goal.Layer, goal.CellIdx);
         if (hops[from.CellIdx] >= Unreachable)
-            return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "拓扑不可达");
+            return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "拓扑不可达", []);
         // 最终停靠的终点存在他车永久窗（静止他车/他车路线终点/隔离）→ [到达,∞) 必然重叠，确定不可行，不做无效搜索
         //      取货停留（dwell 有值）时，永久窗已开始则同样不可行
         if (useProjection && FirstForeverStart(selfRms, goal.Layer, goal.CellIdx) is int fs && (dwell is null || fs <= startTick))
-            return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "终点被永久占用");
+            return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "终点被永久占用", Parked(selfRms, goal.Layer, goal.CellIdx).ToList());
 
         // 别的车从现在起一直停着的格，这次搜索里永远进不去，当墙处理：通路被停车堵死时立刻判不可行，
         // 不用把整段时域搜完才放弃；没堵死时按绕行后的真实距离估算，也少走弯路
@@ -430,7 +478,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
         {
             hops = detour;
             if (hops[from.CellIdx] >= Unreachable)
-                return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "通路被停着的车堵住");
+                return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "通路被停着的车堵住", InWay(model, selfRms, from, goal, baseCtx));
         }
 
         int minCell = MinCellTicks(model, baseCtx.TimingMultiplier, baseCtx.Height, baseCtx.Load);
@@ -490,7 +538,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             }
         }
         return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, expanded,
-            horizonHit ? "时域内无无冲突路线（暂被占）" : "无路线");
+            horizonHit ? "时域内无无冲突路线（暂被占）" : "无路线", InWay(model, selfRms, from, goal, baseCtx));
     }
 
     // 起点层 → 目标层的"乘梯选项"（起点层提升机成员格、目标层出口位姿、乘梯拍数）。
@@ -545,11 +593,12 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "跨层未实现（AllowChangeLayer=false）");
         var rides = LiftRides(model, baseCtx, from.Layer, goal.Layer, from.Axis);
         if (rides.Count == 0)
-            return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "跨层：无可用提升机");
+            return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, 0, "跨层：无可用提升机", []);
 
         int used = 0;
         bool unknown = false;
         string lastReason = "跨层：某腿不可达";
+        IReadOnlyList<int>? inWay = null;
         TrialResult? best = null;
         var leg1Cache = new Dictionary<(int Cell, int Ride), TrialResult>();   // 同一成员格 + 同一乘梯拍数的腿1结果相同，只搜一次
         foreach (var (startCell, exit, rideTicks) in rides)
@@ -562,7 +611,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
                 used += l1.NodesUsed;
             }
             if (l1.Status == TrialStatus.Unknown) { unknown = true; continue; }
-            if (l1.Status != TrialStatus.Ok) { lastReason = "跨层：腿1不可达（" + l1.Reason + "）"; continue; }
+            if (l1.Status != TrialStatus.Ok) { (lastReason, inWay) = ("跨层：腿1不可达（" + l1.Reason + "）", l1.InWay); continue; }
 
             int start2 = Tick.AddSaturating(l1.ArrivalTick, rideTicks);
             if (best is not null && start2 >= best.ArrivalTick) continue;   // 腿2 至少 0 拍，已不可能更快
@@ -571,7 +620,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
                 Math.Max(0, maxNodes - used), useProjection);
             used += l2.NodesUsed;
             if (l2.Status == TrialStatus.Unknown) { unknown = true; continue; }
-            if (l2.Status != TrialStatus.Ok) { lastReason = "跨层：腿2不可达（" + l2.Reason + "）"; continue; }
+            if (l2.Status != TrialStatus.Ok) { (lastReason, inWay) = ("跨层：腿2不可达（" + l2.Reason + "）", l2.InWay); continue; }
 
             if (best is null || l2.ArrivalTick < best.ArrivalTick)
             {
@@ -583,7 +632,7 @@ public sealed class SnapshotTrialPlanner : ITrialPlanner
             return best with { NodesUsed = used };
         if (unknown)
             return new TrialResult(TrialStatus.Unknown, 0, startTick, from, 0, used, "搜索节点预算截断（跨层）");
-        return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, used, lastReason);
+        return new TrialResult(TrialStatus.Infeasible, 0, startTick, from, 0, used, lastReason, inWay);
     }
 
     /// <summary>从哪一拍起，本层别的车的占用不再变化（有结束时间的都已结束，永久的都已开始）</summary>
