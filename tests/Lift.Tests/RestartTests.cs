@@ -396,7 +396,7 @@ static class RestartTests
         /// <summary>内核库清空（车重新登记在当前格，没有路线、没有请求）</summary>
         public void ForgetKernel() { _store = new(); _registered = false; }
 
-        public async Task<VehicleState> StateAsync() => (await _runtime!.QueryAsync()).Vehicles.Single().State;
+        public async Task<VehicleState> StateAsync() => (await _runtime!.QueryAsync()).Vehicles.Single(v => v.RmsId == 1).State;
         public VehicleExecutorView Executor => _gateway!.View(1)!;
         public async Task<IReadOnlyList<Alarm>> AlarmsAsync() => (await _runtime!.QueryAsync()).Alarms;
 
@@ -440,8 +440,11 @@ static class RestartTests
         public void PowerOff() { Off = true; _gateway!.PostOffline(1); }
         public volatile bool Off;
         public Task<ManualResult> RegisterAsync(int cell) => _runtime!.ManualAsync(new ManualCommand.RegisterPosition(1, cell));
+        public Task<ManualResult> ManualAsync(ManualCommand command) => _runtime!.ManualAsync(command);
+        /// <summary>现在的样子（第六轮第 4 轮的用例说明用）</summary>
+        public async Task<string> TextAsync() { var v = await CarViewAsync(); return $"车在 {Car.Cell}，{v.State}，路线 {v.RouteId ?? "无"}，放行到 {v.GrantedStep}，换层行 {Rows.Count}，占梯 {LiftHeld}，PLC [{Plc.Text}]"; }
         public void DropLiftWait(string jobId) => _gateway!.DropLiftWait(1, jobId);
-        public async Task<VehicleView> CarViewAsync() => (await _runtime!.QueryAsync()).Vehicles.Single();
+        public async Task<VehicleView> CarViewAsync() => (await _runtime!.QueryAsync()).Vehicles.Single(v => v.RmsId == 1);
 
         public async Task SubmitAsync(int? goal = null, string requestId = "REQ-1", string? jobId = null)
         {
@@ -456,12 +459,33 @@ static class RestartTests
             catch (InvalidOperationException ex) { return ex.Message; }
         }
 
+        /// <summary>第二台车：收到指令先不走，Go2 以后才走完（第六轮第 4 轮用）</summary>
+        private int? _cell2; private int _seq2;
+        public volatile bool Go2;
+        public async Task AddSecondAsync(int cell, int goal)
+        {
+            _gateway!.AddVehicle(2);
+            await _runtime!.RegisterVehicleAsync(2, "m", new Pose(LayerOf(cell), cell, TravelAxis.Main));
+            _cell2 = cell;
+            await Steps(10);
+            await _runtime!.SubmitMoveAsync(MoveAdmission.Manual, 2, goal, requestId: "REQ-CAR2");
+            await Steps(6);
+        }
+        private VehicleStatus Second()
+        {
+            var c = Car.Second;
+            bool busy = c != null && _cell2 != c.ToCell;
+            if (busy && Go2) { _cell2 = c!.ToCell; busy = false; }
+            return new(++_seq2, c?.TaskNo ?? 0, busy ? VehicleTaskResult.Received : VehicleTaskResult.Success, _cell2, _cell2, busy ? VehicleRunState.Busy : VehicleRunState.Ready, busy, LoadState.Empty, false, false, 80, [], 0, 1);
+        }
+
         private async Task StepAsync()
         {
             _clock.Advance(500);
             Car.Step();
             Plc.Publish();
             if (!Off) _gateway!.PostStatus(1, Car.Status());
+            if (_cell2 != null) _gateway!.PostStatus(2, Second());
             await _runtime!.PumpAsync();
             await Task.Delay(5);   // 让邮箱、提升机轮询这些后台任务跑一跑
         }
@@ -535,6 +559,7 @@ static class RestartTests
         public volatile int Cell;
         public volatile bool Hold, Drop, Faulty, Lost;   // Lost = 停偏了，读不到码，报定位异常
         public int Dropped;
+        public volatile VehicleCommand? Second;   // 发给第二台车的最近一条指令
         public string? Violation;
         public VehicleCommand? Pending { get; private set; }
         public event Action<int, byte[]>? FrameReceived { add { } remove { } }
@@ -543,6 +568,7 @@ static class RestartTests
         public Task SendAsync(int rmsId, byte[] frame, CancellationToken ct = default)
         {
             var c = JsonSerializer.Deserialize<VehicleCommand>(frame)!;
+            if (rmsId == 2) { Second = c; return Task.CompletedTask; }
             lock (_lock)
             {
                 if (Drop) { Dropped++; return Task.CompletedTask; }
@@ -648,6 +674,8 @@ static class RestartTests
 
         /// <summary>下一次写：提交成了，但回复丢了</summary>
         public bool LoseReply;
+        /// <summary>接下来几次建换层行写库报错，没写进</summary>
+        public int FailCreate;
         public async Task<T> Execute<T>(Func<IInstructionRepository, Task<T>> work, bool replayable = false, CancellationToken cancellationToken = default)
         {
             var result = await work(Open());
@@ -693,6 +721,7 @@ static class RestartTests
                         foreach (var (p, v) in filter) hit = hit.Where(r => Equals(typeof(Instruction).GetProperty(p)!.GetValue(r), v));
                         return Task.FromResult<IEnumerable<Instruction>>(hit.ToList());
                     case nameof(IInstructionRepository.CreateInstruction):
+                        if (Owner.FailCreate > 0) { Owner.FailCreate--; return Task.FromException<int>(new TimeoutException("测试：建换层组写库超时")); }
                         return Task.FromResult(Owner.Add((Instruction)a![0]!));
                     case nameof(IInstructionRepository.UpdateState):
                         lock (Owner.Rows)

@@ -293,7 +293,7 @@ namespace Kean.Infrastructure.Connection.Lifts
             unit.Acked = taskNo;
         }
 
-        /// <summary>shk：同一台提升机的写入串行</summary>        /// <summary>shk：同一台提升机的写入串行</summary>
+        /// <summary>shk：同一台提升机的写入串行</summary>
         private static async Task WriteAsync(Unit unit, Func<ILiftChannel, Task> write, CancellationToken ct)
         {
             await unit.WriteGate.WaitAsync(ct).ConfigureAwait(false);

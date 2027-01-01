@@ -42,7 +42,8 @@ internal sealed class LeaseService(RuntimeContext ctx, RequestTracker requests)
         IEnumerable<Resource> needs = v.FootprintOf(r, s).SelectMany(c => _catalog.FacilitiesAt(c)).Select(f => f.Resource);
         if (r.Needs.Count > 0) needs = needs.Concat(r.Needs.Where(n => n.Step == s).Select(n => n.Resource.Normalize()));
         foreach (var res in needs.Distinct()) {
-            if (Has(res)) continue;
+            // 占着它、还没开到提升机口就停用了：也不让进，换一台乘；已经在口里的照常做完
+            if (Has(res) && !(res.Kind == ResourceKind.Lift && _ledger.IsQuarantined(res) && !_lifts.Inside(v))) continue;
             // 占了这台提升机会和提升机口里的车互相等死的，先让里面的车用
             if (res.Kind == ResourceKind.Lift && _lifts.Ring(v, lift: res) is int inside) return new PermitBlocker(inside, s, WaitReason.ResourceBusy);
             if (Claim(new ResourceClaim(res, DirectionMask.None, s)) is { } b) return b;
@@ -145,7 +146,7 @@ internal sealed class LeaseService(RuntimeContext ctx, RequestTracker requests)
     }
 
     /// <summary>
-    /// 停用设施：只接受资源目录里的设施；带审计。已持有的车不收回（它可能正压着成员格），
+    /// 停用设施：只接受资源目录里的设施；带审计。已持有的车不收回（它可能正压着成员格；提升机还没开到口上的不放行进去，见 ClaimResourcesForStep），
     /// 之后新的签发不再给出需要它的步；规划投影把它的成员格当永久障碍（已压着的车除外）
     /// </summary>
     public void ManualQuarantineFacility(Resource res, string reason) {

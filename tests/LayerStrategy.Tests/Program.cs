@@ -35,6 +35,7 @@ if (args is ["round5"]) { foreach (var run in EvasionTests.Round5Cases(Check).Co
 if (args is ["round6"]) { foreach (var run in SixthRound1Tests.Cases(Check).Concat(KernelTests.Round6Cases(Check))) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 " + ex); } return; }   // 只跑第六轮第 1 轮这一组
 if (args is ["round6-2"]) { foreach (var run in EvasionTests.Round62Cases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 " + ex); } return; }   // 只跑第六轮第 2 轮这一组
 if (args is ["round6-3"]) { foreach (var run in EvasionTests.Round63Cases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 " + ex); } return; }   // 只跑第六轮第 3 轮这一组
+if (args is ["round6-4"]) { foreach (var run in EvasionTests.Round64Cases(Check).Concat(StandoffTests.Round64Cases(Check)).Concat(KernelTests.Round64Cases(Check))) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 " + ex); } return; }   // 只跑第六轮第 4 轮这一组
 if (args is ["evasion"]) { await EvasionTests.RunAsync(Check); return; }   // 只跑避让这一组
 if (args is ["reserve"]) { foreach (var run in KernelTests.ReserveCases(Check)) try { await run(); } catch (Exception ex) { Console.WriteLine(ex.Message.StartsWith("未通过") ? ex.Message : "未通过 异常冲出来了：" + ex); } return; }   // 只跑保留层和充电这一组
 // 卡住测试：random 起始种子 结束种子 每层几台车 拍数 载货比例，数有几组卡住
@@ -300,5 +301,6 @@ foreach (var run in EvasionTests.Round5Cases(Check).Concat(KernelTests.Round5Cas
 foreach (var run in SixthRound1Tests.Cases(Check).Concat(KernelTests.Round6Cases(Check))) await run();   // 第六轮第 1 轮
 foreach (var run in EvasionTests.Round62Cases(Check)) await run();   // 第六轮第 2 轮
 foreach (var run in EvasionTests.Round63Cases(Check)) await run();   // 第六轮第 3 轮
+foreach (var run in EvasionTests.Round64Cases(Check).Concat(StandoffTests.Round64Cases(Check)).Concat(KernelTests.Round64Cases(Check))) await run();   // 第六轮第 4 轮
 Simulation.Run(Check, args.Contains("sim"));
 Console.WriteLine("换层策略检查通过。");

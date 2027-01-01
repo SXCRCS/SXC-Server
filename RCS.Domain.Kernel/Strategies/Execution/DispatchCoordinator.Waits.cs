@@ -298,6 +298,11 @@ public sealed partial class DispatchCoordinator
             return;
         }
         RefreshStuck(ks);
+        // 人停用的车还没取货的单马上放回，换别的车做；去充电、让位、调层的作废，把充电位、停车点让出来。故障、断线的照旧等它好。
+        // 电量低得开不动的车去充电的不作废，启用后还得接着去（理由同 ChargingService.DisableAsync）
+        var stopped = ks.Vehicles.Where(v => v.StateCause == VehicleStateCause.ManualEnterMaintenance).Select(v => v.RmsId).ToHashSet();
+        foreach (var j in _store.All().Where(j => j is { Segment: 1, Status: JobStatus.Dispatched or JobStatus.Queued, ClaimedBy: int r } && stopped.Contains(r) && !(j.Kind == IntentKind.Charging && _charging.TooLowToMove(r))).ToList())
+            await PutBackAsync(j, now, $"车{j.ClaimedBy} 被人停用").ConfigureAwait(false);
         var goods = ks.LoadedCells ?? new HashSet<int>();
         var waits = new Dictionary<string, TaskWait>(StringComparer.Ordinal);
         var jobs = _store.All().Where(j => j.Kind == IntentKind.Transport).ToList();
@@ -536,7 +541,7 @@ public sealed partial class DispatchCoordinator
         : ks.WaitEdges.Where(e => e.FromRmsId == v.RmsId).Select(e => e.ToRmsId).ToList();
 
     /// <summary>
-    /// 有地方要去、却停下来的车（路上被挡住、在排队等路、断线回来重算路）：停够 HintTicks 拍，写明在等哪台车。和别的车占了同一格、数据写不进库的、要乘的提升机还有没完成的任务组的，当场写明。
+    /// 有地方要去、却停下来的车（路上被挡住、在排队等路、断线回来重算路）：停够 HintTicks 拍，写明在等哪台车；等提升机的写明哪台、有没有报故障。和别的车占了同一格、数据写不进库的、要乘的提升机还有没完成的任务组的，当场写明。
     /// 做搬运单的写在任务上，其余的写在车上；报的位置对不上的都写在车上
     /// </summary>
     private void HintHalted(SiteSnapshot ks, Dictionary<string, TaskWait> waits, int now)
@@ -566,16 +571,32 @@ public sealed partial class DispatchCoordinator
                 if (TaskOf(v.RmsId) is { } id) waits[id] = new TaskWait(stop, RmsId: v.RmsId); else _carHalts[v.RmsId] = new TaskWait(stop, RmsId: v.RmsId);
                 continue;
             }
+            // 停着等提升机，不是被车挡住（已放行的还没走完，挡在后面的车不算）。自己断线、故障、停用的不算，见 HintOwnCar
+            if (v.State == VehicleState.Working && (v.HoldBlocker is null || v.ConfirmedStep < v.GrantedStep) && LiftWaitOf?.Invoke(v.RmsId) is { } lift)
+            {
+                if (StoppedFor(v) < HintTicks) continue;
+                string no = _map.Facilities!.First(f => f.Kind == ResourceKind.Lift && f.Id == lift.LiftId).Code.Replace("LIFT-", "");
+                var w1 = lift.Fault == 0 ? new TaskWait(TaskWait.LiftWait, RmsId: v.RmsId, Lift: no) : new TaskWait(TaskWait.LiftFault, RmsId: v.RmsId, Lift: no, Fault: lift.Fault);
+                if (TaskOf(v.RmsId) is not { } id1) _carHalts[v.RmsId] = w1;
+                else if (waits.GetValueOrDefault(id1)?.Code is null or TaskWait.Stalled) waits[id1] = w1;
+                continue;
+            }
             if (v.Stalled && TaskOf(v.RmsId) is null) { _halted.Remove(v.RmsId); _carHalts[v.RmsId] = new TaskWait(TaskWait.Stalled, RmsId: v.RmsId); continue; }   // 做搬运单的 RefreshWaitsAsync 写在任务上
             bool halted = v.State is VehicleState.Idle or VehicleState.Working && !v.ManualRequired && !v.Closing && !v.CancelPending && (v.RouteId is null || v.ConfirmedStep >= v.GrantedStep)
                 && (v.HoldBlocker is not null || (v.PendingGoal ?? v.ContinuationGoal) is not null);
             if (!halted) { _halted.Remove(v.RmsId); continue; }
-            if (!_halted.TryGetValue(v.RmsId, out var h) || h.Cell != v.LastConfirmed.CellIdx) _halted[v.RmsId] = h = (v.LastConfirmed.CellIdx, now);
-            if (now - h.Since < HintTicks || v.HoldBlocker?.Reason == WaitReason.PortClosed) continue;   // 等站台的，RefreshWaitsAsync 已经写了原因
+            if (StoppedFor(v) < HintTicks || v.HoldBlocker?.Reason == WaitReason.PortClosed) continue;   // 等站台的，RefreshWaitsAsync 已经写了原因
             var by = BlockersOf(v, ks);
             var w = by.Count == 0 ? new TaskWait(TaskWait.TrafficQueue) : JamWait(by.FirstOrDefault(_stuck.ContainsKey, by[0]) is var r && r == v.RmsId ? null : r);
             if (TaskOf(v.RmsId) is { } job) waits.TryAdd(job, w);
             else _carHalts[v.RmsId] = Why(w, ks);
+        }
+
+        // 在现在这一格停了几拍
+        int StoppedFor(VehicleView v)
+        {
+            if (!_halted.TryGetValue(v.RmsId, out var h) || h.Cell != v.LastConfirmed.CellIdx) _halted[v.RmsId] = h = (v.LastConfirmed.CellIdx, now);
+            return now - h.Since;
         }
     }
 
@@ -671,6 +692,8 @@ public sealed partial class DispatchCoordinator
             TaskWait.Saving => $"车 {w.RmsId} 的数据还没写进库，写成前不放行",
             TaskWait.Overlap => $"和车 {w.RmsId} 占了同一格 {cell}，两台都先停住，等它们分开",
             TaskWait.LiftBusy => "要乘的提升机还有没完成的换层任务组，完成或删除以后才能再换层",
+            TaskWait.LiftWait => $"车 {w.RmsId} 在等提升机 {w.Lift}",
+            TaskWait.LiftFault => $"车 {w.RmsId} 在等提升机 {w.Lift}，它报着故障 {w.Fault}",
             TaskWait.LiftLeaving => $"等车 {w.RmsId} 开出提升机后取消",
             TaskWait.NoRoute => $"地图上没有路到 {cell}，请改终点",
             TaskWait.PickupNoGoods => $"车 {w.RmsId} 在 {cell} 取完货，有货开关报无货",

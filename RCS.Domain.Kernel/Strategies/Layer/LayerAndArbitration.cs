@@ -139,8 +139,8 @@ public static class LayerParking
     }
 }
 
-/// <summary>意图来源，数值越小优先级越高（人工授权 > 内核活性 > MustCharge > 普通作业 > ShouldCharge > 空闲移位 > 层平衡）。</summary>
-public enum IntentSource { ManualAuthorized = 0, KernelLiveness = 1, MustCharge = 2, Job = 3, ShouldCharge = 4, IdleRelocation = 5, LayerRebalance = 6 }
+/// <summary>意图来源，越靠前优先级越高（必须充电 > 普通作业 > 可以充电 > 层均衡）。</summary>
+public enum IntentSource { MustCharge, Job, ShouldCharge, LayerRebalance }
 
 public sealed record IntentCandidate(int RmsId, IntentSource Source, string Key);
 

@@ -255,6 +255,22 @@ static partial class FifthRound5Tests
             check(error == "" && notes.Count == 0 && calls.Contains("DisableDevice") && shown is [var d] && d.State == (connected ? DeviceState.Offline : DeviceState.Idle) && d.Value<bool>("enabled") == false,
                 $"{what}时停用设备：照样停用，不撤销，页面刷新成{(connected ? "离线" : "库里的状态")}（{error}{string.Join("；", notes)}）");
         }
+        // 停用、启用提升机：同时告诉内核；内核没做成的，点的人看到原因，页面不刷新；内核没运行、不是提升机的不告诉（第六轮 R13-01）
+        foreach (var (what, type, active, done) in new[] { ("内核做成了", DeviceType.Elevator, true, true), ("内核没做成", DeviceType.Elevator, true, false), ("内核没运行", DeviceType.Elevator, false, true), ("输送机", DeviceType.Conveyor, true, true) })
+            foreach (bool enabled in new[] { false, true })
+            {
+                var (calls, notes, shown, told) = (new List<string>(), new List<string>(), new List<Data>(), new List<string>());
+                var device = Conveyor("15001", false);
+                device.Type = type;
+                var devices = Fake<IDeviceRepository>((m, _) => { calls.Add(m); return m == "GetDevice" ? Task.FromResult(device) : Task.CompletedTask; });
+                var pages = Fake<ISocketConnection>((_, a) => { shown.Add((Data)a[1]); return Task.CompletedTask; });
+                var kernel = Fake<Kean.Domain.Shared.IKernelManualPort>((m, a) => m == "get_IsActive" ? active : m == "Execute" ? Record(a) : null);
+                object Record(object[] a) { told.Add($"{a[0]} {a[2]} {a[4]}"); return Task.FromResult((done, done ? "已执行" : "库慢")); }
+                await Handle(New(typeof(ManualEnableCommandHandler), new Log(), Services(new Plc(), devices), devices, Bus(notes), pages, kernel), new ManualEnableCommand { Device = "15001", Enabled = enabled, Operator = "shk" });
+                bool tell = type == DeviceType.Elevator && active;
+                check(calls.Contains(enabled ? "EnableDevice" : "DisableDevice") && (tell ? told is [var t] && t == $"{(enabled ? "EnableLift" : "DisableLift")} 15001 shk" : told.Count == 0)
+                    && (done ? notes.Count == 0 && shown.Count == 1 : notes is [var n] && n.Contains("库慢") && shown.Count == 0), $"{(enabled ? "启用" : "停用")}提升机，{what}：告诉内核 {told.Count} 次，{(notes.Count == 0 ? "没有提示" : notes[0])}");
+            }
     }
 
     // ---------- R9-14 ----------

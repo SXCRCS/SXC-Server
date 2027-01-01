@@ -372,8 +372,8 @@ public sealed partial class DispatchCoordinator
                         // 回池后若是业务取消中的作业，接着作废（不再被重新派车）
                         else await SavedAsync(j.JobId, "放回待派", _store.ReleaseToPoolAsync(j.JobId, j.ClaimVersion, now, "关闭完成"), () => { IsDirty = true; return FinishPendingCancelAsync(j.JobId, now); }).ConfigureAwait(false);
                     }
-                    // 放回、取消到一半车断线或故障了，路线收不了尾：没取货的先放单，旧认领等车好了再关，不让单子陪着车等
-                    else if (j is { Kind: IntentKind.Transport, Segment: 1, ClaimedBy: int rms } && _stuck.ContainsKey(rms) && !await PickupSentAsync(j).ConfigureAwait(false))
+                    // 放回、取消到一半车断线、故障或停用了，路线收不了尾：没取货的先放单（去充电、移位的作废），旧认领等车好了再关，不让单子陪着车等
+                    else if (j is { Segment: 1, ClaimedBy: int rms } && _stuck.ContainsKey(rms) && !await PickupSentAsync(j).ConfigureAwait(false))
                         await SavedAsync(j.JobId, "放回待派", _store.ReleaseToPoolAsync(j.JobId, j.ClaimVersion, now, "车走不了，先放单"), () =>
                         {
                             _closeLater.Add((rms, j.JobId, j.ClaimVersion, rid));

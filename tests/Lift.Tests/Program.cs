@@ -11,6 +11,7 @@ static void Check(bool ok, string what)
 }
 
 if (args is ["rule"]) { await LiftRuleTests.RunAsync(Check); return; }   // 只跑换层规则这一组
+if (args is ["round6-4"]) { foreach (var run in SixthRound4Tests.Cases(Check)) try { await run(); } catch (InvalidOperationException ex) { Console.WriteLine(ex.Message); } return; }   // 只跑第六轮第 4 轮这一组
 
 // ---------- 协议层：DB1 命令体 ----------
 var body = ElevatorProtocol.EncodeCommandBody(ElevatorCommand.Pickup, 0x1234, 12031);
@@ -246,6 +247,7 @@ Check(!(await svc.ExitDoneAsync("15001")).Ok, "写失败返回失败（不抛）
 // ---------- 重启后接着换层（真实内核 + 车辆网关 + 提升机服务，假车、假 PLC、内存台账）----------
 await RestartTests.RunAsync(Check);
 await LiftRuleTests.RunAsync(Check);
+foreach (var run in SixthRound4Tests.Cases(Check)) await run();   // 第六轮第 4 轮
 
 Console.WriteLine("全部通过");
 

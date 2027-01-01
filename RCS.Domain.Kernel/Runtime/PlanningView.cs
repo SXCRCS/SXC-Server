@@ -45,12 +45,9 @@ internal sealed class PlanningView {
         _startExempt = excludeSoftOf is { Count: > 0 } && footCell != null;   // 牺牲车（环内其他车被排除）才启用起点豁免
         // 隔离只禁止开进去：出发就在隔离格里的车要能开出来
         foreach (int c in ledger.QuarantinedCells()) if (c != footCell) _forever.Add(c);
-        // 已停用设施的成员格当永久障碍；本车已压着的格除外（停用只禁止新进入，里面的车要能出来）
-        var stopped = ledger.StoppedFacilityCells().ToList();
-        if (stopped.Count > 0) {
-            var mine = vehicles.TryGetValue(selfRmsId, out var self) ? self.OccupiedCells() : new HashSet<int>();
-            foreach (var c in stopped) if (!mine.Contains(c)) _forever.Add(c);
-        }
+        // 已停用设施的成员格当永久障碍；本车已经在里面的除外，整台都不算（停用只禁止新进入，在轿厢里的车要能乘完、开出来）
+        var mine = vehicles.TryGetValue(selfRmsId, out var self) ? self.OccupiedCells() : new HashSet<int>();
+        foreach (var cells in ledger.StoppedFacilities()) if (!mine.Overlaps(cells)) _forever.UnionWith(cells);
         if (extraBlocked != null) _forever.UnionWith(extraBlocked);
         // 资源窗口：他车持有的多格设施（提升机多口 / 桩 + 门口），成员格从现在起占到"持有车按计划走出成员格的拍 + 顺延"；
         // 持有车冻结 / 收尾 / 取消中 / 无活跃路线 / 路线没有窗口，或计划终点就在成员格上 → 永久。单格设施的格投影已等价，不另投

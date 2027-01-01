@@ -155,6 +155,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         ((FakeMaps)(object)maps).Site = site;
         var adapter = new LegacyDictConfigAdapter(maps, options, NullLogger<LegacyDictConfigAdapter>.Instance);
         var mapOptions = await adapter.BuildSiteMapOptionsAsync(options.Map);
+        if (extra.ContainsKey("liftoff")) mapOptions.Lifts[0].Disabled = true;
         var model = new FourWayModelAdapter();
         var built = SiteMapBuilder.Build(site.Cells, site.Dicts, mapOptions, model);
         _codes = new CellCodeIndex(built.Codes);
@@ -212,6 +213,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         if (saved is not null) { saved.Bind(_map); saved.BindClock(rt.UtcOfTick, rt.TickOfUtc); }
         for (int i = 1; i <= 13; i++) gateway.AddVehicle(1000 + i);
         await rt.RecoverAsync();
+        await KernelSessionFactory.SyncLiftsAsync(rt, mapOptions.Lifts);
         int[] layers = [.. _map.Layers!];
         for (int i = 0; i < 13; i++)
             _fleet.Cars[1001 + i] = new Fleet.Car
@@ -247,7 +249,8 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
         var moves = new KernelMoveGateway(plans.Wrap(rt));
         var policy = new Timed(new StrictOrderDispatchPolicy(cfg));
         var co = new DispatchCoordinator("S", cfg, _map, new Dictionary<string, IVehicleAdapter> { [model.ModelId] = model }, jobs, moves, builder,
-            policy, new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = id => _dbFail > 0 && Random.Shared.NextDouble() < _dbFail ? throw new TimeoutException("测试：指令记录读不出来") : tasks.LoadByJobAsync(id), CheckStations = _stationSeconds > 0, CodeOf = _codes.CodeOf };
+            policy, new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { TasksOfJob = id => _dbFail > 0 && Random.Shared.NextDouble() < _dbFail ? throw new TimeoutException("测试：指令记录读不出来") : tasks.LoadByJobAsync(id), CheckStations = _stationSeconds > 0, CodeOf = _codes.CodeOf,
+            LiftBlockedOf = rms => gateway.View(rms)?.LiftBlocked, LiftWaitOf = rms => gateway.View(rms)?.LiftWait };
         var stations = _stationSeconds > 0 ? new Stations(_map, _codes, _clock, _stationSeconds, new Random(seed), _flip) : null;
         if (stations is not null) _fleet.OnStationDrop = (id, c) => stations.Dropped(id, c, t => _fleet.Bad(t, id));
         int now = 0;
@@ -280,6 +283,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             StuckDb.Step();
             AddDue();
             if (scenario == "fault") InjectFault(s, liftOf);
+            await LiftTroubleAsync(s, rt, gateway, repo, liftOf);
             if (_offline > 0 && s % (_offline * 120) == 60 && _fleet.Cars.Values.ElementAt(_hand.Next(13)) is var lost) { lost.Lost = true; _back[lost.Id] = s + 30; }
             foreach (var (id, until) in _back.Where(x => s >= x.Value).ToList()) { _fleet.Cars[id].Lost = false; _back.Remove(id); }
             if (_cancel > 0 && s % (_cancel * 2) == 0 && s > 60 && store.All().Where(j => j.ClaimedBy is not null && JobRules.IsActive(j.Status)).ToList() is { Count: > 0 } live)
@@ -435,6 +439,37 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             if (s >= until) { _fleet.Cars[id].Faulty = false; _faultUntil.Remove(id); }
     }
 
+    private bool _liftStopped;
+    private int Minute(string name) => extra.TryGetValue(name, out var m) ? int.Parse(m!) * 120 : -1;
+    private readonly double _cabFault = extra.TryGetValue("cabfault", out var ca) ? double.Parse(ca!) : 0;
+    private readonly Dictionary<int, int> _cabUntil = [];
+
+    /// <summary>1 号提升机坏了、被人停用、人结束卡在它上面的换层；在轿厢里的车闪故障</summary>
+    private async Task LiftTroubleAsync(int s, SiteRuntime rt, TcpVehicleGateway gateway, RepoFake repo, Dictionary<int, PlcSim> liftOf)
+    {
+        var lift = _map.Facilities!.Where(f => f.Kind == ResourceKind.Lift).MinBy(f => f.Id)!;
+        if (s == Minute("liftbad")) _plcs[0].Broken = true;
+        if (!_liftStopped && Minute("liftstop") is > 0 and var at && s >= at)
+        {
+            var owner = (await rt.QueryAsync()).Leases.FirstOrDefault(l => l.Status == LeaseStatus.Held && l.Resource.Kind == ResourceKind.Lift && l.Resource.Id == lift.Id)?.OwnerRmsId;
+            if (owner is null && extra.ContainsKey("liftheld")) return;
+            _liftStopped = true;
+            await rt.ManualAsync(new ManualCommand.QuarantineResource(Resource.Lift(lift.Id), "页面停用提升机"));
+            Console.WriteLine($"[{s / 120} 分] 停用提升机 {lift.Code}，当时{(owner is int r ? $"车{r} 占着它，在 {_codes.CodeOf(_fleet.Cars[r].Cell)}" : "没有车占着它")}");
+        }
+        if (Minute("liftend") is > 0 and var every && s % every == 0)
+            foreach (var c in _fleet.Cars.Values.Where(c => gateway.View(c.Id)?.LiftId == lift.Id && _plcs[0].Broken))
+            {
+                var (done, why) = await gateway.EndLiftAsync(c.Id, lift.Id);
+                if (done) repo.DeleteLift(lift.Code.Replace("LIFT-", ""));
+                Log($"人工结束换层 {done}：{why}");
+            }
+        foreach (var (id, until) in _cabUntil.Where(x => s >= x.Value).ToList()) { _fleet.Cars[id].Faulty = false; _cabUntil.Remove(id); }
+        if (_cabFault > 0 && s % 20 == 0)
+            foreach (var c in _fleet.Cars.Values.Where(c => !c.Faulty && liftOf.ContainsKey(c.Cell)))
+                if (_hand.NextDouble() < _cabFault) { c.Faulty = true; _cabUntil[c.Id] = s + 10; Log("在轿厢里闪故障"); }
+    }
+
     private const int IdleGrantSteps = 30;
     private readonly Dictionary<int, (string Mark, int Steps)> _idleGrant = [];
     private int _idleGrants, _idleGrantMax;
@@ -498,7 +533,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             var j = jobs[v.RmsId].FirstOrDefault();
             string mark = $"{j?.JobId} {v.LastConfirmed.CellIdx}";
             if (j is null || (v.RouteId ?? (object?)v.PendingGoal ?? v.ContinuationGoal) is null || v.State is not (VehicleState.Idle or VehicleState.Working) || v.Closing || v.CancelPending
-                || car.Cmd is not null || car.Lost || car.Faulty || gateway.View(v.RmsId)!.LiftId is not null) { _silent.Remove(v.RmsId); continue; }
+                || car.Cmd is not null || car.Lost || car.Faulty) { _silent.Remove(v.RmsId); continue; }
             int n = _silent.TryGetValue(v.RmsId, out var old) && old.Mark == mark ? old.Steps + 1 : 1;
             _silent[v.RmsId] = (mark, n);
             var w = waits.GetValueOrDefault(j.JobId) ?? co.CarWaitsSnapshot().GetValueOrDefault(v.RmsId);
@@ -506,7 +541,7 @@ sealed class Stress(string scenario, double hours, int perLayer, int seed, Dicti
             if (n != 40 || w is not null) continue;
             if (j.Kind != IntentKind.Transport) { _silentIdle++; continue; }
             if (++_silentStops > 5) continue;
-            Console.WriteLine($"@停着没提示 [{_clock.UtcNow:HH:mm:ss}] 车{v.RmsId} 在 {_codes.CodeOf(car.Cell)}，{j.JobId} {j.Status} 段{j.Segment} {_codes.CodeOf(j.Pickup.CellIdx)}→{_codes.CodeOf(j.Dropoff.CellIdx)}：{v}");
+            Console.WriteLine($"@停着没提示 [{_clock.UtcNow:HH:mm:ss}] 车{v.RmsId} 在 {_codes.CodeOf(car.Cell)}，{j.JobId} {j.Status} 段{j.Segment} {_codes.CodeOf(j.Pickup.CellIdx)}→{_codes.CodeOf(j.Dropoff.CellIdx)}：执行器 {gateway.View(v.RmsId)}；{v}");
         }
     }
 

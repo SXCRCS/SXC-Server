@@ -14,8 +14,8 @@ namespace Kean.Domain.Kernel
     /// <summary>内核状态里的一台车（格码、状态、在线、载货、路线、是否待人工）</summary>
     public sealed record KernelVehicleStatus(int RmsId, string State, bool Online, string? Cell, int Layer, bool Loaded, string? RouteId, string? RequestId, bool ManualRequired, string? StateDetail, KernelVehicleWait? Wait = null);
 
-    /// <summary>写在车上的提示（没有能去的充电位、停在桩上没充电、路上被哪台车挡住）：代码、充电位格码、挡路的车，文字由前端按语言翻译，见 TaskWait</summary>
-    public sealed record KernelVehicleWait(string Code, string? Cell, int? RmsId = null);
+    /// <summary>写在车上的提示（没有能去的充电位、停在桩上没充电、路上被哪台车挡住）：代码、充电位格码、挡路的车、在等的提升机和它的故障码，文字由前端按语言翻译，见 TaskWait</summary>
+    public sealed record KernelVehicleWait(string Code, string? Cell, int? RmsId = null, string? Lift = null, int? Fault = null);
 
     /// <summary>内核状态里的一个活动作业</summary>
     public sealed record KernelJobStatus(string JobId, string Kind, string Status, int? ClaimedBy, int Segment, int Priority);
@@ -46,7 +46,7 @@ namespace Kean.Domain.Kernel
             if (s == null) return new KernelStatus(KernelMode.Off.ToString(), false, null, false, 0, [], [], false, [], [], null, []);
             var snap = await s.Runtime.QueryAsync().ConfigureAwait(false);
             var waits = s.Coordinator?.CarWaitsSnapshot();
-            KernelVehicleWait? WaitOf(int rms) => waits?.GetValueOrDefault(rms) is { } w ? new KernelVehicleWait(w.Code, w.Cell is int c ? s.Publication.Codes.CodeOf(c) : null, w.RmsId) : null;
+            KernelVehicleWait? WaitOf(int rms) => waits?.GetValueOrDefault(rms) is { } w ? new KernelVehicleWait(w.Code, w.Cell is int c ? s.Publication.Codes.CodeOf(c) : null, w.RmsId, w.Lift, w.Fault) : null;
             var vehicles = snap.Vehicles.OrderBy(v => v.RmsId).Select(v => new KernelVehicleStatus(v.RmsId, v.State.ToString(), v.Online,
                 s.Publication.Codes.CodeOf(v.LastConfirmed.CellIdx), v.LastConfirmed.Layer, v.Load == LoadState.Loaded, v.RouteId, v.RequestId, v.ManualRequired, v.StateDetail, WaitOf(v.RmsId))).ToList();
             var jobs = s.Jobs?.All().Where(j => JobRules.IsActive(j.Status) || j.Status == JobStatus.New)

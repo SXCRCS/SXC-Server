@@ -252,7 +252,8 @@ internal sealed partial class ExecutionTracker
     }
 
     /// <summary>
-    /// 故障 / 维护（人工处置态）：位置只进监控，生命周期不变，等人工。
+    /// 故障 / 维护（人工处置态）：位置只进监控，生命周期不变，等人工。人停用的车会把已放行的路走完，报到这段路上的照常推进，
+    /// 身后的格、提升机照放，别的车接着用（用户 2027-01-01 定，R13-09）；停用状态不变，不再放行。
     /// 有效确认即证明在线：只清"不在线"标志。
     /// 每条留审计；报到冻结占用之外的格时 Warning（同一格只告警一次）——人工处置期间车被推走 / 自行移动要有证据
     /// </summary>
@@ -260,6 +261,10 @@ internal sealed partial class ExecutionTracker
         if (r.Kind == LocateKind.Stale) return ApplyOutcome.Ignored;
         _life.SetOnline(v, true, VehicleStateCause.CameOnline, "上报有效确认");
         int cell = input.E.Pose.CellIdx;
+        if (r.Kind == LocateKind.Advance && v.StateCause == VehicleStateCause.ManualEnterMaintenance) {
+            AdvanceTo(v, r.OnResidual, r.Step, input.E.Pose);
+            return ApplyOutcome.Changed;
+        }
         bool outside = !v.OccupiedCells().Contains(cell);
         // 自动恢复打开时：故障 / 自动转的维护期间车自己（或被人手动）走到别的格 → 把实际所在格一并占住，停稳空闲后由空闲证据收成一格
         if (outside && _cfg.AutoRecoverOnReconnect && v.StateCause != VehicleStateCause.ManualEnterMaintenance) {

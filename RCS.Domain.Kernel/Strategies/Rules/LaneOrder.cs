@@ -3,8 +3,8 @@ using Kean.Domain.Kernel.Models;
 
 namespace Kean.Domain.Kernel.Strategies.Rules;
 
-/// <summary>任务现在不能执行的原因：Code + 参数，文字由前端按语言翻译（写进 rms_tasks.remark）。Cell = 要等的货位或站台（全局格号），Since = 从什么时候开始等（本地时间）</summary>
-public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = null, int? RmsId = null, DateTime? Since = null)
+/// <summary>任务现在不能执行的原因：Code + 参数，文字由前端按语言翻译（写进 rms_tasks.remark）。Cell = 要等的货位或站台（全局格号），Since = 从什么时候开始等（本地时间），Lift = 提升机设备号，Fault = 它报的故障码</summary>
+public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = null, int? RmsId = null, DateTime? Since = null, string? Lift = null, int? Fault = null)
 {
     public const string
         Inner = "lane.wait_inner",           // 等里侧货位先入库
@@ -37,6 +37,8 @@ public sealed record TaskWait(string Code, int? Cell = null, string? Barcode = n
         Overlap = "vehicle.overlap",         // 做这一单的车和车 RmsId 占了同一格 Cell，两台都先停住，分开后自动接着做；没有任务的写在车上
         LiftLeaving = "lift.leaving",        // 要取消，但车还在层间线或轿厢里，等它开出来再取消
         LiftBusy = "lift.group_open",        // 要乘的提升机还有没完成的换层任务组（可能是残留的），完成或删除那一组以后才能再换层；只提示，不报警
+        LiftWait = "lift.waiting",           // 车停着在等提升机 Lift：等它过来、等它送到、等它允许进出；只提示，不报警
+        LiftFault = "lift.fault",            //   … 它正报着故障 Fault
         NoRoute = "route.none",              // 地图上没有路到终点，等人改终点
         PickupNoGoods = "pickup.no_goods",   // 取完货、托板升着，车的有货开关报无货：原地等人处理，报有货了自动出发；只提示，不报警
         NotAtPickup = "pickup.not_at_start", // 车 RmsId 不在取货起点 Cell，取货指令先不发，等车回到起点；只提示，不报警

@@ -69,25 +69,24 @@ public sealed class LegacyDictConfigAdapter(
 
     /// <summary>
     /// T_DEVICE_MAIN 的提升机设备 → 内核提升机清单：DEVICE_PARAMS 的 coord{层} 是该层出入口格码（WCS_CELL.cell_code，层-X-Y），
-    /// 由它反推服务层与 X-Y（各层 X-Y 必须相同）；停用、参数解析不了、不足两层的跳过并告警。编号按设备号升序编 1..n（资源号不与充电位全局格号混用）
+    /// 由它反推服务层与 X-Y（各层 X-Y 必须相同）；参数解析不了、不足两层的跳过并告警。停用的留在清单里、标成停用：它的轿厢格还是井道，不能当普通轨道开进去。
+    /// 编号 = 按设备号升序排第几台，跳过的也占着号：换层记录按编号记，停用、改好参数以后别的提升机编号都不变（资源号不与充电位全局格号混用）
     /// </summary>
     private async Task<List<LiftOptions>> BuildLiftsAsync()
     {
         var lifts = new List<LiftOptions>();
         var devices = await maps.LoadLiftDevicesAsync().ConfigureAwait(false);
+        int no = 0;
         foreach (var d in devices.OrderBy(d => int.TryParse(d.DeviceId, out var n) ? n : int.MaxValue).ThenBy(d => d.DeviceId))
         {
+            no++;
             var id = d.DeviceId?.Trim();
             if (!int.TryParse(id, out var deviceId) || deviceId <= 0)
             {
                 logger.LogWarning(DomainParameter.LogEventId, "提升机设备号 {DeviceId} 不是正整数，跳过。", id);
                 continue;
             }
-            if (!d.Enabled)
-            {
-                logger.LogWarning(DomainParameter.LogEventId, "提升机 {DeviceId} 在 T_DEVICE_MAIN 已停用（DEVICE_FLAG = 0），不参与换层。", deviceId);
-                continue;
-            }
+            if (!d.Enabled) logger.LogWarning(DomainParameter.LogEventId, "提升机 {DeviceId} 在 T_DEVICE_MAIN 已停用（DEVICE_FLAG = 0），不派车去乘。", deviceId);
             var coords = new SortedDictionary<int, (int X, int Y)>();
             var conveyors = new Dictionary<int, string>();   // 层 → 层间线设备号（conveyor{层}），用来取层间线格
             try
@@ -128,7 +127,7 @@ public sealed class LegacyDictConfigAdapter(
             }
             lifts.Add(new LiftOptions
             {
-                Id = lifts.Count + 1,
+                Id = no,
                 Code = $"LIFT-{deviceId}",
                 X = pos.X,
                 Y = pos.Y,
@@ -137,11 +136,12 @@ public sealed class LegacyDictConfigAdapter(
                 FixedSec = LiftFixedSec,
                 CarriesLoaded = LiftCarriesLoaded,
                 DeviceId = deviceId,
+                Disabled = !d.Enabled,
                 Approach = await BuildApproachAsync(deviceId, coords.Keys, conveyors).ConfigureAwait(false),
             });
         }
         logger.LogInformation(DomainParameter.LogEventId, "内核提升机清单（T_DEVICE_MAIN）：{Count} 台 {Lifts}。", lifts.Count,
-            string.Join(", ", lifts.Select(l => $"{l.Code}@X{l.X}-Y{l.Y} 层[{string.Join(',', l.Layers!)}]")));
+            string.Join(", ", lifts.Select(l => $"{l.Id}={l.Code}{(l.Disabled ? "（停用）" : "")}@X{l.X}-Y{l.Y} 层[{string.Join(',', l.Layers!)}]")));
         return lifts;
     }
 

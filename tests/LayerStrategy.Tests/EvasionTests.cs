@@ -1673,7 +1673,7 @@ static partial class EvasionTests
             if (charging is not null) cfg = cfg with { Charging = charging with { MaxQueueLength = 0 } };
             var builder = new StrategySnapshotBuilder("s", Runtime, _map, () => cfg, _store, _telemetry, [], _charger is int c ? [new ChargerConfig("C1", 1, c, TravelAxis.Main)] : [], () => _clock.UtcNow);
             _co = new DispatchCoordinator("s", cfg, _map, new Dictionary<string, IVehicleAdapter> { ["m"] = new FourWayModelAdapter("m") }, _store, gateway, builder,
-                new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { OneWay = oneWay ?? [], TasksOfJob = TasksAsync, CheckStations = Stations is not null, LiftBlockedOf = r => BlockedLift?.Invoke(r) };
+                new StrictOrderDispatchPolicy(cfg), new DefaultChargingPolicy(cfg), () => _clock.UtcNow) { OneWay = oneWay ?? [], TasksOfJob = TasksAsync, CheckStations = Stations is not null, LiftBlockedOf = r => BlockedLift?.Invoke(r), LiftWaitOf = r => WaitLift?.Invoke(r) };
             return (_store, _co);
         }
 

@@ -78,6 +78,7 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 {
                     KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.SetCellGoods
                         or KernelManualAction.DisableCharger or KernelManualAction.EnableCharger => ("cell", command.Cell ?? ""),
+                    KernelManualAction.DisableLift or KernelManualAction.EnableLift => ("device", command.Cell ?? ""),
                     KernelManualAction.CancelJob or KernelManualAction.ResendJob or KernelManualAction.UnbindJob or KernelManualAction.RebindJob or KernelManualAction.ChangeEnd => ("job", command.JobId ?? ""),
                     KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch => ("site", options.SiteId),
                     _ => ("vehicle", command.Vehicle?.ToString() ?? ""),
@@ -118,7 +119,8 @@ namespace Kean.Domain.Kernel.CommandHandlers
             bool needVehicle = c.Action is not (KernelManualAction.QuarantineCell or KernelManualAction.ReleaseCell or KernelManualAction.SetCellGoods
                 or KernelManualAction.CancelJob or KernelManualAction.PauseDispatch or KernelManualAction.ResumeDispatch
                 or KernelManualAction.ResendJob or KernelManualAction.UnbindJob or KernelManualAction.RebindJob
-                or KernelManualAction.ChangeEnd or KernelManualAction.RegisterAllPositions or KernelManualAction.DisableCharger or KernelManualAction.EnableCharger);
+                or KernelManualAction.ChangeEnd or KernelManualAction.RegisterAllPositions or KernelManualAction.DisableCharger or KernelManualAction.EnableCharger
+                or KernelManualAction.DisableLift or KernelManualAction.EnableLift);
             VehicleView? v = null;
             if (needVehicle)
             {
@@ -175,6 +177,8 @@ namespace Kean.Domain.Kernel.CommandHandlers
                 }
                 case KernelManualAction.DisableCharger or KernelManualAction.EnableCharger:
                     return await SetChargerAsync(s, c, reason).ConfigureAwait(false);
+                case KernelManualAction.DisableLift or KernelManualAction.EnableLift:
+                    return await SetLiftAsync(s, c, reason).ConfigureAwait(false);
                 case KernelManualAction.RegisterPosition:
                 {
                     if (!TryCell(s, c.Cell, out int cell, out var why)) return BadCell(c, why);
@@ -281,6 +285,22 @@ namespace Kean.Domain.Kernel.CommandHandlers
             if (result is not { Accepted: true }) return Result(result!, nameof(c.Cell), c.Cell);
             return ManualOutcome.Ok($"已停用充电位 {charger.Code}" + (result.Message.Contains("没写进库") ? "（没写进库，后台接着重写，不要重复点）" : "") + (redirected.Count == 0 ? ""
                 : $"；车 {string.Join("、", redirected)} 正在去该桩，已取消，停稳后重新选桩"));
+        }
+
+        /// <summary>停用 / 启用提升机。正在用它的车不取消：在提升机口、轿厢里的照常做完，还没开到口上的自己换一台</summary>
+        private static async Task<ManualOutcome> SetLiftAsync(KernelSession s, KernelManualCommand c, string reason)
+        {
+            string id = c.Cell?.Trim() ?? "";
+            if (s.Publication.Map.Facilities?.FirstOrDefault(f => f.Kind == ResourceKind.Lift && f.Code == $"LIFT-{id}") is not { } lift)
+                return ManualOutcome.Ok($"提升机 {id} 不在内核的提升机清单里，内核本来就不派车去乘");
+            var res = Resource.Lift(lift.Id);
+            bool disable = c.Action == KernelManualAction.DisableLift;
+            var ks = await s.Runtime.QueryAsync().ConfigureAwait(false);
+            if (ks.Leases.Any(l => l.Status == LeaseStatus.Quarantined && l.Resource == res) == disable) return ManualOutcome.Ok($"提升机 {id} 已经是{(disable ? "停用" : "启用")}状态");
+            var result = await s.Runtime.ManualAsync(disable ? new ManualCommand.QuarantineResource(res, reason) : new ManualCommand.ReleaseResourceQuarantine(res)).ConfigureAwait(false);
+            if (!result.Accepted) return Result(result, nameof(c.Cell), c.Cell);
+            var users = disable ? ks.Leases.Where(l => l.Status == LeaseStatus.Held && l.Resource == res).Select(l => l.OwnerRmsId).ToList() : [];
+            return ManualOutcome.Ok($"已{(disable ? "停用" : "启用")}提升机 {id}" + (users.Count == 0 ? "" : $"；车 {string.Join("、", users)} 正在用它，已经在提升机口的照常做完，做不完的请在任务中心结束换层，会改走别的提升机"));
         }
 
         /// <summary>手动换层，只给目标层：系统选停车格</summary>

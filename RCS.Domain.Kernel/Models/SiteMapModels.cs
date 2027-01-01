@@ -86,6 +86,9 @@ public sealed class LiftOptions
     public bool CarriesLoaded { get; set; }
     /// <summary>提升机的设备号 = 原程序提升机设备的 DEVICE_ID（T_DEVICE_MAIN，如 15001；旧 OPC UA 连接的设备字典按它取），提升机适配器按它找原驱动和连接；0 = 未配，这台提升机不能乘梯</summary>
     public int DeviceId { get; set; }
+    /// <summary>T_DEVICE_MAIN 里停用了：照样算提升机（轿厢格、编号不变），只是不派车去乘。不算进地图摘要，停用、启用不用重新发布地图</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Disabled { get; set; }
     /// <summary>各层层间线格（conveyor{层} 设备的 pickCoordinate 取货格、dropCoordinate 放货格），只用于本车租约释放与出车完成判定，不加入成员格</summary>
     public List<LiftApproachCell> Approach { get; set; } = new();
 }

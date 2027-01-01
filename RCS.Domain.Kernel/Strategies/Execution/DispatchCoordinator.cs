@@ -60,6 +60,8 @@ public sealed partial class DispatchCoordinator
     public Func<int?, string, Task>? OnManualCheck { get; init; }
     /// <summary>这台车要乘的提升机还有没完成的换层任务组、在等它结束：返回提升机编号，没有返回 null（任务上提示用）</summary>
     public Func<int, int?>? LiftBlockedOf { get; init; }
+    /// <summary>这台车停着在等哪台提升机（编号）、它正报着的故障码（0 = 没有）；没在等返回 null（任务上提示用）</summary>
+    public Func<int, (int LiftId, int Fault)?>? LiftWaitOf { get; init; }
     /// <summary>人工取消了这台车手上的作业：还没叫过提升机、停在口外等的，不用等它开出来就能取消（车号、作业号）</summary>
     public Action<int, string>? DropLiftWait { get; set; }
     /// <summary>接了站台检测：车进出站台口要按检测结果放行（SetStations）</summary>

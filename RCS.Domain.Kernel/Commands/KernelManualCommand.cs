@@ -37,6 +37,10 @@ namespace Kean.Domain.Kernel.Commands
         DisableCharger,
         /// <summary>启用充电位（格码）</summary>
         EnableCharger,
+        /// <summary>停用提升机（Cell 填设备号）：不再派车去乘，还没开到提升机口的换一台；已经在口里、轿厢里的照常做完开出来</summary>
+        DisableLift,
+        /// <summary>启用提升机（Cell 填设备号）</summary>
+        EnableLift,
         /// <summary>待人工的搬运作业（作业号 + 货在不在车上 Loaded）：重发，系统按停住的步骤接着做下一步或重做这一步</summary>
         ResendJob,
         /// <summary>待人工的搬运作业（作业号）：确认与车解绑</summary>
@@ -62,7 +66,7 @@ namespace Kean.Domain.Kernel.Commands
         /// <summary>车号（车辆类动作必填）</summary>
         public int? Vehicle { get; set; }
 
-        /// <summary>格码（隔离 / 解除 / 登记位置 / 移车目标，WCS_CELL.cell_code）</summary>
+        /// <summary>格码（隔离 / 解除 / 登记位置 / 移车目标，WCS_CELL.cell_code）；停用 / 启用提升机时是提升机设备号</summary>
         public string? Cell { get; set; }
 
         /// <summary>目标层号（MoveToLayer 必填）</summary>

@@ -137,10 +137,9 @@ internal sealed class ResourceLedger {
     public IEnumerable<int> QuarantinedCells() =>
         _byId.Values.Where(l => l.Status == LeaseStatus.Quarantined && l.Resource.Kind == ResourceKind.Cell).Select(l => l.Resource.CellIdx);
 
-    /// <summary>已停用（隔离）设施的成员格：规划时当永久障碍（本车已压着的格除外，见 PlanningView）</summary>
-    public IEnumerable<int> StoppedFacilityCells() =>
-        _byId.Values.Where(l => l.Status == LeaseStatus.Quarantined && l.Resource.IsFacility)
-                    .SelectMany(l => _catalog.CellsOf(l.Resource));
+    /// <summary>已停用（隔离）的设施各占哪些格：规划时当永久障碍（本车已在里面的除外，见 PlanningView）</summary>
+    public IEnumerable<IReadOnlySet<int>> StoppedFacilities() =>
+        _byId.Values.Where(l => l.Status == LeaseStatus.Quarantined && l.Resource.IsFacility).Select(l => _catalog.CellsOf(l.Resource));
 
     /// <summary>
     /// 被持有的多格设施（成员格 &gt; 1，如提升机多层口、"桩 + 门口"充电位）及其成员格：规划层的资源窗口来源。

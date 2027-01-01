@@ -440,7 +440,7 @@ public sealed class BusinessBridge
 
     private static readonly System.Text.Json.JsonSerializerOptions NoNulls = new() { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
     private string RemarkOf(TaskWait w) => System.Text.Json.JsonSerializer.Serialize(
-        new { code = w.Code, cell = w.Cell is int c ? _codes.CodeOf(c) : null, barcode = w.Barcode, rmsId = w.RmsId, since = w.IsPort ? w.Since?.ToString("MM-dd HH:mm") : null },
+        new { code = w.Code, cell = w.Cell is int c ? _codes.CodeOf(c) : null, barcode = w.Barcode, rmsId = w.RmsId, since = w.IsPort ? w.Since?.ToString("MM-dd HH:mm") : null, lift = w.Lift, fault = w.Fault },
         NoNulls);
 
     /// <summary>人工改终点：货位要空着、没分配给别人；还没开始送的任务才能改。改完由派车执行器按新终点重新判断能不能放</summary>

@@ -159,7 +159,7 @@ static partial class PickupTests
                     else
                     {
                         var cancel = s.CancelByHandAsync(id);   // 和执行器、桥接同时跑
-                        await s.RunAsync(1);
+                        do await s.RunAsync(1); while (!cancel.IsCompleted);   // 写库失败的要等下一拍才重写：停着时钟等结果，就永远等不到
                         try { log.Add("  手工取消 " + await cancel); } catch (TimeoutException) { }
                     }
                 }
@@ -1472,7 +1472,7 @@ static partial class PickupTests
 
         private readonly Faults? _faults; private readonly JobTable? _jobTable;
 
-        public Site(bool lane = false, bool shelf = false, IStationCheckPort? stations = null, int offlineMs = 60000, Faults? faults = null)
+        public Site(bool lane = false, bool shelf = false, IStationCheckPort? stations = null, int offlineMs = 60000, Faults? faults = null, bool lift = false)
         {
             _faults = faults;
             _jobTable = faults is null ? null : new JobTable(faults);
@@ -1489,6 +1489,7 @@ static partial class PickupTests
             }
             var map = _map = new SiteMap(W, H, Enumerable.Range(0, W * H).Select(Meta).ToArray(),
                 Lanes: lane ? [new Lane(1, 1, [Outer, Mid, Deep], TravelAxis.Cross, DeadEnd: true)] : null,
+                Facilities: lift ? [new FacilityResource(ResourceKind.Lift, 1, "LIFT-15001", [new CellRef(1, 0)])] : null,
                 Layers: [1], Config: new KernelConfig(AutoRecoverOnReconnect: true));
             var codes = _codes = new CellCodeIndex(Enumerable.Range(0, W * H).Select(i => ($"01-{i % W + 1:D2}-{i / W + 1:D2}", i)));
             Table = new Table(codes) { Faults = faults };

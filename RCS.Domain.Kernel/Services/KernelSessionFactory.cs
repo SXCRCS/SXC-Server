@@ -146,6 +146,7 @@ public sealed class KernelSessionFactory(
         gateway.AttachPermitPort(runtime.PermitPort);
 
         await runtime.RecoverAsync().ConfigureAwait(false);
+        await SyncLiftsAsync(runtime, mapOptions.Lifts).ConfigureAwait(false);
         var loadedCodes = await maps.LoadLoadedCellsAsync().ConfigureAwait(false);
         var loadedCells = new List<int>(loadedCodes.Count);
         foreach (var code in loadedCodes)
@@ -171,6 +172,15 @@ public sealed class KernelSessionFactory(
 
         await link.OpenAsync().ConfigureAwait(false);
         return session;
+    }
+
+    /// <summary>提升机停没停用以 T_DEVICE_MAIN 为准：内核库里留着的停用记录和它不一样的，启动时改成一样（内核没运行时人也会在页面上停用、启用）</summary>
+    public static async Task SyncLiftsAsync(SiteRuntime runtime, IReadOnlyList<LiftOptions> lifts)
+    {
+        var stopped = (await runtime.QueryAsync().ConfigureAwait(false)).Leases.Where(l => l.Status == LeaseStatus.Quarantined && l.Resource.Kind == ResourceKind.Lift).Select(l => l.Resource.Id).ToHashSet();
+        var disabled = lifts.Where(l => l.Disabled).Select(l => l.Id).ToHashSet();
+        foreach (int id in disabled.Except(stopped)) await runtime.ManualAsync(new ManualCommand.QuarantineResource(Resource.Lift(id), "页面停用提升机")).ConfigureAwait(false);
+        foreach (int id in stopped.Except(disabled)) await runtime.ManualAsync(new ManualCommand.ReleaseResourceQuarantine(Resource.Lift(id))).ConfigureAwait(false);
     }
 
     /// <summary>读出并校验派车、充电、换层配置，不对就抛错</summary>
@@ -221,6 +231,7 @@ public sealed class KernelSessionFactory(
             TasksOfJob = gateway.Store.LoadByJobAsync,
             OnManualCheck = runtime.RaiseManualCheckAsync,
             LiftBlockedOf = rms => gateway.View(rms)?.LiftBlocked,
+            LiftWaitOf = rms => gateway.View(rms)?.LiftWait,
             DropLiftWait = gateway.DropLiftWait,
             CodeOf = session.Publication.Codes.CodeOf,
             CheckStations = true,

@@ -14,6 +14,7 @@ static partial class EvasionTests
         public StationState? Stations;
         /// <summary>车号 → 它在等哪台提升机的任务组结束</summary>
         public Func<int, int?>? BlockedLift;
+        public Func<int, (int, int)?>? WaitLift;   // 这台车停着在等哪台提升机、它的故障码
         public Func<IMoveGateway, IMoveGateway>? Wrap;
     }
 

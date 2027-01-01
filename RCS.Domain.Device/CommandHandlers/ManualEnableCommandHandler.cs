@@ -4,6 +4,7 @@ using Kean.Domain.Device.Drivers;
 using Kean.Domain.Device.Enums;
 using Kean.Domain.Device.Models;
 using Kean.Domain.Device.Repositories;
+using Kean.Domain.Shared;
 using Microsoft.Extensions.Logging;
 using System;
 using System.Linq;
@@ -21,7 +22,8 @@ namespace Kean.Domain.Device.CommandHandlers
         IServiceProvider serviceProvider,           // 服务供应商
         ICommandBus commandBus,                     // 命令总线
         IDeviceRepository deviceRepository,         // 设备仓库
-        ISocketConnection socketConnection          // 监控连接
+        ISocketConnection socketConnection,         // 监控连接
+        IKernelManualPort kernelManual              // 停用、启用提升机同时告诉内核
     ) : CommandHandler<ManualEnableCommand>
     {
         /// <summary>
@@ -57,6 +59,13 @@ namespace Kean.Domain.Device.CommandHandlers
                     {
                         await deviceRepository.DisableRoutes([.. device.Routes], RouteFlagSource.Device, command.Operator, device.Id);
                     }
+                }
+                // 四向车换层用的提升机：内核也要跟着停用、启用
+                if (device.Type == DeviceType.Elevator && kernelManual.IsActive)
+                {
+                    var (done, _) = await KernelManualRoute.ExecuteOrNotify(kernelManual, commandBus, command.Enabled ? "EnableLift" : "DisableLift", null, device.Id,
+                        $"页面{(command.Enabled ? "启用" : "停用")}提升机", command.Operator, nameof(command.Device), command.Device, cancellationToken);
+                    if (!done) return;   // 内核没做成：库里一起撤销，点的人看到原因
                 }
                 // 读下位机只为刷新页面，不影响启停：读不到的显示离线，没配连接的显示库里的状态
                 var data = Data.Offline(device);

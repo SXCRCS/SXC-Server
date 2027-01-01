@@ -38,7 +38,7 @@ static class RouteRestoreTests
             return Task.CompletedTask;
         });
         var handler = new ManualEnableCommandHandler(NullLogger<ManualEnableCommandHandler>.Instance,
-            Fake<IServiceProvider>((_, _) => null), Fake<ICommandBus>((_, _) => Task.CompletedTask), repository, Fake<ISocketConnection>((_, _) => Task.CompletedTask));
+            Fake<IServiceProvider>((_, _) => null), Fake<ICommandBus>((_, _) => Task.CompletedTask), repository, Fake<ISocketConnection>((_, _) => Task.CompletedTask), Fake<Kean.Domain.Shared.IKernelManualPort>((_, _) => false));
         var command = new ManualEnableCommand { Device = device.Id, Enabled = enabled, Operator = "yzc" };
         // 正常由命令总线在分发前校验，方法是内部的
         typeof(CommandValidator<ManualEnableCommand>).GetMethod("Validate", BindingFlags.Instance | BindingFlags.NonPublic, [])!.Invoke(command, null);

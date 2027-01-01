@@ -20,7 +20,6 @@ public record EvasionConfig
     public double HeadOnSeconds { get; init; } = 20;
     /// <summary>停在轨道上（只在顶死时短停）</summary>
     public double TrackSeconds { get; init; } = 30;
-    /// <summary>停在预留货位（自由避让点）少算多少</summary>
     /// <summary>停在两头通的通道里（会挡住别人穿行）</summary>
     public double ThroughLaneSeconds { get; init; } = 5;
     /// <summary>周围 2 格内每台车</summary>

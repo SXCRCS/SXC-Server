@@ -50,7 +50,8 @@ public sealed record VehicleExecutorView(
     bool Moving = false,     // 车在动，或处于手动（人可能正用遥控开着）：不能按上报的格登记位置
     int? LiftId = null,      // 正在用哪台提升机换层（含重启前没做完、等着接上的）
     bool InService = false,  // 正在原地取货 / 放货
-    int? LiftBlocked = null) { // 要乘的提升机还有没完成的换层任务组，在等它结束
+    int? LiftBlocked = null,   // 要乘的提升机还有没完成的换层任务组，在等它结束
+    (int LiftId, int Fault)? LiftWait = null) { // 停着在等哪台提升机、它正报着的故障码（0 = 没有）
     /// <summary>
     /// 车报故障码（前端监控 error）：LastFaultKey 形如 "Fault:12;15;Pallet;State"——取第一个协议故障码；只有顶升 / 状态异常没有数字码 = -1；
     /// 无故障或管制（Manual，不是故障）= 0
@@ -174,7 +175,7 @@ internal sealed partial class VehicleExecutor {
     private VehicleExecutorView BuildView() => new(RmsId, _online, _cell, _route?.RouteId, _lastTaskNo, _stopping, _lastFaultKey,
                                                     _online && _last is { } s && (s.Moving || s.Run is VehicleRunState.Manual or VehicleRunState.ManualMoving),
                                                     _lift is { Group: not null } lr ? lr.LiftId : _liftResume?.LiftId, _service != null,
-                                                    _lift is { BlockedBy: not null } w ? w.LiftId : null);
+                                                    _lift is { BlockedBy: not null } w ? w.LiftId : null, LiftWait);
 
     // =====================================================================
     // 内核命令
@@ -417,9 +418,13 @@ internal sealed partial class VehicleExecutor {
 
     /// <summary>
     /// 车是否真的空闲：就绪 / 充电中、不在动、无故障、连续 IdleFrames 帧停稳在同一条码格、车上没有未结束的任务（收到未完成 / 申请自恢复都算有）、
-    /// AckTimeoutMs 内没给它发过帧（避免指令还在路上）。提升机格里一律不算：梯可能在动或不在本层，只能人工确认
+    /// AckTimeoutMs 内没给它发过帧（避免指令还在路上）。提升机格里不算：梯可能在动或不在本层，只能人工确认。
+    /// 例外：提升机已经确认到了目标层、允许出车，车也设好了坐标
     /// </summary>
-    private bool IdleEvidence(VehicleStatus s) => IdleOnCar(s) && LiftOfCell(s.Cell!.Value) == null;
+    private bool IdleEvidence(VehicleStatus s) => IdleOnCar(s) && (LiftOfCell(s.Cell!.Value) == null || CabinReady(s.Cell.Value));
+
+    /// <summary>车在轿厢里、提升机停在目标层允许出车，只等层间线空出来</summary>
+    private bool CabinReady(int cell) => _lift is { Phase: LiftPhase.ExitReady, Busy: false } lr && LiftOfCell(cell) == lr.LiftId && _h.Map.LayerOf(cell) == lr.ToLayer;
 
     /// <summary>同 IdleEvidence，但不排除提升机格（重启后核对轿厢里的车用）</summary>
     private bool IdleOnCar(VehicleStatus s) =>
@@ -432,10 +437,11 @@ internal sealed partial class VehicleExecutor {
     private void ReportIdle(VehicleStatus s) {
         // 换层没结束（等提升机、乘梯、正在写 6）或重启前的换层还没接上：不报空闲——
         // 内核收到空闲会登记位置、取消任务并放掉提升机租约，而车只是在等提升机，PLC 还锁着给本车。
-        // 例外：等提升机时车自己故障过，内核已冻结它、这次换层接不下去，好了就照常报空闲，按"没进轿厢"收尾后重派
+        // 例外：等提升机时车自己故障过，内核已冻结它、这次换层接不下去，好了就照常报空闲，按"没进轿厢"收尾后重派；
+        // 已经送到、在轿厢里等着出去的也照常报，内核在正常作业就不理，停用又启用的靠它恢复
         // 指令发了没回执、还会重发的，指令台账正在写、写不进的也不报：报了内核会取消路线，载货的车就转人工了。一直不好会按故障报
         bool retrying = _task is { Status: DeviceTaskStatus.Sent } && _stopping == null || _newTask != null || _unsaved.Count > 0 || (RouteActive || _service != null) && _dbBadSince != null;
-        if (_liftResume != null || (_lift != null && !_carFaulted) || retrying || !IdleEvidence(s)) { _idleReportAt = DateTime.MinValue; return; }
+        if (_liftResume != null || (_lift != null && !_carFaulted && !(s.Cell is int at && CabinReady(at))) || retrying || !IdleEvidence(s)) { _idleReportAt = DateTime.MinValue; return; }
         var now = Now;
         if (now - _idleReportAt < TimeSpan.FromSeconds(1)) return;
         _idleReportAt = now;
@@ -1185,10 +1191,12 @@ internal sealed partial class VehicleExecutor {
         var missed = passed.Where(c => c != _last?.Cell && c != read).ToList();
         foreach (int c in passed) _h.CountScan(RmsId, c, missed.Contains(c));
         if (missed.Count > 0) _h.Log(RmsId, $"漏扫：格 {string.Join("、", missed)} 没收到格码，已补报（路线 {route.RouteId}）");
+        int from = route.Poses[_exec].CellIdx;
         for (int s = _exec + 1; s <= k; s++)
             if (route.Poses[s].CellIdx != route.Poses[s - 1].CellIdx) Position(route.Poses[s], route.RouteId);
         if (k > _exec) { _exec = k; _axis = route.Poses[k].Axis; }
-        if (_lift is { Phase: LiftPhase.ExitReady } lr && lr.RouteId == route.RouteId && _exec > lr.RideStep) lr.Out = true;
+        // 车自己开出了轿厢：还是原来的路线，或者在轿厢里恢复以后换的新路线
+        if (_lift is { Phase: LiftPhase.ExitReady } lr && passed.Count > 0 && (lr.RouteId == route.RouteId ? _exec > lr.RideStep : LiftOfCell(from) == lr.LiftId)) lr.Out = true;
     }
 
     private void Position(Pose pose, string? routeId) {

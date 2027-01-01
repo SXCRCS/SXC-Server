@@ -209,6 +209,8 @@ sealed class PlcSim : IOpcTagIo
     private bool _enter, _exit;
     public long BusySteps;
     public Action<string> Trace = _ => { };
+    /// <summary>坏了：报故障、不动，命令收不下</summary>
+    public volatile bool Broken;
 
     public PlcSim(Func<bool> occupied) { _occupied = occupied; Publish(); }
     public bool CanEnter(int layer) { lock (_lock) return _layer == layer && _enter; }
@@ -218,7 +220,7 @@ sealed class PlcSim : IOpcTagIo
     public void Step()
     {
         lock (_lock)
-            if (_state == 1)
+            if (_state == 1 && !Broken)
             {
                 BusySteps++;
                 if (--_left <= 0) { _layer = _target; _state = 2; _enter = _cmd == 2; _exit = _cmd == 3; Trace($"PLC 到第 {_layer} 层，任务 {_no} 完成，允许{(_enter ? "进" : "出")}"); }
@@ -252,7 +254,7 @@ sealed class PlcSim : IOpcTagIo
     {
         bool inside = _occupied();
         lock (_lock)
-            _db2 = [1, _state, (byte)(_no >> 8), (byte)_no, 0, 0, 0, (byte)_layer, (byte)((inside ? 1 : 0) | (_state != 1 ? 2 : 0) | (_enter ? 4 : 0) | (_exit ? 8 : 0)), 0, 0, 0, 0, 0, 0, 0];
+            _db2 = [1, Broken ? (byte)150 : _state, (byte)(_no >> 8), (byte)_no, 0, 0, 0, (byte)_layer, (byte)((inside ? 1 : 0) | (_state != 1 ? 2 : 0) | (_enter ? 4 : 0) | (_exit ? 8 : 0)), 0, 0, 0, 0, 0, 0, 0];
     }
 
     public Task<byte[]> ReadTagAsync(string server, string tag, CancellationToken ct = default)
@@ -374,6 +376,8 @@ sealed class RepoFake : IBackgroundWorkUnit<IInstructionRepository>
     private int _id;
     private readonly List<Instruction> _rows = [];
     public int Groups { get { lock (_rows) return _rows.Select(r => r.Task).Distinct().Count(); } }
+    /// <summary>人在任务中心删这台提升机的换层组</summary>
+    public void DeleteLift(string device) { lock (_rows) _rows.RemoveAll(r => r.OriginalDevice == device); }
 
     private IInstructionRepository Open()
     {

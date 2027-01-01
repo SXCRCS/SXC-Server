@@ -256,15 +256,18 @@ public static class SiteMapBuilder
             var served = new List<CellRef>();
             foreach (int z in lo.Layers ?? layers)
             {
-                if (!byPos.TryGetValue((z, lo.X, lo.Y), out var c) || types[c] == CellType.Wall)
+                if (!byPos.TryGetValue((z, lo.X, lo.Y), out var c) || types[c] == CellType.Wall || lo.Disabled && types[c] == CellType.Charger)
                 {
-                    if (lo.Layers != null) throw new InvalidOperationException($"提升机 {lo.Code} 在第 {z} 层的位置 X{lo.X}-Y{lo.Y} 不存在或已禁用");
+                    string bad = $"提升机 {lo.Code} 在第 {z} 层的位置 X{lo.X}-Y{lo.Y} 不存在或已禁用";
+                    if (lo.Disabled) warnings.Add(bad + "，它是停用的，跳过这一层");   // 停用的配错了也不能让内核起不来
+                    else if (lo.Layers != null) throw new InvalidOperationException(bad);
                     continue;
                 }
                 if (types[c] == CellType.Charger) throw new InvalidOperationException($"提升机 {lo.Code} 的出入口 {c.Code} 同时是充电位，配置冲突，拒绝发布");
                 served.Add(new CellRef(z, (c.Y - 1) * w + (c.X - 1)));
             }
-            if (served.Count < 2) throw new InvalidOperationException($"提升机 {lo.Code} 只在 {served.Count} 层有出入口，至少要两层");
+            if (lo.Disabled && served.Count == 0) continue;
+            if (!lo.Disabled && served.Count < 2) throw new InvalidOperationException($"提升机 {lo.Code} 只在 {served.Count} 层有出入口，至少要两层");
             // 层间线格（conveyor{层} 设备的取货 / 放货格）：格不存在或是墙就跳过（只少了一项释放判定，不阻止发布）
             var approach = new List<CellRef>();
             foreach (var a in lo.Approach ?? [])
